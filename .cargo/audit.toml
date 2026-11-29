@@ -13,4 +13,11 @@ ignore = [
     # which that crate does not accept. Password login uses bcrypt, not this
     # dependency.
     "RUSTSEC-2023-0071",
+    # cookie 0.16.2 is pulled in only by actix-web 4.20.0 (latest 4.x), which
+    # requires cookie ^0.16; the fix is cookie >= 0.18.3. KalamDB enables only
+    # cookie's percent-encode feature, so the private (encrypted) jar that the
+    # advisory concerns is not compiled, and the server neither forks nor uses
+    # PrivateJar, SignedJar or Key. Remove this entry when actix-web moves to
+    # cookie >= 0.18.3.
+    "RUSTSEC-2026-0594",
 ]
