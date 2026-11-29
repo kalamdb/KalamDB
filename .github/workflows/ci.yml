@@ -8,6 +8,15 @@ permissions:
 on:
   push:
     branches: [ main ]
+  # This branch's audit.toml change does not match the push filter (main only).
+  # Limit the pull_request run to PRs into the 0.9 branch so #412, which targets
+  # main, does not pick up a full suite from this trigger.
+  pull_request:
+    branches: [feat/0.9-unified-table-transactions]
+    paths:
+      - '.cargo/audit.toml'
+      - '.github/workflows/ci.yml'
+      - '.github/workflows/security-audit.yml'
   workflow_dispatch:  # Allow manual trigger
 
 env:
