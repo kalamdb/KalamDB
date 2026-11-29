@@ -251,8 +251,11 @@ pub fn collect_runtime_metrics(start_time: Instant) -> RuntimeMetrics {
         };
     };
 
-    // Only refresh what we need: current process memory/cpu + system memory
-    let process_refresh = ProcessRefreshKind::nothing().with_memory().with_cpu();
+    // Only refresh this process's memory and CPU. `ProcessRefreshKind::nothing()`
+    // still walks `/proc/<pid>/task` because sysinfo treats tasks as processes.
+    // Thread count is read separately below, and leaving tasks on retains a
+    // task-id set on the reused `System` and allocates a path per thread every scrape.
+    let process_refresh = ProcessRefreshKind::nothing().with_memory().with_cpu().without_tasks();
     if let Ok(pid) = sysinfo::get_current_pid() {
         sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), false, process_refresh);
     }
