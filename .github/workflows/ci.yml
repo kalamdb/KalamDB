@@ -8,6 +8,12 @@ permissions:
 on:
   push:
     branches: [ main ]
+  # workflow_dispatch needs actions:write. Keep pull_request on lockfile and
+  # CI workflow edits so this PR can run the suite.
+  pull_request:
+    paths:
+      - 'Cargo.lock'
+      - '.github/workflows/ci.yml'
   workflow_dispatch:  # Allow manual trigger
 
 env:

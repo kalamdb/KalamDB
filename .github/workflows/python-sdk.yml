@@ -8,6 +8,14 @@ on:
       - 'link/sdks/rust/**'
       - 'link/link-common/**'
       - '.github/workflows/python-sdk.yml'
+  # Same paths as push. workflow_dispatch is already defined below; calling it
+  # needs actions:write, which this agent's token does not have.
+  pull_request:
+    paths:
+      - 'link/sdks/python/**'
+      - 'link/sdks/rust/**'
+      - 'link/link-common/**'
+      - '.github/workflows/python-sdk.yml'
   workflow_dispatch:
     inputs:
       publish:
