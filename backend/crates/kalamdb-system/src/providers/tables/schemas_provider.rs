@@ -390,7 +390,7 @@ impl datafusion::datasource::TableProvider for SchemasTableProvider {
     async fn scan(
         &self,
         state: &dyn datafusion::catalog::Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> datafusion::error::Result<std::sync::Arc<dyn datafusion::physical_plan::ExecutionPlan>>

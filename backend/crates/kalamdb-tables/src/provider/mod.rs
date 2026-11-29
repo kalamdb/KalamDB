@@ -113,7 +113,7 @@ impl KalamTableProvider {
     pub async fn scan_shared_relation(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<std::sync::Arc<dyn ExecutionPlan>> {
@@ -134,7 +134,7 @@ impl KalamTableProvider {
         &self,
         user_id: Option<&UserId>,
         snapshot: Option<VersionId>,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filter: Option<&Expr>,
         limit: Option<usize>,
         keep_deleted: bool,
@@ -246,7 +246,7 @@ impl TableProvider for KalamTableProvider {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<std::sync::Arc<dyn ExecutionPlan>> {

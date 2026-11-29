@@ -77,12 +77,12 @@ impl SourceProvider for StubSource {
 
     fn scan_descriptor(
         &self,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[datafusion::logical_expr::Expr],
         limit: Option<usize>,
     ) -> ScanDescriptor {
         ScanDescriptor::new(self.schema.clone())
-            .with_projection(projection.cloned())
+            .with_projection(projection.map(|indices| indices.to_vec()))
             .with_filters(filters.to_vec())
             .with_limit(limit)
     }

@@ -7,8 +7,8 @@ use std::{collections::BTreeSet, fmt, ops::ControlFlow};
 
 use sqlparser::ast::{
     Expr, Function, GroupByExpr, Ident, LimitClause, ObjectName, ObjectNamePart, OrderByExpr,
-    OrderByKind, Query, Select, SelectItem, SetExpr, Statement, TableFactor, TableWithJoins, Value,
-    Visit, Visitor,
+    OrderByKind, OrderBySort, Query, Select, SelectItem, SetExpr, Statement, TableFactor,
+    TableWithJoins, Value, Visit, Visitor,
 };
 
 use super::snapshot::{ContractField, ContractSnapshot, ContractTable};
@@ -550,7 +550,10 @@ fn order_by_from_query(query: &Query) -> Vec<QueryOrderKey> {
 fn order_key(item: &OrderByExpr) -> QueryOrderKey {
     QueryOrderKey {
         expression: item.expr.to_string(),
-        ascending: item.options.asc.unwrap_or(true),
+        ascending: match &item.options.sort {
+            Some(OrderBySort::Desc) => false,
+            None | Some(OrderBySort::Asc | OrderBySort::Using(_)) => true,
+        },
         nulls_first: item.options.nulls_first,
     }
 }

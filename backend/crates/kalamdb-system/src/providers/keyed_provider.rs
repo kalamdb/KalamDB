@@ -246,7 +246,7 @@ where
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -335,7 +335,7 @@ macro_rules! impl_keyed_table_provider {
             async fn scan(
                 &self,
                 state: &dyn datafusion::catalog::Session,
-                projection: Option<&Vec<usize>>,
+                projection: Option<&[usize]>,
                 filters: &[datafusion::logical_expr::Expr],
                 limit: Option<usize>,
             ) -> datafusion::error::Result<

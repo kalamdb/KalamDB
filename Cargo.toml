@@ -63,6 +63,7 @@ members = [
     "link/kalam-consumer-wasm",
     "link/kalam-link-dart",
     "link/sdks/python",
+    "third_party/datafusion-functions-json",
 ]
 exclude = ["benchv2"]
 
@@ -83,7 +84,7 @@ handlebars = "6.4.4"
 
 # Error handling
 thiserror = "2.0.21"
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 
 # Logging
 log = "0.4.35"
@@ -123,20 +124,24 @@ rocksdb = { version = "0.25.0", default-features = false, features = ["lz4", "zs
 
 # Apache Arrow ecosystem
 # Bump the four DataFusion crates together, then `cargo update -p datafusion`.
-# Arrow, Parquet, and sqlparser are lower bounds only. DataFusion's own
-# requirements are the ceiling, so those crates follow a DataFusion bump
-# without an edit here. A caret pin such as "59.2.0" would cap them below
-# the next Arrow major and force a second edit.
-arrow = { version = ">=59.2.0", default-features = false }
-arrow-ipc = { version = ">=59.2.0", default-features = false }
-arrow-schema = { version = ">=59.2.0" }
-datafusion = { version = "55.3.0", default-features = false, features = ["sql", "parquet", "recursive_protection", "nested_expressions", "unicode_expressions"] }
-datafusion-datasource = { version = "55.3.0", default-features = false }
-datafusion-common = { version = "55.3.0", default-features = false }
-datafusion-expr = { version = "55.3.0" }
-datafusion-functions-json = "0.55.6"
-sqlparser = { version = ">=0.62.0" }
-parquet = { version = ">=59.2.0", default-features = false, features = ["snap", "zstd", "arrow", "async"] }
+# Arrow and Parquet are lower bounds only. DataFusion 56.0.0 requires Arrow
+# and Parquet ^60.1.0, so these floors follow that release. A caret pin such
+# as "60.1.0" would cap them below the next Arrow major and force a second edit.
+# sqlparser is capped below 0.64 because that release is already published and
+# DataFusion 56.0.0 requires ^0.63.0. An open lower bound would resolve 0.64
+# beside DataFusion's 0.63.
+arrow = { version = ">=60.1.0", default-features = false }
+arrow-ipc = { version = ">=60.1.0", default-features = false }
+arrow-schema = { version = ">=60.1.0" }
+datafusion = { version = "56.0.0", default-features = false, features = ["sql", "parquet", "recursive_protection", "nested_expressions", "unicode_expressions"] }
+datafusion-datasource = { version = "56.0.0", default-features = false }
+datafusion-common = { version = "56.0.0", default-features = false }
+datafusion-expr = { version = "56.0.0" }
+datafusion-functions-json = { path = "third_party/datafusion-functions-json" }
+jiter = "0.17.0"
+paste = "1.0.15"
+sqlparser = { version = ">=0.63.0, <0.64.0" }
+parquet = { version = ">=60.1.0", default-features = false, features = ["snap", "zstd", "arrow", "async"] }
 
 # Web framework
 # Cookies, routing macros, HTTP/2, and WebSocket stay on. The three default
@@ -285,7 +290,7 @@ tsify = { version = "0.5.6", default-features = false, features = ["js"] }
 serde-wasm-bindgen = "0.6.5"
 flate2 = "1.1.11"
 tar = "0.4.46"
-zip = { version = "9.8.1", default-features = false, features = ["deflate"] }
+zip = { version = "9.8.2", default-features = false, features = ["deflate"] }
 miniz_oxide = "0.9.1"
 flutter_rust_bridge = "=2.13.0"
 rust-embed = { version = "8.14.0", features = ["compression", "include-exclude"] }

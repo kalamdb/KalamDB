@@ -105,7 +105,7 @@ where
     async fn try_columnar_hot_scan(
         &self,
         _scan_context: &Self::ScanContext,
-        _projection: Option<&Vec<usize>>,
+        _projection: Option<&[usize]>,
         _filter: Option<&Expr>,
         _limit: Option<usize>,
         _keep_deleted: bool,
@@ -195,7 +195,7 @@ where
     async fn scan_rows_output(
         &self,
         scan_context: &Self::ScanContext,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filter: Option<&Expr>,
         authorization_filter: Option<&Expr>,
         limit: Option<usize>,
@@ -337,7 +337,7 @@ where
     async fn scan_materialized_output(
         &self,
         scan_context: &Self::ScanContext,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filter: Option<&Expr>,
         authorization_filter: Option<&Expr>,
         limit: Option<usize>,
@@ -517,7 +517,7 @@ where
             .provider
             .scan_rows_output(
                 &self.scan_context,
-                self.projection.as_ref(),
+                self.projection.as_deref(),
                 self.storage_scan_filter(),
                 self.authorization_filter.as_ref(),
                 source_limit,
@@ -616,7 +616,7 @@ where
             .provider
             .scan_materialized_output(
                 &self.scan_context,
-                self.projection.as_ref(),
+                self.projection.as_deref(),
                 self.storage_scan_filter(),
                 self.authorization_filter.as_ref(),
                 self.limit,
@@ -771,7 +771,7 @@ pub fn typed_pk_literal_from_filter(
     Some(pk_scalar)
 }
 
-pub fn is_count_only_projection(projection: Option<&Vec<usize>>, filter: Option<&Expr>) -> bool {
+pub fn is_count_only_projection(projection: Option<&[usize]>, filter: Option<&Expr>) -> bool {
     projection.is_some_and(|proj| proj.is_empty()) && filter.is_none()
 }
 
@@ -822,7 +822,7 @@ fn filter_column_names(filter: Option<&Expr>) -> Vec<String> {
 fn storage_ordinals_for_scan<P, K, V>(
     provider: &P,
     scan_context: &P::ScanContext,
-    projection: Option<&Vec<usize>>,
+    projection: Option<&[usize]>,
     filter: Option<&Expr>,
 ) -> Option<Vec<usize>>
 where

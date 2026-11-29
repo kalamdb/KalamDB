@@ -80,7 +80,7 @@ pub async fn visit_matching_batches<F>(
     provider: &dyn TableProvider,
     state: &dyn Session,
     filters: &[Expr],
-    projection: Option<&Vec<usize>>,
+    projection: Option<&[usize]>,
     visit: F,
 ) -> DataFusionResult<()>
 where
@@ -111,7 +111,7 @@ pub async fn collect_matching_rows_with_projection(
     provider: &dyn TableProvider,
     state: &dyn Session,
     filters: &[Expr],
-    projection: Option<&Vec<usize>>,
+    projection: Option<&[usize]>,
 ) -> DataFusionResult<Vec<Row>> {
     let mut rows = Vec::new();
     visit_matching_batches(provider, state, filters, projection, |batch| {
@@ -397,7 +397,7 @@ pub async fn collect_matching_primary_keys(
     provider: &dyn TableProvider,
     state: &dyn Session,
     filters: &[Expr],
-    projection: Option<&Vec<usize>>,
+    projection: Option<&[usize]>,
     pk_column: &str,
 ) -> DataFusionResult<Vec<String>> {
     let mut seen = std::collections::HashSet::new();

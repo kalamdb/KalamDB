@@ -23,7 +23,7 @@ impl LikePredicate {
         pattern: &Expr,
         negated: bool,
         any: bool,
-        escape_char: Option<&Value>,
+        escape_char: Option<&Expr>,
         case_insensitive: bool,
     ) -> RowFilterResult<Self> {
         if any {
@@ -135,22 +135,28 @@ fn build_like_regex_pattern(pattern: &str, escape_char: Option<char>) -> RowFilt
     Ok(regex_pattern)
 }
 
-fn parse_like_escape_char(escape_char: Option<&Value>) -> RowFilterResult<Option<char>> {
-    match escape_char {
-        None => Ok(None),
-        Some(Value::SingleQuotedString(value)) | Some(Value::DoubleQuotedString(value)) => {
+fn parse_like_escape_char(escape_char: Option<&Expr>) -> RowFilterResult<Option<char>> {
+    let Some(expr) = escape_char else {
+        return Ok(None);
+    };
+    let Expr::Value(value) = expr else {
+        return Err(RowFilterError::UnsupportedExpression(format!(
+            "LIKE ESCAPE must be a string literal, got {expr:?}"
+        )));
+    };
+    match &value.value {
+        Value::SingleQuotedString(value) | Value::DoubleQuotedString(value) => {
             let mut chars = value.chars();
             let ch = chars.next().ok_or_else(|| {
                 RowFilterError::InvalidOperation("LIKE ESCAPE cannot be empty".to_string())
             })?;
             if chars.next().is_some() {
                 return Err(RowFilterError::InvalidOperation(format!(
-                    "LIKE ESCAPE must be a single character, got {:?}",
-                    value
+                    "LIKE ESCAPE must be a single character, got {value:?}"
                 )));
             }
             Ok(Some(ch))
         },
-        Some(other) => Err(RowFilterError::UnsupportedExpression(format!("{:?}", other))),
+        other => Err(RowFilterError::UnsupportedExpression(format!("{other:?}"))),
     }
 }

@@ -283,7 +283,7 @@ pub(crate) trait BaseTableProvider<K: StorageKey, V>: Send + Sync {
     async fn base_scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>>
@@ -355,7 +355,7 @@ pub(crate) trait BaseTableProvider<K: StorageKey, V>: Send + Sync {
     async fn base_scan_with_overlay(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
         overlay_user: Option<UserId>,
@@ -390,13 +390,13 @@ pub(crate) trait BaseTableProvider<K: StorageKey, V>: Send + Sync {
             .unwrap_or(0);
         let has_residual_filter = combined_filter(filters).is_some();
         let child_limit = overlay_child_scan_limit(limit, deleted_keys, has_residual_filter);
-        let base_plan = self.base_scan(state, required.as_ref(), filters, child_limit).await?;
+        let base_plan = self.base_scan(state, required.as_deref(), filters, child_limit).await?;
         let residual_filter = overlay_residual_filter(state, &base_plan.schema(), filters)?;
         let final_projection = match projection {
             Some(indices) if required.is_some() => {
                 Some(remap_projection_indices(&self.schema_ref(), &base_plan.schema(), indices))
             },
-            Some(indices) => Some(indices.clone()),
+            Some(indices) => Some(indices.to_vec()),
             None => None,
         };
 
@@ -531,7 +531,7 @@ pub(crate) struct PlannedScanOutput {
 pub(crate) fn plan_scan_output(
     state: &dyn Session,
     schema: &SchemaRef,
-    requested_projection: Option<&Vec<usize>>,
+    requested_projection: Option<&[usize]>,
     merged_indices: Option<&[usize]>,
     remap_output: bool,
     physical_filter: Option<Expr>,
@@ -574,7 +574,7 @@ pub(crate) fn plan_scan_output(
 /// inputs, and the primary key.
 fn overlay_required_projection(
     schema: &SchemaRef,
-    projection: Option<&Vec<usize>>,
+    projection: Option<&[usize]>,
     filters: &[Expr],
     pk_column: &str,
 ) -> DataFusionResult<Option<Vec<usize>>> {

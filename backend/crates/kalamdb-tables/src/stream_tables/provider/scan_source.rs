@@ -63,7 +63,7 @@ impl StreamScanSource {
                     let batch = crate::utils::base::rows_to_arrow_batch(
                         &schema,
                         page,
-                        projection.as_ref(),
+                        projection.as_deref(),
                         |row_values, row| {
                             if include_user_id {
                                 row_values.values.insert(
@@ -88,7 +88,7 @@ impl StreamScanSource {
                             kalamdb_commons::ids::StreamTableRowId,
                             kalamdb_commons::models::StreamTableRow,
                         )>::new(),
-                        projection.as_ref(),
+                        projection.as_deref(),
                         |_: &mut kalamdb_commons::models::rows::Row, _| {},
                     )
                     .map_err(|error| {

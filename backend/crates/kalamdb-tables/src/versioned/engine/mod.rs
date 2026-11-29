@@ -27,7 +27,7 @@ impl VersionedTableEngine {
         &self,
         user_id: Option<&UserId>,
         snapshot: Option<VersionId>,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filter: Option<&Expr>,
         limit: Option<usize>,
         keep_deleted: bool,

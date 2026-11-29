@@ -33,7 +33,7 @@ pub(super) fn merge_batches_with_overlay(
     overlay: &TransactionOverlay,
     overlay_user_scope: Option<&UserId>,
     batches: &[RecordBatch],
-    final_projection: Option<&Vec<usize>>,
+    final_projection: Option<&[usize]>,
     fetch: Option<usize>,
 ) -> DataFusionResult<RecordBatch> {
     merge_record_batches(
@@ -57,7 +57,7 @@ pub(super) fn merge_record_batches(
     overlay: Option<&TransactionOverlay>,
     overlay_user_scope: Option<&UserId>,
     batches: Vec<RecordBatch>,
-    final_projection: Option<&Vec<usize>>,
+    final_projection: Option<&[usize]>,
     fetch: Option<usize>,
     residual_filter: Option<&Arc<dyn PhysicalExpr>>,
     append_inserts: bool,
@@ -163,7 +163,7 @@ fn finish_columnar_batches(
     overlay: Option<&TransactionOverlay>,
     overlay_user_scope: Option<&UserId>,
     batches: Vec<RecordBatch>,
-    final_projection: Option<&Vec<usize>>,
+    final_projection: Option<&[usize]>,
     fetch: Option<usize>,
     residual_filter: Option<&Arc<dyn PhysicalExpr>>,
     append_inserts: bool,
@@ -296,7 +296,7 @@ fn finalize_overlay_rows(
     overlay_user_scope: Option<&UserId>,
     mut rows: Vec<Option<Row>>,
     mut row_index_by_pk: HashMap<PkBucketKey, usize>,
-    final_projection: Option<&Vec<usize>>,
+    final_projection: Option<&[usize]>,
     fetch: Option<usize>,
     residual_filter: Option<&Arc<dyn PhysicalExpr>>,
     append_inserts: bool,
@@ -350,7 +350,7 @@ pub(super) fn apply_filter_fetch_projection(
     mut batch: RecordBatch,
     residual_filter: Option<&Arc<dyn PhysicalExpr>>,
     remaining_fetch: &mut Option<usize>,
-    final_projection: Option<&Vec<usize>>,
+    final_projection: Option<&[usize]>,
 ) -> DataFusionResult<RecordBatch> {
     if let Some(predicate) = residual_filter {
         batch = apply_residual_filter(batch, predicate)?;

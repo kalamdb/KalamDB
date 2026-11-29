@@ -392,7 +392,7 @@ impl datafusion::datasource::TableProvider for ClusterTableProvider {
     async fn scan(
         &self,
         state: &dyn datafusion::catalog::Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
@@ -413,7 +413,7 @@ impl datafusion::datasource::TableProvider for ClusterTableProvider {
         Ok(Arc::new(DeferredBatchExec::new(Arc::new(ClusterScanSource {
             view: Arc::clone(&self.view),
             physical_filter,
-            projection: projection.cloned(),
+            projection: projection.map(|indices| indices.to_vec()),
             limit,
             output_schema,
         }))))

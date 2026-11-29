@@ -301,7 +301,7 @@ impl SqlExecutor {
         let physical_plan = {
             let _scan_plan = stage_guard(SqlStage::ScanPlan);
             kalamdb_observability::kdb_await_in_info_span!(
-                provider.scan(state.as_ref(), scan.projection.as_ref(), &filters, limit),
+                provider.scan(state.as_ref(), scan.projection.as_deref(), &filters, limit),
                 "sql.point_get.scan"
             )
             .map_err(Self::datafusion_to_execution_error)?

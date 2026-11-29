@@ -135,7 +135,7 @@ where
         &self,
         actor: Option<&UserId>,
         snapshot: Option<VersionId>,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filter: Option<&Expr>,
         limit: Option<usize>,
         keep_deleted: bool,
@@ -753,7 +753,7 @@ where
 
     fn scan_descriptor(
         &self,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> ScanDescriptor {
@@ -952,7 +952,7 @@ where
     async fn try_columnar_hot_scan(
         &self,
         scan_context: &Self::ScanContext,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filter: Option<&Expr>,
         limit: Option<usize>,
         keep_deleted: bool,

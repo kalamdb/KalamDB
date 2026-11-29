@@ -72,7 +72,8 @@ fn rewrite_pg_int_aliases_in_data_type(data_type: &mut DataType) {
         DataType::Array(def) => match def {
             ArrayElemTypeDef::SquareBracket(inner, _)
             | ArrayElemTypeDef::AngleBracket(inner)
-            | ArrayElemTypeDef::Parenthesis(inner) => {
+            | ArrayElemTypeDef::Parenthesis(inner)
+            | ArrayElemTypeDef::Qualified(inner, _) => {
                 rewrite_pg_int_aliases_in_data_type(inner);
             },
             ArrayElemTypeDef::None => {},
@@ -114,7 +115,10 @@ fn simplify_indkey_string_to_array(expr: &Expr) -> Option<Expr> {
 }
 
 fn is_int_array_type(data_type: &DataType) -> bool {
-    let DataType::Array(ArrayElemTypeDef::SquareBracket(inner, _)) = data_type else {
+    let DataType::Array(
+        ArrayElemTypeDef::SquareBracket(inner, _) | ArrayElemTypeDef::Qualified(inner, _),
+    ) = data_type
+    else {
         return false;
     };
     matches!(

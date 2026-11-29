@@ -306,7 +306,7 @@ where
 /// system columns (`_version`, `_deleted`) and the primary key for version resolution.
 /// Returns `None` when all columns should be read (projection is None).
 pub fn compute_cold_columns(
-    projection: Option<&Vec<usize>>,
+    projection: Option<&[usize]>,
     schema: &SchemaRef,
     pk_name: &str,
 ) -> Option<Vec<String>> {
@@ -514,7 +514,7 @@ mod tests {
             Field::new("email", DataType::Utf8, true),
         ]));
         let projection = vec![1usize];
-        let columns = compute_cold_columns(Some(&projection), &schema, "id")
+        let columns = compute_cold_columns(Some(projection.as_slice()), &schema, "id")
             .expect("projection should produce cold columns");
 
         assert!(columns.iter().any(|column| column == "id"));

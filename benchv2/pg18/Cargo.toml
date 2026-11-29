@@ -11,4 +11,4 @@ name = "kalam-pg18-harness"
 path = "src/main.rs"
 
 [dependencies]
-sqlparser = "=0.62.0"
+sqlparser = "=0.63.0"

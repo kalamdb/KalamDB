@@ -300,7 +300,7 @@ impl ScanRow for crate::StreamTableRow {
 pub fn materialize_scan_rows<K, R, F>(
     schema: &SchemaRef,
     kvs: Vec<(K, R)>,
-    projection: Option<&Vec<usize>>,
+    projection: Option<&[usize]>,
     mut enrich_row: F,
 ) -> Result<(SchemaRef, Vec<Row>), KalamDbError>
 where
@@ -344,7 +344,7 @@ where
 pub fn rows_to_arrow_batch<K, R, F>(
     schema: &SchemaRef,
     kvs: Vec<(K, R)>,
-    projection: Option<&Vec<usize>>,
+    projection: Option<&[usize]>,
     enrich_row: F,
 ) -> Result<RecordBatch, KalamDbError>
 where
@@ -362,7 +362,7 @@ where
 pub fn rows_to_arrow_batches<K, R, F>(
     schema: &SchemaRef,
     kvs: Vec<(K, R)>,
-    projection: Option<&Vec<usize>>,
+    projection: Option<&[usize]>,
     chunk_rows: usize,
     enrich_row: F,
 ) -> Result<Vec<RecordBatch>, KalamDbError>

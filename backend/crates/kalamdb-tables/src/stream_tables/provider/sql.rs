@@ -29,7 +29,7 @@ impl TableProvider for StreamTableEngine {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -137,7 +137,7 @@ impl TableProvider for StreamTableEngine {
             self,
             state,
             &filters,
-            projection.as_ref(),
+            projection.as_deref(),
             &pk_column,
         )
         .await?;

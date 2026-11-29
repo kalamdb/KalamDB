@@ -272,7 +272,7 @@ impl DeferredBatchSource for SystemScanSource {
 pub(crate) async fn deferred_system_scan(
     state: &dyn Session,
     schema: arrow::datatypes::SchemaRef,
-    projection: Option<&Vec<usize>>,
+    projection: Option<&[usize]>,
     filters: &[Expr],
     limit: Option<usize>,
     table_name: String,
@@ -282,7 +282,7 @@ pub(crate) async fn deferred_system_scan(
 ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
     let pruning = PruningRequest::new(
         match projection {
-            Some(indices) => ProjectionRequest::columns(indices.clone()),
+            Some(indices) => ProjectionRequest::columns(indices.to_vec()),
             None => ProjectionRequest::full(),
         },
         FilterRequest::new(filters.to_vec()),

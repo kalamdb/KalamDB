@@ -170,7 +170,7 @@ impl<S: CatalogSource> TableProvider for ComputedCatalogProvider<S> {
     async fn scan(
         &self,
         session: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -213,7 +213,7 @@ impl<S: CatalogSource> TableProvider for ComputedCatalogProvider<S> {
             role: extract_user_role(session),
             settings: session.config_options().extensions.get::<SessionConfigValues>().cloned(),
             physical_filter,
-            projection: projection.cloned(),
+            projection: projection.map(|indices| indices.to_vec()),
             output_schema,
         }))))
     }

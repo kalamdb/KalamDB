@@ -70,7 +70,7 @@ pub(crate) async fn run_columnar_hot_scan<K, V>(
     store: &Arc<IndexedEntityStore<K, V>>,
     user_id: Option<&UserId>,
     snapshot: Option<VersionId>,
-    projection: Option<&Vec<usize>>,
+    projection: Option<&[usize]>,
     filter: Option<&Expr>,
     limit: Option<usize>,
     keep_deleted: bool,
@@ -128,7 +128,7 @@ where
 fn prepare_scan(
     schema: SchemaRef,
     storage: &StorageSchema,
-    projection: Option<&Vec<usize>>,
+    projection: Option<&[usize]>,
     pk_name: &str,
     filter: Option<&Expr>,
 ) -> Option<PreparedScan> {
@@ -137,7 +137,7 @@ fn prepare_scan(
         .iter()
         .position(|field| !field.dropped && field.name == pk_name)?;
     let indices: Vec<usize> = match projection {
-        Some(indices) if !indices.is_empty() => indices.clone(),
+        Some(indices) if !indices.is_empty() => indices.to_vec(),
         Some(_) => return None,
         None => (0..schema.fields().len()).collect(),
     };

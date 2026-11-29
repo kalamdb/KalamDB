@@ -104,7 +104,7 @@ impl SourceProvider for StreamTableEngine {
 
     fn scan_descriptor(
         &self,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> ScanDescriptor {

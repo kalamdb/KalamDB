@@ -12,7 +12,7 @@ use std::{env, process::ExitCode, thread, time::Instant};
 
 use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
 
-const SQLPARSER_VERSION: &str = "0.62.0";
+const SQLPARSER_VERSION: &str = "0.63.0";
 const SAMPLES: usize = 5;
 const WARMUP: usize = 1;
 const HOT_REPEATS: usize = 1_000;

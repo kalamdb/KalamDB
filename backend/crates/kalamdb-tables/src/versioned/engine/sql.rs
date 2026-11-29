@@ -116,7 +116,7 @@ impl SqlHooks for VersionedTable<UserScope> {
             self,
             state,
             filters,
-            projection.as_ref(),
+            projection.as_deref(),
             pk_column,
         )
         .await
@@ -221,7 +221,7 @@ impl SqlHooks for VersionedTable<SharedScope> {
             self,
             &rls_state,
             filters,
-            projection.as_ref(),
+            projection.as_deref(),
             pk_column,
         )
         .await
@@ -275,7 +275,7 @@ where
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -438,7 +438,7 @@ where
             self,
             visit_state,
             &filters,
-            projection.as_ref(),
+            projection.as_deref(),
             |batch| {
                 if batch.num_rows() == 0 {
                     return Ok(());

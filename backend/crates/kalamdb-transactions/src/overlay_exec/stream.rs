@@ -145,7 +145,7 @@ impl OverlayMergeStream {
             batch,
             self.residual_filter.as_ref(),
             &mut self.remaining_fetch,
-            self.final_projection.as_ref(),
+            self.final_projection.as_deref(),
         )?;
         if batch.num_rows() == 0 {
             return Ok(None);
