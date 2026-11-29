@@ -2,9 +2,13 @@
 # Build a release-dist Linux x86_64 GNU binary inside the manylinux_2_28 image
 # (glibc 2.28). Intended for GitHub Actions runners that have Docker.
 #
+# Release CI uses this for the CLI only. The server links prebuilt librusty_v8,
+# which needs glibc ≥ 2.30 (pthread_cond_clockwait / sem_clockwait), so the
+# server job builds natively on ubuntu-22.04 instead.
+#
 # Usage:
 #   build-release-manylinux228.sh cli
-#   build-release-manylinux228.sh server
+#   build-release-manylinux228.sh server   # not used by release.yml; may fail to link V8
 set -euo pipefail
 
 MODE="${1:-}"
@@ -43,6 +47,7 @@ docker run --rm \
   -e CARGO_HOME=/cargo \
   -e CARGO_TARGET_DIR=/target \
   -e CARGO_ENCODED_RUSTFLAGS= \
+  -e CARGO_INCREMENTAL=0 \
   -e SKIP_UI_BUILD="${SKIP_UI_BUILD:-}" \
   -e KALAMDB_SERVER_RELEASE_FEATURES="${KALAMDB_SERVER_RELEASE_FEATURES:-}" \
   -e LIBCLANG_PATH=/usr/lib64 \

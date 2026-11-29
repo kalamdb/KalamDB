@@ -22,7 +22,19 @@ if ! command -v objdump >/dev/null 2>&1; then
   exit 1
 fi
 
-mapfile -t versions < <(objdump -T "$BIN" 2>/dev/null | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sed 's/^GLIBC_//' | sort -Vu)
+dump_out="$(mktemp)"
+trap 'rm -f "$dump_out"' EXIT
+set +e
+objdump -T "$BIN" >"$dump_out" 2>/tmp/verify-linux-glibc-objdump.err
+objdump_status=$?
+set -e
+if [[ "$objdump_status" -ne 0 ]]; then
+  echo "objdump -T failed for $BIN (exit ${objdump_status})" >&2
+  cat /tmp/verify-linux-glibc-objdump.err >&2 || true
+  exit 1
+fi
+
+mapfile -t versions < <(grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' "$dump_out" | sed 's/^GLIBC_//' | sort -Vu)
 
 if [[ ${#versions[@]} -eq 0 ]]; then
   echo "No GLIBC_* versions (likely musl/static); OK for $BIN"

@@ -36,7 +36,7 @@ versions.json
 
 | Platform | Notes |
 | --- | --- |
-| `linux-x86_64` | GNU glibc **≤ 2.28** (manylinux_2_28 / RHEL 8 baseline) |
+| `linux-x86_64` | CLI: GNU glibc **≤ 2.28** (manylinux_2_28). Server: **≤ 2.35** (ubuntu-22.04; V8 prebuilt needs ≥ 2.30) |
 | `linux-aarch64` | GNU glibc **≤ 2.35** (ubuntu-22.04-arm native) |
 | `linux-x86_64-musl` | Static musl (optional release input; Alpine/distroless) |
 | `linux-aarch64-musl` | Static musl (optional release input; Alpine/distroless) |
