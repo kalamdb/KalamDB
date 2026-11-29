@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+// ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:kalam_sync/kalam_sync.dart';
 import 'package:kalam_sync_generator_example/chat_actions.dart';
