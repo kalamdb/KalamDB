@@ -8,12 +8,13 @@ permissions:
 on:
   push:
     branches: [ main ]
-  # This branch's audit.toml change does not match the push filter (main only).
-  # Limit the pull_request run to PRs into the 0.9 branch so #412, which targets
-  # main, does not pick up a full suite from this trigger.
+  # Lockfile and CI workflow edits run the suite (#476). Audit config and the
+  # security-audit workflow do too (#478). Cover pull requests into main and
+  # into the 0.9 branch so both filters apply together.
   pull_request:
-    branches: [feat/0.9-unified-table-transactions]
+    branches: [main, feat/0.9-unified-table-transactions]
     paths:
+      - 'Cargo.lock'
       - '.cargo/audit.toml'
       - '.github/workflows/ci.yml'
       - '.github/workflows/security-audit.yml'
