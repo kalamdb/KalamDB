@@ -152,6 +152,8 @@ The public site SDK pages live in the sibling `KalamSite` tree (`../KalamSite/co
 
 `@kalamdb/react` provides `KalamProvider`, `LiveQuery`, `LiveQueries`, `useLiveQuery`, `useLiveQueries`, and `useLiveSelection`. It supports raw SQL mode and typed Drizzle mode through `@kalamdb/orm`.
 
+{% raw %}
+
 ```tsx
 import { KalamProvider, LiveQueries, useLiveSelection } from '@kalamdb/react';
 import { asc, eq } from 'drizzle-orm';
@@ -197,6 +199,8 @@ function AssistantBody({ live }) {
   return <AssistantLayout {...assistant} busy={live.state.loading || live.state.updating} />;
 }
 ```
+
+{% endraw %}
 
 The repo includes [../../examples/react-ai-chat](../../examples/react-ai-chat), a runnable React validation app with conversation sidebar, history loading, multi-file messages, typing, tool activity, streamed replies, edit/cancel actions, and human approvals.
 

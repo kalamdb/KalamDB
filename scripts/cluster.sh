@@ -1060,9 +1060,18 @@ run_workspace_nextest_e2e() {
         (cd "$PROJECT_ROOT" && cargo build -p kalam-cli --bin kalam)
     fi
 
+    # cli/.env is not the file the e2e crate loads (it reads process env and
+    # cli/kalam-cli-e2e/.env). Without these exports nextest defaults to a
+    # running server at http://127.0.0.1:2900. The nodes are already bound to
+    # 127.0.0.1:2901-2903, so point the client at that same literal.
     cd "$PROJECT_ROOT/cli"
     KALAMDB_SERVER_BIN="$server_binary" \
     KALAM_BIN="$kalam_binary" \
+    KALAMDB_SERVER_TYPE="cluster" \
+    KALAMDB_SERVER_URL="http://127.0.0.1:$NODE1_HTTP" \
+    KALAMDB_CLUSTER_URLS="$CLUSTER_URLS" \
+    KALAMDB_ROOT_PASSWORD="$ROOT_PASSWORD" \
+    KALAMDB_ADMIN_PASSWORD="$ADMIN_PASSWORD" \
     cargo nextest run -p kalam-cli-e2e
 }
 
