@@ -6,12 +6,14 @@ on:
       - '**/Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/security-audit.yml'
+      - '.cargo/audit.toml'
   push:
     branches: [main, feat/0.9-unified-table-transactions]
     paths:
       - '**/Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/security-audit.yml'
+      - '.cargo/audit.toml'
   workflow_dispatch:
 
 permissions:
