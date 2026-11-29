@@ -1,4 +1,6 @@
-# Custom cross-compilation image for aarch64-unknown-linux-gnu
+# Custom cross-compilation image for aarch64-unknown-linux-gnu (local/dev cross).
+# Release CI linux-aarch64 artifacts are built natively on ubuntu-22.04-arm
+# (glibc 2.35) instead of this Noble-based cross image (glibc 2.39).
 # Includes LLVM 16 for RocksDB bindgen compatibility.
 # Intentionally pin a supported cross-rs base here: released cross still injects
 # an older Xenial image via CROSS_BASE_IMAGE, and apt.llvm.org no longer serves LLVM 16 for Xenial.
