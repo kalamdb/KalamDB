@@ -136,7 +136,7 @@ pub trait SourceProvider: Send + Sync {
     /// projection, filters, and optional limit.
     fn scan_descriptor(
         &self,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> ScanDescriptor;
@@ -158,11 +158,11 @@ pub fn combined_filter(filters: &[Expr]) -> Option<Expr> {
 /// therefore must keep predicate columns available until filtering finishes.
 pub fn merged_projection_for_filters(
     schema: &SchemaRef,
-    projection: Option<&Vec<usize>>,
+    projection: Option<&[usize]>,
     filters: &[Expr],
 ) -> Option<Vec<usize>> {
     match projection {
-        Some(indices) if filters.is_empty() => Some(indices.clone()),
+        Some(indices) if filters.is_empty() => Some(indices.to_vec()),
         Some(indices) => {
             let mut needed: std::collections::HashSet<usize> = indices.iter().copied().collect();
             let mut filter_columns = std::collections::HashSet::new();
@@ -187,7 +187,7 @@ pub fn merged_projection_for_filters(
 /// any columns referenced by pushed filters.
 pub fn merged_projection_scan_descriptor(
     schema: SchemaRef,
-    projection: Option<&Vec<usize>>,
+    projection: Option<&[usize]>,
     filters: &[Expr],
     limit: Option<usize>,
 ) -> ScanDescriptor {

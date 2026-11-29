@@ -61,7 +61,7 @@ impl TableProvider for SecuredSystemTableProvider {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
@@ -69,7 +69,7 @@ impl TableProvider for SecuredSystemTableProvider {
             "provider.scan",
             table_id = %self.table_id,
             filter_count = filters.len(),
-            projection_count = projection.map_or(0, Vec::len),
+            projection_count = projection.map_or(0, <[usize]>::len),
             has_limit = limit.is_some(),
             limit = limit.unwrap_or(0)
         );

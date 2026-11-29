@@ -65,6 +65,8 @@ impl PostgresSetting {
                     value: None,
                     local: false,
                 },
+                // Not a configuration parameter. Leave it for normal SQL execution.
+                Reset::SessionAuthorization => return Ok(None),
             },
             Statement::ShowVariable { variable } => {
                 let parts: Vec<&str> = variable.iter().map(|v| v.value.as_str()).collect();

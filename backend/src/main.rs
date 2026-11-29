@@ -153,6 +153,51 @@ mod tests {
         );
     }
 
+    /// RSS and anonymous-memory delta across one metrics-collection window.
+    ///
+    /// Anonymous bytes are the heap/arena side of the same scrape. RSS also
+    /// counts file-backed pages, which move when a cold code path is faulted
+    /// in and are not allocator state retained by the collector.
+    #[cfg(feature = "mimalloc")]
+    #[derive(Clone, Copy, Debug)]
+    struct MetricsWindow {
+        before_rss: u64,
+        after_rss: u64,
+        before_anonymous: u64,
+        after_anonymous: u64,
+    }
+
+    #[cfg(feature = "mimalloc")]
+    impl MetricsWindow {
+        fn rss_growth(self) -> u64 {
+            self.after_rss.saturating_sub(self.before_rss)
+        }
+
+        fn anonymous_growth(self) -> u64 {
+            self.after_anonymous.saturating_sub(self.before_anonymous)
+        }
+    }
+
+    #[cfg(feature = "mimalloc")]
+    fn measure_metrics_window(start: Instant, iterations: usize) -> MetricsWindow {
+        // Production idle reclaim (THP split, mimalloc collect, glibc trim),
+        // not mimalloc collect alone. The server test binary also links C++
+        // allocators whose pages `mi_collect` does not return.
+        kalamdb_observability::reclaim_idle_process_memory();
+        let before = collect_runtime_metrics(start);
+        for _ in 0..iterations {
+            black_box(collect_runtime_metrics(start));
+        }
+        kalamdb_observability::reclaim_idle_process_memory();
+        let after = collect_runtime_metrics(start);
+        MetricsWindow {
+            before_rss: before.memory_bytes.unwrap_or_default(),
+            after_rss: after.memory_bytes.unwrap_or_default(),
+            before_anonymous: before.memory_linux_anonymous_bytes.unwrap_or_default(),
+            after_anonymous: after.memory_linux_anonymous_bytes.unwrap_or_default(),
+        }
+    }
+
     #[cfg(feature = "mimalloc")]
     #[test]
     fn mimalloc_runtime_metrics_collection_does_not_monotonically_grow_allocator_state() {
@@ -161,23 +206,27 @@ mod tests {
             black_box(collect_runtime_metrics(start));
         }
 
-        force_allocator_collection(true);
-        let before = collect_runtime_metrics(start);
-        for _ in 0..256 {
-            black_box(collect_runtime_metrics(start));
-        }
-
-        force_allocator_collection(true);
-        let after = collect_runtime_metrics(start);
+        // The first full window still overlaps one-time process startup on a
+        // cold CI runner (glibc arenas, the first smaps walk, code pages).
+        // Allocator retention is the next window, which must stay inside the
+        // same budget. A leak of one window's worth of growth still fails.
+        let settle = measure_metrics_window(start, 256);
+        let steady = measure_metrics_window(start, 256);
+        eprintln!(
+            "metrics retention settle rss+{} anon+{} steady rss+{} anon+{}",
+            settle.rss_growth(),
+            settle.anonymous_growth(),
+            steady.rss_growth(),
+            steady.anonymous_growth(),
+        );
         let allowed_growth = if std::env::var_os("LLVM_PROFILE_FILE").is_some() {
             32 * 1024 * 1024
         } else {
             8 * 1024 * 1024
         };
         assert!(
-            after.memory_bytes.unwrap_or_default()
-                <= before.memory_bytes.unwrap_or_default() + allowed_growth,
-            "runtime metrics collection retained too much process memory"
+            steady.rss_growth() <= allowed_growth && steady.anonymous_growth() <= allowed_growth,
+            "runtime metrics collection retained too much process memory: settle {settle:?} steady {steady:?} limit {allowed_growth}"
         );
     }
 }

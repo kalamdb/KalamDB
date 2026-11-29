@@ -8,12 +8,16 @@ permissions:
 on:
   push:
     branches: [ main ]
-  # workflow_dispatch needs actions:write. Keep pull_request on lockfile and
-  # CI workflow edits so this PR can run the suite.
+  # Lockfile and CI workflow edits run the suite (#476). Audit config and the
+  # security-audit workflow do too (#478). Cover pull requests into main and
+  # into the 0.9 branch so both filters apply together.
   pull_request:
+    branches: [main, feat/0.9-unified-table-transactions]
     paths:
       - 'Cargo.lock'
+      - '.cargo/audit.toml'
       - '.github/workflows/ci.yml'
+      - '.github/workflows/security-audit.yml'
   workflow_dispatch:  # Allow manual trigger
 
 env:
