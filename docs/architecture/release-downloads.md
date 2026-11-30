@@ -32,8 +32,21 @@ SHA256SUMS
 versions.json
 ```
 
-`<platform>` is one of the supported OS/architecture pairs, such as `linux-x86_64`,
-`linux-aarch64`, `macos-aarch64`, or `windows-x86_64`.
+`<platform>` is one of the supported OS/architecture pairs:
+
+| Platform | Notes |
+| --- | --- |
+| `linux-x86_64` | CLI: GNU glibc **≤ 2.28** (manylinux_2_28). Server: **≤ 2.35** (ubuntu-22.04; V8 prebuilt needs ≥ 2.30) |
+| `linux-aarch64` | GNU glibc **≤ 2.35** (ubuntu-22.04-arm native) |
+| `linux-x86_64-musl` | Static musl (optional release input; Alpine/distroless) |
+| `linux-aarch64-musl` | Static musl (optional release input; Alpine/distroless) |
+| `macos-aarch64` | Apple Silicon |
+| `macos-x86_64` | Intel Mac (cross-compiled from macos-15 arm64) |
+| `windows-x86_64` | MSVC |
+
+`install.sh` / `kalam update` auto-detect `linux|macos|windows` + `x86_64|aarch64` and therefore
+select the GNU (or Darwin/Windows) artifact, not the musl variant. Musl archives are for
+manual Alpine/distroless installs until platform detection learns musl.
 
 The binary inside a CLI archive is expected to have the exact release binary name:
 
