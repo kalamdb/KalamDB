@@ -897,6 +897,29 @@ jobs:
           # SIGKILL'd full LTO inside the old cross container.
           CARGO_PROFILE_RELEASE_DIST_LTO: thin
           CARGO_PROFILE_RELEASE_DIST_CODEGEN_UNITS: "16"
+          # numkong probes optional Arm ISAs with their own -march, then compiles
+          # every kernel into one armv8-a file. GCC 11 rejects the dotprod
+          # intrinsics in that file. Ship the portable NEON kernels only.
+          NK_TARGET_NEONHALF: "0"
+          NK_TARGET_NEONSDOT: "0"
+          NK_TARGET_NEONBFDOT: "0"
+          NK_TARGET_NEONFHM: "0"
+          NK_TARGET_NEONFP8: "0"
+          NK_TARGET_SVE: "0"
+          NK_TARGET_SVEHALF: "0"
+          NK_TARGET_SVEBFDOT: "0"
+          NK_TARGET_SVESDOT: "0"
+          NK_TARGET_SVE2: "0"
+          NK_TARGET_SVE2P1: "0"
+          NK_TARGET_SME: "0"
+          NK_TARGET_SME2: "0"
+          NK_TARGET_SME2P1: "0"
+          NK_TARGET_SMEF64: "0"
+          NK_TARGET_SMEHALF: "0"
+          NK_TARGET_SMEBF16: "0"
+          NK_TARGET_SMEBI32: "0"
+          NK_TARGET_SMELUT2: "0"
+          NK_TARGET_SMEFA64: "0"
         run: |
           set -euo pipefail
           cargo build \
@@ -1713,8 +1736,28 @@ jobs:
           SKIP_UI_BUILD: "1"
           CARGO_PROFILE_RELEASE_DIST_LTO: thin
           CARGO_PROFILE_RELEASE_DIST_CODEGEN_UNITS: "16"
+          # Same portable NEON set as the glibc ARM64 server. Zig 0.13 cannot
+          # lower the SVE kernels numkong would otherwise compile in.
+          NK_TARGET_NEONHALF: "0"
           NK_TARGET_NEONSDOT: "0"
+          NK_TARGET_NEONBFDOT: "0"
+          NK_TARGET_NEONFHM: "0"
+          NK_TARGET_NEONFP8: "0"
+          NK_TARGET_SVE: "0"
+          NK_TARGET_SVEHALF: "0"
+          NK_TARGET_SVEBFDOT: "0"
           NK_TARGET_SVESDOT: "0"
+          NK_TARGET_SVE2: "0"
+          NK_TARGET_SVE2P1: "0"
+          NK_TARGET_SME: "0"
+          NK_TARGET_SME2: "0"
+          NK_TARGET_SME2P1: "0"
+          NK_TARGET_SMEF64: "0"
+          NK_TARGET_SMEHALF: "0"
+          NK_TARGET_SMEBF16: "0"
+          NK_TARGET_SMEBI32: "0"
+          NK_TARGET_SMELUT2: "0"
+          NK_TARGET_SMEFA64: "0"
         run: |
           set -euo pipefail
           export CARGO_ENCODED_RUSTFLAGS="-C$(printf '\x1f')target-feature=+crt-static"
