@@ -842,8 +842,8 @@ jobs:
   build_linux_aarch64:
     # Native aarch64 on ubuntu-22.04-arm (glibc 2.35). Previously cross-built
     # from an Ubuntu Noble sysroot and required GLIBC_2.39. 2.35 covers
-    # Ubuntu 22.04+/Debian 12/RHEL 9; true 2.28 for arm64 would need a
-    # manylinux_2_28 aarch64 image or zigbuild (see PR notes).
+    # Ubuntu 22.04+/Debian 12/RHEL 9. A glibc 2.28 arm64 build would need a
+    # manylinux_2_28 aarch64 image.
     name: Build Server Linux ARM64
     runs-on: ubuntu-22.04-arm
     needs: [resolve_platforms, build_ui, read_version, server_build_wave]
@@ -1493,24 +1493,22 @@ jobs:
         shell: bash
         run: bash scripts/repair-rusty-v8-cache.sh
 
-      - name: Install Zig
-        uses: mlugg/setup-zig@v2
-        with:
-          version: 0.13.0
-
-      - name: Install cargo-zigbuild
+      - name: Install musl gcc
         shell: bash
-        run: |
-          set -euo pipefail
-          cargo install cargo-zigbuild --locked
+        run: bash .github/scripts/install-musl-cross.sh x86_64-linux-musl
 
       - name: Build CLI linux-x86_64-musl (static)
         shell: bash
+        env:
+          CC_x86_64_unknown_linux_musl: x86_64-linux-musl-gcc
+          CXX_x86_64_unknown_linux_musl: x86_64-linux-musl-g++
+          AR_x86_64_unknown_linux_musl: x86_64-linux-musl-ar
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: x86_64-linux-musl-gcc
         run: |
           set -euo pipefail
           # Workflow CARGO_ENCODED_RUSTFLAGS="" overrides RUSTFLAGS; encode crt-static.
           export CARGO_ENCODED_RUSTFLAGS="-C$(printf '\x1f')target-feature=+crt-static"
-          cargo zigbuild \
+          cargo build \
             --profile release-dist \
             --target x86_64-unknown-linux-musl \
             --bin kalam
@@ -1534,9 +1532,8 @@ jobs:
           if-no-files-found: error
 
   build_linux_x86_64_musl:
-    # Server musl: V8 152.x ships x86_64-unknown-linux-musl prebuilts; RocksDB and
-    # usearch are built from source via zig cxx. mimalloc works on musl.
-    # Observability malloc_trim is gnu-only and degrades via cfg. Default off.
+    # Static musl server. RocksDB and numkong compile with the musl.cc gcc.
+    # mimalloc works on musl. Observability malloc_trim is gnu-only and degrades via cfg.
     name: Build Server Linux x86_64 musl
     runs-on: ubuntu-latest
     needs: [resolve_platforms, build_ui, read_version, server_build_wave]
@@ -1572,16 +1569,9 @@ jobs:
         shell: bash
         run: bash scripts/repair-rusty-v8-cache.sh
 
-      - name: Install Zig
-        uses: mlugg/setup-zig@v2
-        with:
-          version: 0.13.0
-
-      - name: Install cargo-zigbuild
+      - name: Install musl gcc
         shell: bash
-        run: |
-          set -euo pipefail
-          cargo install cargo-zigbuild --locked
+        run: bash .github/scripts/install-musl-cross.sh x86_64-linux-musl
 
       - name: Build linux-x86_64-musl (static)
         shell: bash
@@ -1589,15 +1579,27 @@ jobs:
           SKIP_UI_BUILD: "1"
           CARGO_PROFILE_RELEASE_DIST_LTO: thin
           CARGO_PROFILE_RELEASE_DIST_CODEGEN_UNITS: "16"
-          # Zig 0.13 leaves Skylake and Ice Lake off. The Sapphire Rapids AMX
-          # kernel calls those helpers, and Granite Rapids AMX is the same
-          # optional class. Haswell, Alder Lake, and Sierra Forest stay on.
+          CC_x86_64_unknown_linux_musl: x86_64-linux-musl-gcc
+          CXX_x86_64_unknown_linux_musl: x86_64-linux-musl-g++
+          AR_x86_64_unknown_linux_musl: x86_64-linux-musl-ar
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: x86_64-linux-musl-gcc
+          # One baseline x86-64 translation unit. The Haswell kernel calls
+          # popcnt without enabling that target feature.
+          NK_TARGET_HASWELL: "0"
+          NK_TARGET_SKYLAKE: "0"
+          NK_TARGET_ICELAKE: "0"
+          NK_TARGET_GENOA: "0"
+          NK_TARGET_SAPPHIRE: "0"
           NK_TARGET_SAPPHIREAMX: "0"
           NK_TARGET_GRANITEAMX: "0"
+          NK_TARGET_DIAMOND: "0"
+          NK_TARGET_TURIN: "0"
+          NK_TARGET_ALDER: "0"
+          NK_TARGET_SIERRA: "0"
         run: |
           set -euo pipefail
           export CARGO_ENCODED_RUSTFLAGS="-C$(printf '\x1f')target-feature=+crt-static"
-          cargo zigbuild \
+          cargo build \
             -p kalamdb-server \
             --no-default-features \
             --features "${KALAMDB_SERVER_RELEASE_FEATURES}" \
@@ -1649,23 +1651,21 @@ jobs:
         shell: bash
         run: bash scripts/repair-rusty-v8-cache.sh
 
-      - name: Install Zig
-        uses: mlugg/setup-zig@v2
-        with:
-          version: 0.13.0
-
-      - name: Install cargo-zigbuild
+      - name: Install musl gcc
         shell: bash
-        run: |
-          set -euo pipefail
-          cargo install cargo-zigbuild --locked
+        run: bash .github/scripts/install-musl-cross.sh aarch64-linux-musl
 
       - name: Build CLI linux-aarch64-musl (static)
         shell: bash
+        env:
+          CC_aarch64_unknown_linux_musl: aarch64-linux-musl-gcc
+          CXX_aarch64_unknown_linux_musl: aarch64-linux-musl-g++
+          AR_aarch64_unknown_linux_musl: aarch64-linux-musl-ar
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-musl-gcc
         run: |
           set -euo pipefail
           export CARGO_ENCODED_RUSTFLAGS="-C$(printf '\x1f')target-feature=+crt-static"
-          cargo zigbuild \
+          cargo build \
             --profile release-dist \
             --target aarch64-unknown-linux-musl \
             --bin kalam
@@ -1724,16 +1724,9 @@ jobs:
         shell: bash
         run: bash scripts/repair-rusty-v8-cache.sh
 
-      - name: Install Zig
-        uses: mlugg/setup-zig@v2
-        with:
-          version: 0.13.0
-
-      - name: Install cargo-zigbuild
+      - name: Install musl gcc
         shell: bash
-        run: |
-          set -euo pipefail
-          cargo install cargo-zigbuild --locked
+        run: bash .github/scripts/install-musl-cross.sh aarch64-linux-musl
 
       - name: Build linux-aarch64-musl (static)
         shell: bash
@@ -1741,8 +1734,12 @@ jobs:
           SKIP_UI_BUILD: "1"
           CARGO_PROFILE_RELEASE_DIST_LTO: thin
           CARGO_PROFILE_RELEASE_DIST_CODEGEN_UNITS: "16"
-          # Same portable NEON set as the glibc ARM64 server. Zig 0.13 cannot
-          # lower the SVE kernels numkong would otherwise compile in.
+          CC_aarch64_unknown_linux_musl: aarch64-linux-musl-gcc
+          CXX_aarch64_unknown_linux_musl: aarch64-linux-musl-g++
+          AR_aarch64_unknown_linux_musl: aarch64-linux-musl-ar
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-musl-gcc
+          # Same portable NEON set as the glibc ARM64 server. Optional Arm
+          # kernels do not compile in the baseline armv8-a file.
           NK_TARGET_NEONHALF: "0"
           NK_TARGET_NEONSDOT: "0"
           NK_TARGET_NEONBFDOT: "0"
@@ -1766,7 +1763,7 @@ jobs:
         run: |
           set -euo pipefail
           export CARGO_ENCODED_RUSTFLAGS="-C$(printf '\x1f')target-feature=+crt-static"
-          cargo zigbuild \
+          cargo build \
             -p kalamdb-server \
             --no-default-features \
             --features "${KALAMDB_SERVER_RELEASE_FEATURES}" \

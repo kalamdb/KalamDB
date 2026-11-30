@@ -18,6 +18,7 @@ fn main() {
     build_isoc23_glibc_shim_if_needed(&repo_root);
     build_early_memory_policy_if_needed(&repo_root, &package_name);
     emit_windows_msvc_duplicate_symbol_link_flags(&package_name);
+    emit_linux_musl_duplicate_symbol_link_flags(&package_name);
 
     // Build UI for release builds FIRST (before rust-embed macro runs).
     // Only when the embedded-ui feature is enabled.
@@ -105,6 +106,25 @@ fn emit_windows_msvc_duplicate_symbol_link_flags(package_name: &str) {
     println!("cargo:rustc-link-arg=/FORCE:MULTIPLE");
     println!("cargo:rustc-link-arg-bins=/FORCE:MULTIPLE");
     println!("cargo:rustc-link-arg-tests=/FORCE:MULTIPLE");
+}
+
+fn emit_linux_musl_duplicate_symbol_link_flags(package_name: &str) {
+    if package_name != "kalamdb-server" {
+        return;
+    }
+
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    if target_os != "linux" || target_env != "musl" {
+        return;
+    }
+
+    // rusty_v8's static library contains libc++ exception objects. Linking the
+    // musl C++ standard library for RocksDB defines those symbols again.
+    // Emit from this build script because release CI sets CARGO_ENCODED_RUSTFLAGS=""
+    // and that overrides .cargo/config.toml rustflags.
+    println!("cargo:rustc-link-arg=-Wl,--allow-multiple-definition");
+    println!("cargo:rustc-link-arg-bins=-Wl,--allow-multiple-definition");
 }
 
 fn build_isoc23_glibc_shim_if_needed(repo_root: &Path) {
