@@ -7,6 +7,24 @@ on:
       - 'cli/**'
       - 'backend/crates/kalamdb-commons/**'
       - 'backend/crates/kalamdb-dialect/**'
+      - 'backend/src/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.cargo/config.toml'
+      - 'scripts/check-cli-dependency-boundary.py'
+      - 'scripts/cluster.sh'
+      - 'scripts/download-release-server.sh'
+      - 'scripts/resolve-latest-release-asset.py'
+      - 'versions.json'
+      - '.config/nextest.toml'
+      - '.github/workflows/cli-cluster-e2e.yml'
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'cli/**'
+      - 'backend/crates/kalamdb-commons/**'
+      - 'backend/crates/kalamdb-dialect/**'
+      - 'backend/src/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.cargo/config.toml'
@@ -38,86 +56,9 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
 
 jobs:
-  resolve_versions:
-    name: Resolve Cluster E2E Server Version
-    runs-on: ubuntu-latest
-    outputs:
-      root_version: ${{ steps.versions.outputs.root_version }}
-      latest_server_release_tag: ${{ steps.latest_server.outputs.release_tag }}
-      selected_server_version: ${{ steps.latest_server.outputs.selected_version }}
-      selected_server_selection_reason: ${{ steps.latest_server.outputs.selection_reason }}
-      latest_server_asset_name: ${{ steps.latest_server.outputs.asset_name }}
-      latest_server_asset_api_url: ${{ steps.latest_server.outputs.asset_api_url }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-
-      - name: Setup Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-
-      - name: Verify versions.json
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 scripts/versions.py verify
-
-      - name: Resolve versions from versions.json
-        id: versions
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 scripts/versions.py github-outputs --github-output "$GITHUB_OUTPUT" --repository "$GITHUB_REPOSITORY"
-
-      - name: Resolve latest released server asset
-        id: latest_server
-        shell: bash
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          python3 scripts/resolve-latest-release-asset.py \
-            --repository "$GITHUB_REPOSITORY" \
-            --github-output "$GITHUB_OUTPUT" \
-            --token "$GITHUB_TOKEN" \
-            --preferred-version "${{ steps.versions.outputs.root_version }}" \
-            --asset-pattern '^kalamdb-server-.*-linux-x86_64\.tar\.gz$'
-
-  download_release_server_binary:
-    name: Download Released Cluster Server Binary
-    runs-on: ubuntu-latest
-    needs: resolve_versions
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-
-      - name: Download latest release server asset
-        shell: bash
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          mkdir -p target/release
-          bash scripts/download-release-server.sh \
-            "${{ needs.resolve_versions.outputs.latest_server_asset_name }}" \
-            "${{ needs.resolve_versions.outputs.latest_server_asset_api_url }}" \
-            "$PWD/target/release/kalamdb-server"
-          echo "Using cluster e2e server release ${{ needs.resolve_versions.outputs.latest_server_release_tag }} (${{ needs.resolve_versions.outputs.selected_server_version }}, ${{ needs.resolve_versions.outputs.selected_server_selection_reason }}) for requested version ${{ needs.resolve_versions.outputs.root_version }}"
-
-      - name: Upload released cluster server binary
-        uses: actions/upload-artifact@v6
-        with:
-          name: cluster-e2e-server-linux-x86_64
-          path: target/release/kalamdb-server
-          if-no-files-found: error
-
   test:
     name: CLI Cluster E2E
     runs-on: ubuntu-latest
-    needs:
-      - resolve_versions
-      - download_release_server_binary
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -129,12 +70,6 @@ jobs:
           set -euo pipefail
           mkdir -p "${GITHUB_WORKSPACE}/.ci-tmp"
           echo "TMPDIR=${GITHUB_WORKSPACE}/.ci-tmp" >> "$GITHUB_ENV"
-
-      - name: Download released server binary
-        uses: actions/download-artifact@v6
-        with:
-          name: cluster-e2e-server-linux-x86_64
-          path: target/release
 
       - name: Install system dependencies
         shell: bash
@@ -174,13 +109,48 @@ jobs:
           sudo mv "/tmp/wasm-pack-v${WASM_PACK_VERSION}-x86_64-unknown-linux-musl/wasm-pack" /usr/local/bin/
           wasm-pack --version
 
-      - name: Prepare released server binary
+      # Local ./scripts/cluster.sh still prefers an existing
+      # target/release/kalamdb-server, including one installed by
+      # scripts/download-release-server.sh, and compiles only when that file
+      # is absent. This job always replaces that path with the checkout.
+      #
+      # Default release uses thin LTO and one codegen unit. Those dominate a
+      # cold server link, so this job keeps opt-level 3 and turns them down.
+      - name: Build server from checked-out source
+        shell: bash
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: |
+          set -euo pipefail
+          cargo build --locked --release -p kalamdb-server --bin kalamdb-server
+
+      - name: Log source-built server version and commit
         shell: bash
         run: |
           set -euo pipefail
-          chmod +x target/release/kalamdb-server
-          ./target/release/kalamdb-server --version
-          echo "Cluster e2e server source: latest-release"
+          checkout="$(git rev-parse HEAD)"
+          version_output="$(./target/release/kalamdb-server --version)"
+          echo "$version_output"
+          embedded="${version_output##*| Commit: }"
+          embedded="${embedded%%$'\n'*}"
+          echo "checkout_commit=${checkout}"
+          echo "embedded_commit=${embedded}"
+          echo "server_binary=${PWD}/target/release/kalamdb-server"
+          if [[ -z "$embedded" || "$embedded" == "unknown" || "$embedded" == "$version_output" ]]; then
+            echo "Built server did not report a commit" >&2
+            exit 1
+          fi
+          if [[ "$checkout" != "$embedded"* ]]; then
+            echo "Built server commit ${embedded} does not match checkout ${checkout}" >&2
+            exit 1
+          fi
+          {
+            echo "### Cluster server"
+            echo "- checkout: \`${checkout}\`"
+            echo "- binary: \`${version_output}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "Cluster e2e server source: checked-out commit ${checkout}"
 
       - name: Check CLI dependency boundary
         run: python3 scripts/check-cli-dependency-boundary.py
