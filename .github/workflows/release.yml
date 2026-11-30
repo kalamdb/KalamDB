@@ -1589,6 +1589,11 @@ jobs:
           SKIP_UI_BUILD: "1"
           CARGO_PROFILE_RELEASE_DIST_LTO: thin
           CARGO_PROFILE_RELEASE_DIST_CODEGEN_UNITS: "16"
+          # Zig 0.13 leaves Skylake and Ice Lake off. The Sapphire Rapids AMX
+          # kernel calls those helpers, and Granite Rapids AMX is the same
+          # optional class. Haswell, Alder Lake, and Sierra Forest stay on.
+          NK_TARGET_SAPPHIREAMX: "0"
+          NK_TARGET_GRANITEAMX: "0"
         run: |
           set -euo pipefail
           export CARGO_ENCODED_RUSTFLAGS="-C$(printf '\x1f')target-feature=+crt-static"
