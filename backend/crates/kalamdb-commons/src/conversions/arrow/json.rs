@@ -2940,10 +2940,9 @@ fn append_arrow_cell_json(
 }
 
 fn append_json_f64(out: &mut Vec<u8>, value: f64) {
-    if value.is_finite() {
-        out.extend_from_slice(format!("{value}").as_bytes());
-    } else {
-        out.extend_from_slice(b"null");
+    match serde_json::Number::from_f64(value) {
+        Some(number) => out.extend_from_slice(number.to_string().as_bytes()),
+        None => out.extend_from_slice(b"null"),
     }
 }
 
@@ -3141,6 +3140,8 @@ pub fn coerce_updates(row: Row, schema: &SchemaRef) -> Result<Row, String> {
 
 #[cfg(test)]
 mod serialization_tests {
+    use arrow::datatypes::Schema;
+
     use super::*;
 
     #[test]
@@ -3279,6 +3280,38 @@ mod serialization_tests {
         let json = scalar_value_to_json(&value).unwrap();
         // Check it's a number approximately equal to 3.25
         assert!(json.inner().as_f64().unwrap() > 3.24 && json.inner().as_f64().unwrap() < 3.26);
+    }
+
+    #[test]
+    fn direct_float64_json_matches_scalar_value_to_json() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("whole", DataType::Float64, false),
+            Field::new("fraction", DataType::Float64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Float64Array::from(vec![100.0])),
+                Arc::new(Float64Array::from(vec![95.5])),
+            ],
+        )
+        .expect("float batch");
+
+        let mut out = Vec::new();
+        let mut row_separator_needed = false;
+        assert!(try_append_record_batch_json_rows(&batch, &mut out, &mut row_separator_needed)
+            .expect("direct json"));
+
+        let whole = scalar_value_to_json(&ScalarValue::Float64(Some(100.0))).expect("100.0");
+        let fraction = scalar_value_to_json(&ScalarValue::Float64(Some(95.5))).expect("95.5");
+        let expected = format!(
+            "[{},{}]",
+            serde_json::to_string(whole.inner()).expect("whole json"),
+            serde_json::to_string(fraction.inner()).expect("fraction json"),
+        );
+        let written = String::from_utf8(out).expect("utf8 json");
+        assert_eq!(written, expected);
+        assert_eq!(written, "[100.0,95.5]");
     }
 
     #[test]
