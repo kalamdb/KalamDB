@@ -8,7 +8,7 @@ use std::{
 
 use anyhow::{anyhow, Context, Result};
 use kalamdb_configs::ServerConfig;
-use kalamdb_core::metrics::{BUILD_DATE, SERVER_VERSION};
+use kalamdb_core::metrics::{BUILD_DATE, GIT_COMMIT_HASH, SERVER_VERSION};
 use kalamdb_observability::{apply_process_memory_policy, initialize_activity_now};
 use kalamdb_postgres_wire::{http_port_conflict_message, rpc_port_conflict_message};
 use log::info;
@@ -44,7 +44,10 @@ where
 {
     let config_path = match parse_startup_command(args)? {
         StartupCommand::Version => {
-            println!("KalamDB Server v{} | Build: {}", SERVER_VERSION, BUILD_DATE);
+            println!(
+                "KalamDB Server v{} | Build: {} | Commit: {}",
+                SERVER_VERSION, BUILD_DATE, GIT_COMMIT_HASH
+            );
             return Ok(());
         },
         StartupCommand::Help => {
@@ -302,7 +305,10 @@ async fn start_server(
         "Tokio runtime configured: worker_threads={}, max_blocking_threads={}",
         worker_threads, max_blocking_threads
     );
-    info!("KalamDB Server v{:<10} | Build: {}", SERVER_VERSION, BUILD_DATE);
+    info!(
+        "KalamDB Server v{:<10} | Build: {} | Commit: {}",
+        SERVER_VERSION, BUILD_DATE, GIT_COMMIT_HASH
+    );
 
     let (components, app_context) = bootstrap(&config).await?;
     run(&config, components, app_context, main_start).await

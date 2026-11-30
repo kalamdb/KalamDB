@@ -470,6 +470,8 @@ start_node() {
         exit 1
     fi
 
+    echo "  Node $node_id server binary: $binary"
+
     (
         cd "$data_dir"
         KALAMDB_ROOT_PASSWORD="$ROOT_PASSWORD" nohup "$binary" > "$log_file" 2>&1 &
