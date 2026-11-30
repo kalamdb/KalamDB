@@ -43,7 +43,10 @@ fi
 
 echo "Running inside manylinux_2_28: ${CARGO_CMD}"
 # Run as root inside the image (rustup lives under /root). Fix ownership after.
+# The base image entrypoint is the bare name manylinux-entrypoint, found only
+# on /usr/local/bin. PATH above omits that directory, so start bash directly.
 docker run --rm \
+  --entrypoint /bin/bash \
   -e CARGO_HOME=/cargo \
   -e CARGO_TARGET_DIR=/target \
   -e CARGO_ENCODED_RUSTFLAGS= \
@@ -59,7 +62,7 @@ docker run --rm \
   -v "${ROOT}/target-manylinux228:/target:rw" \
   -w /build \
   "${IMAGE_TAG}" \
-  bash -lc "${CARGO_CMD}"
+  -lc "${CARGO_CMD}"
 
 OUT_DIR="${ROOT}/target-manylinux228/x86_64-unknown-linux-gnu/release-dist"
 if [[ "$MODE" == "cli" ]]; then
