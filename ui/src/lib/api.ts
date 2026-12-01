@@ -314,6 +314,7 @@ export const authApi = {
   loginOptions: () => api.get<AuthLoginOptions>("/auth/login-options"),
 };
 
+/** Vite-only reachability probe. The served Admin UI already proved the server by loading. */
 export async function probeBackendReachability(): Promise<AuthStatusResponse> {
   return authApi.status();
 }

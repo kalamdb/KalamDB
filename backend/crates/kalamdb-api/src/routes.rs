@@ -26,7 +26,7 @@ use crate::{http, ui, ws};
 /// - POST /v1/api/auth/oidc/exchange-code - Exchange OIDC auth code for KalamDB tokens
 /// - POST /v1/api/auth/oidc/exchange-token - Exchange OIDC ID token for KalamDB tokens
 /// - POST /v1/api/auth/setup - Initial server setup (localhost only, requires no password on root)
-/// - GET /v1/api/auth/status - Check server setup status (localhost only)
+/// - GET /v1/api/auth/status - Check server setup status (readable by the Admin UI)
 /// - POST /v1/api/topics/consume - Consume messages from a topic (long polling)
 /// - POST /v1/api/topics/ack - Acknowledge offset for consumer group
 /// - POST /v1/api/table-exports - Start a table export job

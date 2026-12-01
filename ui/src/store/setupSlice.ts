@@ -1,5 +1,5 @@
 import { createSlice, createAsyncThunk } from "@reduxjs/toolkit";
-import { api, ApiRequestError } from "../lib/api";
+import { api, ApiRequestError, authApi } from "../lib/api";
 
 // Types
 export interface SetupStatusResponse {
@@ -48,8 +48,7 @@ export const checkSetupStatus = createAsyncThunk(
   "setup/checkStatus",
   async (_, { rejectWithValue }) => {
     try {
-      const response = await api.get<SetupStatusResponse>("/auth/status");
-      return response;
+      return await authApi.status();
     } catch (err) {
       if (err instanceof ApiRequestError) {
         return rejectWithValue(err.apiError.message);

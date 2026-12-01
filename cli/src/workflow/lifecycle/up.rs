@@ -44,7 +44,8 @@ pub async fn start_database(
         maybe_seed_once(ctx, &environment, Some(&prepared.layout), SeedMode::Once, output).await?;
     }
 
-    let server_url = instance::browser_http_url(&prepared.record.url);
+    let server_url =
+        instance::advertised_http_url(&prepared.layout.config_path, &prepared.record.url);
     let postgres = postgres_port(&prepared).map(instance::postgres_client_url);
     let admin_ui = instance::admin_ui_url(&server_url);
     let mut event = vec![
@@ -85,6 +86,7 @@ pub async fn start_database(
         output
             .detail("Initial login credentials; an existing database keeps its current password.");
         let scope = if selector.global { " -g" } else { "" };
+        output.detail(format!("Sign in: kalam login{scope} --user root --password"));
         output.detail(format!("View logs: kalam logs{scope} --follow"));
         output.detail(format!("Stop server: kalam down{scope}"));
     }

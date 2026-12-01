@@ -74,9 +74,10 @@ async fn show_resolved_status(
             .as_ref()
             .is_some_and(|record| record.started_by != instance::StartedBy::Dev);
     if server_only {
+        let url = displayed_server_url(&target);
         let mut fields = vec![
             ("Server", human_server_state(database).to_string()),
-            ("URL", redact_url(&target.url)),
+            ("URL", url.clone()),
         ];
         let mut config_path = None;
         let mut data_path = None;
@@ -99,14 +100,11 @@ async fn show_resolved_status(
         if output.json {
             output.emit_json(&serde_json::json!({
                 "ok": true, "database": database, "server": server_status_alias(database),
-                "url": redact_url(&target.url), "config_path": config_path, "data_path": data_path,
+                "url": url.clone(), "config_path": config_path, "data_path": data_path,
             }));
         }
         if !output.json {
-            output.agent_event(
-                "KALAM_STATUS",
-                &[("state", database), ("url", &redact_url(&target.url))],
-            );
+            output.agent_event("KALAM_STATUS", &[("state", database), ("url", &url)]);
         }
         return Ok(());
     }
@@ -270,6 +268,14 @@ fn describe_source(source: ResolutionSource) -> &'static str {
         ResolutionSource::InstanceState => "instance state",
         ResolutionSource::DefaultDev => "default",
     }
+}
+
+fn displayed_server_url(target: &ResolvedTarget) -> String {
+    let raw = match target.layout.as_ref() {
+        Some(layout) => instance::advertised_http_url(&layout.config_path, &target.url),
+        None => target.url.clone(),
+    };
+    redact_url(&raw)
 }
 
 fn redact_url(url: &str) -> String {

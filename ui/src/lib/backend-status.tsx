@@ -10,6 +10,7 @@ import {
 } from "react";
 import { getApiBaseUrl, getBackendOrigin } from "./backend-url";
 import { probeBackendReachability } from "./api";
+import { documentAuthMode } from "./document-auth";
 import { useAuth } from "./auth";
 import { connectWebSocket, isSubscriptionClientConnected, subscribeToClientConnectivity } from "./kalam-client";
 
@@ -38,12 +39,15 @@ function extractErrorMessage(error: unknown, fallback: string): string {
 
 export function BackendStatusProvider({ children }: { children: ReactNode }) {
   const { isAuthenticated, accessToken, isLoading } = useAuth();
-  const [isServerReachable, setIsServerReachable] = useState(false);
-  const [isCheckingServer, setIsCheckingServer] = useState(true);
+  const servedByAdminDocument = documentAuthMode() !== null;
+  const [isServerReachable, setIsServerReachable] = useState(servedByAdminDocument);
+  const [isCheckingServer, setIsCheckingServer] = useState(!servedByAdminDocument);
   const [isWebSocketConnected, setIsWebSocketConnected] = useState(false);
   const [isSocketConnecting, setIsSocketConnecting] = useState(false);
   const [lastCheckedAt, setLastCheckedAt] = useState<number | null>(null);
-  const [serverMessage, setServerMessage] = useState("Checking backend availability...");
+  const [serverMessage, setServerMessage] = useState(
+    servedByAdminDocument ? "Backend reachable." : "Checking backend availability...",
+  );
   const [socketMessage, setSocketMessage] = useState("WebSocket disconnected.");
   const socketConnectInFlightRef = useRef(false);
 
@@ -83,8 +87,9 @@ export function BackendStatusProvider({ children }: { children: ReactNode }) {
   }, [accessToken, isAuthenticated]);
 
   useEffect(() => {
+    if (servedByAdminDocument) return;
     void refreshStatus();
-  }, [refreshStatus]);
+  }, [refreshStatus, servedByAdminDocument]);
 
   useEffect(() => {
     if (!isAuthenticated || !accessToken) {

@@ -247,34 +247,33 @@ pub async fn server_setup_handler(
     ))
 }
 
+pub(crate) async fn needs_initial_setup(
+    user_repo: &dyn UserRepository,
+    config: &AuthSettings,
+) -> Result<bool, AuthError> {
+    let root_user = user_repo.get_user_by_id(&UserId::root()).await?;
+    Ok(config.local.enabled && root_user.password_hash.is_empty())
+}
+
 /// GET /v1/api/auth/status
 ///
-/// Returns the current setup status of the server.
-/// Returns whether setup is required or not.
+/// Reports whether initial setup is still required. The Admin UI does not call
+/// this on each visit; the HTML document carries `X-Kalam-Auth` instead.
+/// `POST /auth/setup` stays localhost-only unless `auth.allow_remote_setup` is set.
 pub async fn setup_status_handler(
-    req: HttpRequest,
     user_repo: web::Data<Arc<dyn UserRepository>>,
     config: web::Data<AuthSettings>,
 ) -> HttpResponse {
-    // Never infer local administrative access from a localhost proxy peer.
-    if !config.allow_remote_setup && !is_direct_localhost_request(&req) {
-        return HttpResponse::Forbidden().json(AuthErrorResponse::new(
-            "forbidden",
-            "Setup status can only be checked from localhost",
-        ));
-    }
-
-    let root_user_id = UserId::root();
-    let root_user = match user_repo.get_user_by_id(&root_user_id).await {
-        Ok(user) => user,
-        Err(e) => {
-            log::error!("Failed to get root user: {}", e);
+    let needs_setup = match needs_initial_setup(user_repo.get_ref().as_ref(), config.get_ref())
+        .await
+    {
+        Ok(needs_setup) => needs_setup,
+        Err(error) => {
+            log::error!("Failed to get root user: {error}");
             return HttpResponse::InternalServerError()
                 .json(AuthErrorResponse::new("internal_error", "Failed to check setup status"));
         },
     };
-
-    let needs_setup = config.local.enabled && root_user.password_hash.is_empty();
 
     HttpResponse::Ok().json(serde_json::json!({
         "needs_setup": needs_setup,

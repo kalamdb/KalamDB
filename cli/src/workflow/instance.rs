@@ -61,6 +61,40 @@ pub fn admin_ui_url(server_url: &str) -> String {
     format!("{}/ui", browser_http_url(server_url).trim_end_matches('/'))
 }
 
+/// Client URL to print for a managed server.
+///
+/// `server.public_origin` is the browser-visible address. A bind host such as
+/// `0.0.0.0` is not a client URL, so an unset origin stays on the loopback
+/// fallback. Health checks keep using that loopback URL.
+pub fn advertised_http_url(config_path: &Path, fallback_url: &str) -> String {
+    read_public_origin(config_path).unwrap_or_else(|| browser_http_url(fallback_url))
+}
+
+fn read_public_origin(config_path: &Path) -> Option<String> {
+    if !config_path.is_file() {
+        return None;
+    }
+    let contents = fs::read_to_string(config_path).ok()?;
+    let value: toml::Value = toml::from_str(&contents).ok()?;
+    let origin = value
+        .get("server")
+        .and_then(|server| server.get("public_origin"))
+        .and_then(toml::Value::as_str)?;
+    normalize_public_origin(origin)
+}
+
+fn normalize_public_origin(origin: &str) -> Option<String> {
+    let trimmed = origin.trim().trim_end_matches('/');
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if parsed.host_str().is_none() {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
 pub fn postgres_client_url(port: u16) -> String {
     format!("postgres://localhost:{port}")
 }
@@ -594,6 +628,27 @@ mod tests {
         let allocated = allocate_http_port(occupied, false, None).unwrap();
         assert_ne!(allocated, occupied);
         assert!(port_is_available(allocated));
+    }
+
+    #[test]
+    fn advertised_http_url_prefers_public_origin() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("server.toml");
+        fs::write(
+            &path,
+            concat!(
+                "[server]\nhost = \"0.0.0.0\"\nport = 2900\n",
+                "public_origin = \"http://sxt-server.local:2900/\"\n",
+            ),
+        )
+        .unwrap();
+
+        let url = advertised_http_url(&path, "http://127.0.0.1:2900");
+        assert_eq!(url, "http://sxt-server.local:2900");
+        assert_eq!(admin_ui_url(&url), "http://sxt-server.local:2900/ui");
+
+        fs::write(&path, "[server]\nport = 2900\npublic_origin = \"\"\n").unwrap();
+        assert_eq!(advertised_http_url(&path, "http://127.0.0.1:2900"), "http://localhost:2900");
     }
 
     #[test]

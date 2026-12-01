@@ -12,8 +12,8 @@ use crate::{
     output::WorkflowOutput,
     workflow::{
         instance::{
-            self, InstanceRecord, ManagedLayout, StartedBy, allocate_companion_port,
-            allocate_http_port, browser_http_url, default_http_url, live_instance,
+            self, InstanceRecord, ManagedLayout, StartedBy, advertised_http_url,
+            allocate_companion_port, allocate_http_port, default_http_url, live_instance,
             new_instance_record, parse_server_listen_ports, preferred_postgres_port,
             relative_layout_path, save_instance, stop_recorded_processes,
         },
@@ -138,7 +138,7 @@ pub async fn attach_or_start_managed_server(
     }
     if prepared.already_running {
         super::track_server(&prepared.layout, output);
-        let url = browser_http_url(&prepared.record.url);
+        let url = advertised_http_url(&prepared.layout.config_path, &prepared.record.url);
         output.status(format!("database already running at {url}"));
         output.agent_event("KALAM_SERVER_REUSED", &[("url", &url)]);
         return Ok(prepared);
@@ -187,7 +187,7 @@ pub async fn attach_or_start_managed_server(
     drop(spinner);
     super::track_server(&prepared.layout, output);
     let binary = crate::workflow::dev::server::format_server_binary(&program);
-    let url = browser_http_url(&prepared.record.url);
+    let url = advertised_http_url(&prepared.layout.config_path, &prepared.record.url);
     output.status(format!("Server started at {url} using {binary}"));
     output.agent_event("KALAM_SERVER_STARTED", &[("url", &url), ("binary", &binary)]);
     Ok(prepared)

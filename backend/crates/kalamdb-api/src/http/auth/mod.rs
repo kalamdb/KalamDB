@@ -32,7 +32,7 @@ use models::AuthErrorResponse;
 pub(crate) use oidc_device::{oidc_device_poll_handler, oidc_device_start_handler};
 pub(crate) use oidc_exchange::{oidc_code_exchange_handler, oidc_token_exchange_handler};
 pub(crate) use refresh::refresh_handler;
-pub(crate) use setup::{server_setup_handler, setup_status_handler};
+pub(crate) use setup::{needs_initial_setup, server_setup_handler, setup_status_handler};
 
 /// Map authentication errors to HTTP responses
 ///

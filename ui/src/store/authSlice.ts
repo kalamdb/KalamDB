@@ -1,7 +1,6 @@
 import { createSlice, createAsyncThunk, PayloadAction } from "@reduxjs/toolkit";
 import {
   authApi,
-  probeBackendReachability,
   type UserInfo,
   type LoginRequest,
   ApiRequestError,
@@ -61,11 +60,6 @@ export const login = createAsyncThunk(
   "auth/login",
   async (credentials: LoginRequest, { rejectWithValue }) => {
     try {
-      const status = await probeBackendReachability();
-      if (status.needs_setup) {
-        return rejectWithValue("Server setup is not complete yet.");
-      }
-
       const response = await authApi.login(credentials);
       clearExternalAuthToken();
       await setClientToken(response.access_token);
@@ -94,11 +88,6 @@ export const loginWithExternalToken = createAsyncThunk(
   "auth/loginWithExternalToken",
   async (token: string, { rejectWithValue }) => {
     try {
-      const status = await probeBackendReachability();
-      if (status.needs_setup) {
-        return rejectWithValue("Server setup is not complete yet.");
-      }
-
       return await authenticateExternalToken(token);
     } catch (err) {
       clearExternalAuthToken();
