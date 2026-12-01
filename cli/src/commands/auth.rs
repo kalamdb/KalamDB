@@ -820,18 +820,29 @@ async fn handle_token_create(
     } else {
         println!("Created {} token '{}'", args.role.as_sql(), args.name);
         println!("Server: {}", auth_context.server_url);
-        println!("Access token: {}", token_response.access_token);
-        println!("Access token expires: {}", token_response.expires_at);
-        if let Some(refresh_token) = token_response.refresh_token {
-            println!("Refresh token: {}", refresh_token);
-        }
-        if let Some(refresh_expires_at) = token_response.refresh_expires_at {
-            println!("Refresh token expires: {}", refresh_expires_at);
+        if std::io::stdout().is_terminal() {
+            println!("Access token: {}", token_response.access_token);
+            println!("Access token expires: {}", token_response.expires_at);
+            if let Some(refresh_token) = token_response.refresh_token {
+                println!("Refresh token: {}", refresh_token);
+            }
+            if let Some(refresh_expires_at) = token_response.refresh_expires_at {
+                println!("Refresh token expires: {}", refresh_expires_at);
+            }
+            println!("Store these tokens securely. They will not be shown again.");
+        } else {
+            println!("Access token expires: {}", token_response.expires_at);
+            if let Some(refresh_expires_at) = token_response.refresh_expires_at {
+                println!("Refresh token expires: {}", refresh_expires_at);
+            }
+            println!(
+                "Token values were omitted because stdout is not a TTY. Re-run with --json to \
+                 capture them."
+            );
         }
         if args.save {
             println!("Saved credential instance: {}", args.name);
         }
-        println!("Store these tokens securely. They will not be shown again.");
     }
 
     Ok(true)

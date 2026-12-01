@@ -419,7 +419,17 @@ mod tests {
             assert!(env_contents.contains("KALAM_PROFILE=kalam-dev"));
             assert!(env_contents.contains("KALAM_NAMESPACE=demo_app"));
             assert!(env_contents.contains("KALAM_USER=root"));
-            assert!(env_contents.contains("KALAM_PASSWORD=kalamdb123"));
+            let password_line = env_contents
+                .lines()
+                .find(|line| line.starts_with("KALAM_PASSWORD="))
+                .expect("KALAM_PASSWORD line");
+            let password = password_line.trim_start_matches("KALAM_PASSWORD=");
+            assert!(!password.is_empty());
+            assert_ne!(password, "kalamdb123");
+            assert!(password.chars().all(|ch| ch.is_ascii_alphanumeric()));
+            let server_toml =
+                fs::read_to_string(temp.path().join("kalam/server/server.toml")).unwrap();
+            assert!(server_toml.contains(&format!("root_password = \"{password}\"")));
 
             let gitignore = fs::read_to_string(temp.path().join(".gitignore")).unwrap();
             assert!(gitignore.lines().any(|line| line.trim() == ".env"));

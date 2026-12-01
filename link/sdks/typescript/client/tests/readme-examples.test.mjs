@@ -168,6 +168,26 @@ test('README executeAsUser example wraps SQL for tenant-safe writes', async () =
   );
 });
 
+test('executeAsUser strips trailing semicolons and whitespace linearly', async () => {
+  const client = createClient({
+    url: 'http://127.0.0.1:2900',
+    authProvider: async () => Auth.jwt('readme-token'),
+  });
+  const fakeWasmClient = createReadmeWasmClient();
+  client.initialized = true;
+  client.wasmClient = fakeWasmClient;
+
+  await client.executeAsUser('SELECT 1;;;  \n\t', 'bob');
+  assert.equal(fakeWasmClient.queryCalls.length, 1);
+  assert.equal(fakeWasmClient.queryCalls[0].sql, "EXECUTE AS USER 'bob' (SELECT 1)");
+
+  await client.executeAsUser('SELECT 2;;;  \n\t', 'carol', [1]);
+  assert.equal(
+    fakeWasmClient.queryWithParamsCalls[0].sql,
+    "EXECUTE AS USER 'carol' (SELECT 2)",
+  );
+});
+
 test('README queryWithFiles example posts multipart data with auth header', async () => {
   const originalFetch = globalThis.fetch;
 

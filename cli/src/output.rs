@@ -318,12 +318,20 @@ impl WorkflowOutput {
     /// Show a bootstrap secret without persisting it in logs or terminal history.
     pub fn bootstrap_password(&self, password: &str) {
         if self.emits_human_status() && !self.terminal_output_paused() {
-            let label = if self.use_color {
-                "Password".cyan().bold().to_string()
+            if io::stderr().is_terminal() {
+                let label = if self.use_color {
+                    "Password".cyan().bold().to_string()
+                } else {
+                    "Password".to_string()
+                };
+                eprintln!("[cli] {label}  {password}");
             } else {
-                "Password".to_string()
-            };
-            eprintln!("[cli] {label}  {password}");
+                eprintln!(
+                    "[cli] Password was not shown because stderr is not a TTY. Read \
+                     auth.root_password from the server config (for example \
+                     kalam/server/server.toml), or reset it there / via KALAMDB_ROOT_PASSWORD."
+                );
+            }
         }
     }
 

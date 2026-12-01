@@ -7,6 +7,7 @@ use std::{
     time::Duration,
 };
 
+use rand::{rngs::SysRng, TryRng};
 use reqwest::StatusCode;
 use serde_json::json;
 
@@ -34,21 +35,40 @@ use crate::{
         },
     },
 };
-pub const DEFAULT_LOCAL_DEV_ROOT_PASSWORD: &str = "kalamdb123";
+const LOCAL_DEV_ROOT_PASSWORD_LEN: usize = 32;
 const SERVER_ARTIFACT_PREFIX: &str = "kalamdb-server";
 const SERVER_RELEASE_BASE_URL_ENV: &str = "KALAMDB_SERVER_RELEASE_BASE_URL";
 const SCAFFOLD_SERVER_CONFIG_PATH: &str = "kalam/server/server.toml";
 
-pub fn local_server_root_password(
-    project_root: &Path,
-    config: &KalamProjectConfig,
-) -> Result<Option<String>> {
-    let config_path = config.local_server_config_path(project_root);
+/// Generate a per-install local-dev root password with the OS CSPRNG.
+pub fn generate_local_dev_root_password() -> String {
+    // Alphanumeric ASCII set (A-Z, a-z, 0-9). Reject values >= 248 to avoid modulo bias.
+    const CHARSET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    const MAX_UNBIASED: u8 = 62 * 4; // 248
+
+    let mut rng = SysRng;
+    let mut password = String::with_capacity(LOCAL_DEV_ROOT_PASSWORD_LEN);
+    while password.len() < LOCAL_DEV_ROOT_PASSWORD_LEN {
+        let mut buf = [0u8; 64];
+        rng.try_fill_bytes(&mut buf).expect("failed to read from OS CSPRNG");
+        for byte in buf {
+            if password.len() >= LOCAL_DEV_ROOT_PASSWORD_LEN {
+                break;
+            }
+            if byte < MAX_UNBIASED {
+                password.push(CHARSET[(byte % 62) as usize] as char);
+            }
+        }
+    }
+    password
+}
+
+pub fn root_password_from_config_path(config_path: &Path) -> Result<Option<String>> {
     if !config_path.is_file() {
         return Ok(None);
     }
 
-    let contents = fs::read_to_string(&config_path).map_err(|error| {
+    let contents = fs::read_to_string(config_path).map_err(|error| {
         CLIError::FileError(format!(
             "failed to read local server config '{}': {error}",
             config_path.display()
@@ -65,44 +85,53 @@ pub fn local_server_root_password(
         .get("auth")
         .and_then(|auth| auth.get("root_password"))
         .and_then(|password| password.as_str())
+        .filter(|password| !password.is_empty())
         .map(ToString::to_string))
+}
+
+pub fn local_server_root_password(
+    project_root: &Path,
+    config: &KalamProjectConfig,
+) -> Result<Option<String>> {
+    root_password_from_config_path(&config.local_server_config_path(project_root))
 }
 
 pub fn write_local_server_config(
     project_root: &Path,
     config: &KalamProjectConfig,
     port: u16,
-) -> Result<PathBuf> {
+) -> Result<(PathBuf, Option<String>)> {
     let config_path = config.local_server_config_path(project_root);
     std::fs::create_dir_all(config.local_server_dir(project_root))?;
     std::fs::create_dir_all(config.local_server_dir(project_root).join("data"))?;
     std::fs::create_dir_all(config.local_server_dir(project_root).join("logs"))?;
-    write_server_toml_if_missing(
+    let generated_password = write_server_toml_if_missing(
         &config_path,
         &config.relative_local_server_data_path(),
         &config.relative_local_server_logs_path(),
         port,
     )?;
-    Ok(config_path)
+    Ok((config_path, generated_password))
 }
 
 pub fn write_managed_server_config(
     layout: &crate::workflow::instance::ManagedLayout,
     http_port: u16,
     postgres_port: Option<u16>,
-) -> Result<PathBuf> {
+) -> Result<(PathBuf, Option<String>)> {
     layout.ensure_dirs()?;
     let data_path =
         crate::workflow::instance::relative_layout_path(&layout.data_dir, &layout.working_dir);
     let logs_path =
         crate::workflow::instance::relative_layout_path(&layout.logs_dir, &layout.working_dir);
-    write_server_toml_if_missing(&layout.config_path, &data_path, &logs_path, http_port)?;
+    let generated_password =
+        write_server_toml_if_missing(&layout.config_path, &data_path, &logs_path, http_port)?;
     crate::workflow::instance::update_server_listen_ports(
         &layout.config_path,
         http_port,
         postgres_port,
     )?;
-    Ok(layout.config_path.clone())
+    Ok((layout.config_path.clone(), generated_password))
 }
 
 fn write_server_toml_if_missing(
@@ -110,24 +139,25 @@ fn write_server_toml_if_missing(
     data_path: &str,
     logs_path: &str,
     http_port: u16,
-) -> Result<()> {
+) -> Result<Option<String>> {
     if config_path.is_file() {
-        return Ok(());
+        return Ok(None);
     }
     if let Some(parent) = config_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    let root_password = generate_local_dev_root_password();
     let contents = render_scaffold_file(
         SCAFFOLD_SERVER_CONFIG_PATH,
         &json!({
             "port": http_port,
             "data_path": data_path,
             "logs_path": logs_path,
-            "root_password": DEFAULT_LOCAL_DEV_ROOT_PASSWORD,
+            "root_password": root_password,
         }),
     )?;
     std::fs::write(config_path, contents)?;
-    Ok(())
+    Ok(Some(root_password))
 }
 
 pub fn managed_server_install_dir() -> PathBuf {
@@ -576,7 +606,7 @@ mod tests {
     fn write_local_server_config_uses_requested_port() {
         let temp = tempfile::TempDir::new().unwrap();
         let config = parse_minimal_project_config();
-        let path = write_local_server_config(temp.path(), &config, 3001).unwrap();
+        let (path, _) = write_local_server_config(temp.path(), &config, 3001).unwrap();
         let contents = std::fs::read_to_string(path).unwrap();
         assert!(contents.contains("port = 3001"));
         assert!(temp.path().join("kalam/server/data").is_dir());
@@ -587,7 +617,7 @@ mod tests {
     fn write_local_server_config_uses_project_server_directory() {
         let temp = tempfile::TempDir::new().unwrap();
         let config = parse_minimal_project_config();
-        let path = write_local_server_config(temp.path(), &config, 2900).unwrap();
+        let (path, _) = write_local_server_config(temp.path(), &config, 2900).unwrap();
         assert_eq!(path, temp.path().join("kalam/server/server.toml"));
     }
 
@@ -595,7 +625,7 @@ mod tests {
     fn write_local_server_config_includes_required_server_sections() {
         let temp = tempfile::TempDir::new().unwrap();
         let config = parse_minimal_project_config();
-        let path = write_local_server_config(temp.path(), &config, 2900).unwrap();
+        let (path, generated_password) = write_local_server_config(temp.path(), &config, 2900).unwrap();
         let contents = std::fs::read_to_string(path).unwrap();
         assert!(contents.contains("[limits]"));
         assert!(contents.contains("[logging]"));
@@ -607,9 +637,18 @@ mod tests {
         assert!(!contents.contains("pg_catalog_enabled"));
         assert!(contents.contains("data_path = \"kalam/server/data\""));
         assert!(contents.contains("logs_path = \"kalam/server/logs\""));
-        assert!(
-            contents.contains(&format!("root_password = \"{DEFAULT_LOCAL_DEV_ROOT_PASSWORD}\""))
-        );
+        let password = generated_password.expect("scaffolded config should return a password");
+        assert_eq!(password.len(), LOCAL_DEV_ROOT_PASSWORD_LEN);
+        assert!(password.chars().all(|ch| ch.is_ascii_alphanumeric()));
+        assert!(contents.contains(&format!("root_password = \"{password}\"")));
+        assert!(!contents.contains("kalamdb123"));
+    }
+
+    #[test]
+    fn generate_local_dev_root_password_is_alphanumeric() {
+        let password = generate_local_dev_root_password();
+        assert_eq!(password.len(), LOCAL_DEV_ROOT_PASSWORD_LEN);
+        assert!(password.chars().all(|ch| ch.is_ascii_alphanumeric()));
     }
 
     #[test]

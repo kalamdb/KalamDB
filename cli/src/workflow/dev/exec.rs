@@ -54,10 +54,15 @@ pub async fn run_isolated_exec(
         env.insert("KALAM_NAMESPACE".to_string(), environment.namespace.as_str().to_string());
         env.insert("KALAM_ENV".to_string(), "exec".to_string());
         env.insert("KALAM_USER".to_string(), "root".to_string());
-        env.insert(
-            "KALAM_PASSWORD".to_string(),
-            crate::workflow::dev::server::DEFAULT_LOCAL_DEV_ROOT_PASSWORD.to_string(),
-        );
+        let root_password =
+            crate::workflow::dev::server::root_password_from_config_path(&prepared.layout.config_path)?
+                .ok_or_else(|| {
+                    CLIError::ConfigurationError(
+                        "local server root password was not found in the managed server config"
+                            .to_string(),
+                    )
+                })?;
+        env.insert("KALAM_PASSWORD".to_string(), root_password);
 
         output.status(format!("running `{command}` against {}", prepared.record.url));
         let mut shell = crate::process::shell_command(command);

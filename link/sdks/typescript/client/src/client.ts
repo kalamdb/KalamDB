@@ -894,8 +894,22 @@ export class KalamDBClient {
     return value.replace(/'/g, "''");
   }
 
+  private static stripTrailingSemicolonsAndWhitespace(sql: string): string {
+    let end = sql.length;
+    while (end > 0) {
+      const ch = sql.charCodeAt(end - 1);
+      // space, tab, LF, CR, semicolon
+      if (ch === 0x20 || ch === 0x09 || ch === 0x0a || ch === 0x0d || ch === 0x3b) {
+        end -= 1;
+        continue;
+      }
+      break;
+    }
+    return sql.slice(0, end);
+  }
+
   private static wrapExecuteAsUser(sql: string, user: string): string {
-    const inner = sql.trim().replace(/;+\s*$/g, '');
+    const inner = KalamDBClient.stripTrailingSemicolonsAndWhitespace(sql.trim());
     if (!inner) {
       throw new Error('executeAsUser requires a non-empty SQL statement');
     }

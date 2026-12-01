@@ -4,9 +4,9 @@ use crate::{
     error::{CLIError, Result},
     workflow::{
         auth::credentials::open_credentials_store,
-        dev::server::{local_server_root_password, DEFAULT_LOCAL_DEV_ROOT_PASSWORD},
+        dev::server::local_server_root_password,
         project::{
-            connection_url::{is_loopback_server_url, server_urls_match},
+            connection_url::server_urls_match,
             resolve::{resolve_kalam_profile, ResolvedEnvironment},
         },
         WorkflowContext,
@@ -86,9 +86,6 @@ pub(crate) fn resolve_workflow_auth_provider(
     if ctx.config.dev.auto_start_db {
         if let Some(password) = local_server_root_password(&ctx.project_root, &ctx.config)? {
             return Ok(AuthProvider::system_user_auth(password));
-        }
-        if is_loopback_server_url(&environment.url) {
-            return Ok(AuthProvider::system_user_auth(DEFAULT_LOCAL_DEV_ROOT_PASSWORD.to_string()));
         }
     }
 
