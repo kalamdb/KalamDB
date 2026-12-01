@@ -104,16 +104,28 @@ fn root_password_for_url(cli: &Cli, server_url: &str) -> Option<String> {
         return None;
     }
     if let Some(name) = cli.explicit_instance() {
-        let store = FileCredentialStore::new().ok()?;
-        let summary = find_instance(name, &quiet_output(), &store).ok()?;
-        let folder = summary.folder?;
-        if summary.url.as_deref().is_some_and(|url| !endpoints_match(url, server_url)) {
-            return None;
+        if let Ok(store) = FileCredentialStore::new() {
+            if let Ok(summary) = find_instance(name, &quiet_output(), &store) {
+                if let Some(folder) = summary.folder {
+                    // Prefer the instance folder password when its URL matches the target.
+                    // If `--url`/`--host` overrides a cloud instance onto this localhost URL,
+                    // fall through to the cwd project password below.
+                    if summary.url.as_deref().is_none_or(|url| endpoints_match(url, server_url)) {
+                        if let Ok((_, config)) =
+                            KalamProjectConfig::discover(&folder, Some(&folder))
+                        {
+                            if let Ok(Some(password)) =
+                                kalam_cli::workflow::dev::server::local_server_root_password(
+                                    &folder, &config,
+                                )
+                            {
+                                return Some(password);
+                            }
+                        }
+                    }
+                }
+            }
         }
-        let (_, config) = KalamProjectConfig::discover(&folder, Some(&folder)).ok()?;
-        return kalam_cli::workflow::dev::server::local_server_root_password(&folder, &config)
-            .ok()
-            .flatten();
     }
     let start = std::env::current_dir().ok()?;
     let target = resolve_target(&TargetSelector::new(&start)).ok()?;
