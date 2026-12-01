@@ -5,6 +5,7 @@ use serde_json::json;
 use super::{prompts::schema_mode_label, ServerMode};
 use crate::{
     error::Result,
+    fs_atomic::{write_atomic, FileWriteOptions},
     output::WorkflowOutput,
     workflow::{
         dev::server::{local_server_root_password, write_local_server_config},
@@ -196,7 +197,12 @@ pub(super) async fn write_project_scaffold(
 
     let env_file = root.join(".env");
     if !env_file.exists() {
-        scaffold::io_with_guidance("write .env", &env_file, fs::write(&env_file, &env_contents))?;
+        // `.env` may contain the generated local root password; keep it owner-only.
+        scaffold::io_with_guidance(
+            "write .env",
+            &env_file,
+            write_atomic(&env_file, env_contents.as_bytes(), FileWriteOptions::SECRET_FILE),
+        )?;
         output.detail("created .env");
     }
 

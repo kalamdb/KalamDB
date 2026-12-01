@@ -14,6 +14,7 @@ use serde_json::json;
 pub use crate::workflow::target::DEFAULT_LOCAL_URL as DEFAULT_DEV_SERVER_URL;
 use crate::{
     error::{CLIError, Result},
+    fs_atomic::{write_atomic, FileWriteOptions},
     history::get_kalam_config_dir,
     output::WorkflowOutput,
     process::{resolve_program_on_path, run_program},
@@ -166,7 +167,14 @@ fn write_server_toml_if_missing(
             "root_password": root_password,
         }),
     )?;
-    std::fs::write(config_path, contents)?;
+    write_atomic(config_path, contents.as_bytes(), FileWriteOptions::SECRET_FILE).map_err(
+        |error| {
+            CLIError::FileError(format!(
+                "failed to write local server config '{}': {error}",
+                config_path.display()
+            ))
+        },
+    )?;
     Ok(Some(root_password))
 }
 
@@ -636,7 +644,7 @@ mod tests {
         let temp = tempfile::TempDir::new().unwrap();
         let config = parse_minimal_project_config();
         let (path, generated_password) = write_local_server_config(temp.path(), &config, 2900).unwrap();
-        let contents = std::fs::read_to_string(path).unwrap();
+        let contents = std::fs::read_to_string(&path).unwrap();
         assert!(contents.contains("[limits]"));
         assert!(contents.contains("[logging]"));
         assert!(contents.contains("[performance]"));
@@ -652,6 +660,12 @@ mod tests {
         assert!(password.chars().all(|ch| ch.is_ascii_alphanumeric()));
         assert!(contents.contains(&format!("root_password = \"{password}\"")));
         assert!(!contents.contains("kalamdb123"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
     }
 
     #[test]
