@@ -34,8 +34,19 @@ pub async fn run_isolated_exec(
     )
     .await?;
 
+    let root_password =
+        crate::workflow::dev::server::root_password_from_config_path(&prepared.layout.config_path)?
+            .ok_or_else(|| {
+                CLIError::ConfigurationError(
+                    "local server root password was not found in the managed server config"
+                        .to_string(),
+                )
+            })?;
+
     let mut exec_ctx = ctx.clone();
     exec_ctx.url_override = Some(prepared.record.url.clone());
+    // Migrations and seed must auth against this temporary server, not the project config password.
+    exec_ctx.root_password_override = Some(root_password);
 
     let cleanup = || {
         if let Ok(Some(record)) = instance::load_instance(&prepared.layout) {
@@ -49,20 +60,12 @@ pub async fn run_isolated_exec(
         maybe_seed_once(&exec_ctx, &environment, Some(&prepared.layout), SeedMode::Force, output)
             .await?;
 
+        // Do not inject root credentials into the child process. Isolated exec keeps root auth
+        // inside the CLI for migrations/seed; there is no separate non-root app-account flow here.
         let mut env = HashMap::<String, String>::new();
         env.insert("KALAM_URL".to_string(), prepared.record.url.clone());
         env.insert("KALAM_NAMESPACE".to_string(), environment.namespace.as_str().to_string());
         env.insert("KALAM_ENV".to_string(), "exec".to_string());
-        env.insert("KALAM_USER".to_string(), "root".to_string());
-        let root_password =
-            crate::workflow::dev::server::root_password_from_config_path(&prepared.layout.config_path)?
-                .ok_or_else(|| {
-                    CLIError::ConfigurationError(
-                        "local server root password was not found in the managed server config"
-                            .to_string(),
-                    )
-                })?;
-        env.insert("KALAM_PASSWORD".to_string(), root_password);
 
         output.status(format!("running `{command}` against {}", prepared.record.url));
         let mut shell = crate::process::shell_command(command);

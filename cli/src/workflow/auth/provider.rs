@@ -84,6 +84,9 @@ pub(crate) fn resolve_workflow_auth_provider(
     }
 
     if ctx.config.dev.auto_start_db {
+        if let Some(password) = ctx.root_password_override.clone() {
+            return Ok(AuthProvider::system_user_auth(password));
+        }
         if let Some(password) = local_server_root_password(&ctx.project_root, &ctx.config)? {
             return Ok(AuthProvider::system_user_auth(password));
         }

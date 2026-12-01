@@ -31,6 +31,7 @@ pub fn test_workflow_context(project_root: &Path) -> WorkflowContext {
         env_override: None,
         namespace_override: None,
         url_override: None,
+        root_password_override: None,
         global: false,
         host: None,
         port: None,

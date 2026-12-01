@@ -26,6 +26,9 @@ pub struct WorkflowContext {
     pub env_override: Option<String>,
     pub namespace_override: Option<String>,
     pub url_override: Option<String>,
+    /// When set, workflow clients authenticate as root with this password instead of reading
+    /// `auth.root_password` from the project server config (used by isolated `dev --exec`).
+    pub root_password_override: Option<String>,
     pub global: bool,
     pub host: Option<String>,
     pub port: Option<u16>,
@@ -55,6 +58,7 @@ impl WorkflowContext {
             env_override,
             namespace_override,
             url_override,
+            root_password_override: None,
             global: false,
             host: None,
             port: None,
