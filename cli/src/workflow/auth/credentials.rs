@@ -21,8 +21,8 @@ pub(crate) fn resolve_local_dev_root_password(
     Err(workflow_auth_config_error(
         &ctx.project_root,
         resolve_kalam_profile(&ctx.project_root)?.as_deref(),
-        "local dev root password was not found in kalam/server/server.toml; run `kalam init` or set \
-         auth.root_password",
+        "local dev root password was not found in kalam/server/server.toml or .kalam/server.toml; \
+         run `kalam init` / `kalam up` or set auth.root_password",
     ))
 }
 

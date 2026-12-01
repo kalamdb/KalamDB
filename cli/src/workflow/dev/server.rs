@@ -93,7 +93,17 @@ pub fn local_server_root_password(
     project_root: &Path,
     config: &KalamProjectConfig,
 ) -> Result<Option<String>> {
-    root_password_from_config_path(&config.local_server_config_path(project_root))
+    let tracked = config.local_server_config_path(project_root);
+    if let Some(password) = root_password_from_config_path(&tracked)? {
+        return Ok(Some(password));
+    }
+    // Repository-example / managed layouts may keep the generated password in
+    // `.kalam/server.toml` instead of the tracked `kalam/server/server.toml`.
+    let managed = crate::workflow::instance::project_layout(project_root).config_path;
+    if managed != tracked {
+        return root_password_from_config_path(&managed);
+    }
+    Ok(None)
 }
 
 pub fn write_local_server_config(
@@ -649,6 +659,24 @@ mod tests {
         let password = generate_local_dev_root_password();
         assert_eq!(password.len(), LOCAL_DEV_ROOT_PASSWORD_LEN);
         assert!(password.chars().all(|ch| ch.is_ascii_alphanumeric()));
+    }
+
+    #[test]
+    fn local_server_root_password_falls_back_to_managed_config() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let config = parse_minimal_project_config();
+        let managed = crate::workflow::instance::project_layout(temp.path());
+        std::fs::create_dir_all(managed.config_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &managed.config_path,
+            "[auth]\nroot_password = \"managedSecretPassword123\"\n",
+        )
+        .unwrap();
+        assert!(!config.local_server_config_path(temp.path()).is_file());
+        let password = local_server_root_password(temp.path(), &config)
+            .unwrap()
+            .expect("managed password");
+        assert_eq!(password, "managedSecretPassword123");
     }
 
     #[test]
