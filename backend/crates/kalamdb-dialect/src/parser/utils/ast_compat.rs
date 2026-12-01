@@ -208,7 +208,6 @@ fn unwrap_json_storage_cast(expr: &Expr) -> Option<Expr> {
         kind,
         expr: inner,
         data_type,
-        array: false,
         format: None,
         ..
     } = expr
@@ -265,7 +264,6 @@ fn cast_expr_to_text(expr: Expr) -> Expr {
         kind: CastKind::Cast,
         expr: Box::new(expr),
         data_type: DataType::Text,
-        array: false,
         format: None,
     }
 }
@@ -299,7 +297,6 @@ fn unwrap_redundant_pg_text_cast(expr: &Expr) -> Option<Expr> {
         kind,
         expr: inner,
         data_type,
-        array: false,
         format: None,
         ..
     } = expr
@@ -333,7 +330,6 @@ fn rewrite_regtype_text_cast(expr: &Expr) -> Option<Expr> {
         kind,
         expr: inner,
         data_type,
-        array: false,
         format: None,
         ..
     } = expr
@@ -346,7 +342,6 @@ fn rewrite_regtype_text_cast(expr: &Expr) -> Option<Expr> {
     let Expr::Cast {
         data_type: inner_type,
         expr: value,
-        array: false,
         ..
     } = inner.as_ref()
     else {
@@ -369,7 +364,6 @@ fn rewrite_pg_oid_cast_expr(expr: &Expr) -> Option<Expr> {
         kind,
         expr: inner,
         data_type,
-        array: false,
         format: None,
     } = expr
     else {
@@ -400,7 +394,6 @@ fn cast_expr_to_bigint(expr: Expr) -> Expr {
         kind: CastKind::Cast,
         expr: Box::new(expr),
         data_type: DataType::BigInt(None),
-        array: false,
         format: None,
     }
 }

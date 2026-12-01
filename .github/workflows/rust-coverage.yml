@@ -96,7 +96,23 @@ jobs:
           fi
 
           git commit -m "Update backend coverage badge [skip ci]"
-          git push origin HEAD:main
+
+          # CI can push the test badge to main while this job is still running.
+          # Fetch and rebase before each push so the coverage badge lands on the new tip.
+          for attempt in 1 2 3; do
+            git fetch --depth=50 origin main
+            if ! git rebase origin/main; then
+              git rebase --abort || true
+              echo "Coverage badge rebase onto origin/main failed" >&2
+              exit 1
+            fi
+            if git push origin HEAD:main; then
+              exit 0
+            fi
+            echo "Coverage badge push attempt ${attempt} was rejected; retrying"
+          done
+          echo "Coverage badge push failed after 3 attempts" >&2
+          exit 1
 
       - name: Prepare GitHub Pages content
         shell: bash
@@ -133,6 +149,9 @@ jobs:
     needs: coverage
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
     permissions:
       pages: write
       id-token: write

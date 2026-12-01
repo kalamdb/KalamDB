@@ -1,0 +1,20 @@
+# Vendored from https://github.com/datafusion-contrib/datafusion-functions-json
+# tag v0.55.6 (commit 8798c8b). Upstream still requires DataFusion ^55, and no
+# 0.56 release is on crates.io. This copy keeps that source and depends on
+# workspace DataFusion 56.0.0. Remove it once crates.io publishes a compatible
+# release, and point `datafusion-functions-json` back at that version.
+[package]
+name = "datafusion-functions-json"
+version = "0.55.6"
+edition = "2021"
+description = "JSON functions for DataFusion"
+license = "Apache-2.0"
+publish = false
+repository = "https://github.com/datafusion-contrib/datafusion-functions-json/"
+
+[dependencies]
+datafusion = { workspace = true }
+jiter = { workspace = true }
+log = { workspace = true }
+paste = { workspace = true }
+serde_json = { workspace = true }

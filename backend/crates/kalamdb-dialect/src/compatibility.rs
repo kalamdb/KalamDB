@@ -92,7 +92,8 @@ pub fn sql_type_to_type_reference(sql_type: &SQLDataType) -> Result<TypeReferenc
                 },
                 ArrayElemTypeDef::SquareBracket(inner, _)
                 | ArrayElemTypeDef::AngleBracket(inner)
-                | ArrayElemTypeDef::Parenthesis(inner) => inner.as_ref(),
+                | ArrayElemTypeDef::Parenthesis(inner)
+                | ArrayElemTypeDef::Qualified(inner, _) => inner.as_ref(),
             };
             let mut type_ref = sql_type_to_type_reference(inner)?;
             type_ref.is_array = true;

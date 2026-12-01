@@ -8,6 +8,14 @@ on:
       - 'link/sdks/rust/**'
       - 'link/link-common/**'
       - '.github/workflows/python-sdk.yml'
+  # Same paths as push. workflow_dispatch is already defined below; calling it
+  # needs actions:write, which this agent's token does not have.
+  pull_request:
+    paths:
+      - 'link/sdks/python/**'
+      - 'link/sdks/rust/**'
+      - 'link/link-common/**'
+      - '.github/workflows/python-sdk.yml'
   workflow_dispatch:
     inputs:
       publish:
@@ -36,7 +44,16 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-        python-version: ["3.9", "3.10", "3.11", "3.12"]
+        python-version: ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14"]
+        # ubuntu-latest is Ubuntu 26.04, and actions/setup-python has no
+        # Python 3.9 build for it (3.9 is EOL). The SDK still declares
+        # requires-python >=3.9, so keep testing 3.9 on Ubuntu 24.04.
+        exclude:
+          - os: ubuntu-latest
+            python-version: "3.9"
+        include:
+          - os: ubuntu-24.04
+            python-version: "3.9"
 
     steps:
       - uses: actions/checkout@v4

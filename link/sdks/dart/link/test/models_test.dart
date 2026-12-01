@@ -1,6 +1,12 @@
+import 'dart:async';
 import 'dart:convert';
+
+import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kalam_link/kalam_link.dart';
+import 'package:kalam_link/src/generated/api.dart';
+import 'package:kalam_link/src/generated/frb_generated.dart';
+import 'package:kalam_link/src/generated/models.dart' as gen;
 
 void main() {
   // -----------------------------------------------------------------------
@@ -710,30 +716,93 @@ void main() {
   // KalamClient.connect — wsLazyConnect parameter
   // -----------------------------------------------------------------------
   group('wsLazyConnect parameter', () {
-    // These are API-shape tests only. They verify that the named parameter
-    // exists, keeps the default lazy-connect behavior, and accepts an
-    // explicit false value without relying on the old uninitialized-bridge
-    // failure path. Actual connection behaviour is covered elsewhere.
+    // Offline API-shape checks. Publish runs these tests on Linux without
+    // libkalam_link_dart.so, so the bridge is mocked. The assertions are that
+    // the named parameter defaults to lazy connect and that false is forwarded
+    // and opens the socket.
+    late _WsLazyConnectApi api;
 
-    test('wsLazyConnect defaults to true in call signature', () {
-      expect(
-        () => KalamClient.connect(
-          url: 'http://127.0.0.1:1',
-          authProvider: () async => Auth.none(),
-        ),
-        returnsNormally,
-      );
+    setUpAll(() {
+      api = _WsLazyConnectApi();
+      RustLib.initMock(api: api);
     });
 
-    test('wsLazyConnect false is accepted', () {
-      expect(
-        () => KalamClient.connect(
-          url: 'http://127.0.0.1:1',
-          authProvider: () async => Auth.none(),
-          wsLazyConnect: false,
-        ),
-        returnsNormally,
+    tearDownAll(RustLib.dispose);
+
+    setUp(() {
+      api.lastWsLazyConnect = null;
+      api.connectCalls = 0;
+    });
+
+    test('wsLazyConnect defaults to true in call signature', () async {
+      final client = await KalamClient.connect(
+        url: 'http://127.0.0.1:1',
+        authProvider: () async => Auth.none(),
       );
+
+      expect(api.lastWsLazyConnect, isTrue);
+      expect(api.connectCalls, 0);
+      await client.dispose();
+    });
+
+    test('wsLazyConnect false is accepted', () async {
+      final client = await KalamClient.connect(
+        url: 'http://127.0.0.1:1',
+        authProvider: () async => Auth.none(),
+        wsLazyConnect: false,
+      );
+
+      expect(api.lastWsLazyConnect, isFalse);
+      expect(api.connectCalls, 1);
+      await client.dispose();
     });
   });
+}
+
+class _WsLazyConnectApi implements RustLibApi {
+  bool? lastWsLazyConnect;
+  int connectCalls = 0;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => throw UnimplementedError(
+        '_WsLazyConnectApi: ${invocation.memberName} not implemented',
+      );
+
+  @override
+  Future<DartKalamClient> crateApiDartCreateClient({
+    required String baseUrl,
+    required gen.DartAuthProvider auth,
+    PlatformInt64? timeoutMs,
+    int? maxRetries,
+    bool? enableConnectionEvents,
+    bool? disableCompression,
+    PlatformInt64? keepaliveIntervalMs,
+    bool? wsLazyConnect,
+  }) async {
+    lastWsLazyConnect = wsLazyConnect;
+    return _FakeDartKalamClient();
+  }
+
+  @override
+  Future<void> crateApiDartSetWebsocketAuthProvider({
+    required DartKalamClient client,
+    required gen.DartAuthProvider initialAuth,
+    required FutureOr<gen.DartAuthProvider?> Function() provider,
+  }) async {}
+
+  @override
+  Future<void> crateApiDartConnect({required DartKalamClient client}) async {
+    connectCalls += 1;
+  }
+
+  @override
+  Future<void> crateApiDartDisconnect({required DartKalamClient client}) async {}
+
+  @override
+  void crateApiDartSignalDispose({required DartKalamClient client}) {}
+}
+
+class _FakeDartKalamClient implements DartKalamClient {
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }

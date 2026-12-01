@@ -565,7 +565,7 @@ impl TableProvider for VectorSearchTableProvider {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -586,7 +586,7 @@ impl TableProvider for VectorSearchTableProvider {
             args: self.args.clone(),
             session_user: extract_user_id(state),
             physical_filter,
-            projection: projection.cloned(),
+            projection: projection.map(|indices| indices.to_vec()),
             limit,
             base_schema,
             output_schema,

@@ -108,7 +108,7 @@ pub async fn execute_scan(
 
     let state = base_session.state();
     let plan: Arc<dyn ExecutionPlan> = provider
-        .scan(&state, projection.as_ref(), &[], limit)
+        .scan(&state, projection.as_deref(), &[], limit)
         .await
         .map_err(OperationError::DataFusion)?;
 

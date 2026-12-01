@@ -11,19 +11,25 @@ LCOV_PATH="$OUTPUT_DIR/lcov.info"
 HTML_DIR="$OUTPUT_DIR/html"
 
 build_backend_package_args() {
-  local metadata_json
-  metadata_json="$(cargo metadata --manifest-path "$ROOT_DIR/Cargo.toml" --no-deps --format-version 1)"
+  local metadata_file
+  metadata_file="$(mktemp)"
+  # The metadata document is larger than the room left under ARG_MAX once it
+  # is copied into the environment. Python reads the file; only the path is
+  # exported. RETURN removes the file if cargo or Python fails.
+  trap 'rm -f "$metadata_file"' RETURN
+  cargo metadata --manifest-path "$ROOT_DIR/Cargo.toml" --no-deps --format-version 1 >"$metadata_file"
 
   BACKEND_PACKAGES=()
   while IFS= read -r pkg; do
     [[ -n "$pkg" ]] && BACKEND_PACKAGES+=("$pkg")
   done < <(
-    METADATA_JSON="$metadata_json" ROOT_DIR="$ROOT_DIR" python3 - <<'PY'
+    METADATA_PATH="$metadata_file" ROOT_DIR="$ROOT_DIR" python3 - <<'PY'
 import json
 import os
 
 root_dir = os.environ["ROOT_DIR"].rstrip("/") + "/"
-metadata = json.loads(os.environ["METADATA_JSON"])
+with open(os.environ["METADATA_PATH"], encoding="utf-8") as metadata_file:
+    metadata = json.load(metadata_file)
 
 for pkg in metadata.get("packages", []):
     manifest_path = pkg.get("manifest_path", "")

@@ -461,6 +461,12 @@ fn build_add_constraint_operation(
         | TableConstraint::FulltextOrSpatial(_) => Ok(ColumnOperation::AcceptedConstraint {
             summary: "ADD CONSTRAINT".to_string(),
         }),
+        TableConstraint::Exclude(exclude) => Ok(ColumnOperation::AcceptedConstraint {
+            summary: format!(
+                "ADD CONSTRAINT {} EXCLUDE",
+                constraint_label(exclude.name.as_ref(), "EXCLUDE")
+            ),
+        }),
     }
 }
 

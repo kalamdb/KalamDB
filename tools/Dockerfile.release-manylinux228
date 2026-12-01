@@ -1,0 +1,45 @@
+# Portable Linux GNU release builder targeting glibc 2.28 (manylinux_2_28).
+# Used by .github/workflows/release.yml for linux-x86_64 server and CLI artifacts.
+#
+# Why manylinux_2_28 instead of cargo-zigbuild or ubuntu-22.04:
+# - RocksDB / usearch need a real C++20 toolchain and sysroot matching the
+#   oldest supported glibc. Zig can work, but manylinux + gcc-toolset is the
+#   battle-tested path for C++ native deps.
+# - ubuntu-22.04 only ships glibc 2.35 (misses RHEL 8 / Ubuntu 20.04 / Debian 11).
+# - AlmaLinux 8 / manylinux_2_28 is glibc 2.28 and matches the RHEL 8 baseline.
+FROM quay.io/pypa/manylinux_2_28_x86_64
+
+ARG RUST_VERSION=1.99.1
+
+# gcc-toolset-12 provides C++20 (RocksDB needs `using enum`, GCC >= 11).
+# clang/llvm for bindgen (librocksdb-sys).
+RUN set -eux; \
+    yum install -y \
+      cmake \
+      openssl-devel \
+      clang \
+      clang-devel \
+      llvm-devel \
+      gcc-toolset-12-gcc \
+      gcc-toolset-12-gcc-c++ \
+      gcc-toolset-12-libstdc++-devel \
+      binutils \
+      pkgconfig; \
+    yum clean all
+
+ENV PATH=/opt/rh/gcc-toolset-12/root/usr/bin:/usr/local/cargo/bin:$PATH
+ENV CC=/opt/rh/gcc-toolset-12/root/usr/bin/gcc
+ENV CXX=/opt/rh/gcc-toolset-12/root/usr/bin/g++
+ENV LIBCLANG_PATH=/usr/lib64
+ENV CARGO_ENCODED_RUSTFLAGS=
+ENV RUSTUP_TOOLCHAIN=${RUST_VERSION}
+
+RUN set -eux; \
+    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+      | sh -s -- -y --default-toolchain "${RUST_VERSION}" --profile minimal; \
+    . "$HOME/.cargo/env"; \
+    rustup target add x86_64-unknown-linux-gnu; \
+    rustc --version; \
+    cargo --version
+
+WORKDIR /build
