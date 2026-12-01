@@ -6,7 +6,11 @@ import '../../../link/test/e2e/helpers.dart';
 import 'support/chat_e2e_harness.dart';
 
 void main() {
-  setUpAll(ensureSdkReady);
+  setUpAll(() async {
+    if (integrationEnabled) {
+      await ensureSdkReady();
+    }
+  });
 
   test(
     'offlineEnqueueThenReconnect',
