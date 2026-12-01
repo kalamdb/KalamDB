@@ -159,12 +159,37 @@ print(f"Manifest metadata OK for {package}")
 PY
 }
 
+crate_version_exists_on_crates_io() {
+  local package="$1"
+  local version="$2"
+  local url="https://crates.io/api/v1/crates/${package}/${version}"
+  local status
+
+  set +e
+  status=$(curl -sSf -o /dev/null -w "%{http_code}" -A "kalamdb-publish-script/1.0" "$url" 2>/dev/null)
+  set -e
+
+  if [[ "$status" == "200" ]]; then
+    return 0
+  else
+    return 1
+  fi
+}
+
 publish_package() {
   local package="$1"
   shift
   local -a cmd=(cargo publish -p "$package" --allow-dirty)
   local output
   local status
+
+  # Check crates.io before attempting publish
+  if [[ "$DRY_RUN" != "true" ]]; then
+    if crate_version_exists_on_crates_io "$package" "$VERSION"; then
+      echo "$package@$VERSION already exists on crates.io; skipping."
+      return 0
+    fi
+  fi
 
   if [[ "$DRY_RUN" == "true" ]]; then
     cmd+=(--dry-run)
@@ -191,7 +216,8 @@ publish_package() {
       verify_crate_publish_metadata "$package"
       return 0
     fi
-    if echo "$output" | grep -qE 'crate version .* is already uploaded'; then
+    # Fallback: catch both cargo error wordings for already-published crates
+    if echo "$output" | grep -qE '(crate version .* is already uploaded|already exists on crates\.io index)'; then
       echo "$package@$VERSION is already published to crates.io; skipping."
       return 0
     fi
