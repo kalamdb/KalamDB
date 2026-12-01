@@ -215,7 +215,7 @@ rand = "0.10.4"
 rcgen = "0.14.10"
 x509-parser = "0.18.1"
 kalamdb-commons = { path = "backend/crates/kalamdb-commons", default-features = false }
-kalamdb-serialization = { path = "backend/crates/kalamdb-serialization" }
+kalamdb-serialization = { path = "backend/crates/kalamdb-serialization"}
 kalamdb-observability = { path = "backend/crates/kalamdb-observability", default-features = false }
 link-common = { path = "link/link-common", default-features = false }
 kalam-client = { path = "link/sdks/rust", default-features = false }
