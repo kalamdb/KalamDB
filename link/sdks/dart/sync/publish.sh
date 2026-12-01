@@ -26,8 +26,8 @@ flutter pub get
 echo "==> Running full package static analysis..."
 dart analyze --fatal-infos .
 
-echo "==> Running tests (fail release on failing tests)..."
-flutter test
+echo "==> Running offline tests (fail release on failing tests)..."
+bash ./test-offline.sh
 
 if $DRY_RUN; then
   echo "==> Dry run — validating package (no upload)..."
@@ -35,6 +35,15 @@ if $DRY_RUN; then
   echo ""
   echo "Dry run complete. Run './publish.sh' (without --dry-run) to publish."
 else
+  PACKAGE_NAME=$(grep '^name:' pubspec.yaml | sed 's/^name:[[:space:]]*//')
+  PACKAGE_VERSION=$(grep '^version:' pubspec.yaml | sed 's/^version:[[:space:]]*//')
+  
+  echo "==> Checking if $PACKAGE_NAME $PACKAGE_VERSION is already published..."
+  if curl -sf "https://pub.dev/api/packages/$PACKAGE_NAME/versions/$PACKAGE_VERSION" >/dev/null 2>&1; then
+    echo "✅ Version $PACKAGE_VERSION of $PACKAGE_NAME is already published on pub.dev. Skipping."
+    exit 0
+  fi
+  
   echo "==> Publishing kalam_sync to pub.dev..."
   flutter pub publish --force
 fi
