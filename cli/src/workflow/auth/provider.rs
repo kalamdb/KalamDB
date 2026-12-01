@@ -49,6 +49,12 @@ pub(crate) fn resolve_workflow_auth_provider(
     ctx: &WorkflowContext,
     environment: &ResolvedEnvironment,
 ) -> Result<AuthProvider> {
+    // Explicit override (isolated `dev --exec`) must win over project profile credentials and
+    // must not depend on `dev.auto_start_db`, which does not gate `--exec`.
+    if let Some(password) = ctx.root_password_override.clone() {
+        return Ok(AuthProvider::system_user_auth(password));
+    }
+
     if let Some(token) = load_project_profile_token(ctx, environment)? {
         return Ok(AuthProvider::jwt_token(token));
     }
@@ -84,9 +90,6 @@ pub(crate) fn resolve_workflow_auth_provider(
     }
 
     if ctx.config.dev.auto_start_db {
-        if let Some(password) = ctx.root_password_override.clone() {
-            return Ok(AuthProvider::system_user_auth(password));
-        }
         if let Some(password) = local_server_root_password(&ctx.project_root, &ctx.config)? {
             return Ok(AuthProvider::system_user_auth(password));
         }

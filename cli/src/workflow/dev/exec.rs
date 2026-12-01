@@ -34,19 +34,8 @@ pub async fn run_isolated_exec(
     )
     .await?;
 
-    let root_password =
-        crate::workflow::dev::server::root_password_from_config_path(&prepared.layout.config_path)?
-            .ok_or_else(|| {
-                CLIError::ConfigurationError(
-                    "local server root password was not found in the managed server config"
-                        .to_string(),
-                )
-            })?;
-
     let mut exec_ctx = ctx.clone();
     exec_ctx.url_override = Some(prepared.record.url.clone());
-    // Migrations and seed must auth against this temporary server, not the project config password.
-    exec_ctx.root_password_override = Some(root_password);
 
     let cleanup = || {
         if let Ok(Some(record)) = instance::load_instance(&prepared.layout) {
@@ -55,6 +44,20 @@ pub async fn run_isolated_exec(
     };
 
     let result = async {
+        // Look up the temporary server password inside the cleanup-protected block so a missing
+        // or unreadable config still stops the managed process before TempDir drops.
+        let root_password = crate::workflow::dev::server::root_password_from_config_path(
+            &prepared.layout.config_path,
+        )?
+        .ok_or_else(|| {
+            CLIError::ConfigurationError(
+                "local server root password was not found in the managed server config".to_string(),
+            )
+        })?;
+        // Migrations and seed must auth against this temporary server, not the project config
+        // password or a project profile JWT.
+        exec_ctx.root_password_override = Some(root_password);
+
         let environment = exec_ctx.resolved_environment()?;
         apply_migrations_for_db_command(&exec_ctx, output).await?;
         maybe_seed_once(&exec_ctx, &environment, Some(&prepared.layout), SeedMode::Force, output)
