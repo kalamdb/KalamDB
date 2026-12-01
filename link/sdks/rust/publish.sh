@@ -142,6 +142,7 @@ package, repo_root = sys.argv[1], pathlib.Path(sys.argv[2])
 manifests = {
     "kalamdb-observability": repo_root / "backend/crates/kalamdb-observability/Cargo.toml",
     "kalamdb-commons": repo_root / "backend/crates/kalamdb-commons/Cargo.toml",
+    "kalamdb-serialization": repo_root / "backend/crates/kalamdb-serialization/Cargo.toml",
     "link-common": repo_root / "link/link-common/Cargo.toml",
     "kalam-client": repo_root / "link/sdks/rust/Cargo.toml",
 }
@@ -190,6 +191,10 @@ publish_package() {
       verify_crate_publish_metadata "$package"
       return 0
     fi
+    if echo "$output" | grep -qE 'crate version .* is already uploaded'; then
+      echo "$package@$VERSION is already published to crates.io; skipping."
+      return 0
+    fi
     return "$status"
   fi
 
@@ -202,6 +207,7 @@ publish_package() {
 # Publish internal dependencies first so path deps resolve to crates.io versions.
 publish_package kalamdb-observability
 publish_package kalamdb-commons
+publish_package kalamdb-serialization
 publish_package link-common
 publish_package kalam-client --features native-sdk
 

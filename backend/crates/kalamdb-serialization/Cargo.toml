@@ -7,11 +7,12 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Central persisted-object codec for KalamDB"
+readme = "README.md"
 keywords = ["kalamdb", "serialization", "storage"]
 categories = ["database", "encoding"]
 
 [dependencies]
-kalamdb-commons = { path = "../kalamdb-commons", default-features = false, features = ["serde", "websocket-auth"] }
+kalamdb-commons = { workspace = true, default-features = false, features = ["serde", "websocket-auth"] }
 arrow = { workspace = true, optional = true }
 datafusion-common = { workspace = true, default-features = false, optional = true }
 flexbuffers = { workspace = true }

@@ -29,7 +29,7 @@ Cargo workspace version.
 
 Rust publish modes update [workspace.dependencies] path entries used by the
 kalam-client crates.io publish chain:
-  kalamdb-observability -> kalamdb-commons -> link-common -> kalam-client
+  kalamdb-observability -> kalamdb-commons -> kalamdb-serialization -> link-common -> kalam-client
 EOF
 }
 
@@ -89,6 +89,7 @@ version = sys.argv[3]
 dependency_names = (
     "kalamdb-observability",
     "kalamdb-commons",
+    "kalamdb-serialization",
     "link-common",
 )
 
@@ -130,6 +131,13 @@ for index, line in enumerate(lines):
                     line,
                     count=1,
                 )
+                if updated == line:
+                    updated = re.sub(
+                        r'(\bpath\s*=\s*"[^"]+")',
+                        rf'\1, version = "{version}"',
+                        line,
+                        count=1,
+                    )
         elif mode == "restore":
             updated = re.sub(
                 r',\s*version\s*=\s*"[^"]+"\s*',
