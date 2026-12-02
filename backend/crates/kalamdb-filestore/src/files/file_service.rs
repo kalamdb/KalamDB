@@ -66,7 +66,7 @@ pub struct FileStorageService {
     minted_files: DashMap<String, MintedFileEntry>,
 
     /// Staged multipart placeholders keyed by placeholder name.
-    staged_placeholders: DashMap<String, (FileRef, Bytes)>,
+    staged_placeholders: DashMap<String, FileRef>,
 }
 
 impl FileStorageService {
@@ -214,7 +214,7 @@ impl FileStorageService {
         // Get storage from registry and write to permanent storage
         let storage = self.get_storage(storage_id)?;
         storage
-            .put(table_type, table_id, user_id, &relative_path, content_bytes.clone())
+            .put(table_type, table_id, user_id, &relative_path, content_bytes)
             .await?;
 
         self.minted_files.insert(
@@ -227,7 +227,7 @@ impl FileStorageService {
                     table_id: table_id.clone(),
                     user_id: user_id.cloned(),
                 }),
-                staged_raw: Some(content_bytes),
+                staged_raw: None,
             },
         );
 
@@ -307,7 +307,7 @@ impl FileStorageService {
         );
 
         self.staged_placeholders
-            .insert(placeholder_key, (file_ref.clone(), data.clone()));
+            .insert(placeholder_key, file_ref.clone());
         self.minted_files.insert(
             file_id,
             MintedFileEntry {
@@ -325,7 +325,7 @@ impl FileStorageService {
         let key = placeholder.strip_prefix("file:").unwrap_or(placeholder);
         self.staged_placeholders
             .get(key)
-            .map(|entry| entry.value().0.clone())
+            .map(|entry| entry.value().clone())
             .ok_or_else(|| {
                 FilestoreError::NotFound(format!(
                     "Missing multipart part 'file:{key}' for file_put"
@@ -376,6 +376,7 @@ impl FileStorageService {
                         table_id: table_id.clone(),
                         user_id: user_id.cloned(),
                     });
+                    entry.staged_raw = None;
                 }
             }
             return Ok(());
@@ -452,7 +453,7 @@ impl FileStorageService {
             ));
         }
         self.staged_placeholders
-            .retain(|_, (staged_ref, _)| staged_ref.id != file_ref.id);
+            .retain(|_, staged_ref| staged_ref.id != file_ref.id);
         if let Some((_, entry)) = self.minted_files.remove(&file_ref.id) {
             if let Some(loc) = entry.location {
                 let storage = self.get_storage(&loc.storage_id)?;
@@ -484,6 +485,10 @@ impl FileStorageService {
 
         let storage = self.get_storage(storage_id)?;
         storage.delete(table_type, table_id, user_id, &relative_path).await?;
+
+        self.staged_placeholders
+            .retain(|_, staged_ref| staged_ref.id != file_ref.id);
+        self.minted_files.remove(&file_ref.id);
 
         log::debug!(
             "Deleted file: table={}, storage={}, path={}",
