@@ -383,7 +383,8 @@ impl SqlExecutor {
             ));
         }
         if params.is_empty() {
-            if let Some(result) = self.try_execute_system_migrations_dml(metadata, dml_kind).await?
+            if let Some(result) =
+                self.try_execute_system_migrations_dml(metadata, exec_ctx, dml_kind).await?
             {
                 return Ok(result);
             }
