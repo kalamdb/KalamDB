@@ -1,40 +1,6 @@
 name: CLI Cluster E2E
 
 on:
-  push:
-    branches: [ main ]
-    paths:
-      - 'cli/**'
-      - 'backend/crates/kalamdb-commons/**'
-      - 'backend/crates/kalamdb-dialect/**'
-      - 'backend/src/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - '.cargo/config.toml'
-      - 'scripts/check-cli-dependency-boundary.py'
-      - 'scripts/cluster.sh'
-      - 'scripts/download-release-server.sh'
-      - 'scripts/resolve-latest-release-asset.py'
-      - 'versions.json'
-      - '.config/nextest.toml'
-      - '.github/workflows/cli-cluster-e2e.yml'
-  pull_request:
-    branches: [ main ]
-    paths:
-      - 'cli/**'
-      - 'backend/crates/kalamdb-commons/**'
-      - 'backend/crates/kalamdb-dialect/**'
-      - 'backend/src/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - '.cargo/config.toml'
-      - 'scripts/check-cli-dependency-boundary.py'
-      - 'scripts/cluster.sh'
-      - 'scripts/download-release-server.sh'
-      - 'scripts/resolve-latest-release-asset.py'
-      - 'versions.json'
-      - '.config/nextest.toml'
-      - '.github/workflows/cli-cluster-e2e.yml'
   workflow_dispatch:
 
 permissions:

@@ -2,15 +2,6 @@ name: Rust Coverage
 
 on:
   workflow_dispatch: {}
-  push:
-    branches:
-      - main
-    paths:
-      - backend/**
-      - scripts/rust-coverage.sh
-      - Cargo.toml
-      - backend/Cargo.toml
-      - .github/workflows/rust-coverage.yml
 
 permissions:
   contents: write
