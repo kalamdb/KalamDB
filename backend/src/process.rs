@@ -280,8 +280,8 @@ async fn start_server(
     max_blocking_threads: usize,
 ) -> Result<()> {
     let main_start = std::time::Instant::now();
-    configure_auth_runtime(&config)?;
     validate_jwt_secret(&config.server.host, &config.auth.jwt_secret)?;
+    configure_auth_runtime(&config)?;
 
     let log_extension = if config.logging.format.eq_ignore_ascii_case("json") {
         "jsonl"
@@ -353,5 +353,17 @@ mod tests {
         let error = validate_jwt_secret("0.0.0.0", "secret").unwrap_err();
 
         assert!(error.to_string().contains("insecure JWT secret"));
+    }
+
+    #[test]
+    fn accepts_operator_jwt_secret_on_non_local_bind() {
+        validate_jwt_secret("0.0.0.0", "operator-generated-unique-jwt-secret-32plus")
+            .expect("a sufficiently long operator secret should be accepted");
+    }
+
+    #[test]
+    fn allows_insecure_jwt_secret_for_local_development() {
+        validate_jwt_secret("127.0.0.1", "secret")
+            .expect("localhost development should retain the insecure-secret exception");
     }
 }
