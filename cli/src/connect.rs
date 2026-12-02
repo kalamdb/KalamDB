@@ -89,6 +89,14 @@ fn project_local_root_password() -> Option<String> {
         .flatten()
 }
 
+fn noninteractive_password_required_error() -> CLIError {
+    CLIError::ConfigurationError(
+        "No authentication credentials available in non-interactive mode. Pass --password (or set \
+         KALAM_PASSWORD / use --user with a password), or run interactively."
+            .to_string(),
+    )
+}
+
 /// Root password for this URL only. A project password must not be sent to a
 /// different local port or a cloud server selected with `--instance`.
 fn root_password_for_url(cli: &Cli, server_url: &str) -> Option<String> {
@@ -96,16 +104,28 @@ fn root_password_for_url(cli: &Cli, server_url: &str) -> Option<String> {
         return None;
     }
     if let Some(name) = cli.explicit_instance() {
-        let store = FileCredentialStore::new().ok()?;
-        let summary = find_instance(name, &quiet_output(), &store).ok()?;
-        let folder = summary.folder?;
-        if summary.url.as_deref().is_some_and(|url| !endpoints_match(url, server_url)) {
-            return None;
+        if let Ok(store) = FileCredentialStore::new() {
+            if let Ok(summary) = find_instance(name, &quiet_output(), &store) {
+                if let Some(folder) = summary.folder {
+                    // Prefer the instance folder password when its URL matches the target.
+                    // If `--url`/`--host` overrides a cloud instance onto this localhost URL,
+                    // fall through to the cwd project password below.
+                    if summary.url.as_deref().is_none_or(|url| endpoints_match(url, server_url)) {
+                        if let Ok((_, config)) =
+                            KalamProjectConfig::discover(&folder, Some(&folder))
+                        {
+                            if let Ok(Some(password)) =
+                                kalam_cli::workflow::dev::server::local_server_root_password(
+                                    &folder, &config,
+                                )
+                            {
+                                return Some(password);
+                            }
+                        }
+                    }
+                }
+            }
         }
-        let (_, config) = KalamProjectConfig::discover(&folder, Some(&folder)).ok()?;
-        return kalam_cli::workflow::dev::server::local_server_root_password(&folder, &config)
-            .ok()
-            .flatten();
     }
     let start = std::env::current_dir().ok()?;
     let target = resolve_target(&TargetSelector::new(&start)).ok()?;
@@ -588,7 +608,7 @@ fn render_login_banner(server_url: &str, source: ServerUrlSource, use_color: boo
         lines.push(terminal_ui::style_muted(account_note, use_color));
 
         let cluster_note = "If this came from scripts/cluster.sh, sign in as 'root' with the \
-                            configured root password (default: kalamdb123 unless changed).";
+                            root password from kalam/server/server.toml (or KALAMDB_ROOT_PASSWORD).";
         lines.push(terminal_ui::style_muted(cluster_note, use_color));
     }
 
@@ -1246,69 +1266,8 @@ pub async fn create_session(
                             credential_store,
                         )
                         .await?
-                    } else if is_localhost_url(&server_url) {
-                        // Non-interactive mode on localhost - try root auto-auth
-                        let username = "root".to_string();
-                        let password = "".to_string();
-
-                        match try_login(
-                            &server_url,
-                            &username,
-                            &password,
-                            cli.verbose,
-                            !cli.no_spinner,
-                        )
-                        .await
-                        {
-                            LoginResult::Success(login_response) => {
-                                eprintln!("Auto-authenticated as root for localhost connection");
-                                (
-                                    AuthProvider::jwt_token(login_response.access_token),
-                                    Some(login_response.user.id.to_string()),
-                                    false,
-                                )
-                            },
-                            LoginResult::SetupRequired => {
-                                // Run setup wizard then login
-                                match run_setup_wizard(&server_url, !cli.no_color).await {
-                                    Ok((setup_username, setup_password)) => {
-                                        match try_login(
-                                            &server_url,
-                                            &setup_username,
-                                            &setup_password,
-                                            cli.verbose,
-                                            !cli.no_spinner,
-                                        )
-                                        .await
-                                        {
-                                            LoginResult::Success(login_response) => (
-                                                AuthProvider::jwt_token(
-                                                    login_response.access_token,
-                                                ),
-                                                Some(login_response.user.id.to_string()),
-                                                false,
-                                            ),
-                                            _ => {
-                                                return Err(CLIError::SetupRequired(
-                                                    "Setup completed but login failed.".to_string(),
-                                                ));
-                                            },
-                                        }
-                                    },
-                                    Err(e) => {
-                                        return Err(CLIError::SetupRequired(e));
-                                    },
-                                }
-                            },
-                            LoginResult::Failed(_) | LoginResult::ConnectivityFailed(_) => {
-                                (AuthProvider::None, None, false)
-                            },
-                        }
                     } else {
-                        eprintln!(
-                            "Please login again with --user and --password --save-credentials"
-                        );
-                        (AuthProvider::None, None, false)
+                        return Err(noninteractive_password_required_error());
                     }
                 }
             } else {
@@ -1331,59 +1290,8 @@ pub async fn create_session(
                         credential_store,
                     )
                     .await?
-                } else if is_localhost_url(&server_url) {
-                    // Non-interactive mode on localhost - try root auto-auth
-                    let username = "root".to_string();
-                    let password = "".to_string();
-
-                    match try_login(&server_url, &username, &password, cli.verbose, !cli.no_spinner)
-                        .await
-                    {
-                        LoginResult::Success(login_response) => {
-                            eprintln!("Auto-authenticated as root for localhost connection");
-                            (
-                                AuthProvider::jwt_token(login_response.access_token),
-                                Some(login_response.user.id.to_string()),
-                                false,
-                            )
-                        },
-                        LoginResult::SetupRequired => {
-                            // Run setup wizard then login
-                            match run_setup_wizard(&server_url, !cli.no_color).await {
-                                Ok((setup_username, setup_password)) => {
-                                    match try_login(
-                                        &server_url,
-                                        &setup_username,
-                                        &setup_password,
-                                        cli.verbose,
-                                        !cli.no_spinner,
-                                    )
-                                    .await
-                                    {
-                                        LoginResult::Success(login_response) => (
-                                            AuthProvider::jwt_token(login_response.access_token),
-                                            Some(login_response.user.id.to_string()),
-                                            false,
-                                        ),
-                                        _ => {
-                                            return Err(CLIError::SetupRequired(
-                                                "Setup completed but login failed.".to_string(),
-                                            ));
-                                        },
-                                    }
-                                },
-                                Err(e) => {
-                                    return Err(CLIError::SetupRequired(e));
-                                },
-                            }
-                        },
-                        LoginResult::Failed(_) | LoginResult::ConnectivityFailed(_) => {
-                            (AuthProvider::None, None, false)
-                        },
-                    }
                 } else {
-                    eprintln!("Please login again with --user and --password --save-credentials");
-                    (AuthProvider::None, None, false)
+                    return Err(noninteractive_password_required_error());
                 }
             }
         } else {
@@ -1422,80 +1330,8 @@ pub async fn create_session(
                 credential_store,
             )
             .await?
-        } else if is_localhost_url(&server_url) {
-            // Non-interactive mode on localhost - try root auto-auth
-            let username = "root".to_string();
-            let password = "".to_string();
-
-            match try_login(&server_url, &username, &password, cli.verbose, !cli.no_spinner).await {
-                LoginResult::Success(login_response) => {
-                    if cli.verbose {
-                        eprintln!("Auto-authenticated as root for localhost connection");
-                    }
-                    (
-                        AuthProvider::jwt_token(login_response.access_token),
-                        Some(login_response.user.id.to_string()),
-                        false,
-                    )
-                },
-                LoginResult::SetupRequired => {
-                    // Server requires initial setup - run the setup wizard then login
-                    match run_setup_wizard(&server_url, !cli.no_color).await {
-                        Ok((setup_username, setup_password)) => {
-                            match try_login(
-                                &server_url,
-                                &setup_username,
-                                &setup_password,
-                                cli.verbose,
-                                !cli.no_spinner,
-                            )
-                            .await
-                            {
-                                LoginResult::Success(login_response) => {
-                                    let authenticated_user = login_response.user.id.to_string();
-
-                                    // Save credentials after successful setup
-                                    let new_creds = credentials_from_login_response(
-                                        cli.instance.clone(),
-                                        Some(server_url.clone()),
-                                        &login_response,
-                                    );
-                                    let _ = credential_store.set_credentials(&new_creds);
-
-                                    (
-                                        AuthProvider::jwt_token(login_response.access_token),
-                                        Some(authenticated_user),
-                                        false,
-                                    )
-                                },
-                                _ => {
-                                    return Err(CLIError::SetupRequired(
-                                        "Setup completed but login failed. Please try logging in \
-                                         manually."
-                                            .to_string(),
-                                    ));
-                                },
-                            }
-                        },
-                        Err(e) => {
-                            return Err(CLIError::SetupRequired(e));
-                        },
-                    }
-                },
-                LoginResult::Failed(e) | LoginResult::ConnectivityFailed(e) => {
-                    if cli.verbose {
-                        eprintln!("Auto-login failed: {}", e);
-                    }
-                    (AuthProvider::None, None, false)
-                },
-            }
         } else {
-            // Non-interactive mode and not localhost - no auth available
-            return Err(CLIError::ConfigurationError(
-                "No authentication credentials available. Use --user and --password, or run \
-                 interactively."
-                    .to_string(),
-            ));
+            return Err(noninteractive_password_required_error());
         }
     };
 

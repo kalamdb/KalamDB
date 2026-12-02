@@ -5,9 +5,10 @@ use serde_json::json;
 use super::{prompts::schema_mode_label, ServerMode};
 use crate::{
     error::Result,
+    fs_atomic::{write_atomic, FileWriteOptions},
     output::WorkflowOutput,
     workflow::{
-        dev::server::{write_local_server_config, DEFAULT_LOCAL_DEV_ROOT_PASSWORD},
+        dev::server::{local_server_root_password, write_local_server_config},
         display_project_path,
         project::{
             config::{KalamProjectConfig, SchemaMode, KALAM_TOML},
@@ -84,10 +85,13 @@ pub(super) async fn write_project_scaffold(
     if matches!(server_mode, ServerMode::Local) {
         let port = parse_server_port(server_url)?;
         let server_config_path = config.local_server_config_path(root);
-        let created = !server_config_path.exists();
-        write_local_server_config(root, config, port)?;
-        if created {
+        let (_path, generated_password) = write_local_server_config(root, config, port)?;
+        if let Some(password) = generated_password.as_deref() {
             output.detail(format!("created {}", display_project_path(root, &server_config_path)));
+            output.bootstrap_password(password);
+            output.detail(
+                "Generated local root password written to kalam/server/server.toml; store it now.",
+            );
         }
     }
 
@@ -168,8 +172,11 @@ pub(super) async fn write_project_scaffold(
         .get("dev")
         .map(|connection| connection.namespace.as_str())
         .unwrap_or("");
-    let local_root_password =
-        matches!(server_mode, ServerMode::Local).then_some(DEFAULT_LOCAL_DEV_ROOT_PASSWORD);
+    let local_root_password = if matches!(server_mode, ServerMode::Local) {
+        local_server_root_password(root, config)?
+    } else {
+        None
+    };
     let env_contents = render_scaffold_file(
         ".env.example",
         &json!({
@@ -178,10 +185,24 @@ pub(super) async fn write_project_scaffold(
             "local_root_password": local_root_password,
         }),
     )?;
+    // Keep the generated password out of the committed example file.
+    let env_example_contents = render_scaffold_file(
+        ".env.example",
+        &json!({
+            "default_profile": default_profile,
+            "namespace": namespace,
+            "local_root_password": Option::<String>::None,
+        }),
+    )?;
 
     let env_file = root.join(".env");
     if !env_file.exists() {
-        scaffold::io_with_guidance("write .env", &env_file, fs::write(&env_file, &env_contents))?;
+        // `.env` may contain the generated local root password; keep it owner-only.
+        scaffold::io_with_guidance(
+            "write .env",
+            &env_file,
+            write_atomic(&env_file, env_contents.as_bytes(), FileWriteOptions::SECRET_FILE),
+        )?;
         output.detail("created .env");
     }
 
@@ -190,7 +211,7 @@ pub(super) async fn write_project_scaffold(
         scaffold::io_with_guidance(
             "write .env.example",
             &env_example,
-            fs::write(&env_example, env_contents),
+            fs::write(&env_example, env_example_contents),
         )?;
         output.detail("created .env.example");
     }

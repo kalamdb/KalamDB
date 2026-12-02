@@ -101,17 +101,20 @@ fn apply_unset_env(command: &mut tokio::process::Command, extra_env: &HashMap<St
     }
 }
 
-/// Listen overrides that must not follow a managed server.
+/// Ambient overrides that must not follow a managed server.
 ///
-/// `server.toml` already has the ports this process should bind. Ambient
-/// `KALAMDB_PGWIRE_PORT` / `KALAMDB_SERVER_PORT` values, such as those set for
-/// a test client, would move the new server onto a port another database owns.
+/// `server.toml` already has the ports and bootstrap password this process
+/// should use. Ambient `KALAMDB_PGWIRE_PORT` / `KALAMDB_SERVER_PORT` values,
+/// such as those set for a test client, would move the new server onto a port
+/// another database owns. Ambient `KALAMDB_ROOT_PASSWORD` would override the
+/// per-install password written into the managed config.
 pub const MANAGED_SERVER_CLEARED_ENV: &[&str] = &[
     "KALAMDB_SERVER_HOST",
     "KALAMDB_SERVER_PORT",
     "KALAMDB_ENABLE_PGWIRE",
     "KALAMDB_PGWIRE_HOST",
     "KALAMDB_PGWIRE_PORT",
+    "KALAMDB_ROOT_PASSWORD",
 ];
 
 /// Spawn a program directly as an async child with piped stdout/stderr.

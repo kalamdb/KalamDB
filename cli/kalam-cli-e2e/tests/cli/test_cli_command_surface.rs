@@ -266,6 +266,7 @@ fn test_cli_runtime_top_level_commands_binary_style() {
 
         let mut cmd = create_cli_command_with_root_auth();
         with_credentials_path(&mut cmd, &creds_path)
+            .arg("--json")
             .arg("token")
             .arg("create")
             .arg("--name")
@@ -284,10 +285,14 @@ fn test_cli_runtime_top_level_commands_binary_style() {
         );
 
         let stdout = String::from_utf8_lossy(&output.stdout);
+        let payload: serde_json::Value =
+            serde_json::from_str(stdout.trim()).expect("token create --json stdout");
+        assert_eq!(payload["name"], token_name);
+        assert_eq!(payload["role"], "service");
+        assert_eq!(payload["saved_instance"], token_name);
         assert!(
-            stdout.contains("Created service token")
-                && stdout.contains("Saved credential instance"),
-            "token create output should include creation + save details\nstdout: {}",
+            payload["access_token"].as_str().is_some_and(|token| !token.is_empty()),
+            "token create --json should include access_token\nstdout: {}",
             stdout
         );
     }

@@ -159,7 +159,7 @@ pub async fn attach_or_start_managed_server(
     prepared.program = program.clone();
 
     let spinner = output.status_spinner("Starting KalamDB server");
-    crate::workflow::dev::server::write_managed_server_config(
+    let (_path, _generated_password) = crate::workflow::dev::server::write_managed_server_config(
         &prepared.layout,
         prepared.record.http_port,
         prepared.record.postgres_port,
