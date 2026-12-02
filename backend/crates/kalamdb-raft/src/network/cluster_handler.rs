@@ -93,6 +93,7 @@ impl ClusterService for ClusterServiceImpl {
         &self,
         request: Request<ForwardSqlRequest>,
     ) -> Result<Response<ForwardSqlResponse>, Status> {
+        self.manager.authorize_incoming_rpc(&request)?;
         let req = request.into_inner();
 
         // Spawn on a separate task so long-running SQL execution does not block
@@ -122,6 +123,7 @@ impl ClusterService for ClusterServiceImpl {
     }
 
     async fn ping(&self, request: Request<PingRequest>) -> Result<Response<PingResponse>, Status> {
+        self.manager.authorize_incoming_rpc(&request)?;
         let req = request.into_inner();
 
         match self.handler.handle_ping(req).await {
@@ -145,6 +147,7 @@ impl ClusterService for ClusterServiceImpl {
         &self,
         request: Request<GetNodeInfoRequest>,
     ) -> Result<Response<GetNodeInfoResponse>, Status> {
+        self.manager.authorize_incoming_rpc(&request)?;
         let req = request.into_inner();
 
         match self.handler.handle_get_node_info(req).await {

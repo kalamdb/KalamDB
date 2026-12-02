@@ -392,7 +392,7 @@ async fn run_dev_session_inner(
                     local_server_ready_message(&environment.url, output.workflow_log_path()),
                 );
             } else {
-                write_managed_server_config(
+                let (_path, _generated_password) = write_managed_server_config(
                     &prepared.layout,
                     prepared.record.http_port,
                     prepared.record.postgres_port,

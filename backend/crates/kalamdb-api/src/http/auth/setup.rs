@@ -7,10 +7,9 @@ use std::sync::Arc;
 
 use actix_web::{web, HttpRequest, HttpResponse};
 use kalamdb_auth::{
-    errors::error::AuthError,
     extract_client_ip_secure, is_direct_localhost_request,
     security::password::{hash_password, validate_password_with_auth_settings},
-    UserRepository,
+    InitialSetupOutcome, UserRepository,
 };
 use kalamdb_commons::{
     models::{StorageId, UserId},
@@ -158,20 +157,7 @@ pub async fn server_setup_handler(
             },
         };
 
-    // Update root user with password
-    let mut updated_root = root_user.clone();
-    updated_root.password_hash = root_password_hash;
-    updated_root.updated_at = chrono::Utc::now().timestamp_millis();
-    // No longer need auth_data with allow_remote - password is enough
-    updated_root.auth_data = None;
-
-    if let Err(e) = user_repo.update_user(&updated_root).await {
-        log::error!("Failed to update root password: {}", e);
-        return HttpResponse::InternalServerError()
-            .json(AuthErrorResponse::new("internal_error", "Failed to configure root user"));
-    }
-
-    // Create new DBA user
+    // Build the DBA user before atomically claiming initial setup.
     let created_at = chrono::Utc::now().timestamp_millis();
     let dba_user = User {
         user_id: dba_user_id.clone(),
@@ -194,41 +180,27 @@ pub async fn server_setup_handler(
         invited_by: None,
     };
 
-    if let Err(e) = user_repo.create_user(dba_user.clone()).await {
-        match e {
-            AuthError::DatabaseError(message) if message.contains("already exists") => {
-                match user_repo.get_user_by_id(&dba_user_id).await {
-                    Ok(existing_user) => {
-                        log::info!(
-                            "Server setup raced with another caller; reusing existing DBA user \
-                             '{}'",
-                            dba_user_id.as_str()
-                        );
-                        return HttpResponse::Ok().json(build_setup_response(
-                            &existing_user,
-                            format!(
-                                "Server setup already completed for DBA user '{}'. Please login \
-                                 to continue.",
-                                existing_user.user_id.as_str()
-                            ),
-                        ));
-                    },
-                    Err(fetch_error) => {
-                        log::error!(
-                            "Failed to load existing DBA user '{}' after create race: {}",
-                            dba_user_id.as_str(),
-                            fetch_error
-                        );
-                    },
-                }
-            },
-            other => {
-                log::error!("Failed to create DBA user: {}", other);
-            },
-        }
-
-        return HttpResponse::InternalServerError()
-            .json(AuthErrorResponse::new("internal_error", "Failed to create DBA user"));
+    match user_repo.setup_initial_users(root_password_hash, dba_user.clone()).await {
+        Ok(InitialSetupOutcome::Configured) => {},
+        Ok(InitialSetupOutcome::AlreadyConfigured) => {
+            return HttpResponse::Conflict().json(AuthErrorResponse::new(
+                "already_configured",
+                "Server has already been configured. Root password is set.",
+            ));
+        },
+        Ok(InitialSetupOutcome::UserAlreadyExists) => {
+            return HttpResponse::Conflict().json(AuthErrorResponse::new(
+                "user_exists",
+                format!("User '{}' already exists", dba_user_id.as_str()),
+            ));
+        },
+        Err(e) => {
+            log::error!("Failed to configure initial users: {}", e);
+            return HttpResponse::InternalServerError().json(AuthErrorResponse::new(
+                "internal_error",
+                "Failed to configure initial users",
+            ));
+        },
     }
 
     log::info!(

@@ -744,6 +744,15 @@ async fn handle_token_create(
     credential_store: &mut FileCredentialStore,
 ) -> Result<bool> {
     validate_token_name(&args.name)?;
+    // Non-TTY human output cannot safely show tokens; require --json before CREATE USER so a
+    // failed capture does not leave behind an unusable account with the same name.
+    if !cli.json && !std::io::stdout().is_terminal() {
+        return Err(CLIError::ConfigurationError(
+            "`kalam token create` requires --json when stdout is not a TTY so token values can be \
+             captured safely."
+                .to_string(),
+        ));
+    }
 
     let (config, _) = load_config_or_default(cli)?;
     let auth_context = resolve_auth_context(cli, credential_store, &config, true)
@@ -818,6 +827,7 @@ async fn handle_token_create(
             .map_err(|error| CLIError::FormatError(error.to_string()))?
         );
     } else {
+        // Human path only runs when stdout is a TTY (non-TTY requires --json above).
         println!("Created {} token '{}'", args.role.as_sql(), args.name);
         println!("Server: {}", auth_context.server_url);
         println!("Access token: {}", token_response.access_token);
@@ -1188,7 +1198,7 @@ mod tests {
         );
         store.set_credentials(&saved).expect("save admin credentials");
         let cli = parse_cli(
-            &["token", "create", "--name", "ci-prod", "--instance", "prod"],
+            &["--json", "token", "create", "--name", "ci-prod", "--instance", "prod"],
             &server.base_url,
             &config_path,
         );

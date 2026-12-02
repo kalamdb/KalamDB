@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use kalamdb_commons::{
     models::{MigrationId, TableId},
-    SystemTable,
+    Role, SystemTable,
 };
 use kalamdb_system::Migration;
 use sqlparser::ast::{
@@ -17,9 +17,19 @@ use crate::{
     error::KalamDbError,
     sql::{
         executor::{PreparedExecutionStatement, SqlExecutor},
-        ExecutionResult,
+        ExecutionContext, ExecutionResult,
     },
 };
+
+fn authorize_system_migrations_dml(role: Role) -> Result<(), KalamDbError> {
+    if matches!(role, Role::Dba | Role::System) {
+        return Ok(());
+    }
+
+    Err(KalamDbError::PermissionDenied(
+        "Only DBA and system roles may modify system.migrations".to_string(),
+    ))
+}
 
 impl SqlExecutor {
     pub(super) fn is_system_migrations_table(table_id: Option<&TableId>) -> bool {
@@ -35,11 +45,14 @@ impl SqlExecutor {
     pub(super) async fn try_execute_system_migrations_dml(
         &self,
         metadata: &PreparedExecutionStatement,
+        exec_ctx: &ExecutionContext,
         dml_kind: DmlKind,
     ) -> Result<Option<ExecutionResult>, KalamDbError> {
         if !Self::is_system_migrations_table(metadata.table_id.as_ref()) {
             return Ok(None);
         }
+
+        authorize_system_migrations_dml(exec_ctx.user_role())?;
 
         match dml_kind {
             DmlKind::Insert => {
@@ -372,5 +385,27 @@ fn migration_key_from_update_selection(
         _ => Err(KalamDbError::InvalidSql(
             "UPDATE system.migrations requires WHERE migration_key = <literal>".to_string(),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ordinary_roles_cannot_modify_system_migrations() {
+        for role in [Role::Anonymous, Role::User, Role::Service] {
+            assert!(matches!(
+                authorize_system_migrations_dml(role),
+                Err(KalamDbError::PermissionDenied(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn privileged_roles_can_modify_system_migrations() {
+        for role in [Role::Dba, Role::System] {
+            assert!(authorize_system_migrations_dml(role).is_ok());
+        }
     }
 }

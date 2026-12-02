@@ -202,7 +202,14 @@ fn test_project_workflow_init_defaults_to_typescript_and_scaffolds_starter() {
     assert!(server_toml.contains("enabled = false"));
     assert!(!server_toml.contains("pg_catalog_enabled"));
     assert!(server_toml.contains("port = 2900"));
-    assert!(server_toml.contains("root_password = \"kalamdb123\""));
+    let root_password = server_toml
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("root_password = \""))
+        .and_then(|value| value.strip_suffix('"'))
+        .expect("root_password in server.toml");
+    assert!(!root_password.is_empty());
+    assert_ne!(root_password, "kalamdb123");
+    assert!(root_password.chars().all(|ch| ch.is_ascii_alphanumeric()));
 
     let package_json =
         fs::read_to_string(project_dir.join("package.json")).expect("read generated package.json");
