@@ -18,7 +18,7 @@ use kalamdb_commons::{
     models::rows::SystemTableRow, websocket::ChangeNotification, AuthType, Role, TableType, UserId,
 };
 use kalamdb_store::{entity_store::EntityStore, IndexedEntityStore, StorageBackend};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 
 use super::users_indexes::create_users_indexes;
 use crate::{
@@ -81,6 +81,7 @@ const PRIVILEGED_ROLE_CACHE_INITIAL_CAPACITY: usize = 32;
 pub struct UsersTableProvider {
     sql: KeyedTableProvider<UserId, SystemTableRow>,
     privileged_roles: Arc<RwLock<HashMap<UserId, Role>>>,
+    user_write_lock: Arc<Mutex<()>>,
     direct_write_notifier: DirectWriteNotifier,
 }
 
@@ -110,6 +111,7 @@ impl UsersTableProvider {
             privileged_roles: Arc::new(RwLock::new(HashMap::with_capacity(
                 PRIVILEGED_ROLE_CACHE_INITIAL_CAPACITY,
             ))),
+            user_write_lock: Arc::new(Mutex::new(())),
             direct_write_notifier: DirectWriteNotifier::new(),
         };
         provider
@@ -136,6 +138,7 @@ impl UsersTableProvider {
     /// # Returns
     /// Result indicating success or failure
     pub fn create_user(&self, user: User) -> Result<(), SystemError> {
+        let write_guard = self.user_write_lock.lock();
         if let Some(existing_row) = self.sql.store().get(&user.user_id)? {
             let existing_user = Self::decode_user_row(&existing_row)?;
             if existing_user.deleted_at.is_none() {
@@ -151,6 +154,7 @@ impl UsersTableProvider {
                 .store()
                 .update_with_old(&user.user_id, Some(&existing_row), &row)
                 .into_system_error("reactivate user error")?;
+            drop(write_guard);
             self.update_role_caches_for_user(&user);
             self.notify_persisted_user(ChangeNotification::update(
                 SystemTable::Users.table_id(),
@@ -167,10 +171,89 @@ impl UsersTableProvider {
             .store()
             .insert(&user.user_id, &row)
             .into_system_error("insert user error")?;
+        drop(write_guard);
         self.update_role_caches_for_user(&user);
         self.notify_persisted_user(ChangeNotification::insert(
             SystemTable::Users.table_id(),
             row.fields,
+        ));
+        Ok(())
+    }
+
+    /// Configure root and create the first DBA as one linearizable transition.
+    ///
+    /// The write lock is shared by every clone of this provider and guards all user mutations. The
+    /// state check occurs while holding that lock, and `replace_batch` persists both rows and their
+    /// indexes atomically.
+    pub fn setup_initial_users(
+        &self,
+        root_password_hash: String,
+        dba_user: User,
+    ) -> Result<(), SystemError> {
+        if root_password_hash.is_empty() {
+            return Err(SystemError::InvalidOperation(
+                "Root password hash cannot be empty during setup".to_string(),
+            ));
+        }
+        if dba_user.user_id.is_admin() || dba_user.role != Role::Dba {
+            return Err(SystemError::InvalidOperation(
+                "Initial setup requires a distinct DBA user".to_string(),
+            ));
+        }
+        if dba_user.password_hash.is_empty() {
+            return Err(SystemError::InvalidOperation(
+                "DBA password hash cannot be empty during setup".to_string(),
+            ));
+        }
+
+        let write_guard = self.user_write_lock.lock();
+        let root_user_id = UserId::root();
+        let existing_root_row = self
+            .sql
+            .store()
+            .get(&root_user_id)?
+            .ok_or_else(|| SystemError::NotFound("Root user not found".to_string()))?;
+        let mut root_user = Self::decode_user_row(&existing_root_row)?;
+        if !root_user.password_hash.is_empty() {
+            return Err(SystemError::Conflict("Root password is already configured".to_string()));
+        }
+        if self.sql.store().get(&dba_user.user_id)?.is_some() {
+            return Err(SystemError::AlreadyExists(format!(
+                "User '{}' already exists",
+                dba_user.user_id
+            )));
+        }
+
+        root_user.password_hash = root_password_hash;
+        root_user.auth_data = None;
+        root_user.updated_at = chrono::Utc::now().timestamp_millis();
+
+        let root_row = Self::encode_user_row(&root_user)?;
+        let dba_row = Self::encode_user_row(&dba_user)?;
+        self.sql
+            .store()
+            .replace_batch(&[
+                (
+                    Some((root_user_id.clone(), existing_root_row.clone())),
+                    root_user_id,
+                    root_row.clone(),
+                ),
+                (None, dba_user.user_id.clone(), dba_row.clone()),
+            ])
+            .into_system_error("initial user setup error")?;
+
+        drop(write_guard);
+        self.update_role_caches_for_user(&root_user);
+        self.update_role_caches_for_user(&dba_user);
+        self.notify_persisted_user(ChangeNotification::update(
+            SystemTable::Users.table_id(),
+            existing_root_row.fields,
+            root_row.fields,
+            vec!["user_id".to_string()],
+        ));
+        self.notify_persisted_user(ChangeNotification::insert(
+            SystemTable::Users.table_id(),
+            dba_row.fields,
         ));
         Ok(())
     }
@@ -186,6 +269,7 @@ impl UsersTableProvider {
     /// # Returns
     /// Result indicating success or failure
     pub fn update_user(&self, user: User) -> Result<(), SystemError> {
+        let write_guard = self.user_write_lock.lock();
         // Check if user exists
         let existing = self.sql.store().get(&user.user_id)?;
         if existing.is_none() {
@@ -207,6 +291,7 @@ impl UsersTableProvider {
             .store()
             .update_with_old(&user.user_id, Some(&existing_row), &new_row)
             .into_system_error("update user error")?;
+        drop(write_guard);
         self.update_role_caches_for_user(&user);
         self.notify_persisted_user(ChangeNotification::update(
             SystemTable::Users.table_id(),
@@ -225,6 +310,7 @@ impl UsersTableProvider {
     /// # Returns
     /// Result indicating success or failure
     pub fn delete_user(&self, user_id: &UserId) -> Result<(), SystemError> {
+        let write_guard = self.user_write_lock.lock();
         if user_id.is_admin() {
             return Err(SystemError::InvalidOperation(
                 "Root user cannot be removed from the system".to_string(),
@@ -246,6 +332,7 @@ impl UsersTableProvider {
         // Update user with deleted_at
         let row = Self::encode_user_row(&user)?;
         self.sql.store().update(user_id, &row).into_system_error("update user error")?;
+        drop(write_guard);
         self.update_role_caches_for_user(&user);
         self.notify_persisted_user(ChangeNotification::delete_soft(
             SystemTable::Users.table_id(),

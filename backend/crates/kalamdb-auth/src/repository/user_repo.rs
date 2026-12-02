@@ -1,10 +1,14 @@
 use std::{sync::Arc, time::Duration};
 
 use kalamdb_commons::UserId;
-use kalamdb_system::{User, UsersTableProvider};
+use kalamdb_system::{SystemError, User, UsersTableProvider};
 use moka::sync::Cache;
 
-use crate::{errors::error::AuthResult, services::unified::invalidate_bearer_sessions};
+use crate::{
+    errors::error::{AuthError, AuthResult},
+    repository::InitialSetupOutcome,
+    services::unified::invalidate_bearer_sessions,
+};
 
 /// Abstraction over user persistence for authentication flows.
 ///
@@ -26,6 +30,19 @@ pub trait UserRepository: Send + Sync {
 
     /// Create a new user.
     async fn create_user(&self, user: User) -> AuthResult<()>;
+
+    /// Atomically configure root and create the first DBA user.
+    ///
+    /// Implementations that cannot provide an atomic setup transition must fail closed.
+    async fn setup_initial_users(
+        &self,
+        _root_password_hash: String,
+        _dba_user: User,
+    ) -> AuthResult<InitialSetupOutcome> {
+        Err(AuthError::DatabaseError(
+            "Atomic initial setup is not supported by this user repository".to_string(),
+        ))
+    }
 
     /// Accept a pending OIDC invite by creating the real user and deleting the invite row.
     async fn accept_oidc_invite(&self, invite_user_id: &UserId, user: User) -> AuthResult<()>;
@@ -109,6 +126,19 @@ impl UserRepository for CachedUsersRepo {
         self.inner.create_user(user).await
     }
 
+    async fn setup_initial_users(
+        &self,
+        root_password_hash: String,
+        dba_user: User,
+    ) -> AuthResult<InitialSetupOutcome> {
+        let root_user_id = UserId::root();
+        let dba_user_id = dba_user.user_id.clone();
+        let result = self.inner.setup_initial_users(root_password_hash, dba_user).await;
+        self.invalidate_user(&root_user_id);
+        self.invalidate_user(&dba_user_id);
+        result
+    }
+
     async fn accept_oidc_invite(&self, invite_user_id: &UserId, user: User) -> AuthResult<()> {
         self.invalidate_user(invite_user_id);
         self.invalidate_user(&user.user_id);
@@ -174,6 +204,26 @@ impl UserRepository for CoreUsersRepo {
             .await
             .map_err(|e| crate::AuthError::DatabaseError(e.to_string()))?
             .map_err(|e| crate::AuthError::DatabaseError(e.to_string()))
+    }
+
+    async fn setup_initial_users(
+        &self,
+        root_password_hash: String,
+        dba_user: User,
+    ) -> AuthResult<InitialSetupOutcome> {
+        let provider = Arc::clone(&self.provider);
+        let setup_result = tokio::task::spawn_blocking(move || {
+            provider.setup_initial_users(root_password_hash, dba_user)
+        })
+        .await
+        .map_err(|e| AuthError::DatabaseError(e.to_string()))?;
+
+        match setup_result {
+            Ok(()) => Ok(InitialSetupOutcome::Configured),
+            Err(SystemError::Conflict(_)) => Ok(InitialSetupOutcome::AlreadyConfigured),
+            Err(SystemError::AlreadyExists(_)) => Ok(InitialSetupOutcome::UserAlreadyExists),
+            Err(other) => Err(AuthError::DatabaseError(other.to_string())),
+        }
     }
 
     async fn accept_oidc_invite(&self, invite_user_id: &UserId, user: User) -> AuthResult<()> {

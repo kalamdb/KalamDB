@@ -46,7 +46,7 @@ pub use providers::jwt_auth::{
     create_and_sign_token, create_and_sign_token_with_auth_type, generate_jwt_token,
     refresh_jwt_token, JwtClaims, TokenType, DEFAULT_JWT_EXPIRY_HOURS, KALAMDB_ISSUER,
 };
-pub use repository::user_repo::{CachedUsersRepo, CoreUsersRepo, UserRepository};
+pub use repository::{CachedUsersRepo, CoreUsersRepo, InitialSetupOutcome, UserRepository};
 #[cfg(feature = "http")]
 pub use services::session_tokens::auth_cookie_config;
 pub use services::{
