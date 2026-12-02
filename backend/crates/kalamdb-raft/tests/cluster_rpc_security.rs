@@ -7,24 +7,22 @@
 //! - Forged/replayed Bearer tokens
 //! - SQL injection payloads in forwarded requests
 //! - Oversized / binary-garbage payloads
-//! - Calling `Ping` and `GetNodeInfo` from outside the cluster (documents the mTLS trust boundary)
+//! - Calling any cluster RPC without an authenticated cluster-node identity
 //!
 //! # Architecture security model
 //!
-//! All four RPC methods are co-hosted on the Raft gRPC port which – in
-//! production – is protected by mutual TLS (`rpc_tls.enabled = true`).
-//! That means only nodes that possess a certificate signed by the cluster CA
-//! can establish a connection at all.
+//! All RPC methods are co-hosted on the Raft gRPC port which requires mutual
+//! TLS for every non-loopback bind. The certificate CN identifies the caller
+//! as `kalamdb-node-{id}`, and that identity must match the node metadata.
 //!
 //! `ForwardSql` adds a second, independent layer: it requires an
 //! `Authorization: Bearer <jwt>` header carrying a valid user token.  Even
 //! if a rogue peer somehow bypasses mTLS it cannot issue writes unless it
 //! holds a valid short-lived JWT.
 //!
-//! `Ping` and `GetNodeInfo` intentionally carry no
-//! per-request credential – they are safe to invoke without a user token and
-//! cannot cause mutations.  Their protection is the mTLS layer alone.
-//! The tests below document this explicitly.
+//! `Ping` and `GetNodeInfo` intentionally carry no user credential, but still
+//! require the shared cluster-node authorization gate. Loopback test clients
+//! use the source-address fallback with matching cluster metadata.
 
 use std::{
     sync::{
@@ -75,21 +73,21 @@ struct SecurityStubHandler {
     allowed_sql_calls: Arc<AtomicUsize>,
     /// Counts calls that were rejected at the auth gate.
     rejected_sql_calls: Arc<AtomicUsize>,
-    /// Counts unauthenticated calls to non-SQL endpoints (notify/ping/info).
-    unauthenticated_cluster_calls: Arc<AtomicUsize>,
+    /// Counts authorized calls to non-SQL cluster endpoints.
+    cluster_calls: Arc<AtomicUsize>,
 }
 
 impl SecurityStubHandler {
     fn new() -> (Arc<Self>, Arc<AtomicUsize>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
         let allowed = Arc::new(AtomicUsize::new(0));
         let rejected = Arc::new(AtomicUsize::new(0));
-        let unauthenticated = Arc::new(AtomicUsize::new(0));
+        let cluster_calls = Arc::new(AtomicUsize::new(0));
         let handler = Arc::new(Self {
             allowed_sql_calls: Arc::clone(&allowed),
             rejected_sql_calls: Arc::clone(&rejected),
-            unauthenticated_cluster_calls: Arc::clone(&unauthenticated),
+            cluster_calls: Arc::clone(&cluster_calls),
         });
-        (handler, allowed, rejected, unauthenticated)
+        (handler, allowed, rejected, cluster_calls)
     }
 }
 
@@ -167,7 +165,7 @@ impl ClusterMessageHandler for SecurityStubHandler {
     }
 
     async fn handle_ping(&self, req: kalamdb_raft::PingRequest) -> Result<(), String> {
-        self.unauthenticated_cluster_calls.fetch_add(1, Ordering::SeqCst);
+        self.cluster_calls.fetch_add(1, Ordering::SeqCst);
         let _ = req;
         Ok(())
     }
@@ -176,7 +174,7 @@ impl ClusterMessageHandler for SecurityStubHandler {
         &self,
         _req: kalamdb_raft::GetNodeInfoRequest,
     ) -> Result<GetNodeInfoResponse, String> {
-        self.unauthenticated_cluster_calls.fetch_add(1, Ordering::SeqCst);
+        self.cluster_calls.fetch_add(1, Ordering::SeqCst);
         Ok(GetNodeInfoResponse {
             success: true,
             error: String::new(),
@@ -238,6 +236,21 @@ async fn start_grpc_server_with_handler(
     ClusterServiceClient::new(channel)
 }
 
+fn authenticated_cluster_request<T>(payload: T, port: u16) -> tonic::Request<T> {
+    let mut request = tonic::Request::new(payload);
+    let node_id = ((port as u64) % 1_000 + 1).to_string();
+    request
+        .metadata_mut()
+        .insert(
+            "x-kalamdb-cluster-id",
+            "kalamdb".parse().expect("cluster metadata"),
+        );
+    request
+        .metadata_mut()
+        .insert("x-kalamdb-node-id", node_id.parse().expect("node metadata"));
+    request
+}
+
 // ─── ForwardSql auth tests ────────────────────────────────────────────────────
 
 /// A missing `Authorization` header must yield HTTP 401 inside the gRPC
@@ -258,7 +271,7 @@ async fn test_forward_sql_no_auth_header_returns_401() {
     };
 
     let response = client
-        .forward_sql(tonic::Request::new(request))
+        .forward_sql(authenticated_cluster_request(request, PORT_FORWARD_SQL_NO_AUTH))
         .await
         .expect("gRPC transport should succeed even when app layer rejects");
 
@@ -289,7 +302,10 @@ async fn test_forward_sql_empty_auth_header_returns_401() {
         request_id: None,
     };
 
-    let response = client.forward_sql(tonic::Request::new(request)).await.unwrap();
+    let response = client
+        .forward_sql(authenticated_cluster_request(request, PORT_FORWARD_SQL_EMPTY_CREDS))
+        .await
+        .unwrap();
 
     let resp = response.into_inner();
     assert_eq!(resp.status_code, 401);
@@ -319,7 +335,10 @@ async fn test_forward_sql_basic_auth_is_rejected() {
         request_id: None,
     };
 
-    let response = client.forward_sql(tonic::Request::new(request)).await.unwrap();
+    let response = client
+        .forward_sql(authenticated_cluster_request(request, PORT_FORWARD_SQL_BASIC_AUTH))
+        .await
+        .unwrap();
 
     let resp = response.into_inner();
     assert_eq!(
@@ -354,7 +373,10 @@ async fn test_forward_sql_forged_bearer_token_is_rejected() {
         request_id: None,
     };
 
-    let response = client.forward_sql(tonic::Request::new(request)).await.unwrap();
+    let response = client
+        .forward_sql(authenticated_cluster_request(request, PORT_FORWARD_SQL_FORGED_TOKEN))
+        .await
+        .unwrap();
 
     let resp = response.into_inner();
     assert_eq!(resp.status_code, 401, "Forged token must be rejected, got {}", resp.status_code);
@@ -403,7 +425,7 @@ async fn test_forward_sql_rejects_all_malformed_auth_variants() {
         };
 
         let response = client
-            .forward_sql(tonic::Request::new(req))
+            .forward_sql(authenticated_cluster_request(req, PORT_FORWARD_SQL_MALFORMED))
             .await
             .expect("gRPC transport must not fail");
 
@@ -450,7 +472,11 @@ async fn test_forward_sql_valid_token_empty_sql_is_not_executed() {
         authorization_header: None,
         request_id: None,
     };
-    let resp = client.forward_sql(tonic::Request::new(req_no_auth)).await.unwrap().into_inner();
+    let resp = client
+        .forward_sql(authenticated_cluster_request(req_no_auth, PORT_FORWARD_SQL_SQLI))
+        .await
+        .unwrap()
+        .into_inner();
     assert_eq!(resp.status_code, 401);
     assert_eq!(allowed.load(Ordering::SeqCst), 0);
     assert_eq!(rejected.load(Ordering::SeqCst), 1);
@@ -467,7 +493,7 @@ async fn test_forward_sql_valid_token_empty_sql_is_not_executed() {
         request_id: None,
     };
     let resp2 = client
-        .forward_sql(tonic::Request::new(req_empty_sql))
+        .forward_sql(authenticated_cluster_request(req_empty_sql, PORT_FORWARD_SQL_SQLI))
         .await
         .unwrap()
         .into_inner();
@@ -495,7 +521,9 @@ async fn test_forward_sql_oversized_payload_rejected_before_parsing() {
         request_id: None,
     };
 
-    let response = client.forward_sql(tonic::Request::new(request)).await;
+    let response = client
+        .forward_sql(authenticated_cluster_request(request, PORT_FORWARD_SQL_OVERSIZED))
+        .await;
 
     // An oversized payload may be rejected at two layers:
     //  (a) The gRPC transport returns OutOfRange / ResourceExhausted before the
@@ -550,7 +578,11 @@ async fn test_forward_sql_token_replay_is_rejected() {
             request_id: Some(format!("replay-attempt-{}", attempt)),
         };
 
-        let resp = client.forward_sql(tonic::Request::new(req)).await.unwrap().into_inner();
+        let resp = client
+            .forward_sql(authenticated_cluster_request(req, PORT_FORWARD_SQL_REPLAY))
+            .await
+            .unwrap()
+            .into_inner();
 
         assert_eq!(resp.status_code, 401, "Replay attempt {} must be rejected", attempt);
         assert_eq!(allowed.load(Ordering::SeqCst), 0);
@@ -560,46 +592,59 @@ async fn test_forward_sql_token_replay_is_rejected() {
 
 // ─── Unauthenticated non-SQL RPC tests ───────────────────────────────────────
 //
-// `Ping` and `GetNodeInfo` do NOT require a user Bearer
-// token.  They are protected solely by the mTLS layer at the transport level.
-// These tests document the *expected* behaviour: the calls succeed but must
-// not produce mutations or expose sensitive state when no mTLS is configured
-// (e.g. in development mode).
+// `Ping` and `GetNodeInfo` do not require a user Bearer token. They still pass
+// through the cluster-node gate, with loopback metadata used in development.
 
-/// An unauthenticated client can reach the `Ping` endpoint.  The response
-/// indicates liveness only and carries no credential-bearing state.
+/// A caller without cluster identity cannot reach `Ping`, while an identified
+/// loopback cluster caller retains the liveness behavior.
 #[tokio::test]
-async fn test_ping_reachable_without_user_token() {
+async fn test_ping_requires_cluster_identity() {
     let handler: Arc<dyn ClusterMessageHandler> = Arc::new(NoOpClusterHandler);
     let port = PORT_UNAUTHENTICATED_PING;
     let mut client = start_grpc_server_with_handler(handler, port).await;
 
-    let resp = client
+    let status = client
         .ping(tonic::Request::new(PingRequest { from_node_id: 0 }))
         .await
-        .expect("Ping must succeed at transport level");
+        .expect_err("Ping without cluster identity must be rejected");
+    assert_eq!(status.code(), tonic::Code::Unauthenticated);
 
+    let resp = client
+        .ping(authenticated_cluster_request(PingRequest { from_node_id: 1 }, port))
+        .await
+        .expect("identified loopback cluster caller should reach Ping");
     let inner = resp.into_inner();
-    assert!(inner.success, "No-auth ping should report success (it is read-only)");
-    // The response carries no sensitive authentication state.
+    assert!(inner.success, "identified cluster ping should report success");
     assert!(inner.error.is_empty(), "No error expected for ping");
 }
 
-/// `GetNodeInfo` can be called without a user token.  The response must not
-/// expose user credentials, raw passwords, JWT signing secrets, or other
-/// sensitive configuration.
+/// `GetNodeInfo` rejects missing cluster identity before the handler, while an
+/// identified loopback cluster caller can still retrieve non-secret metrics.
 #[tokio::test]
-async fn test_get_node_info_does_not_expose_sensitive_fields() {
-    let (handler, _, _, unauthenticated) = SecurityStubHandler::new();
+async fn test_get_node_info_requires_cluster_identity() {
+    let (handler, _, _, cluster_calls) = SecurityStubHandler::new();
     let handler: Arc<dyn ClusterMessageHandler> = handler;
     let port = PORT_UNAUTHENTICATED_GET_NODE_INFO;
     let mut client = start_grpc_server_with_handler(handler, port).await;
 
-    let resp = client
+    let status = client
         .get_node_info(tonic::Request::new(GetNodeInfoRequest { from_node_id: 0 }))
         .await
-        .expect("GetNodeInfo must succeed at transport level");
+        .expect_err("GetNodeInfo without cluster identity must be rejected");
+    assert_eq!(status.code(), tonic::Code::Unauthenticated);
+    assert_eq!(
+        cluster_calls.load(Ordering::SeqCst),
+        0,
+        "handler must not run before auth"
+    );
 
+    let resp = client
+        .get_node_info(authenticated_cluster_request(
+            GetNodeInfoRequest { from_node_id: 1 },
+            port,
+        ))
+        .await
+        .expect("identified loopback cluster caller should reach GetNodeInfo");
     let info = resp.into_inner();
     assert!(info.success);
 
@@ -614,12 +659,10 @@ async fn test_get_node_info_does_not_expose_sensitive_fields() {
         "version must not contain secrets"
     );
 
-    // It is expected that this RPC is accessible without user credentials
-    // (mTLS provides the trust boundary).
     assert_eq!(
-        unauthenticated.load(Ordering::SeqCst),
+        cluster_calls.load(Ordering::SeqCst),
         1,
-        "Unauthenticated cluster call counter must be incremented"
+        "identified cluster call counter must be incremented"
     );
 }
 

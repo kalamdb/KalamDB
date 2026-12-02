@@ -339,7 +339,7 @@ pub mod raft_server {
 
 use std::sync::Arc;
 
-use crate::manager::RaftManager;
+use crate::manager::{RaftManager, RpcTlsConfig};
 
 /// Raft gRPC service implementation
 #[derive(Clone)]
@@ -516,13 +516,25 @@ pub async fn start_rpc_server(
             (addr, advertise_addr.clone())
         },
         Err(_) => {
-            let bind_addr = format!("0.0.0.0:{}", port);
+            let advertised_host = advertise_addr
+                .rsplit_once(':')
+                .map(|(host, _)| host)
+                .unwrap_or_default();
+            let bind_host = if advertised_host.eq_ignore_ascii_case("localhost") {
+                "127.0.0.1"
+            } else {
+                "0.0.0.0"
+            };
+            let bind_addr = format!("{}:{}", bind_host, port);
             let addr: std::net::SocketAddr = bind_addr.parse().map_err(|e| {
                 crate::RaftError::Internal(format!("Invalid bind address '{}': {}", bind_addr, e))
             })?;
             (addr, bind_addr)
         },
     };
+
+    let rpc_tls = manager.config().rpc_tls.clone();
+    validate_rpc_listener_security(addr, &rpc_tls)?;
 
     // Try to bind the TCP listener first to detect port conflicts early
     let listener = bind_rpc_listener(addr, &bind_addr).await?;
@@ -537,7 +549,6 @@ pub async fn start_rpc_server(
     let cluster_server =
         super::cluster_service::cluster_server::ClusterServer::new(cluster_service);
 
-    let rpc_tls = manager.config().rpc_tls.clone();
     let server_tls = if rpc_tls.enabled {
         let ca_pem = rpc_tls.load_ca_cert().map_err(|e| {
             crate::RaftError::Config(format!("Failed loading cluster CA cert: {}", e))
@@ -627,6 +638,29 @@ pub async fn start_rpc_server(
     }
 }
 
+fn validate_rpc_listener_security(
+    addr: std::net::SocketAddr,
+    rpc_tls: &RpcTlsConfig,
+) -> Result<(), crate::RaftError> {
+    if addr.ip().is_loopback() {
+        return Ok(());
+    }
+    if !rpc_tls.enabled {
+        return Err(crate::RaftError::Config(format!(
+            "Refusing non-loopback Raft RPC bind '{}' without rpc_tls.enabled = true",
+            addr
+        )));
+    }
+    if !rpc_tls.require_client_cert {
+        return Err(crate::RaftError::Config(format!(
+            "Refusing non-loopback Raft RPC bind '{}' without rpc_tls.require_client_cert = true",
+            addr
+        )));
+    }
+
+    Ok(())
+}
+
 async fn bind_rpc_listener(
     addr: std::net::SocketAddr,
     bind_addr: &str,
@@ -689,5 +723,31 @@ mod tests {
         assert!(reject_foreign_protocol(0).is_err());
         assert!(reject_foreign_protocol(RAFT_RPC_PROTOCOL_VERSION + 1).is_err());
         assert!(reject_foreign_protocol(RAFT_RPC_PROTOCOL_VERSION).is_ok());
+    }
+
+    #[test]
+    fn plaintext_rpc_listener_is_limited_to_loopback() {
+        let tls = RpcTlsConfig::default();
+
+        let loopback = "127.0.0.1:2910".parse().unwrap();
+        let wildcard = "0.0.0.0:2910".parse().unwrap();
+        assert!(validate_rpc_listener_security(loopback, &tls).is_ok());
+        assert!(validate_rpc_listener_security(wildcard, &tls).is_err());
+    }
+
+    #[test]
+    fn public_rpc_listener_requires_mutual_tls() {
+        let addr = "10.0.0.1:2910".parse().unwrap();
+        let mut tls = RpcTlsConfig {
+            enabled: true,
+            ca_cert: Some("ca.pem".to_string()),
+            server_cert: Some("node.pem".to_string()),
+            server_key: Some("node.key".to_string()),
+            require_client_cert: false,
+        };
+
+        assert!(validate_rpc_listener_security(addr, &tls).is_err());
+        tls.require_client_cert = true;
+        assert!(validate_rpc_listener_security(addr, &tls).is_ok());
     }
 }

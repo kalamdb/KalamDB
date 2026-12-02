@@ -12,6 +12,7 @@ description = "Raft consensus layer for KalamDB multi-node clustering"
 kalamdb-commons = { path = "../kalamdb-commons" }
 kalamdb-configs = { path = "../kalamdb-configs" }
 kalamdb-observability = { path = "../kalamdb-observability" }
+kalamdb-server-auth = { path = "../kalamdb-server-auth" }
 kalamdb-system = { path = "../kalamdb-system" }
 kalamdb-store = { path = "../kalamdb-store" }
 kalamdb-serialization = { workspace = true }
