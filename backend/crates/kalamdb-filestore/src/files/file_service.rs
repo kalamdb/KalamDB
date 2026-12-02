@@ -6,10 +6,10 @@
 use std::{fs, sync::Arc};
 
 use bytes::Bytes;
-use dashmap::DashMap;
+use dashmap::{mapref::entry::Entry, DashMap};
 use kalamdb_commons::{
     ids::SnowflakeGenerator,
-    models::{ids::StorageId, TableId, UserId},
+    models::{ids::StorageId, Role, TableId, UserId},
     schemas::TableType,
 };
 use kalamdb_system::{FileRef, FileSubfolderState};
@@ -34,6 +34,38 @@ struct MintedFileEntry {
     file_ref: FileRef,
     location: Option<MintedFileLocation>,
     staged_raw: Option<Bytes>,
+}
+
+fn authorize_file_entry(
+    entry: &MintedFileEntry,
+    user_id: &UserId,
+    role: Role,
+) -> Result<()> {
+    if role == Role::System {
+        return Ok(());
+    }
+
+    // User-table files stay bound to their exact subject. A scalar UDF has no row provenance
+    // with which to evaluate shared-table RLS, so only its DBA/System bypass roles may operate
+    // on shared or not-yet-attached entries; lower-trust shared access uses the authorized HTTP
+    // download or row-mutation paths.
+    let authorized = match &entry.location {
+        Some(location) if location.table_type == TableType::User => {
+            matches!(role, Role::User | Role::Service | Role::Dba)
+                && location.user_id.as_ref() == Some(user_id)
+        },
+        Some(location) if location.table_type == TableType::Shared => role == Role::Dba,
+        Some(_) => false,
+        None => role == Role::Dba,
+    };
+    if authorized {
+        Ok(())
+    } else {
+        Err(FilestoreError::NotFound(format!(
+            "File '{}' not found in filestore",
+            entry.file_ref.id
+        )))
+    }
 }
 
 /// File storage service for managing FILE column uploads.
@@ -351,14 +383,23 @@ impl FileStorageService {
         }
 
         if let Some(mut entry) = self.minted_files.get_mut(&file_ref.id) {
-            if entry.file_ref.sha256 != file_ref.sha256
-                || entry.file_ref.size != file_ref.size
-                || entry.file_ref.sub != file_ref.sub
-            {
+            if entry.file_ref != *file_ref {
                 return Err(FilestoreError::Other(format!(
                     "Forged pg_catalog.file reference '{}': metadata does not match minted file",
                     file_ref.id
                 )));
+            }
+            if let Some(location) = &entry.location {
+                if location.storage_id != *storage_id
+                    || location.table_type != table_type
+                    || location.table_id != *table_id
+                    || location.user_id.as_ref() != user_id
+                {
+                    return Err(FilestoreError::Other(format!(
+                        "Forged pg_catalog.file reference '{}': file is bound to a different table",
+                        file_ref.id
+                    )));
+                }
             }
             if entry.location.is_none() {
                 if let Some(bytes) = entry.staged_raw.clone() {
@@ -416,21 +457,33 @@ impl FileStorageService {
         )))
     }
 
-    /// Read raw bytes for a minted or stored `FileRef` (`file_read(file)`).
-    pub fn read_file_ref_sync(&self, file_ref: &FileRef) -> Result<Bytes> {
+    /// Read raw bytes for an authorized minted or stored `FileRef` (`file_read(file)`).
+    pub fn read_file_ref_sync(
+        &self,
+        file_ref: &FileRef,
+        user_id: &UserId,
+        role: Role,
+    ) -> Result<Bytes> {
         if !file_ref.is_well_formed() {
             return Err(FilestoreError::Other(
                 "Invalid pg_catalog.file reference passed to file_read".to_string(),
             ));
         }
         if let Some(entry) = self.minted_files.get(&file_ref.id) {
+            authorize_file_entry(&entry, user_id, role)?;
+            if entry.file_ref != *file_ref {
+                return Err(FilestoreError::Other(format!(
+                    "Forged pg_catalog.file reference '{}': metadata does not match minted file",
+                    file_ref.id
+                )));
+            }
             if let Some(loc) = &entry.location {
                 let storage = self.get_storage(&loc.storage_id)?;
                 if let Ok(result) = storage.get_sync(
                     loc.table_type,
                     &loc.table_id,
                     loc.user_id.as_ref(),
-                    &file_ref.relative_path(),
+                    &entry.file_ref.relative_path(),
                 ) {
                     return Ok(result.data);
                 }
@@ -445,31 +498,49 @@ impl FileStorageService {
         )))
     }
 
-    /// Delete a staged or stored blob for a `FileRef` (`file_delete(file)`).
-    pub fn delete_file_ref_sync(&self, file_ref: &FileRef) -> Result<()> {
+    /// Delete an authorized staged or stored blob for a `FileRef` (`file_delete(file)`).
+    pub fn delete_file_ref_sync(
+        &self,
+        file_ref: &FileRef,
+        user_id: &UserId,
+        role: Role,
+    ) -> Result<()> {
         if !file_ref.is_well_formed() {
             return Err(FilestoreError::Other(
                 "Invalid pg_catalog.file reference passed to file_delete".to_string(),
             ));
         }
+        let entry = match self.minted_files.entry(file_ref.id.clone()) {
+            Entry::Occupied(entry) => {
+                authorize_file_entry(entry.get(), user_id, role)?;
+                if entry.get().file_ref != *file_ref {
+                    return Err(FilestoreError::Other(format!(
+                        "Forged pg_catalog.file reference '{}': metadata does not match minted file",
+                        file_ref.id
+                    )));
+                }
+                entry.remove()
+            },
+            Entry::Vacant(_) => {
+                return Err(FilestoreError::NotFound(format!(
+                    "File '{}' not found in filestore",
+                    file_ref.id
+                )));
+            },
+        };
+
         self.staged_placeholders
-            .retain(|_, staged_ref| staged_ref.id != file_ref.id);
-        if let Some((_, entry)) = self.minted_files.remove(&file_ref.id) {
-            if let Some(loc) = entry.location {
-                let storage = self.get_storage(&loc.storage_id)?;
-                let _ = storage.delete_sync(
-                    loc.table_type,
-                    &loc.table_id,
-                    loc.user_id.as_ref(),
-                    &file_ref.relative_path(),
-                );
-            }
-            return Ok(());
+            .retain(|_, staged_ref| staged_ref.id != entry.file_ref.id);
+        if let Some(loc) = entry.location {
+            let storage = self.get_storage(&loc.storage_id)?;
+            let _ = storage.delete_sync(
+                loc.table_type,
+                &loc.table_id,
+                loc.user_id.as_ref(),
+                &entry.file_ref.relative_path(),
+            );
         }
-        Err(FilestoreError::NotFound(format!(
-            "File '{}' not found in filestore",
-            file_ref.id
-        )))
+        Ok(())
     }
 
     /// Delete a file from storage.
