@@ -157,8 +157,9 @@ actix-rt = { version = "2.16.0", features = ["macros", "net", "signal"] }
 actix-files = "0.7.5"
 actix-multipart = "0.8.9"
 
-# UUID generation 
-uuid = { version = "1.29.3", features = ["v4", "v7", "serde"] }
+# UUID generation. v4/v7 require randomness; browser wasm has no getrandom,
+# so `js` selects WebCrypto when the crate is built for wasm32-unknown-unknown.
+uuid = { version = "1.29.3", features = ["v4", "v7", "serde", "js"] }
 
 # NanoID generation (21-char URL-safe unique IDs)
 nanoid = "0.5.0"
