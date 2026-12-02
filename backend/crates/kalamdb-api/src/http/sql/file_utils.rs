@@ -6,7 +6,10 @@
 //! - Substituting placeholders with FileRef JSON
 //! - Staging and finalizing files
 
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
 use actix_multipart::Multipart;
 use actix_web::{web, Either};
@@ -26,6 +29,26 @@ use crate::http::HTTP_PAYLOAD_BODY_LIMIT;
 const MAX_MULTIPART_BUFFERED_BYTES: usize = HTTP_PAYLOAD_BODY_LIMIT;
 const MAX_MULTIPART_TEXT_FIELD_SIZE: usize = kalamdb_commons::constants::MAX_SQL_QUERY_LENGTH;
 const MAX_NAMESPACE_FIELD_SIZE: usize = 4096;
+
+struct StagingDirectoryGuard {
+    path: PathBuf,
+}
+
+impl StagingDirectoryGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for StagingDirectoryGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
 
 fn account_multipart_bytes(
     total_buffered_bytes: &mut usize,
@@ -407,15 +430,17 @@ pub async fn stage_and_finalize_files(
     let system_id = kalamdb_commons::UserId::system();
     let uid = user_id.unwrap_or(&system_id);
 
-    let staging_dir = file_service.create_staging_dir(&request_id, uid).map_err(|e| {
-        FileError::new(ErrorCode::InternalError, format!("Failed to create staging dir: {}", e))
-    })?;
+    let staging_dir = StagingDirectoryGuard::new(
+        file_service.create_staging_dir(&request_id, uid).map_err(|e| {
+            FileError::new(ErrorCode::InternalError, format!("Failed to create staging dir: {}", e))
+        })?,
+    );
 
     for (placeholder_name, (original_name, data, mime_type)) in files {
         // Stage the file
         let staged = file_service
             .stage_file(
-                &staging_dir,
+                staging_dir.path(),
                 placeholder_name,
                 original_name,
                 data.clone(),
@@ -444,9 +469,6 @@ pub async fn stage_and_finalize_files(
         file_refs.insert(placeholder_name.clone(), file_ref);
     }
 
-    // Cleanup staging directory
-    let _ = std::fs::remove_dir_all(&staging_dir);
-
     Ok(file_refs)
 }
 
@@ -460,6 +482,22 @@ pub fn extract_table_from_sql(sql: &str, default_namespace: &SchemaId) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_staging_directory_guard_cleans_up_on_early_return() {
+        let staging_dir = std::env::temp_dir()
+            .join(format!("kalamdb-staging-guard-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&staging_dir).unwrap();
+        std::fs::write(staging_dir.join("upload"), b"rejected body").unwrap();
+
+        let result: Result<(), ()> = (|| {
+            let _guard = StagingDirectoryGuard::new(staging_dir.clone());
+            Err(())
+        })();
+
+        assert!(result.is_err());
+        assert!(!staging_dir.exists());
+    }
 
     #[test]
     fn test_append_limited_field_chunk_rejects_oversized_text_field() {
