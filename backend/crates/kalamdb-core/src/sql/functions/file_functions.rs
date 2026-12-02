@@ -16,6 +16,7 @@ use kalamdb_commons::{
     FileRef,
 };
 use kalamdb_filestore::FileStorageService;
+use kalamdb_session_datafusion::SessionUserContext;
 
 use super::scalar::{any_one_volatile, cached_signature};
 
@@ -116,12 +117,22 @@ impl ScalarUDFImpl for FileStorageFunction {
                 args.args.len()
             )));
         }
+        let session = file_function_session(self.name, &args)?;
         let service = self.require_service()?;
         match &args.args[0] {
-            ColumnarValue::Scalar(scalar) => invoke_scalar(self.kind, service, scalar),
-            ColumnarValue::Array(array) => invoke_array(self.kind, service, array),
+            ColumnarValue::Scalar(scalar) => invoke_scalar(self.kind, service, session, scalar),
+            ColumnarValue::Array(array) => invoke_array(self.kind, service, session, array),
         }
     }
+}
+
+fn file_function_session<'a>(
+    name: &str,
+    args: &'a ScalarFunctionArgs,
+) -> DataFusionResult<&'a SessionUserContext> {
+    args.config_options.extensions.get::<SessionUserContext>().ok_or_else(|| {
+        DataFusionError::Execution(format!("{name} failed: session user context not found"))
+    })
 }
 
 fn scalar_as_str(scalar: &ScalarValue) -> DataFusionResult<Option<String>> {
@@ -155,6 +166,7 @@ fn parse_file_ref(raw: &str, fn_name: &str) -> DataFusionResult<FileRef> {
 fn invoke_scalar(
     kind: FileFunctionKind,
     service: &Arc<FileStorageService>,
+    session: &SessionUserContext,
     scalar: &ScalarValue,
 ) -> DataFusionResult<ColumnarValue> {
     let Some(raw) = scalar_as_str(scalar)? else {
@@ -174,14 +186,14 @@ fn invoke_scalar(
         FileFunctionKind::Read => {
             let file_ref = parse_file_ref(&raw, "file_read")?;
             let bytes = service
-                .read_file_ref_sync(&file_ref)
+                .read_file_ref_sync(&file_ref, &session.user_id, session.role)
                 .map_err(|error| DataFusionError::Execution(error.to_string()))?;
             Ok(ColumnarValue::Scalar(ScalarValue::Binary(Some(bytes.to_vec()))))
         },
         FileFunctionKind::Delete => {
             let file_ref = parse_file_ref(&raw, "file_delete")?;
             service
-                .delete_file_ref_sync(&file_ref)
+                .delete_file_ref_sync(&file_ref, &session.user_id, session.role)
                 .map_err(|error| DataFusionError::Execution(error.to_string()))?;
             Ok(ColumnarValue::Scalar(ScalarValue::Utf8(None)))
         },
@@ -191,6 +203,7 @@ fn invoke_scalar(
 fn invoke_array(
     kind: FileFunctionKind,
     service: &Arc<FileStorageService>,
+    session: &SessionUserContext,
     array: &ArrayRef,
 ) -> DataFusionResult<ColumnarValue> {
     let string_array = array.as_any().downcast_ref::<StringArray>().ok_or_else(|| {
@@ -220,7 +233,7 @@ fn invoke_array(
                 } else {
                     let file_ref = parse_file_ref(string_array.value(idx), "file_read")?;
                     let bytes = service
-                        .read_file_ref_sync(&file_ref)
+                        .read_file_ref_sync(&file_ref, &session.user_id, session.role)
                         .map_err(|error| DataFusionError::Execution(error.to_string()))?;
                     builder.append_value(bytes.as_ref());
                 }
@@ -233,7 +246,7 @@ fn invoke_array(
                 if !string_array.is_null(idx) {
                     let file_ref = parse_file_ref(string_array.value(idx), "file_delete")?;
                     service
-                        .delete_file_ref_sync(&file_ref)
+                        .delete_file_ref_sync(&file_ref, &session.user_id, session.role)
                         .map_err(|error| DataFusionError::Execution(error.to_string()))?;
                 }
                 builder.append_null();
