@@ -5479,6 +5479,7 @@ dependencies = [
  "kalamdb-observability",
  "kalamdb-pg",
  "kalamdb-serialization",
+ "kalamdb-server-auth",
  "kalamdb-sharding",
  "kalamdb-store",
  "kalamdb-system",
