@@ -6,7 +6,7 @@ When cutting a release, paste the version file into the Release workflow's `rele
 
 ## Unreleased
 
-[0.9.0](0.9.0.md) is the draft for this branch. The Python schema-generation pull requests are not merged yet.
+[0.9.0](0.9.0.md) is the draft for this branch.
 
 ## Versions
 

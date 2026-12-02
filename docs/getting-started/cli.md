@@ -117,7 +117,7 @@ kalam --watch-schema --table app.messages --run "npm run schema:gen" --interval 
 
 - `--url`, `-u` – server URL
 - `--host`, `-H` and `--port`, `-p` – alternative to `--url`
-- `--instance` – saved server from `kalam instances`. Inside a project, SQL uses that project unless you pass a name other than the default `local`
+- `--instance` – select a server and its saved sign-in by name from `kalam instances`. The default follows your current directory.
 - `--token` – JWT bearer token
 - `--user` / `--password` – user/password login
 - `--save-credentials` – save JWT token after login
@@ -255,7 +255,7 @@ kalam --subscribe "SELECT * FROM app.messages WHERE user_id = 'alice';"
 
 ### Multiple Instances
 
-Each saved name is one server. `kalam dev` in a project directory keeps using that project's database. `--instance <name>` selects a different server from any directory, including SQL.
+An instance name selects a server and its saved sign-in. Use `kalam instances` to find the name. `kalam dev` follows the current project.
 
 ```bash
 # Local project database
@@ -268,11 +268,12 @@ kalam login --oidc --instance prod --url https://db.example.com
 kalam --instance prod -c "SELECT current_user"
 
 # Another local project, using the name from `kalam instances`
+kalam login --instance analytics --user root --password
 kalam status --instance analytics
 kalam --instance analytics -c "SELECT 1"
 ```
 
-A remote login needs its own name. Signing in to a cloud URL without `--instance <name>` is refused, so it cannot overwrite the default `local` profile or get sent to the project database by mistake. If the cloud server disables password login, `kalam login` and non-interactive `kalam -c` say to add `--oidc` and print the server they reached, instead of trying the project password. A saved token for that same server still works. `--url` and `--host` override `--instance`, and the CLI says which server the command is using. `kalam db`, `kalam deploy`, `kalam link`, and `kalam functions` stay on the project: passing `--instance` for a different server is an error instead of changing the local database. `kalam dev` prints the same distinction and keeps the project database. A stopped local server keeps the port it last used. If another server is running there, `kalam instances` says so, and SQL against the stopped name is refused instead of landing on the running database. SQL from a project whose configured URL belongs to a different running server is refused the same way. `kalam up --instance <name>` moves that server to a free port.
+A remote login needs its own name. Signing in to a cloud URL without `--instance <name>` is refused, so it cannot overwrite the default `local` profile or get sent to the project database by mistake. If the cloud server disables password login, `kalam login` and non-interactive `kalam -c` say to add `--oidc` and print the server they reached, instead of trying the project password. A saved token for that same server still works. Managed instance names are tied to their server. Use a separate name to save a connection to another URL. For saved remote connections, `--url` and `--host` can override the destination for a command. `kalam db`, `kalam deploy`, `kalam link`, and `kalam functions` stay on the project: passing `--instance` for a different server is an error instead of changing the local database. `kalam dev` prints the same distinction and keeps the project database. A stopped local server keeps the port it last used. If another server is running there, `kalam instances` says so, and SQL against the stopped name is refused instead of landing on the running database. SQL from a project whose configured URL belongs to a different running server is refused the same way. `kalam up --instance <name>` moves that server to a free port.
 
 ### Advanced Queries
 
@@ -687,9 +688,10 @@ kalam down               # stop the database; keep data
 started, the server.toml path, data folder, log file, and initial root login
 credentials. Existing databases retain their current password.
 Passwords are omitted from JSON/agent output and saved workflow logs.
-`kalam logs` prints the selected log file before reading it; `--follow` and
-`--tail` follow new lines until Ctrl+C. Managed console output is captured in
-`console.log`, separately from the server's structured `server.log`.
+`kalam logs` reads the local capture file when the instance is stopped or has
+no usable saved sign-in. It prints the source before reading. `--follow` and
+`--tail` follow new entries until Ctrl+C. The capture file is `console.log`.
+The server writes structured logs to `server.log`.
 `kalam down` distinguishes a stopped server from one that was already stopped
 and preserves its data. Add `-g` to these commands for the shared server.
 
@@ -703,10 +705,11 @@ and preserves its data. Add `-g` to these commands for the shared server.
 ### List and select instances
 
 `kalam instances`, `kalam servers`, and `kalam list` show the same inventory:
-managed local servers and saved cloud connections. The legacy `--list-instances`
+managed local servers and saved connections. The legacy `--list-instances`
 flag uses this view too. Rows show name, local/cloud type, status, and URL.
-Indented local details show the folder and global scope; cloud details show
-the saved user and authentication expiry, never tokens.
+Local details include the folder and global scope. The `Auth` line shows
+whether the instance is signed in, signed out, expired, or can refresh.
+A saved user is displayed when available.
 
 Use `--local` or `--cloud` to filter, `--check` to probe cloud reachability,
 and `--json` for an `instances` array. Cloud endpoints are not contacted
@@ -722,23 +725,33 @@ kalam up --instance analytics
 ```
 
 Local names normally use their folder basename; the shared server uses `global`.
-Conflicting names receive a suffix. Ambiguous short names fail with suggested
-unique names. Named selection cannot be combined with `--global`, `--env`,
+Conflicting names receive a suffix when needed. Use the displayed name when a
+short name is ambiguous. Named lifecycle selection cannot be combined with `--global`, `--env`,
 `--url`, `--host`, or `--project-dir`. Cloud names support authenticated `status` and `logs`; `up` and `down`
 manage local processes only.
 
-`status` queries `system.cluster` with saved authentication. `logs` queries
-`system.server_logs`, including `--follow` / `--tail` and `-n`. Running local
-instances use the same SQL diagnostics when matching credentials are saved;
-otherwise local process status and capture files remain available.
-Use `kalam logs --instance analytics --local-file` to explicitly inspect the
-local capture file, including startup failures.
+Start the instance before signing in. From its directory, run
+`kalam login --user root --password`. From another directory, run
+`kalam login --instance analytics --user root --password`. Use the same name
+with `kalam whoami` and `kalam logout`. Use `--global` to select the shared local
+server.
 
-SQL diagnostics retain the server's system-table authorization requirements.
-SQL log entries require `[logging] format = "json"` on the server. Following
-polls once per second and reads the logs of the node answering the query, not a
-durable cluster-wide stream. Expired credentials use the existing refresh flow
-when a refresh token is available; otherwise login is required.
+Managed sign-ins belong to the instance's runtime directory. The saved URL
+must also match. Sign in again if you move the directory or the server starts
+on a different port. Older saved logins, including `local`, remain listed as
+standalone connections. Sign in to the managed instance once to give it its
+own credentials.
+
+When a running instance has a usable saved sign-in, `status` queries
+`system.cluster` and `logs` queries `system.server_logs`. A stopped or signed-out
+local instance, including one with an expired login that cannot refresh,
+uses process status and the local capture file. Use
+`kalam logs --instance analytics --local-file` to always read the capture file,
+including startup failures. Remote diagnostics require sign-in.
+
+SQL diagnostics require system-table access. SQL log entries require
+`[logging] format = "json"`. SQL follow mode polls once per second and reads
+the node that answers the query.
 
 Starts through `up` and `dev` register under `~/.kalam/server-registry/`.
 Older instances are discovered by `status` in their folder or listing from
