@@ -354,9 +354,9 @@ heartbeat_interval_secs = 15
 
 [auth]
 # JWT configuration (session tokens for local login, OIDC exchange, and API bearer auth)
-# Secret key for JWT signature validation (minimum 32 characters recommended)
-# IMPORTANT: Change this in production! Use a strong, random secret.
-jwt_secret = "kalamdb-local-dev-2026-02-23-strong-jwt-secret-32plus"
+# This placeholder is rejected while the server binds beyond localhost.
+# Set KALAMDB_JWT_SECRET to a unique random value of at least 32 characters.
+jwt_secret = "CHANGE_ME_IN_PRODUCTION"
 
 # Trusted JWT issuers for internal KalamDB tokens and the configured OIDC provider.
 # Local Dex/testcontainer-compatible development issuer:
