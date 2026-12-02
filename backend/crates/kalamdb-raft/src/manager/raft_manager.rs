@@ -16,6 +16,7 @@ use kalamdb_commons::{
     models::{NodeId, TableId, TransactionId},
     TableType,
 };
+use kalamdb_server_auth::RpcCaller;
 use kalamdb_sharding::ShardRouter;
 use kalamdb_store::{raft_storage::RAFT_PARTITION_NAME, Partition, StorageBackend};
 use kalamdb_transactions::StagedMutation;
@@ -1223,7 +1224,7 @@ impl RaftManager {
 
     fn is_allowed_peer_remote_addr(&self, node_id: NodeId, remote_addr: SocketAddr) -> bool {
         if node_id == self.config.node_id {
-            return true;
+            return remote_addr.ip().is_loopback();
         }
 
         let Some(rpc_addr) = self.rpc_addr_for_node(node_id) else {
@@ -1260,19 +1261,18 @@ impl RaftManager {
 
     /// Authorize incoming inter-node RPCs.
     ///
-    /// Rejects unknown cluster IDs and unknown node IDs.
+    /// Rejects unknown cluster IDs and node IDs. Under TLS, the claimed node ID
+    /// must match the mutually authenticated certificate CN.
     pub fn authorize_incoming_rpc<T>(
         &self,
         request: &tonic::Request<T>,
     ) -> Result<(), tonic::Status> {
-        if self.config.rpc_tls.enabled {
-            let peer_certs = request
-                .peer_certs()
-                .ok_or_else(|| tonic::Status::unauthenticated("Missing peer TLS certificate"))?;
-            if peer_certs.is_empty() {
-                return Err(tonic::Status::unauthenticated("Missing peer TLS certificate"));
-            }
-        }
+        let authenticated_node_id = self
+            .config
+            .rpc_tls
+            .enabled
+            .then(|| RpcCaller::require_cluster_node(request))
+            .transpose()?;
 
         let cluster_id = request
             .metadata()
@@ -1305,13 +1305,32 @@ impl RaftManager {
             )));
         }
 
-        let remote_addr = request
-            .remote_addr()
-            .ok_or_else(|| tonic::Status::unauthenticated("Missing peer remote address"))?;
-        if !self.is_allowed_peer_remote_addr(node_id, remote_addr) {
+        if let Some(authenticated_node_id) = authenticated_node_id {
+            Self::validate_authenticated_node_identity(node_id, &authenticated_node_id)?;
+        } else {
+            let remote_addr = request
+                .remote_addr()
+                .ok_or_else(|| tonic::Status::unauthenticated("Missing peer remote address"))?;
+            if !self.is_allowed_peer_remote_addr(node_id, remote_addr) {
+                return Err(tonic::Status::permission_denied(format!(
+                    "Peer source address '{}' is not allowed for node_id '{}'",
+                    remote_addr, node_id
+                )));
+            }
+        }
+
+        Ok(())
+    }
+
+    fn validate_authenticated_node_identity(
+        claimed_node_id: NodeId,
+        authenticated_node_id: &str,
+    ) -> Result<(), tonic::Status> {
+        let expected_node_id = claimed_node_id.as_u64().to_string();
+        if authenticated_node_id != expected_node_id {
             return Err(tonic::Status::permission_denied(format!(
-                "Peer source address '{}' is not allowed for node_id '{}'",
-                remote_addr, node_id
+                "Peer certificate identity '{}' does not match claimed node_id '{}'",
+                authenticated_node_id, claimed_node_id
             )));
         }
 
@@ -2419,6 +2438,34 @@ mod tests {
             node_id,
             "127.0.0.2:61000".parse::<SocketAddr>().unwrap(),
         ));
+    }
+
+    #[test]
+    fn test_self_node_remote_address_is_not_trusted() {
+        let manager = RaftManager::new(test_config());
+        let node_id = manager.node_id();
+
+        assert!(manager.is_allowed_peer_remote_addr(
+            node_id,
+            "127.0.0.1:61000".parse::<SocketAddr>().unwrap(),
+        ));
+        assert!(!manager.is_allowed_peer_remote_addr(
+            node_id,
+            "10.0.0.2:61000".parse::<SocketAddr>().unwrap(),
+        ));
+    }
+
+    #[test]
+    fn test_authenticated_node_identity_must_match_claimed_node() {
+        let node_id = NodeId::new(2);
+
+        assert!(RaftManager::validate_authenticated_node_identity(node_id, "2").is_ok());
+        for invalid_identity in ["1", "02"] {
+            assert!(
+                RaftManager::validate_authenticated_node_identity(node_id, invalid_identity)
+                    .is_err()
+            );
+        }
     }
 
     #[test]

@@ -9,6 +9,10 @@ use serde::{Deserialize, Serialize};
 /// When `enabled = true`, all three of `ca_cert`, `server_cert`, and
 /// `server_key` are required.
 ///
+/// Cluster nodes also use `server_cert` as their outgoing client identity.
+/// Its subject CN must be `kalamdb-node-{node_id}` so incoming RPC metadata
+/// can be bound to the mutually authenticated node certificate.
+///
 /// # Example (server.toml)
 ///
 /// ```toml

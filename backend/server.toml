@@ -424,6 +424,15 @@ history_retention_days = 7
 # blocking work may still finish while holding the transfer lock.
 max_runtime_seconds = 1800
 
+# Optional mTLS for non-loopback inter-node gRPC (Raft + cluster RPC).
+# Each node certificate CN must be kalamdb-node-{node_id}.
+# [rpc_tls]
+# enabled = true
+# ca_cert = "/etc/kalamdb/certs/cluster-ca.pem"
+# server_cert = "/etc/kalamdb/certs/node1.pem"
+# server_key = "/etc/kalamdb/certs/node1.key"
+# require_client_cert = true
+
 # Phase 11, T026: SQL Handler Execution Configuration
 [cluster]
 # # Unique identifier for this cluster
@@ -434,17 +443,11 @@ max_runtime_seconds = 1800
 node_id = 1
 
 # RPC address for Raft inter-node communication
-rpc_addr = "0.0.0.0:2910"
+# Non-loopback RPC addresses require top-level [rpc_tls] with client certificates.
+rpc_addr = "127.0.0.1:2910"
 
 # API address advertised to peers/clients
 api_addr = "0.0.0.0:2900"
-# #
-# # Optional mTLS for inter-node gRPC (Raft + cluster RPC)
-# # [cluster.rpc_tls]
-# # enabled = true
-# # ca_cert_path = "/etc/kalamdb/certs/cluster-ca.pem"
-# # node_cert_path = "/etc/kalamdb/certs/node1.pem"
-# # node_key_path = "/etc/kalamdb/certs/node1.key"
 # 
 # # Number of user data shards (default: 32)
 # # MEMORY OPTIMIZATION: Reduced from 32 to 8 (saves ~5-8 MB)

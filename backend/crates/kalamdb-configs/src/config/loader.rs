@@ -255,13 +255,17 @@ fn validate_cluster_tls(config: &ServerConfig) -> anyhow::Result<()> {
             .validate()
             .map_err(|error| anyhow::anyhow!("Invalid cluster configuration: {}", error))?;
 
-        if !config.rpc_tls.enabled
-            && !cluster.peers.is_empty()
-            && cluster_uses_non_local_networking(cluster)
-        {
-            return Err(anyhow::anyhow!(
-                "Non-localhost multi-node clusters require rpc_tls.enabled = true"
-            ));
+        if cluster_uses_non_local_rpc_networking(cluster) {
+            if !config.rpc_tls.enabled {
+                return Err(anyhow::anyhow!(
+                    "Non-localhost cluster RPC networking requires rpc_tls.enabled = true"
+                ));
+            }
+            if !config.rpc_tls.require_client_cert {
+                return Err(anyhow::anyhow!(
+                    "Non-localhost cluster RPC networking requires rpc_tls.require_client_cert = true"
+                ));
+            }
         }
     }
 
@@ -330,12 +334,9 @@ fn is_non_local_http_exposure(config: &ServerConfig) -> bool {
         .is_some_and(|origin| !endpoint_is_localhost(&origin))
 }
 
-fn cluster_uses_non_local_networking(cluster: &super::cluster::ClusterConfig) -> bool {
+fn cluster_uses_non_local_rpc_networking(cluster: &super::cluster::ClusterConfig) -> bool {
     !endpoint_is_localhost(&cluster.rpc_addr)
-        || !endpoint_is_localhost(&cluster.api_addr)
-        || cluster.peers.iter().any(|peer| {
-            !endpoint_is_localhost(&peer.rpc_addr) || !endpoint_is_localhost(&peer.api_addr)
-        })
+        || cluster.peers.iter().any(|peer| !endpoint_is_localhost(&peer.rpc_addr))
 }
 
 impl ServerConfig {
@@ -895,6 +896,41 @@ mod tests {
 
         let err = config.validate().expect_err("external cluster should require rpc_tls");
         assert!(err.to_string().contains("rpc_tls.enabled = true"));
+    }
+
+    #[test]
+    fn test_external_peerless_cluster_requires_rpc_tls() {
+        let mut config = ServerConfig::default();
+        config.cluster = Some(ClusterConfig {
+            rpc_addr: "0.0.0.0:2910".to_string(),
+            peers: Vec::new(),
+            ..local_cluster_config()
+        });
+
+        let err = config
+            .validate()
+            .expect_err("external peerless cluster should require rpc_tls");
+        assert!(err.to_string().contains("rpc_tls.enabled = true"));
+    }
+
+    #[test]
+    fn test_external_cluster_requires_client_certificates() {
+        let mut config = ServerConfig::default();
+        config.cluster = Some(ClusterConfig {
+            rpc_addr: "10.0.0.1:2910".to_string(),
+            peers: Vec::new(),
+            ..local_cluster_config()
+        });
+        config.rpc_tls.enabled = true;
+        config.rpc_tls.ca_cert = Some("ca.pem".to_string());
+        config.rpc_tls.server_cert = Some("node.pem".to_string());
+        config.rpc_tls.server_key = Some("node.key".to_string());
+        config.rpc_tls.require_client_cert = false;
+
+        let err = config
+            .validate()
+            .expect_err("external cluster should require client certificates");
+        assert!(err.to_string().contains("rpc_tls.require_client_cert = true"));
     }
 
     #[test]
