@@ -24,16 +24,11 @@ fn ensure_rustls_crypto_provider() {
     static INSTALL_RUSTLS_PROVIDER: Once = Once::new();
 
     INSTALL_RUSTLS_PROVIDER.call_once(|| {
+        // Lazy fallback only: do not install from a process constructor. Apps
+        // may call install_default() in main(); a ctor would win the write-once
+        // slot first and panic those callers.
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     });
-}
-
-/// Install aws-lc-rs before any `reqwest::Client::build()` in this process
-/// (including unit/e2e tests that never call `KalamLinkClient::builder()`).
-#[cfg(all(feature = "tokio-runtime", not(target_arch = "wasm32")))]
-#[ctor::ctor(unsafe)]
-fn install_rustls_provider_before_main() {
-    ensure_rustls_crypto_provider();
 }
 
 /// Cache one rustls client config so each `reqwest::Client::build()` does not
