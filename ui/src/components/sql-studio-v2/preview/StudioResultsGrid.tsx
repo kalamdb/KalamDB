@@ -329,8 +329,12 @@ export function StudioResultsGrid({
       // Manual sort active - use it
       const { columnName, direction } = sortState;
       indices.sort((leftIndex, rightIndex) => {
-        const leftValue = getCellEditedValue(leftIndex, columnName) ?? sourceRows[leftIndex]?.[columnName];
-        const rightValue = getCellEditedValue(rightIndex, columnName) ?? sourceRows[rightIndex]?.[columnName];
+        const leftValue = isCellEdited(leftIndex, columnName)
+          ? getCellEditedValue(leftIndex, columnName)
+          : sourceRows[leftIndex]?.[columnName];
+        const rightValue = isCellEdited(rightIndex, columnName)
+          ? getCellEditedValue(rightIndex, columnName)
+          : sourceRows[rightIndex]?.[columnName];
         const comparison = compareValues(leftValue, rightValue);
         return direction === "asc" ? comparison : comparison * -1;
       });
@@ -362,7 +366,7 @@ export function StudioResultsGrid({
     }
     
     return indices;
-  }, [sourceRows, sortState, edits, getCellEditedValue, isLiveMode, schema]);
+  }, [sourceRows, sortState, edits, isCellEdited, getCellEditedValue, isLiveMode, schema]);
 
   const displayRowIndices = useMemo(
     () => isLiveMode ? sortedRowIndices.slice(0, MAX_RENDERED_ROWS) : sortedRowIndices,
@@ -1043,8 +1047,8 @@ export function StudioResultsGrid({
                       )}
 
                       {schema.map((field) => {
-                        const value = getCellEditedValue(rowIndex, field.name) ?? row[field.name];
                         const cellEdited = isCellEdited(rowIndex, field.name);
+                        const value = cellEdited ? getCellEditedValue(rowIndex, field.name) : row[field.name];
                         const cellKey = `${rowIndex}:${field.name}`;
 
                         return (
