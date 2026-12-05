@@ -86,7 +86,7 @@ pub async fn download_repository_example(
         return pin_sdk_dependencies(destination_root).await;
     }
 
-    let client = reqwest::Client::builder()
+    let client = crate::http::client_builder()
         .timeout(Duration::from_secs(60))
         .user_agent(format!("kalam-cli/{}", env!("CARGO_PKG_VERSION")))
         .build()

@@ -552,13 +552,8 @@ fn save_external_session(
     })
 }
 
-fn ensure_cli_rustls_provider() {
-    // Workspace reqwest uses rustls-tls-*-no-provider; unit tests never enter main().
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-}
-
 fn oidc_http_client(timeout_secs: u64) -> Result<openidconnect::reqwest::Client> {
-    ensure_cli_rustls_provider();
+    kalam_cli::http::ensure_rustls_crypto_provider();
     openidconnect::reqwest::ClientBuilder::new()
         .redirect(openidconnect::reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(timeout_secs))
@@ -569,8 +564,7 @@ fn oidc_http_client(timeout_secs: u64) -> Result<openidconnect::reqwest::Client>
 }
 
 fn api_http_client(timeout_secs: u64) -> Result<reqwest::Client> {
-    ensure_cli_rustls_provider();
-    reqwest::Client::builder()
+    kalam_cli::http::client_builder()
         .timeout(Duration::from_secs(timeout_secs))
         .build()
         .map_err(|error| {

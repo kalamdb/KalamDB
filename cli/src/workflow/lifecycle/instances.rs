@@ -250,7 +250,7 @@ pub async fn show_cloud_instance_status(
 
 async fn check_cloud_instances(rows: &mut [InstanceSummary]) -> Result<()> {
     // Bound each probe and do not send saved credentials to health endpoints.
-    let client = reqwest::Client::builder()
+    let client = crate::http::client_builder()
         .timeout(std::time::Duration::from_secs(2))
         .redirect(reqwest::redirect::Policy::none())
         .build()
