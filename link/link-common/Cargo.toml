@@ -31,6 +31,10 @@ miniz_oxide = { workspace = true, optional = true }
 rustls = { workspace = true, features = ["aws_lc_rs"], optional = true }
 rustls-native-certs = { workspace = true, optional = true }
 
+[dev-dependencies]
+# Unit-test binaries only — never selected for published SDK consumers.
+ctor = { workspace = true }
+
 [features]
 default = []
 commons-sdk = ["kalamdb-commons/websocket-auth"]
