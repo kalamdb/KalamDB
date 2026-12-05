@@ -32,7 +32,10 @@ async fn execute_sql_multipart_as_user(
     let token = http.create_jwt_token_with_id(&user_id, &Role::User);
     let auth_header = format!("Bearer {}", token);
     let url = format!("{}/v1/api/sql", http.base_url());
-    let client = reqwest::Client::new();
+    let client = ({
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        reqwest::Client::builder().build().expect("HTTP client")
+    });
 
     let mut form = multipart::Form::new().text("sql", sql.to_string());
     for (field, filename, data, mime) in files {

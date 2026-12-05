@@ -34,7 +34,10 @@ async fn execute_sql_multipart(
     files: Vec<(&str, &str, &'static [u8], &str)>,
 ) -> anyhow::Result<SqlResponse> {
     let url = format!("{}/v1/api/sql", server.base_url());
-    let client = reqwest::Client::new();
+    let client = ({
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        reqwest::Client::builder().build().expect("HTTP client")
+    });
     let mut form = multipart::Form::new().text("sql", sql.to_string());
     for (field, filename, data, mime) in files {
         let part = multipart::Part::bytes(data.to_vec())
@@ -93,7 +96,10 @@ async fn file_ref_at(
 }
 
 async fn get_with_auth(url: &str, auth_header: Option<&str>) -> anyhow::Result<reqwest::Response> {
-    let client = reqwest::Client::new();
+    let client = ({
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        reqwest::Client::builder().build().expect("HTTP client")
+    });
     let request = client.get(url);
     let request = if let Some(auth_header) = auth_header {
         request.header("Authorization", auth_header)

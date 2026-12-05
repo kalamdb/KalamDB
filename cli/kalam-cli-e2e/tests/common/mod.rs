@@ -205,7 +205,7 @@ static SERVER_BIN_BUILD_MUTEX: OnceLock<Mutex<()>> = OnceLock::new();
 const LEADER_CACHE_TTL: Duration = Duration::from_secs(5);
 
 pub fn shared_http_client() -> Client {
-    Client::builder()
+    kalam_cli::http::client_builder()
         .pool_max_idle_per_host(512)
         .pool_idle_timeout(Duration::from_secs(90))
         .connect_timeout(Duration::from_secs(5))
