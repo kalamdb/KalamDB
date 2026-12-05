@@ -179,6 +179,7 @@ async fn jdbc_hikari_pool_connects_and_queries() {
     require_marker(&stdout, "prepared_param_ok");
     require_marker(&stdout, "show_isolation_ok");
     require_marker(&stdout, "dml_roundtrip_ok");
+    require_marker(&stdout, "hibernate_statement_shapes_ok");
     require_marker(&stdout, "information_schema_tables_ok");
     require_marker(&stdout, "get_catalogs_ok");
     require_marker(&stdout, "get_schemas_ok");
@@ -207,5 +208,39 @@ async fn jdbc_hikari_pool_connects_and_queries() {
     require_marker(&stdout, "select_star_ok");
     require_marker(&stdout, "get_sql_keywords_ok");
     require_marker(&stdout, "get_uuid_columns_ok");
+    require_marker(&stdout, "hibernate_metadata_and_uuid_ok");
+    require_marker(&stdout, "delegated_user_writes_ok");
+    require_marker(&stdout, "transaction_local_user_ok");
     require_marker(&stdout, "jdbc_pgwire_smoke_ok");
+}
+
+/// Hibernate native queries must use the delegated USER partition on PGWire.
+#[tokio::test]
+#[ignore = "requires a PostgreSQL wire listener, JDK, Maven, and Maven dependencies"]
+#[ntest::timeout(120000)]
+async fn hibernate_execute_as_user_isolates_reads() {
+    let (host, port, user, password) = pgwire_env()
+        .expect("Set KALAMDB_PGWIRE_HOST and KALAMDB_PGWIRE_PORT for the Hibernate test");
+    let maven = which("mvn").expect("Maven is required for the Hibernate test");
+    let pom = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/pgwire_catalog/jdbc/hibernate/pom.xml");
+    let output = Command::new(maven)
+        .arg("-B")
+        .arg("-f")
+        .arg(pom)
+        .arg("test")
+        .env(
+            "KALAMDB_HIBERNATE_URL",
+            format!("jdbc:postgresql://{host}:{port}/kalam?sslmode=disable"),
+        )
+        .env("KALAMDB_PGWIRE_USER", user)
+        .env("KALAMDB_PGWIRE_PASSWORD", password)
+        .output()
+        .expect("run Hibernate test");
+    assert!(
+        output.status.success(),
+        "Hibernate test failed:\n{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

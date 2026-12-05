@@ -24,6 +24,7 @@ use pgwire::{
     api::{
         portal::Format,
         results::{DataRowEncoder, FieldFormat, FieldInfo, QueryResponse, Response, Tag},
+        Type,
     },
     error::{ErrorInfo, PgWireError, PgWireResult},
 };
@@ -181,7 +182,7 @@ fn encode_materialized_result(
     match result {
         ExecutionResult::Success { message } => Ok(vec![Response::Execution(Tag::new(&message))]),
         ExecutionResult::Inserted { rows_affected } => Ok(vec![Response::Execution(
-            Tag::new("INSERT").with_rows(rows_affected),
+            Tag::new("INSERT").with_oid(0).with_rows(rows_affected),
         )]),
         ExecutionResult::Updated { rows_affected } => Ok(vec![Response::Execution(
             Tag::new("UPDATE").with_rows(rows_affected),
@@ -273,9 +274,17 @@ fn try_scalar_rows_to_query_response(
     let mut encoded = Vec::with_capacity(rows.len());
 
     for row in rows {
-        for (field, logical_type) in schema_ref.fields().iter().zip(logical_types.iter()) {
+        for (index, (field, logical_type)) in
+            schema_ref.fields().iter().zip(logical_types.iter()).enumerate()
+        {
             let value = row.values.get(field.name().as_str());
-            if !try_encode_scalar_value(&mut encoder, value, field.data_type(), logical_type)? {
+            if !try_encode_scalar_value(
+                &mut encoder,
+                value,
+                field.data_type(),
+                logical_type,
+                &fields[index],
+            )? {
                 return Ok(None);
             }
         }
@@ -317,6 +326,7 @@ fn try_encode_scalar_value(
     value: Option<&ScalarValue>,
     data_type: &DataType,
     logical_type: &LogicalTypeRef,
+    field: &FieldInfo,
 ) -> PgWireResult<bool> {
     let Some(value) = value else {
         encoder.encode_field(&Option::<String>::None)?;
@@ -361,14 +371,16 @@ fn try_encode_scalar_value(
         },
         ScalarValue::Date32(Some(v)) => encode_date32(encoder, *v)?,
         ScalarValue::Date64(Some(v)) => encode_date64(encoder, *v)?,
-        ScalarValue::Time32Second(Some(v)) => encode_time_micros(encoder, i64::from(*v) * 1_000_000)?,
-        ScalarValue::Time32Millisecond(Some(v)) => encode_time_micros(encoder, i64::from(*v) * 1_000)?,
+        ScalarValue::Time32Second(Some(v)) => {
+            encode_time_micros(encoder, i64::from(*v) * 1_000_000)?
+        },
+        ScalarValue::Time32Millisecond(Some(v)) => {
+            encode_time_micros(encoder, i64::from(*v) * 1_000)?
+        },
         ScalarValue::Time64Microsecond(Some(v)) => encode_time_micros(encoder, *v)?,
         ScalarValue::Time64Nanosecond(Some(v)) => encode_time_micros(encoder, *v / 1_000)?,
         ScalarValue::FixedSizeBinary(16, Some(bytes)) => {
-            let uuid = uuid::Uuid::from_slice(bytes)
-                .map_err(|e| encode_value_error(format!("invalid UUID bytes: {e}")))?;
-            encoder.encode_field(&uuid.hyphenated().to_string())?;
+            encode_uuid(encoder, bytes, field)?;
         },
         _ => return Ok(false),
     }
@@ -393,6 +405,7 @@ fn record_batches_to_query_response(
         rows_in_batch: 0,
         row: 0,
         encoder: DataRowEncoder::new(Arc::clone(&fields)),
+        fields: Arc::clone(&fields),
         logical_types,
     };
     Ok(QueryResponse::new(fields, stream::iter(rows)))
@@ -408,19 +421,21 @@ fn streamed_batches_to_query_response(
     let row_stream = batches.flat_map(move |batch_result| {
         let fields = Arc::clone(&fields_for_rows);
         let logical_types = logical_types.clone();
-        let rows: Pin<Box<dyn Stream<Item = PgWireResult<pgwire::messages::data::DataRow>> + Send>> =
+        let rows: Pin<
+            Box<dyn Stream<Item = PgWireResult<pgwire::messages::data::DataRow>> + Send>,
+        > =
             match batch_result {
                 Ok(batch) => Box::pin(stream::iter(EncodedRows {
                     batches: vec![batch].into_iter(),
                     columns: Vec::new(),
                     rows_in_batch: 0,
                     row: 0,
-                    encoder: DataRowEncoder::new(fields),
+                    encoder: DataRowEncoder::new(Arc::clone(&fields)),
+                    fields,
                     logical_types,
                 })),
                 Err(error) => {
-                    let sqlstate =
-                        kalamdb_core::error::KalamDbError::sqlstate_for_message(&error);
+                    let sqlstate = kalamdb_core::error::KalamDbError::sqlstate_for_message(&error);
                     Box::pin(stream::iter(vec![Err(PgWireError::UserError(Box::new(
                         ErrorInfo::new("ERROR".to_string(), sqlstate.to_string(), error),
                     )))]))
@@ -438,6 +453,7 @@ struct EncodedRows {
     rows_in_batch: usize,
     row: usize,
     encoder: DataRowEncoder,
+    fields:        Arc<Vec<FieldInfo>>,
     logical_types: Vec<LogicalTypeRef>,
 }
 
@@ -474,7 +490,13 @@ impl EncodedRows {
         for index in 0..self.columns.len() {
             let column = Arc::clone(&self.columns[index]);
             let logical_type = self.logical_types[index].clone();
-            encode_array_value(&mut self.encoder, column.as_ref(), &logical_type, row)?;
+            encode_array_value(
+                &mut self.encoder,
+                column.as_ref(),
+                &logical_type,
+                row,
+                &self.fields[index],
+            )?;
         }
         Ok(self.encoder.take_row())
     }
@@ -485,6 +507,7 @@ fn encode_array_value(
     array: &dyn Array,
     logical_type: &LogicalTypeRef,
     row_index: usize,
+    field: &FieldInfo,
 ) -> PgWireResult<()> {
     if array.is_null(row_index) {
         return encoder.encode_field(&Option::<String>::None);
@@ -602,9 +625,7 @@ fn encode_array_value(
         },
         DataType::FixedSizeBinary(16) => {
             let array = downcast_array::<FixedSizeBinaryArray>(array, "fixed_size_binary(16)")?;
-            let uuid = uuid::Uuid::from_slice(array.value(row_index))
-                .map_err(|e| encode_value_error(format!("invalid UUID bytes: {e}")))?;
-            return encoder.encode_field(&uuid.hyphenated().to_string());
+            return encode_uuid(encoder, array.value(row_index), field);
         },
         _ => {},
     }
@@ -621,6 +642,21 @@ fn encode_array_value(
         )))
     })?;
     encoder.encode_field(&value)
+}
+
+fn encode_uuid(encoder: &mut DataRowEncoder, bytes: &[u8], field: &FieldInfo) -> PgWireResult<()> {
+    let uuid = uuid::Uuid::from_slice(bytes)
+        .map_err(|error| encode_value_error(format!("invalid UUID bytes: {error}")))?;
+    if field.format() == FieldFormat::Binary {
+        encoder.encode_field_with_type_and_format(
+            &uuid.as_bytes().as_slice(),
+            &Type::BYTEA,
+            FieldFormat::Binary,
+            field.format_options(),
+        )
+    } else {
+        encoder.encode_field(&uuid.hyphenated().to_string())
+    }
 }
 
 fn encode_list_array_value(

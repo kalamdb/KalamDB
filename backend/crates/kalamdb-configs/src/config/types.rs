@@ -270,9 +270,8 @@ pub struct ServerSettings {
     pub profile: ServerProfile,
     #[serde(default = "default_workers")]
     pub workers: usize,
-    /// Enable HTTP/2 protocol support (default: true)
-    /// When true, server uses bind_auto_h2c() for automatic HTTP/1.1 and HTTP/2 cleartext
-    /// negotiation When false, server only supports HTTP/1.1
+    /// Enable HTTP/2 cleartext alongside HTTP/1.1 (default: true).
+    /// When false, the server accepts only HTTP/1.1.
     #[serde(default = "default_enable_http2")]
     pub enable_http2: bool,
     /// Path to the Admin UI static files (e.g., "./ui/dist")

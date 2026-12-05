@@ -28,7 +28,10 @@ pub enum BackendSessionError {
     ActiveBlock(String),
     FailedBlock(String),
     InvalidOwnerKey(String),
-    TransactionEngine(String),
+    TransactionEngine {
+        message: String,
+        sqlstate: Option<&'static str>,
+    },
 }
 
 impl std::fmt::Display for BackendSessionError {
@@ -61,7 +64,7 @@ impl std::fmt::Display for BackendSessionError {
                 )
             },
             BackendSessionError::InvalidOwnerKey(message) => f.write_str(message),
-            BackendSessionError::TransactionEngine(message) => f.write_str(message),
+            BackendSessionError::TransactionEngine { message, .. } => f.write_str(message),
         }
     }
 }
@@ -234,11 +237,16 @@ impl BackendSessionManager {
 
     pub async fn commit_block(&self, session_id: &str) -> BackendSessionResult<()> {
         let transaction_id = self.pinned_transaction_id(session_id)?;
-        self.transaction_engine
-            .commit(&transaction_id)
-            .await
-            .map_err(map_transaction_engine_error)?;
-        self.clear_block(session_id, "COMMIT")
+        match self.transaction_engine.commit(&transaction_id).await {
+            Ok(()) => self.clear_block(session_id, "COMMIT"),
+            Err(error) => {
+                // A commit rejected by storage can already have aborted the transaction.
+                if !self.transaction_is_live(&transaction_id) {
+                    self.clear_block(session_id, "ROLLBACK")?;
+                }
+                Err(map_transaction_engine_error(error))
+            },
+        }
     }
 
     pub async fn rollback_block(&self, session_id: &str) -> BackendSessionResult<()> {
@@ -511,5 +519,16 @@ fn transaction_origin(origin: SessionOrigin) -> TransactionOrigin {
 }
 
 fn map_transaction_engine_error(error: TransactionEngineError) -> BackendSessionError {
-    BackendSessionError::TransactionEngine(error.to_string())
+    match error {
+        TransactionEngineError::Operation(message) => BackendSessionError::TransactionEngine {
+            message,
+            sqlstate: None,
+        },
+        TransactionEngineError::Sql { message, sqlstate } => {
+            BackendSessionError::TransactionEngine {
+                message,
+                sqlstate: Some(sqlstate),
+            }
+        },
+    }
 }

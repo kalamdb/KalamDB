@@ -5,8 +5,8 @@ use futures_util::{Sink, SinkExt};
 use kalamdb_backend::session::BackendSessionState;
 use pgwire::{
     api::{
-        portal::Portal,
-        query::{ExtendedQueryHandler, SimpleQueryHandler},
+        portal::{Portal, PortalExecutionState},
+        query::{send_describe_response, ExtendedQueryHandler, SimpleQueryHandler},
         results::Response,
         stmt::StoredStatement,
         store::{Entry, PortalStore},
@@ -14,9 +14,10 @@ use pgwire::{
     },
     error::{ErrorInfo, PgWireError, PgWireResult},
     messages::{
+        data::{NoData, ParameterDescription},
         extendedquery::{
-            Bind, BindComplete, Close, CloseComplete, Parse, ParseComplete, Sync as PgSync,
-            TARGET_TYPE_BYTE_PORTAL, TARGET_TYPE_BYTE_STATEMENT,
+            Bind, BindComplete, Close, CloseComplete, Describe, Execute, Parse, ParseComplete,
+            Sync as PgSync, TARGET_TYPE_BYTE_PORTAL, TARGET_TYPE_BYTE_STATEMENT,
         },
         response::{ReadyForQuery, TransactionStatus},
         PgWireBackendMessage,
@@ -215,6 +216,7 @@ impl KalamQueryHandler {
                 params,
                 Some(column_format),
                 cached.cached_result_layout.as_ref(),
+                cached.delegated_user.as_ref(),
             )
             .await
     }
@@ -299,7 +301,11 @@ impl ExtendedQueryHandler for KalamQueryHandler {
             .map_err(limit_error_to_pg)?;
 
         let parser = self.query_parser();
-        match StoredStatement::parse(client, &message, parser).await? {
+        let parsed = StoredStatement::parse(client, &message, parser).await;
+        if parsed.is_err() {
+            self.sql_executor.mark_statement_failed_if_in_block(&state);
+        }
+        match parsed? {
             Some(stmt) => {
                 state
                     .put_prepared_statement(WirePreparedStatement {
@@ -367,6 +373,64 @@ impl ExtendedQueryHandler for KalamQueryHandler {
         }
         client.feed(PgWireBackendMessage::BindComplete(BindComplete::new())).await?;
 
+        Ok(())
+    }
+
+    async fn on_describe<C>(&self, client: &mut C, message: Describe) -> PgWireResult<()>
+    where
+        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::PortalStore: PortalStore<Statement = Self::Statement>,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        if message.target_type == TARGET_TYPE_BYTE_STATEMENT {
+            let name = message.name.as_deref().unwrap_or(DEFAULT_NAME);
+            if let Some(Entry::Value(statement)) = client.portal_store().get_statement(name) {
+                let response = self.do_describe_statement(client, &statement).await?;
+                // pgwire 0.42 emits an empty RowDescription for statements with
+                // parameters but no columns. These statements require NoData.
+                if response.fields.is_empty() {
+                    let types = response.parameters.iter().map(|ty| ty.oid()).collect();
+                    client
+                        .feed(PgWireBackendMessage::ParameterDescription(
+                            ParameterDescription::new(types),
+                        ))
+                        .await?;
+                    client.send(PgWireBackendMessage::NoData(NoData::new())).await?;
+                    return Ok(());
+                }
+                return send_describe_response(client, &response).await;
+            }
+        }
+        self._on_describe(client, message).await
+    }
+
+    async fn on_execute<C>(&self, client: &mut C, message: Execute) -> PgWireResult<()>
+    where
+        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::PortalStore: PortalStore<Statement = Self::Statement>,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        let name = message.name.as_deref().unwrap_or(DEFAULT_NAME).to_owned();
+        let Some(Entry::Value(portal)) = client.portal_store().get_portal(&name) else {
+            return self._on_execute(client, message).await;
+        };
+        let state = client
+            .session_extensions()
+            .get::<WireConnectionState>()
+            .ok_or_else(|| pg_error("wire connection state is missing"))?;
+        let suspended = matches!(*portal.state().lock().await, PortalExecutionState::Suspended(_));
+        if suspended {
+            self.sql_executor.check_suspended_scope(&state, &name).await?;
+        }
+
+        self._on_execute(client, message).await?;
+        if matches!(*portal.state().lock().await, PortalExecutionState::Suspended(_)) {
+            state.set_suspended_scope(&name, self.sql_executor.current_local_scope(&state));
+        } else {
+            state.set_suspended_scope(&name, None);
+        }
         Ok(())
     }
 

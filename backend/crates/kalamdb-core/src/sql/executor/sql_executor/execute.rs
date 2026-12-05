@@ -56,11 +56,17 @@ impl SqlExecutor {
         sql: &str,
     ) -> PlanCacheKey {
         let search_path = exec_ctx.session_config().0.get("search_path").unwrap_or_default();
-        self.sql_cache_registry
+        let key = self
+            .sql_cache_registry
             .plan_cache()
             .current_key(exec_ctx.default_namespace(), exec_ctx.user_role(), sql)
             .search_path(search_path)
-            .postgres_star(exec_ctx.hides_storage_star())
+            .postgres_star(exec_ctx.hides_storage_star());
+        if exec_ctx.missing_partition_user() {
+            key.session_settings(&[("partition_user", "required")])
+        } else {
+            key
+        }
     }
 
     /// Placeholder form of a statement whose only differences are scalar literals.
@@ -762,7 +768,7 @@ impl SqlExecutor {
         };
 
         let statement = Self::parse_planned_statement(&execution_sql)?;
-        let df = match Self::dataframe_from_statement(&session, &statement).await {
+        let df = match self.dataframe_from_statement(&session, &statement).await {
             Ok(df) => df,
             Err(e) => {
                 log::error!(

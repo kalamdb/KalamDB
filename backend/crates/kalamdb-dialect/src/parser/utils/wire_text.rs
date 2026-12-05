@@ -296,7 +296,11 @@ fn pg_text_array_literal_to_sql_list(body: &str) -> String {
 /// DataFusion cannot plan. Project primary-key columns from `information_schema`.
 pub(super) fn rewrite_jdbc_catalog_queries(sql: &str) -> std::borrow::Cow<'_, str> {
     if sql.contains("_pg_expandarray") {
-        if has_ascii_ignore_case(sql, "indisprimary") && has_ascii_ignore_case(sql, "key_seq") {
+        let primary_key_source = has_ascii_ignore_case(sql, "indisprimary")
+            || (has_ascii_ignore_case(sql, "pg_constraint")
+                && has_ascii_ignore_case(sql, "conkey")
+                && has_ascii_ignore_case(sql, "pk_name"));
+        if primary_key_source && has_ascii_ignore_case(sql, "key_seq") {
             return rewrite_jdbc_get_primary_keys(sql);
         }
         if has_ascii_ignore_case(sql, "non_unique")

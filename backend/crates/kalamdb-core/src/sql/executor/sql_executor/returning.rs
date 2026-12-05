@@ -152,7 +152,8 @@ impl SqlExecutor {
             quote_sql_identifier(table_id.table_name().as_str())
         );
         let statement = Self::parse_planned_statement(&returning_sql)?;
-        let df = Self::dataframe_from_statement(&session, &statement)
+        let df = self
+            .dataframe_from_statement(&session, &statement)
             .await
             .map_err(Self::datafusion_to_execution_error)?;
         let (batches, schema) =
@@ -382,7 +383,8 @@ impl SqlExecutor {
     ) -> Result<Vec<Row>, KalamDbError> {
         let session = self.create_session_with_transaction_context(exec_ctx)?;
         let stmt = Self::parse_planned_statement(select_sql)?;
-        let df = Self::dataframe_from_statement(&session, &stmt)
+        let df = self
+            .dataframe_from_statement(&session, &stmt)
             .await
             .map_err(Self::datafusion_to_execution_error)?;
         let df = if params.is_empty() {

@@ -4,8 +4,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use datafusion::{
+    arrow::datatypes::{DataType, Field, Schema},
     catalog::{information_schema::InformationSchemaProvider, CatalogProviderList, SchemaProvider},
-    datasource::TableProvider,
+    datasource::{empty::EmptyTable, TableProvider},
     error::Result as DataFusionResult,
     logical_expr::TableType,
 };
@@ -39,6 +40,7 @@ pub struct KalamInformationSchemaProvider {
     routines: Arc<dyn TableProvider>,
     views: Arc<dyn TableProvider>,
     triggers: Arc<dyn TableProvider>,
+    sequences:  Arc<dyn TableProvider>,
 }
 
 impl KalamInformationSchemaProvider {
@@ -91,6 +93,21 @@ impl KalamInformationSchemaProvider {
             routines: relations.next().expect("routines").1,
             views: relations.next().expect("views").1,
             triggers: relations.next().expect("triggers").1,
+            sequences:  Arc::new(EmptyTable::new(Arc::new(Schema::new(
+                [
+                    "sequence_catalog",
+                    "sequence_schema",
+                    "sequence_name",
+                    "data_type",
+                    "start_value",
+                    "minimum_value",
+                    "maximum_value",
+                    "increment",
+                    "cycle_option",
+                ]
+                .map(|name| Field::new(name, DataType::Utf8, true))
+                .to_vec(),
+            )))),
         }
     }
 }
@@ -106,6 +123,7 @@ impl SchemaProvider for KalamInformationSchemaProvider {
             "tables",
             "views",
             "triggers",
+            "sequences",
         ] {
             if names.iter().all(|existing| !existing.eq_ignore_ascii_case(name)) {
                 names.push(name.to_string());
@@ -121,6 +139,7 @@ impl SchemaProvider for KalamInformationSchemaProvider {
             || name.eq_ignore_ascii_case("tables")
             || name.eq_ignore_ascii_case("views")
             || name.eq_ignore_ascii_case("triggers")
+            || name.eq_ignore_ascii_case("sequences")
         {
             return true;
         }
@@ -146,6 +165,9 @@ impl SchemaProvider for KalamInformationSchemaProvider {
         if name.eq_ignore_ascii_case("triggers") {
             return Ok(Some(Arc::clone(&self.triggers)));
         }
+        if name.eq_ignore_ascii_case("sequences") {
+            return Ok(Some(Arc::clone(&self.sequences)));
+        }
         self.inner.table(name).await
     }
 
@@ -156,6 +178,7 @@ impl SchemaProvider for KalamInformationSchemaProvider {
             || name.eq_ignore_ascii_case("tables")
             || name.eq_ignore_ascii_case("views")
             || name.eq_ignore_ascii_case("triggers")
+            || name.eq_ignore_ascii_case("sequences")
         {
             return Ok(Some(TableType::View));
         }

@@ -55,6 +55,7 @@ pub struct SessionUserContext {
     pub user_id: UserId,
     pub role: Role,
     pub read_context: ReadContext,
+    pub missing_partition_user: bool,
 }
 
 impl Default for SessionUserContext {
@@ -70,6 +71,7 @@ impl SessionUserContext {
             user_id,
             role,
             read_context,
+            missing_partition_user: false,
         }
     }
 
@@ -85,6 +87,7 @@ impl From<UserContext> for SessionUserContext {
             user_id: value.user_id,
             role: value.role,
             read_context: value.read_context,
+            missing_partition_user: false,
         }
     }
 }
@@ -95,6 +98,7 @@ impl From<&UserContext> for SessionUserContext {
             user_id: value.user_id.clone(),
             role: value.role,
             read_context: value.read_context,
+            missing_partition_user: false,
         }
     }
 }

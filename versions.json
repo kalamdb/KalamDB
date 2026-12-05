@@ -2,7 +2,7 @@
   "schema_version": 1,
   "channels": {
     "latest": {
-      "core": "0.9.0",
+      "core": "0.9.1",
       "protocol": "v1",
       "stability": "stable"
     },
@@ -241,38 +241,44 @@
       "protocol": "v1",
       "released_at": "2026-11-10",
       "stability": "stable"
+    },
+    {
+      "core": "0.9.0",
+      "protocol": "v1",
+      "released_at": "2026-12-05",
+      "stability": "stable"
     }
   ],
   "packages": {
     "core_components": {
       "server": {
-        "version": "0.9.0",
+        "version": "0.9.1",
         "published": "0.7.0-beta.0",
-        "compatible_core": "0.9.0",
+        "compatible_core": "0.9.1",
         "protocol": "v1"
       },
       "cli": {
-        "version": "0.9.0",
+        "version": "0.9.1",
         "published": "0.7.0-beta.0",
-        "compatible_core": "0.9.0",
+        "compatible_core": "0.9.1",
         "protocol": "v1"
       },
       "pg_extension": {
-        "version": "0.9.0",
+        "version": "0.9.1",
         "published": "0.7.0-beta.0",
-        "compatible_core": "0.9.0",
+        "compatible_core": "0.9.1",
         "protocol": "v1"
       }
     },
     "typescript": {
       "@kalamdb/client": {
-        "version": "0.9.0",
+        "version": "0.9.1",
         "published": "0.9.0",
         "compatible_core": "0.9.x",
         "protocol": "v1"
       },
       "@kalamdb/orm": {
-        "version": "0.9.0",
+        "version": "0.9.1",
         "published": "0.9.0",
         "compatible_core": "0.9.x",
         "protocol": "v1",
@@ -281,7 +287,7 @@
         }
       },
       "@kalamdb/consumer": {
-        "version": "0.9.0",
+        "version": "0.9.1",
         "published": "0.9.0",
         "compatible_core": "0.9.x",
         "protocol": "v1",
@@ -290,7 +296,7 @@
         }
       },
       "@kalamdb/react": {
-        "version": "0.9.0",
+        "version": "0.9.1",
         "published": "0.9.0",
         "compatible_core": "0.9.x",
         "protocol": "v1",
@@ -302,7 +308,7 @@
     },
     "python": {
       "kalamdb": {
-        "version": "0.9.0",
+        "version": "0.9.1",
         "published": "0.7.0-beta.0",
         "compatible_core": "0.9.x",
         "protocol": "v1"
@@ -310,35 +316,35 @@
     },
     "npm": {
       "@kalamdb/cli": {
-        "version": "0.9.0",
+        "version": "0.9.1",
         "published": "0.9.0",
-        "compatible_core": "0.9.0",
+        "compatible_core": "0.9.1",
         "protocol": "v1"
       }
     },
     "rust": {
       "kalam-client": {
-        "version": "0.9.0",
+        "version": "0.9.1",
         "published": "0.7.0-beta.0",
-        "compatible_core": "0.9.0",
+        "compatible_core": "0.9.1",
         "protocol": "v1"
       }
     },
     "dart": {
       "kalam_link": {
-        "version": "0.9.0",
+        "version": "0.9.1",
         "published": "0.9.0",
         "compatible_core": "0.9.x",
         "protocol": "v1"
       },
       "kalam_sync": {
-        "version": "0.9.0",
+        "version": "0.9.1",
         "published": "0.9.0",
         "compatible_core": "0.9.x",
         "protocol": "v1"
       },
       "kalam_sync_generator": {
-        "version": "0.9.0",
+        "version": "0.9.1",
         "published": "0.7.0-beta.0",
         "compatible_core": "0.9.x",
         "protocol": "v1"

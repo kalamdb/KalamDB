@@ -1159,7 +1159,7 @@ impl KalamPgService {
                 Status::failed_precondition(error.to_string())
             },
             BackendSessionError::SessionNotFound(_) => Status::not_found(error.to_string()),
-            BackendSessionError::TransactionEngine(_) => {
+            BackendSessionError::TransactionEngine { .. } => {
                 Status::failed_precondition(error.to_string())
             },
         }

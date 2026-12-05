@@ -1,6 +1,9 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use datafusion::logical_expr::LogicalPlan;
+use kalamdb_commons::models::UserId;
+use kalamdb_sql::classifier::SqlStatementKind;
 use kalamdb_core::{
     app_context::AppContext,
     sql::{
@@ -18,20 +21,21 @@ use pgwire::{
         stmt::QueryParser,
         ClientInfo, Type,
     },
-    error::{ErrorInfo, PgWireError, PgWireResult},
+    error::PgWireResult,
 };
 
 use crate::{
     connection::WireConnectionState,
     pg_types::{pg_type_for_arrow, pg_type_for_field},
     row_encoder::{build_cached_result_layout, CachedWireResultLayout},
-    sql_exec::{execution_context_for_wire, pg_error},
+    sql_exec::{pg_error, WireSqlExecutor},
 };
 
 /// Prepared statement cached at PostgreSQL wire Parse time.
 #[derive(Debug, Clone)]
 pub struct WireCachedStatement {
     pub metadata: PreparedExecutionStatement,
+    pub(crate) delegated_user: Option<UserId>,
     pub parameter_types: Vec<Type>,
     /// Result columns resolved at Parse/Describe time (empty = NoData).
     pub result_columns: Vec<WireResultColumn>,
@@ -79,17 +83,15 @@ impl QueryParser for KalamQueryParser {
             .get::<WireConnectionState>()
             .ok_or_else(|| pg_error("wire connection state is missing"))?;
 
-        let exec_ctx = execution_context_for_wire(&self.app_context, &state);
-
-        let metadata = self
-            .sql_executor
-            .prepare_statement_metadata(sql, &exec_ctx)
-            .map_err(classification_error_to_pg)?;
+        let (metadata, delegated_user, exec_ctx) =
+            WireSqlExecutor::prepare_statement(&self.app_context, &self.sql_executor, &state, sql)
+                .await?;
         let (parameter_types, result_columns, cached_result_layout) =
             self.prepared_metadata(&metadata, &exec_ctx, _types).await;
 
         Ok(Some(WireCachedStatement {
             metadata,
+            delegated_user,
             parameter_types,
             result_columns,
             cached_result_layout,
@@ -208,6 +210,18 @@ impl KalamQueryParser {
             types
         };
 
+        // Describe the protocol response, rather than any internal DataFusion
+        // columns. A successful RETURNING was described above.
+        let plain_dml = metadata.classified_statement.as_ref().is_some_and(|statement| {
+            matches!(
+                statement.kind(),
+                SqlStatementKind::Insert(_) | SqlStatementKind::Update(_) | SqlStatementKind::Delete(_)
+            )
+        });
+        if plain_dml || matches!(&plan, LogicalPlan::Dml(_) | LogicalPlan::Ddl(_)) {
+            return (parameter_types, Vec::new(), None);
+        }
+
         let (columns, layout) = if let Some(name) = shown {
             (
                 vec![WireResultColumn {
@@ -231,15 +245,4 @@ impl KalamQueryParser {
         };
         (parameter_types, columns, layout)
     }
-}
-
-fn classification_error_to_pg(
-    error: kalamdb_sql::classifier::StatementClassificationError,
-) -> PgWireError {
-    let message = error.user_message().to_string();
-    PgWireError::UserError(Box::new(ErrorInfo::new(
-        "ERROR".to_string(),
-        "42601".to_string(),
-        message,
-    )))
 }

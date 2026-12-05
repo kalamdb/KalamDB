@@ -20,7 +20,7 @@ impl VectorSearchRuntime for EmptyVectorRuntime {
         &self,
         _table_id: &kalamdb_commons::models::TableId,
         _column_name: &str,
-        _session_user: &UserId,
+        _session_user: Option<&UserId>,
     ) -> datafusion::common::Result<Option<VectorSearchScope>> {
         Ok(None)
     }

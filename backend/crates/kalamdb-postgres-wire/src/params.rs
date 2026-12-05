@@ -1,9 +1,12 @@
 //! Convert PostgreSQL wire bind parameters into DataFusion `ScalarValue`s.
 
+use std::fmt::Write;
+
+use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime};
 use kalamdb_core::sql::ScalarValue;
 use pgwire::{
     api::{portal::Portal, Type},
-    error::PgWireResult,
+    error::{PgWireError, PgWireResult},
 };
 
 /// Decode all portal parameters as DataFusion scalars.
@@ -40,6 +43,40 @@ where
         // JDBC `setInt` binds INT4 (4 bytes). DataFusion often infers INT8 for
         // integer placeholders, which then fails with "failed to fill whole buffer".
         Type::INT2 | Type::INT4 | Type::INT8 => decode_integer_parameter(portal, index),
+        Type::UUID if portal.parameter_format.is_binary(index) => {
+            let value = portal.parameter::<Vec<u8>>(index, &Type::BYTEA)?;
+            match value {
+                None => Ok(ScalarValue::Null),
+                Some(bytes) => uuid::Uuid::from_slice(&bytes)
+                    .map(|id| ScalarValue::Utf8(Some(id.hyphenated().to_string())))
+                    .map_err(|error| PgWireError::FailedToParseParameter(Box::new(error))),
+            }
+        },
+        Type::NUMERIC if portal.parameter_format.is_binary(index) => {
+            let value = portal.parameter::<Vec<u8>>(index, &Type::BYTEA)?;
+            match value {
+                None => Ok(ScalarValue::Null),
+                Some(bytes) => numeric_to_text(&bytes)
+                    .map(|value| ScalarValue::Utf8(Some(value)))
+                    .map_err(|error| PgWireError::FailedToParseParameter(error.into())),
+            }
+        },
+        Type::DATE if portal.parameter_format.is_binary(index) => {
+            let value = portal.parameter::<NaiveDate>(index, &Type::DATE)?;
+            Ok(text_scalar(value.map(|value| value.to_string())))
+        },
+        Type::TIME if portal.parameter_format.is_binary(index) => {
+            let value = portal.parameter::<NaiveTime>(index, &Type::TIME)?;
+            Ok(text_scalar(value.map(|value| value.to_string())))
+        },
+        Type::TIMESTAMP if portal.parameter_format.is_binary(index) => {
+            let value = portal.parameter::<NaiveDateTime>(index, &Type::TIMESTAMP)?;
+            Ok(text_scalar(value.map(|value| value.to_string())))
+        },
+        Type::TIMESTAMPTZ if portal.parameter_format.is_binary(index) => {
+            let value = portal.parameter::<DateTime<FixedOffset>>(index, &Type::TIMESTAMPTZ)?;
+            Ok(text_scalar(value.map(|value| value.to_rfc3339())))
+        },
         Type::FLOAT4 => {
             let value: Option<f32> = portal.parameter(index, &Type::FLOAT4)?;
             Ok(value.map_or(ScalarValue::Null, |value| ScalarValue::Float32(Some(value))))
@@ -50,10 +87,7 @@ where
         },
         _ => {
             let text: Option<String> = portal.parameter(index, &Type::TEXT)?;
-            Ok(match text {
-                None => ScalarValue::Null,
-                Some(value) => ScalarValue::Utf8(Some(value)),
-            })
+            Ok(text_scalar(text))
         },
     }
 }
@@ -72,8 +106,79 @@ where
         return Ok(value.map_or(ScalarValue::Null, |value| ScalarValue::Int16(Some(value))));
     }
     let text: Option<String> = portal.parameter(index, &Type::TEXT)?;
-    Ok(match text {
-        None => ScalarValue::Null,
-        Some(value) => ScalarValue::Utf8(Some(value)),
-    })
+    Ok(text_scalar(text))
+}
+
+fn text_scalar(value: Option<String>) -> ScalarValue {
+    value.map_or(ScalarValue::Null, |value| ScalarValue::Utf8(Some(value)))
+}
+
+/// PostgreSQL NUMERIC uses signed base-10,000 groups and a separate decimal scale.
+/// Keep the exact value as text for Kalam's existing target-column coercion.
+fn numeric_to_text(bytes: &[u8]) -> Result<String, &'static str> {
+    let &[n1, n2, w1, w2, s1, s2, d1, d2, ref digits @ ..] = bytes else {
+        return Err("incomplete binary NUMERIC header");
+    };
+    let count = usize::from(u16::from_be_bytes([n1, n2]));
+    let weight = i32::from(i16::from_be_bytes([w1, w2]));
+    let sign = u16::from_be_bytes([s1, s2]);
+    let scale = usize::from(u16::from_be_bytes([d1, d2]));
+    if digits.len() != count * 2 || scale > 0x3fff {
+        return Err("invalid binary NUMERIC length or scale");
+    }
+    if sign != 0 && sign != 0x4000 {
+        return Err("non-finite binary NUMERIC is unsupported");
+    }
+    let groups = digits
+        .chunks_exact(2)
+        .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+        .collect::<Vec<_>>();
+    if groups.iter().any(|digit| *digit >= 10_000) {
+        return Err("invalid binary NUMERIC digit");
+    }
+    let group_at = |exponent| {
+        usize::try_from(weight - exponent)
+            .ok()
+            .and_then(|index| groups.get(index).copied())
+            .unwrap_or(0)
+    };
+    let mut value = String::new();
+    if sign == 0x4000 && groups.iter().any(|digit| *digit != 0) {
+        value.push('-');
+    }
+    let leading = weight.max(0);
+    write!(value, "{}", group_at(leading)).expect("writing to String cannot fail");
+    for exponent in (0..leading).rev() {
+        write!(value, "{:04}", group_at(exponent)).expect("writing to String cannot fail");
+    }
+    if scale != 0 {
+        value.push('.');
+        let fractional_start = value.len();
+        for group in 1..=scale.div_ceil(4) {
+            write!(value, "{:04}", group_at(-(group as i32)))
+                .expect("writing to String cannot fail");
+        }
+        value.truncate(fractional_start + scale);
+    }
+    Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::numeric_to_text;
+
+    #[test]
+    fn numeric_binary_bind_preserves_scale_weight_and_sign() {
+        assert_eq!(
+            numeric_to_text(&[0, 2, 0, 0, 0, 0, 0, 4, 0, 123, 17, 215]),
+            Ok("123.4567".to_owned())
+        );
+        assert_eq!(
+            numeric_to_text(&[0, 1, 255, 254, 64, 0, 0, 6, 0, 100]),
+            Ok("-0.000001".to_owned())
+        );
+        assert_eq!(numeric_to_text(&[0, 1, 0, 1, 0, 0, 0, 3, 0, 1]), Ok("10000.000".to_owned()));
+        assert!(numeric_to_text(&[0, 1, 0, 0, 0, 0, 0, 0]).is_err());
+        assert!(numeric_to_text(&[0, 1, 0, 0, 0, 0, 0, 0, 39, 16]).is_err());
+    }
 }

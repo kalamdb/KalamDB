@@ -5,7 +5,10 @@
 
 use kalamdb_commons::{SchemaId, TableId};
 use sqlparser::{
-    ast::{Expr, ObjectName, ObjectNamePart, SetExpr, Statement, TableFactor, TableObject},
+    ast::{
+        Expr, FromTable, Ident, LimitClause, ObjectName, ObjectNamePart, Query, SetExpr, Statement,
+        TableFactor, TableObject, Value, Visit, VisitMut, Visitor, VisitorMut,
+    },
     dialect::Dialect,
     parser::{Parser, ParserError, ParserOptions},
     tokenizer::{Span, Token},
@@ -85,8 +88,127 @@ pub fn parse_statement_for_datafusion(
         }
         statement
     };
+    if let Statement::Query(query) = &mut statement {
+        // DataFusion accepts these AST nodes without acquiring a database lock.
+        if Visit::visit(query.as_ref(), &mut RowLockCheck).is_break() {
+            return Err(ParserError::ParserError(
+                "SQLSTATE 0A000: SELECT row locking is not supported".to_string(),
+            ));
+        }
+        lower_fetch_only(query);
+    }
     super::sort_alias::disambiguate_order_by_output_names(&mut statement);
     Ok(statement)
+}
+
+struct RowLockCheck;
+
+impl Visitor for RowLockCheck {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, query: &Query) -> std::ops::ControlFlow<()> {
+        if query.locks.is_empty() {
+            std::ops::ControlFlow::Continue(())
+        } else {
+            std::ops::ControlFlow::Break(())
+        }
+    }
+}
+
+/// DataFusion supports LIMIT/OFFSET, so lower the equivalent FETCH ONLY syntax.
+fn lower_fetch_only(query: &mut Query) {
+    let Some(fetch) = &query.fetch else {
+        return;
+    };
+    if fetch.percent || fetch.with_ties {
+        return;
+    }
+    let offset = match &mut query.limit_clause {
+        None => None,
+        Some(LimitClause::LimitOffset {
+            limit: None,
+            offset,
+            limit_by,
+        }) if limit_by.is_empty() => offset.take(),
+        Some(_) => return,
+    };
+    if let Some(fetch) = query.fetch.take() {
+        query.limit_clause = Some(LimitClause::LimitOffset {
+            limit: Some(
+                fetch
+                    .quantity
+                    .unwrap_or_else(|| Expr::Value(Value::Number("1".to_owned(), false).into())),
+            ),
+            offset,
+            limit_by: Vec::new(),
+        });
+    }
+}
+
+/// DataFusion binds a single-table DELETE predicate against the real table name.
+pub fn normalize_delete_target_alias(statement: &mut Statement) {
+    let Statement::Delete(delete) = statement else {
+        return;
+    };
+    if delete.using.is_some() || delete.returning.is_some() {
+        return;
+    }
+    let (FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables)) = &delete.from;
+    let [target] = tables.as_slice() else {
+        return;
+    };
+    let TableFactor::Table {
+        alias: Some(alias), ..
+    } = &target.relation
+    else {
+        return;
+    };
+    if !target.joins.is_empty() || !alias.columns.is_empty() {
+        return;
+    }
+    if let Some(predicate) = &mut delete.selection {
+        // Leave subquery scopes intact. The equivalent unqualified predicate
+        // applies only to a DELETE with a single target and no nested query.
+        let mut normalized = predicate.clone();
+        if VisitMut::visit(&mut normalized, &mut DeleteAlias(&alias.name)).is_continue() {
+            *predicate = normalized;
+        }
+    }
+}
+
+struct DeleteAlias<'a>(&'a Ident);
+
+impl VisitorMut for DeleteAlias<'_> {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _: &mut Query) -> std::ops::ControlFlow<()> {
+        std::ops::ControlFlow::Break(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &mut Expr) -> std::ops::ControlFlow<()> {
+        if let Expr::CompoundIdentifier(parts) = expr {
+            if let [qualifier, column] = parts.as_slice() {
+                if aliases_match(qualifier, self.0) {
+                    *expr = Expr::Identifier(column.clone());
+                }
+            }
+        }
+        std::ops::ControlFlow::Continue(())
+    }
+}
+
+fn aliases_match(left: &Ident, right: &Ident) -> bool {
+    if left.quote_style.is_none() && right.quote_style.is_none() {
+        return left.value.eq_ignore_ascii_case(&right.value);
+    }
+    let normalized = |ident: &Ident| {
+        if ident.quote_style.is_some() {
+            ident.value.clone()
+        } else {
+            ident.value.to_ascii_lowercase()
+        }
+    };
+    normalized(left) == normalized(right)
 }
 
 /// Apply text-level compat rewrites needed only for complex JDBC/DBeaver/Tabularis catalog
@@ -646,6 +768,52 @@ mod tests {
     use sqlparser::dialect::GenericDialect;
 
     use super::*;
+
+    #[test]
+    fn delete_alias_uses_postgres_identifier_case() {
+        for (sql, expected) in [
+            (
+                r#"DELETE FROM records AS "entry" WHERE ENTRY.id = $1"#,
+                r#"DELETE FROM records AS "entry" WHERE id = $1"#,
+            ),
+            (
+                r#"DELETE FROM records AS "ENTRY" WHERE ENTRY.id = $1"#,
+                r#"DELETE FROM records AS "ENTRY" WHERE ENTRY.id = $1"#,
+            ),
+        ] {
+            let mut statement = parse_statement_for_datafusion(sql).unwrap();
+            normalize_delete_target_alias(&mut statement);
+            assert_eq!(statement.to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn rejects_row_locks_in_top_level_and_nested_selects() {
+        for sql in [
+            "SELECT id FROM records FOR UPDATE",
+            "SELECT * FROM (SELECT id FROM records FOR UPDATE) AS inner_query",
+        ] {
+            let error = parse_statement_for_datafusion(sql).unwrap_err().to_string();
+            assert!(error.contains("SQLSTATE 0A000"), "{error}");
+        }
+    }
+
+    #[test]
+    fn fetch_only_preserves_offset_and_defaults_to_one_row() {
+        for (sql, expected) in [
+            (
+                "SELECT id FROM records ORDER BY id OFFSET $1 ROWS FETCH NEXT $2 ROWS ONLY",
+                "SELECT id FROM records ORDER BY id LIMIT $2 OFFSET $1 ROWS",
+            ),
+            ("SELECT id FROM records FETCH FIRST ROW ONLY", "SELECT id FROM records LIMIT 1"),
+            (
+                "SELECT id FROM records ORDER BY id FETCH FIRST 2 ROWS WITH TIES",
+                "SELECT id FROM records ORDER BY id FETCH FIRST 2 ROWS WITH TIES",
+            ),
+        ] {
+            assert_eq!(parse_statement_for_datafusion(sql).unwrap().to_string(), expected);
+        }
+    }
 
     #[test]
     fn extract_day_plans_as_date_part() {

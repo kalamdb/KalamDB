@@ -1110,7 +1110,10 @@ impl kalamdb_transactions::TransactionEngine for TransactionCoordinator {
         TransactionCoordinator::commit(self, transaction_id)
             .await
             .map(|_| ())
-            .map_err(kalamdb_transactions::TransactionEngineError::operation)
+            .map_err(|error| kalamdb_transactions::TransactionEngineError::Sql {
+                sqlstate: error.sqlstate(),
+                message: error.user_message().into_owned(),
+            })
     }
 
     async fn rollback(
