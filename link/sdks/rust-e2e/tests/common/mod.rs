@@ -142,7 +142,7 @@ async fn ensure_server_setup(
     base_url: &str,
     root_password: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let client = Client::builder().timeout(AUTO_SERVER_HTTP_TIMEOUT).build()?;
+    let client = ({ let _ = rustls::crypto::aws_lc_rs::default_provider().install_default(); reqwest::Client::builder() }).timeout(AUTO_SERVER_HTTP_TIMEOUT).build()?;
     let deadline = Instant::now() + AUTO_SERVER_READY_TIMEOUT;
     let mut last_err = String::new();
 
@@ -216,7 +216,7 @@ async fn fetch_access_token(
     username: &str,
     password: &str,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let client = Client::builder().timeout(AUTO_SERVER_HTTP_TIMEOUT).build()?;
+    let client = ({ let _ = rustls::crypto::aws_lc_rs::default_provider().install_default(); reqwest::Client::builder() }).timeout(AUTO_SERVER_HTTP_TIMEOUT).build()?;
     let deadline = Instant::now() + AUTO_SERVER_READY_TIMEOUT;
     let mut last_err = String::new();
 
@@ -375,7 +375,10 @@ pub fn isolated_server_url() -> &'static str {
 
 pub async fn is_server_running() -> bool {
     // Use the status endpoint which doesn't require authentication
-    match reqwest::Client::new()
+    match ({
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        reqwest::Client::builder().build().expect("HTTP client")
+    })
         .get(format!("{}/v1/api/auth/status", server_url()))
         .timeout(Duration::from_secs(2))
         .send()

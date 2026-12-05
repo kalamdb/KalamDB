@@ -28,6 +28,14 @@ fn ensure_rustls_crypto_provider() {
     });
 }
 
+/// Install aws-lc-rs before any `reqwest::Client::build()` in this process
+/// (including unit/e2e tests that never call `KalamLinkClient::builder()`).
+#[cfg(all(feature = "tokio-runtime", not(target_arch = "wasm32")))]
+#[ctor::ctor(unsafe)]
+fn install_rustls_provider_before_main() {
+    ensure_rustls_crypto_provider();
+}
+
 /// Cache one rustls client config so each `reqwest::Client::build()` does not
 /// reload macOS Keychain / platform native roots (~80ms, serialized).
 pub(crate) fn shared_rustls_client_config() -> rustls::ClientConfig {

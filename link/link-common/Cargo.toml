@@ -30,6 +30,7 @@ miniz_oxide = { workspace = true, optional = true }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rustls = { workspace = true, features = ["aws_lc_rs"], optional = true }
 rustls-native-certs = { workspace = true, optional = true }
+ctor = { workspace = true, optional = true }
 
 [features]
 default = []
@@ -40,7 +41,7 @@ client-core = [
 	"dep:log",
 	"dep:miniz_oxide",
 ]
-tokio-runtime = ["client-core", "tokio", "reqwest", "tokio-tungstenite", "bytes", "dep:rustls", "dep:rustls-native-certs"]
+tokio-runtime = ["client-core", "tokio", "reqwest", "tokio-tungstenite", "bytes", "dep:rustls", "dep:rustls-native-certs", "dep:ctor"]
 auth-flows = []
 setup = []
 healthcheck = []
