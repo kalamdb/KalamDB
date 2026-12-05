@@ -42,6 +42,8 @@ toml = { workspace = true }
 url = { workspace = true }
 reqwest = { workspace = true }
 openidconnect = { workspace = true }
+# Process-wide rustls CryptoProvider for OIDC/JWKS HTTPS (reqwest no-provider).
+rustls = { workspace = true, features = ["aws_lc_rs"] }
 
 # Secure password input
 rpassword = { workspace = true }

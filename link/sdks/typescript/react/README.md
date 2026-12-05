@@ -2,6 +2,8 @@
 
 React bindings for KalamDB live queries. The package exposes hook-first APIs plus thin component wrappers over the shared `@kalamdb/client` live controller.
 
+Post-quantum TLS follows the runtime (see `@kalamdb/client`): official Node.js **24.5.0+** / **22.20.0+** bundle OpenSSL 3.5 and prefer X25519MLKEM768; browsers use the platform TLS stack.
+
 ## Install
 
 ```bash

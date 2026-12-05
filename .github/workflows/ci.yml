@@ -6,6 +6,16 @@ permissions:
   pull-requests: write
 
 on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    paths:
+      - 'Cargo.lock'
+      - '**/Cargo.toml'
+      - '.cargo/audit.toml'
+      - '**/package-lock.json'
+      - '.github/workflows/**'
   schedule:
     - cron: "0 3 * * *"
   workflow_dispatch:  # Allow manual trigger
