@@ -4,7 +4,7 @@ Drizzle ORM driver, KalamDB table helpers, live table helpers, and schema genera
 
 Use this package with `@kalamdb/client` when you want Drizzle-style queries in a browser app, admin UI, or Node service. Use `@kalamdb/consumer` separately for topic workers and agents. Use the same generated table definitions with `@kalamdb/react` when a React UI needs typed live-query hooks and component wrappers.
 
-Post-quantum TLS follows the runtime (see `@kalamdb/client`): official Node.js **24.5.0+** / **22.20.0+** bundle OpenSSL 3.5 and prefer X25519MLKEM768; browsers use the platform TLS stack.
+Post-quantum TLS follows the runtime (see `@kalamdb/client`): official Node.js **24.5.0+** / **22.20.0+** bundle OpenSSL 3.5 and prefer X25519MLKEM768 when the peer offers it.
 
 ## Install
 

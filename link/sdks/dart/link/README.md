@@ -11,7 +11,7 @@ The official [KalamDB](https://kalamdb.org) **Flutter database SDK**. Execute SQ
 
 **Platforms:** the current package declares Android and iOS support. Other platforms should not be assumed supported without checking published native artifacts. A running KalamDB server is required for remote operations.
 
-**Post-quantum TLS:** hybrid X25519MLKEM768 depends on the platform TLS stack (Android / iOS system libraries), not on Dart application code. Prefer a KalamDB server and reverse proxy that offer the hybrid group; see `docs/security/tls-and-secrets.md`.
+**Post-quantum TLS:** hybrid X25519MLKEM768 depends on the TLS stack in the packaged native client (rustls with the aws-lc-rs provider), not on Dart application code. Prefer a KalamDB server and reverse proxy that offer the hybrid group; see `docs/security/tls-and-secrets.md`.
 
 → **[Docs](https://kalamdb.org/docs/dart-sdk)** · [Setup](https://kalamdb.org/docs/dart-sdk/setup) · [Kalam Sync](https://kalamdb.org/docs/dart-sdk/sync) · [GitHub](https://github.com/kalamdb/KalamDB)
 

@@ -537,8 +537,14 @@ jobs:
           echo "Error: JUnit XML report not found at target/nextest/ci/junit.xml"
           exit 1
 
+      # dorny/test-reporter creates a check run; fork PR tokens are read-only,
+      # so publishing there fails the job even when nextest passed.
       - name: Publish test report
-        if: always() && hashFiles('target/nextest/ci/junit.xml') != ''
+        if: >-
+          always()
+          && hashFiles('target/nextest/ci/junit.xml') != ''
+          && (github.event_name != 'pull_request'
+              || github.event.pull_request.head.repo.full_name == github.repository)
         uses: dorny/test-reporter@v1
         with:
           name: nextest
