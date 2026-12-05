@@ -4,6 +4,14 @@
 // SINGLE SOURCE OF TRUTH: All authentication logic goes through the `unified` module.
 // Both HTTP (/sql endpoint) and WebSocket handlers use the same authentication flow.
 
+// Unit-test binaries never enter server/cli `main()`. Install aws-lc-rs only for
+// this crate's tests so production SDK consumers can still set the provider.
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn install_rustls_provider_for_tests() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
 mod oidc;
 
 pub mod errors;

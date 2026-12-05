@@ -575,6 +575,7 @@ mod tests {
 
     #[actix_web::test]
     async fn live_dex_id_token_validates_when_local_provider_is_up() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(3))
             .build()
