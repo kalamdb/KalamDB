@@ -86,6 +86,9 @@ async fn exchange_authorization_code(
         .client_id_str()
         .ok_or_else(|| "auth.oidc.client_id is required".to_string())?;
     let issuer = IssuerUrl::new(issuer.to_string()).map_err(|error| error.to_string())?;
+    // Workspace reqwest is rustls-tls-*-no-provider; process provider comes from
+    // server/cli main (or install_default here for library/test call sites).
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let http_client = OidcHttpClient::builder()
         .redirect(openidconnect::reqwest::redirect::Policy::none())
         .build()

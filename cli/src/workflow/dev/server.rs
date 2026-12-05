@@ -325,7 +325,7 @@ fn parse_server_version_output(output: &str) -> Option<String> {
 
 /// Download and install the managed `kalamdb-server` release matching `version`.
 pub async fn install_managed_server_version(version: &str, show_progress: bool) -> Result<PathBuf> {
-    let client = reqwest::Client::builder()
+    let client = crate::http::client_builder()
         .timeout(Duration::from_secs(60))
         .user_agent(format!("kalam-cli/{}", env!("CARGO_PKG_VERSION")))
         .build()
@@ -526,7 +526,7 @@ pub async fn wait_for_server_ready(
     output: &WorkflowOutput,
     supervisor: &mut ProcessSupervisor,
 ) -> Result<()> {
-    let client = reqwest::Client::builder()
+    let client = crate::http::client_builder()
         .timeout(Duration::from_secs(2))
         .build()
         .map_err(|e| CLIError::ConfigurationError(format!("failed to build http client: {e}")))?;
@@ -590,7 +590,7 @@ pub async fn wait_for_http_ready(server_url: &str, pid: Option<u32>) -> Result<(
 }
 
 pub async fn server_already_ready(server_url: &str) -> bool {
-    let Ok(client) = reqwest::Client::builder().timeout(Duration::from_secs(2)).build() else {
+    let Ok(client) = crate::http::client_builder().timeout(Duration::from_secs(2)).build() else {
         return false;
     };
 

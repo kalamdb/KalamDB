@@ -78,7 +78,10 @@ async fn post_login(
     user: &str,
     password: &str,
 ) -> Result<(StatusCode, String)> {
-    let response = reqwest::Client::new()
+    let response = ({
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        reqwest::Client::builder().build().expect("HTTP client")
+    })
         .post(format!("{}/v1/api/auth/login", server.base_url()))
         .json(&json!({ "user": user, "password": password }))
         .send()
@@ -193,7 +196,10 @@ async fn local_disabled_blocks_password_setup_bootstrap() -> Result<()> {
         },
         |server| {
             Box::pin(async move {
-                let client = reqwest::Client::new();
+                let client = ({
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        reqwest::Client::builder().build().expect("HTTP client")
+    });
                 let status = client
                     .get(format!("{}/v1/api/auth/status", server.base_url()))
                     .send()

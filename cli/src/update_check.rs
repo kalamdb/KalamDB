@@ -87,7 +87,7 @@ pub async fn fetch_release_cli_build_date(
 }
 
 pub async fn check_for_update(timeout: Duration) -> Result<Option<UpdateAvailability>> {
-    let client = reqwest::Client::builder()
+    let client = crate::http::client_builder()
         .timeout(timeout)
         .user_agent(format!("kalam-cli/{}", CLI_VERSION))
         .build()

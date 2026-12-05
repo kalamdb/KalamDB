@@ -7,7 +7,8 @@
 #   battle-tested path for C++ native deps.
 # - ubuntu-22.04 only ships glibc 2.35 (misses RHEL 8 / Ubuntu 20.04 / Debian 11).
 # - AlmaLinux 8 / manylinux_2_28 is glibc 2.28 and matches the RHEL 8 baseline.
-FROM quay.io/pypa/manylinux_2_28_x86_64
+# Digested pin of quay.io/pypa/manylinux_2_28_x86_64:latest (2026-12-05).
+FROM quay.io/pypa/manylinux_2_28_x86_64@sha256:e611e68aec0e2f59913624fdfd339c007eca78f529f78b104086c6545d3cdd22
 
 ARG RUST_VERSION=1.99.1
 
