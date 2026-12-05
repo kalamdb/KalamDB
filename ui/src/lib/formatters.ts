@@ -102,8 +102,17 @@ export function formatTimestamp(
         ? extractTimestampUnit(dataType)
         : null;
     
-    // Convert to milliseconds
-    const ms = toMilliseconds(value, unit);
+    const numericValue = typeof value === 'string' && /^-?\d+$/.test(value.trim())
+      ? Number(value)
+      : value;
+    let ms: number;
+    if (dataType && /^Date32$/i.test(dataType) && typeof numericValue === 'number') {
+      ms = numericValue * 86_400_000;
+    } else if (dataType && /^Date64$/i.test(dataType) && typeof numericValue === 'number') {
+      ms = numericValue;
+    } else {
+      ms = toMilliseconds(value, unit);
+    }
     
     if (isNaN(ms)) {
       return String(value);
