@@ -63,6 +63,7 @@ libc = { workspace = true }
 futures-util = { workspace = true }
 reqwest = { workspace = true }
 openidconnect = { workspace = true }
+rustls = { workspace = true, features = ["aws_lc_rs"] }
 
 # Base64 encoding/decoding
 base64 = { workspace = true }
