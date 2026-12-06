@@ -24,8 +24,14 @@ Usage:
   bash link/sdks/sync-versions.sh --rust-publish-deps [--version VERSION]
   bash link/sdks/sync-versions.sh --rust-publish-deps-restore
 
-Default mode syncs TypeScript, Dart, Python, and versions.json to the root
-Cargo workspace version.
+Default mode keeps the language SDK packages where they are when the server
+release stays on the same major version. A patch such as 0.9.1 -> 0.9.2, or a
+minor such as 0.9.1 -> 0.10.0, does not rewrite TypeScript, Dart, Python, or
+the Rust client. A new major version, such as 0.9.1 -> 1.0.0, updates those
+packages to the server version.
+
+The npm CLI package always follows the server version because it downloads
+that server release. versions.json is regenerated either way.
 
 Rust publish modes update [workspace.dependencies] path entries used by the
 kalam-client crates.io publish chain:
@@ -197,6 +203,7 @@ TS_PACKAGE_JSON_FILES=(
 )
 
 for file in "$ROOT_CARGO" "$VERSIONS_SCRIPT" "$PYTHON_PYPROJECT" "$PYTHON_CARGO" \
+  "$SDKS_DIR/rust/Cargo.toml" \
   "$DART_LINK_PUBSPEC" "$DART_SYNC_PUBSPEC" "$DART_GENERATOR_PUBSPEC" \
   "${TS_PACKAGE_JSON_FILES[@]}"; do
   if [[ ! -f "$file" ]]; then
@@ -205,20 +212,77 @@ for file in "$ROOT_CARGO" "$VERSIONS_SCRIPT" "$PYTHON_PYPROJECT" "$PYTHON_CARGO"
   fi
 done
 
-VERSION_INFO_RAW="$({
-  python3 - "$ROOT_CARGO" <<'PY'
+PLAN="$(python3 "$VERSIONS_SCRIPT" release-sync-plan)"
+ROOT_VERSION="$(printf '%s\n' "$PLAN" | awk -F= '$1=="server" {print $2}')"
+PREVIOUS_VERSION="$(printf '%s\n' "$PLAN" | awk -F= '$1=="previous" {print $2}')"
+BUMP="$(printf '%s\n' "$PLAN" | awk -F= '$1=="bump" {print $2}')"
+UPDATE_SDKS="$(printf '%s\n' "$PLAN" | awk -F= '$1=="update_sdks" {print $2}')"
+
+if [[ -z "$ROOT_VERSION" || -z "$BUMP" || -z "$UPDATE_SDKS" ]]; then
+  echo "Failed to read the release sync plan" >&2
+  printf '%s\n' "$PLAN" >&2
+  exit 1
+fi
+
+echo "Server version $PREVIOUS_VERSION -> $ROOT_VERSION ($BUMP)"
+
+if [[ "$UPDATE_SDKS" == "true" ]]; then
+  echo "Major version changed. Updating SDK packages to $ROOT_VERSION"
+else
+  echo "Leaving SDK packages unchanged. Minor and patch server releases do not move them."
+fi
+
+python3 - "$ROOT_VERSION" "$TS_DIR/cli/package.json" "$TS_DIR/cli/package-lock.json" <<'PY'
+import re
 import sys
-import tomllib
 from pathlib import Path
 
-cargo_path = Path(sys.argv[1])
-workspace = tomllib.loads(cargo_path.read_text(encoding="utf-8"))
-version = workspace["workspace"]["package"]["version"]
+version = sys.argv[1]
+package_path = Path(sys.argv[2])
+lock_path = Path(sys.argv[3])
+
+def replace_version(text: str) -> str:
+    updated, count = re.subn(
+        r'("version"\s*:\s*")[^"]+"',
+        rf'\g<1>{version}"',
+        text,
+        count=1,
+    )
+    if count != 1:
+        raise SystemExit(f"Failed to update version in {package_path}")
+    return updated
+
+package_path.write_text(replace_version(package_path.read_text(encoding="utf-8")), encoding="utf-8")
+print(f"Updated @kalamdb/cli ({package_path.name}): version -> {version}")
+
+lock_text = lock_path.read_text(encoding="utf-8")
+lock_updated, lock_count = re.subn(
+    r'("name"\s*:\s*"@kalamdb/cli"\s*,\n\s*"version"\s*:\s*")[^"]+"',
+    rf'\g<1>{version}"',
+    lock_text,
+)
+if lock_count < 1:
+    raise SystemExit(f"Failed to update version in {lock_path}")
+lock_path.write_text(lock_updated, encoding="utf-8")
+print(f"Updated {lock_path.name}: @kalamdb/cli version -> {version}")
+PY
+
+if [[ "$UPDATE_SDKS" != "true" ]]; then
+  python3 "$VERSIONS_SCRIPT" sync --write
+  python3 "$VERSIONS_SCRIPT" verify
+  echo "Server version is updated. SDK packages were left unchanged."
+  exit 0
+fi
+
+VERSION_INFO_RAW="$({
+  python3 - "$ROOT_VERSION" <<'PY'
+import sys
+
+version = sys.argv[1]
 base = version.split("-", 1)[0]
-major, minor, patch = base.split(".")
+major, minor, _patch = base.split(".")
 upper_bound = f"{major}.{int(minor) + 1}.0"
 lower_bound = f"{base}-0" if "-" in version else base
-
 print(version)
 print(f">={lower_bound} <{upper_bound}")
 PY
@@ -227,7 +291,6 @@ PY
 ROOT_VERSION="${VERSION_INFO_RAW%%$'\n'*}"
 INTERNAL_RANGE="${VERSION_INFO_RAW#*$'\n'}"
 
-echo "Syncing SDK package versions to root Cargo workspace version $ROOT_VERSION"
 echo "Using SDK internal dependency range $INTERNAL_RANGE"
 
 python3 - \
@@ -239,6 +302,8 @@ python3 - \
   "$DART_SYNC_PUBSPEC" \
   "$DART_GENERATOR_PUBSPEC" \
   "$PYTHON_PYPROJECT" \
+  "$PYTHON_CARGO" \
+  "$SDKS_DIR/rust/Cargo.toml" \
   "${TS_PACKAGE_JSON_FILES[@]}" <<'PY'
 import json
 import re
@@ -253,7 +318,9 @@ dart_link_pubspec = Path(sys.argv[5])
 dart_sync_pubspec = Path(sys.argv[6])
 dart_generator_pubspec = Path(sys.argv[7])
 python_pyproject = Path(sys.argv[8])
-typescript_packages = [Path(value) for value in sys.argv[9:]]
+python_cargo = Path(sys.argv[9])
+rust_cargo = Path(sys.argv[10])
+typescript_packages = [Path(value) for value in sys.argv[11:]]
 internal_packages = {
     "@kalamdb/client",
     "@kalamdb/consumer",
@@ -347,6 +414,8 @@ for dart_pubspec in (
 update_yaml_dependency(dart_sync_pubspec, "kalam_link", internal_range)
 update_yaml_dependency(dart_generator_pubspec, "kalam_sync", internal_range)
 update_toml_section_version(python_pyproject, "project", root_version)
+update_toml_section_version(python_cargo, "package", root_version)
+update_toml_section_version(rust_cargo, "package", root_version)
 PY
 
 python3 "$VERSIONS_SCRIPT" sync --write

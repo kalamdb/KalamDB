@@ -196,11 +196,35 @@ def version_stability(version: str) -> str:
 
 
 def compatible_core_track(core_version: str) -> str:
-    core_base = core_version.split("-", 1)[0]
-    parts = core_base.split(".")
-    if len(parts) < 2:
-        raise VersionError(f"Unsupported core version format: {core_version}")
-    return f"{parts[0]}.{parts[1]}.x"
+    major, minor, _patch = numeric_version(core_version)
+    return f"{major}.{minor}.x"
+
+
+def numeric_version(version: str) -> tuple[int, int, int]:
+    core = version.split("-", 1)[0]
+    parts = core.split(".")
+    if len(parts) != 3 or any(not part.isdigit() for part in parts):
+        raise VersionError(f"Unsupported version format: {version}")
+    return int(parts[0]), int(parts[1]), int(parts[2])
+
+
+def release_bump(previous: str, current: str) -> str:
+    """Classify a server release relative to the previous server version."""
+    if previous == current:
+        return "same"
+    old = numeric_version(previous)
+    new = numeric_version(current)
+    if new[0] != old[0]:
+        return "major"
+    if new[1] != old[1]:
+        return "minor"
+    return "patch"
+
+
+def sdk_versions_follow_server(server_version: str, sdk_versions: list[str]) -> bool:
+    """SDK packages move only forward onto a new server major version."""
+    server_major = numeric_version(server_version)[0]
+    return any(numeric_version(version)[0] < server_major for version in sdk_versions)
 
 
 def get_workspace_version() -> str:
@@ -393,11 +417,9 @@ def build_versions_manifest(existing: dict[str, Any] | None) -> dict[str, Any]:
     require_workspace_version(BACKEND_CARGO)
     require_workspace_version(CLI_CARGO)
     require_workspace_version(PG_CARGO)
-    require_workspace_version(RUST_SDK_CARGO)
 
     core_version = get_workspace_version()
     core_stability = version_stability(core_version)
-    compatible_core = compatible_core_track(core_version)
 
     rust_sdk_package = get_cargo_package(RUST_SDK_CARGO)
     python_package = get_python_package()
@@ -467,14 +489,14 @@ def build_versions_manifest(existing: dict[str, Any] | None) -> dict[str, Any]:
                     "typescript",
                     ts_client["name"],
                     shared_typescript_version,
-                    compatible_core,
+                    compatible_core_track(shared_typescript_version),
                 ),
                 ts_orm["name"]: build_package_entry(
                     existing,
                     "typescript",
                     ts_orm["name"],
                     shared_typescript_version,
-                    compatible_core,
+                    compatible_core_track(shared_typescript_version),
                     filter_internal_dependencies(ts_orm),
                 ),
                 ts_consumer["name"]: build_package_entry(
@@ -482,7 +504,7 @@ def build_versions_manifest(existing: dict[str, Any] | None) -> dict[str, Any]:
                     "typescript",
                     ts_consumer["name"],
                     shared_typescript_version,
-                    compatible_core,
+                    compatible_core_track(shared_typescript_version),
                     filter_internal_dependencies(ts_consumer),
                 ),
                 ts_react["name"]: build_package_entry(
@@ -490,7 +512,7 @@ def build_versions_manifest(existing: dict[str, Any] | None) -> dict[str, Any]:
                     "typescript",
                     ts_react["name"],
                     shared_typescript_version,
-                    compatible_core,
+                    compatible_core_track(shared_typescript_version),
                     filter_internal_dependencies(ts_react),
                 ),
             },
@@ -500,7 +522,7 @@ def build_versions_manifest(existing: dict[str, Any] | None) -> dict[str, Any]:
                     "python",
                     python_package["name"],
                     python_package["version"],
-                    compatible_core,
+                    compatible_core_track(python_package["version"]),
                 )
             },
             "npm": {
@@ -517,12 +539,14 @@ def build_versions_manifest(existing: dict[str, Any] | None) -> dict[str, Any]:
                     existing,
                     "rust",
                     rust_sdk_package["name"],
-                    core_version,
-                    core_version,
+                    rust_sdk_package["version"],
+                    rust_sdk_package["version"],
                 )
             },
             "dart": {
-                name: build_package_entry(existing, "dart", name, version, compatible_core)
+                name: build_package_entry(
+                    existing, "dart", name, version, compatible_core_track(version)
+                )
                 for name, version in dart_packages.items()
             },
         },
@@ -651,6 +675,36 @@ def mark_published(group: str, names: list[str], version: str | None, write: boo
     return 0
 
 
+def sdk_package_versions() -> list[str]:
+    rust_version = get_cargo_package(RUST_SDK_CARGO)["version"]
+    python_version = get_python_package()["version"]
+    dart_link_version = read_pubspec_name_and_version(DART_LINK_PUBSPEC)[1]
+    typescript_version = get_package_json(TS_CLIENT_PACKAGE)["version"]
+    return [rust_version, python_version, dart_link_version, typescript_version]
+
+
+def release_sync_plan() -> int:
+    """Tell sync-versions.sh whether this server release moves SDK packages."""
+    server = get_workspace_version()
+    existing = load_existing_versions() or {}
+    previous = ((existing.get("channels") or {}).get("latest") or {}).get("core") or server
+    if not isinstance(previous, str):
+        previous = server
+    update_sdks = sdk_versions_follow_server(server, sdk_package_versions())
+    sys.stdout.write(
+        "\n".join(
+            [
+                f"server={server}",
+                f"previous={previous}",
+                f"bump={release_bump(previous, server)}",
+                f"update_sdks={'true' if update_sdks else 'false'}",
+            ]
+        )
+        + "\n"
+    )
+    return 0
+
+
 def emit_github_outputs(output_path: Path | None, repository: str | None) -> int:
     outputs = github_outputs(repository)
     lines = [f"{key}={value}" for key, value in outputs.items()]
@@ -671,6 +725,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     verify_parser = subparsers.add_parser("verify", help="Fail if versions.json is out of sync")
     verify_parser.set_defaults(func=lambda args: ensure_manifest_matches())
+
+    plan_parser = subparsers.add_parser(
+        "release-sync-plan",
+        help="Report whether a server release should move SDK package versions",
+    )
+    plan_parser.set_defaults(func=lambda args: release_sync_plan())
 
     sync_parser = subparsers.add_parser("sync", help="Regenerate versions.json")
     sync_parser.add_argument("--write", action="store_true", help="Write the generated manifest to versions.json")
