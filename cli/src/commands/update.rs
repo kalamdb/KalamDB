@@ -18,7 +18,7 @@ use crate::args::{Cli, UpdateArgs};
 const RELEASE_BASE_URL_ENV: &str = "KALAM_CLI_RELEASE_BASE_URL";
 
 pub async fn handle_update(cli: &Cli, args: &UpdateArgs) -> Result<bool> {
-    let client = reqwest::Client::builder()
+    let client = kalam_cli::http::client_builder()
         .timeout(Duration::from_secs(cli.timeout.max(30)))
         .user_agent(format!("kalam-cli/{}", CLI_VERSION))
         .build()

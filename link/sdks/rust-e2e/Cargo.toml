@@ -19,6 +19,7 @@ tokio-netem = { workspace = true }
 tempfile = { workspace = true }
 ntest = { workspace = true }
 reqwest = { workspace = true }
+rustls = { workspace = true, features = ["aws_lc_rs"] }
 serde_json = { workspace = true }
 
 [[test]]

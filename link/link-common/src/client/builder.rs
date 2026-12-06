@@ -24,6 +24,9 @@ fn ensure_rustls_crypto_provider() {
     static INSTALL_RUSTLS_PROVIDER: Once = Once::new();
 
     INSTALL_RUSTLS_PROVIDER.call_once(|| {
+        // Lazy fallback only: do not install from a process constructor. Apps
+        // may call install_default() in main(); a ctor would win the write-once
+        // slot first and panic those callers.
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     });
 }

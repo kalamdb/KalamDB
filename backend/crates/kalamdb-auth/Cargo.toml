@@ -50,6 +50,9 @@ tracing = { workspace = true }
 # Async runtime
 tokio = { workspace = true }
 reqwest = { workspace = true }
+# Process CryptoProvider for reqwest rustls-tls-*-no-provider (OIDC/JWKS HTTPS).
+rustls = { workspace = true, features = ["aws_lc_rs"] }
+ctor = { workspace = true }
 ipnet = { workspace = true }
 moka = { workspace = true }
 

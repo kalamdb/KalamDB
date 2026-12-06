@@ -2,6 +2,13 @@
 //!
 //! This library exposes server modules for integration testing.
 
+/// Install aws-lc-rs before any `reqwest::Client::build()` / rustls config in
+/// this process (covers integration tests that never enter `main()`).
+#[ctor::ctor(unsafe)]
+fn install_rustls_provider_before_main() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
 pub mod connection_guard;
 pub mod http_runtime;
 pub mod http_server;

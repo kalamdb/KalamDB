@@ -32,6 +32,9 @@ use terminal_input::prompt_password;
 
 #[tokio::main]
 async fn main() {
+    // Install aws-lc-rs before any HTTPS (OIDC/JWKS via reqwest no-provider).
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
     if let Err(e) = run().await {
         print_cli_error(&e);
         std::process::exit(1);

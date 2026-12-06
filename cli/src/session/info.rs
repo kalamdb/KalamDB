@@ -27,7 +27,7 @@ struct SessionUserInfo {
 impl CLISession {
     async fn fetch_session_user_info(&self) -> Option<SessionUserInfo> {
         let url = format!("{}/v1/api/auth/me", self.server_url.trim_end_matches('/'));
-        let request = reqwest::Client::new().get(url);
+        let request = crate::http::client_builder().build().ok()?.get(url);
         let request = match &self.auth {
             AuthProvider::BasicAuth(username, password) => {
                 request.basic_auth(username.clone(), Some(password.clone()))

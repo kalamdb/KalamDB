@@ -212,7 +212,8 @@ mod tests {
     fn test_apply_to_request_rejects_basic_auth() {
         let auth = AuthProvider::basic_auth("alice".to_string(), "secret123".to_string());
 
-        let client = reqwest::Client::new();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let client = reqwest::Client::builder().build().expect("HTTP client");
         let request = client.get("http://localhost:2900");
         let result = auth.apply_to_request(request);
         assert!(result.is_err());

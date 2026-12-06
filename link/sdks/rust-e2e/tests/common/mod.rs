@@ -27,6 +27,13 @@ static ISOLATED_AUTO_TEST_SERVER: OnceLock<Mutex<Option<AutoTestServer>>> = Once
 static AUTO_TEST_RUNTIME: OnceLock<Runtime> = OnceLock::new();
 static ACCESS_TOKENS: OnceLock<TokioMutex<HashMap<String, String>>> = OnceLock::new();
 
+/// Test-only: ensure a process CryptoProvider before any raw `reqwest::Client`
+/// build. (kalamdb-server also installs via ctor when linked; this covers
+/// paths that run before the server lib is exercised.)
+fn ensure_rustls_crypto_provider() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
 struct AutoTestServer {
     base_url: String,
     _temp_dir: TempDir,
@@ -142,7 +149,7 @@ async fn ensure_server_setup(
     base_url: &str,
     root_password: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let client = Client::builder().timeout(AUTO_SERVER_HTTP_TIMEOUT).build()?;
+    let client = ({ ensure_rustls_crypto_provider(); reqwest::Client::builder() }).timeout(AUTO_SERVER_HTTP_TIMEOUT).build()?;
     let deadline = Instant::now() + AUTO_SERVER_READY_TIMEOUT;
     let mut last_err = String::new();
 
@@ -216,7 +223,7 @@ async fn fetch_access_token(
     username: &str,
     password: &str,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let client = Client::builder().timeout(AUTO_SERVER_HTTP_TIMEOUT).build()?;
+    let client = ({ ensure_rustls_crypto_provider(); reqwest::Client::builder() }).timeout(AUTO_SERVER_HTTP_TIMEOUT).build()?;
     let deadline = Instant::now() + AUTO_SERVER_READY_TIMEOUT;
     let mut last_err = String::new();
 
@@ -375,7 +382,10 @@ pub fn isolated_server_url() -> &'static str {
 
 pub async fn is_server_running() -> bool {
     // Use the status endpoint which doesn't require authentication
-    match reqwest::Client::new()
+    match ({
+        ensure_rustls_crypto_provider();
+        reqwest::Client::builder().build().expect("HTTP client")
+    })
         .get(format!("{}/v1/api/auth/status", server_url()))
         .timeout(Duration::from_secs(2))
         .send()

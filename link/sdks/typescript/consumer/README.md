@@ -8,6 +8,8 @@ Use `@kalamdb/client` for app-facing SQL, live rows, subscriptions, and file upl
 
 > Status: **Beta**.
 
+Post-quantum TLS follows the runtime (see `@kalamdb/client`): official Node.js **24.5.0+** / **22.20.0+** bundle OpenSSL 3.5 and prefer X25519MLKEM768.
+
 ## Installation
 
 ```bash

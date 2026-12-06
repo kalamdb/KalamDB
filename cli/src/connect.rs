@@ -52,7 +52,7 @@ fn quiet_output() -> WorkflowOutput {
 }
 
 async fn local_password_disabled(server_url: &str) -> bool {
-    let Ok(client) = reqwest::Client::builder().timeout(Duration::from_secs(5)).build() else {
+    let Ok(client) = kalam_cli::http::client_builder().timeout(Duration::from_secs(5)).build() else {
         return false;
     };
     matches!(

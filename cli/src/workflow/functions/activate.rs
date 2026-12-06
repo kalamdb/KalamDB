@@ -52,7 +52,7 @@ pub async fn activate_function_module(ctx: &WorkflowContext) -> Result<()> {
     let token = workflow_bearer_token(ctx, &env).await?;
     let url =
         format!("{}/v1/api/functions/modules/{module}/activate", env.url.trim_end_matches('/'));
-    let response = reqwest::Client::builder()
+    let response = crate::http::client_builder()
         .timeout(Duration::from_secs(ctx.cli_config.resolved_server().timeout))
         .build()
         .map_err(|error| {
@@ -95,7 +95,7 @@ pub async fn rollback_function(ctx: &WorkflowContext, revision: &str) -> Result<
     let token = workflow_bearer_token(ctx, &env).await?;
     let url =
         format!("{}/v1/api/functions/modules/{module}/rollback", env.url.trim_end_matches('/'));
-    let response = reqwest::Client::builder()
+    let response = crate::http::client_builder()
         .timeout(Duration::from_secs(ctx.cli_config.resolved_server().timeout))
         .build()
         .map_err(|error| {

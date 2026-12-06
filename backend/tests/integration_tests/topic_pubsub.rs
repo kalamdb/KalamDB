@@ -77,7 +77,10 @@ async fn post_topics_consume(
     auth_header: &str,
     body: Value,
 ) -> (StatusCode, Value) {
-    let client = reqwest::Client::new();
+    let client = ({
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        reqwest::Client::builder().build().expect("HTTP client")
+    });
     let response = client
         .post(format!("{}/v1/api/topics/consume", server.base_url()))
         .header("Authorization", auth_header)
@@ -96,7 +99,10 @@ async fn post_topics_ack(
     auth_header: &str,
     body: Value,
 ) -> (StatusCode, Value) {
-    let client = reqwest::Client::new();
+    let client = ({
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        reqwest::Client::builder().build().expect("HTTP client")
+    });
     let response = client
         .post(format!("{}/v1/api/topics/ack", server.base_url()))
         .header("Authorization", auth_header)

@@ -436,9 +436,10 @@ mod tests {
         let mut config = ConsumerConfig::new("test-group", "test.topic");
         config.enable_auto_commit = enable_auto_commit;
 
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let poller = ConsumerPoller::new(
             "http://127.0.0.1:1", // unreachable — calls must not be made in these tests
-            reqwest::Client::new(),
+            reqwest::Client::builder().build().expect("HTTP client"),
             AuthProvider::None,
             Duration::from_millis(100),
             Duration::from_millis(50),

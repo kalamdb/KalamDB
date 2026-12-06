@@ -619,7 +619,7 @@ async fn start_kalamdb_oidc_server(config: &OidcServerConfig) -> Result<KalamDbT
 }
 
 async fn wait_for_auth_status(base_url: &str, log_path: &Path) -> Result<()> {
-    let client = reqwest::Client::builder()
+    let client = kalam_cli::http::client_builder()
         .timeout(Duration::from_secs(2))
         .build()
         .context("failed to build readiness HTTP client")?;
@@ -641,7 +641,7 @@ async fn wait_for_auth_status(base_url: &str, log_path: &Path) -> Result<()> {
 }
 
 async fn fetch_login_options(server_url: &str) -> Result<serde_json::Value> {
-    let response = reqwest::Client::new()
+    let response = kalam_cli::http::client_builder().build().expect("HTTP client")
         .get(format!("{server_url}/v1/api/auth/login-options"))
         .send()
         .await
@@ -702,7 +702,7 @@ where
 
 async fn local_dex_provider_if_available() -> Result<Option<DexProviderInfo>> {
     let discovery_url = format!("{DEX_ISSUER}/.well-known/openid-configuration");
-    let response = match reqwest::Client::new().get(&discovery_url).send().await {
+    let response = match kalam_cli::http::client_builder().build().expect("HTTP client").get(&discovery_url).send().await {
         Ok(response) => response,
         Err(_) => return Ok(None),
     };
@@ -744,7 +744,7 @@ async fn issue_dex_token(provider: &DexProviderInfo) -> Result<String> {
         form.push(("client_id", provider.client_id.as_str()));
     }
 
-    let mut request = reqwest::Client::new().post(&provider.token_url);
+    let mut request = kalam_cli::http::client_builder().build().expect("HTTP client").post(&provider.token_url);
     if let Some(client_secret) = &provider.client_secret {
         request = request.basic_auth(&provider.client_id, Some(client_secret));
     }
@@ -979,7 +979,7 @@ async fn complete_dex_browser_login(
     provider: &DexProviderInfo,
     authorization_url: &str,
 ) -> Result<()> {
-    let client = reqwest::Client::builder()
+    let client = kalam_cli::http::client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(10))
         .build()
@@ -993,7 +993,7 @@ async fn complete_dex_device_login(
     provider: &DexProviderInfo,
     verification_url: &str,
 ) -> Result<()> {
-    let client = reqwest::Client::builder()
+    let client = kalam_cli::http::client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(10))
         .build()
@@ -1231,7 +1231,7 @@ fn saved_credential_field(credentials_path: &Path, instance: &str, field: &str) 
 }
 
 async fn fetch_current_user(server_url: &str, token: &str) -> Result<CurrentUserResponseView> {
-    let response = reqwest::Client::new()
+    let response = kalam_cli::http::client_builder().build().expect("HTTP client")
         .get(format!("{server_url}/v1/api/auth/me"))
         .bearer_auth(token)
         .send()
