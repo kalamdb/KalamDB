@@ -109,7 +109,6 @@ export function extractTimestampUnit(dataType: string): 'microsecond' | 'millise
     if (unit === 'nanosecond') return 'nanosecond';
     if (unit === 'second') return 'second';
   }
-  // Date32/Date64 are in days
   if (/^Date32$/i.test(dataType) || /^Date64$/i.test(dataType)) {
     return null; // Handled specially
   }
