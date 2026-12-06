@@ -127,7 +127,10 @@ async fn execute_sql_multipart(
     files: Vec<(&str, &str, &'static [u8], &str)>,
 ) -> anyhow::Result<SqlResponse> {
     let url = format!("{}/v1/api/sql", server.base_url());
-    let client = reqwest::Client::new();
+    let client = ({
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        reqwest::Client::builder().build().expect("HTTP client")
+    });
 
     let mut form = multipart::Form::new().text("sql", sql.to_string());
     for (field, filename, data, mime) in files {
@@ -205,7 +208,10 @@ async fn test_file_download_permissions_user_table() -> anyhow::Result<()> {
             stored_name,
             alice_id
         );
-        let client = reqwest::Client::new();
+        let client = ({
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        reqwest::Client::builder().build().expect("HTTP client")
+    });
 
         let bob_resp = client.get(&download_url).header("Authorization", bob_auth).send().await?;
         assert_eq!(bob_resp.status(), reqwest::StatusCode::FORBIDDEN);
@@ -425,7 +431,10 @@ async fn test_user_file_access_matrix() -> anyhow::Result<()> {
         let file_ref_b = parse_file_ref(file_value_b)?;
         let stored_name_b = file_ref_b.stored_name();
 
-        let client = reqwest::Client::new();
+        let client = ({
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        reqwest::Client::builder().build().expect("HTTP client")
+    });
         let download_a_owner_scope = format!(
             "{}/v1/files/{}/{}/{}/{}",
             server.base_url(),
@@ -556,7 +565,10 @@ async fn test_file_download_rejects_invalid_user_id_query() -> anyhow::Result<()
             Some(&alice_id),
         )
         .await?;
-        let client = reqwest::Client::new();
+        let client = ({
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        reqwest::Client::builder().build().expect("HTTP client")
+    });
         let valid = client
             .get(&valid_url)
             .header("Authorization", alice_auth.clone())
@@ -620,7 +632,10 @@ async fn test_multibyte_file_upload_and_owner_download() -> anyhow::Result<()> {
         let download_url =
             uploaded_file_download_url(&server, &alice_auth, &namespace, &table_name, 1, None)
                 .await?;
-        let response = reqwest::Client::new()
+        let response = ({
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        reqwest::Client::builder().build().expect("HTTP client")
+    })
             .get(&download_url)
             .header("Authorization", alice_auth)
             .send()
@@ -655,7 +670,10 @@ async fn test_export_download_path_validation_and_owner_boundary() -> anyhow::Re
         let export_path = export_dir.join(format!("{}.zip", export_id));
         std::fs::write(&export_path, b"zip-bytes")?;
 
-        let client = reqwest::Client::new();
+        let client = ({
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        reqwest::Client::builder().build().expect("HTTP client")
+    });
         let download_url = format!("{}/v1/exports/{}/{}", server.base_url(), alice_id, export_id);
 
         let owner = client

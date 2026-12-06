@@ -24,7 +24,7 @@ const POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Build a reqwest `Client` with a 60-second timeout.
 fn http_client() -> reqwest::Result<reqwest::Client> {
-    reqwest::Client::builder().timeout(Duration::from_secs(60)).build()
+    crate::http::client_builder().timeout(Duration::from_secs(60)).build()
 }
 
 impl CLISession {

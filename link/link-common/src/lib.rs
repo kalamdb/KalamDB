@@ -1,6 +1,14 @@
 //! Shared Rust implementation used by `kalam-client`, `kalam-link-wasm`,
 //! `kalam-consumer-wasm`, and `kalam-link-dart`.
 
+// Unit tests only. Production apps must be free to call install_default() in
+// main(); a non-test ctor would fill rustls's write-once slot first.
+#[cfg(all(test, feature = "tokio-runtime", not(target_arch = "wasm32")))]
+#[ctor::ctor(unsafe)]
+fn install_rustls_provider_for_unit_tests() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
 #[cfg(feature = "client-core")]
 pub mod auth;
 #[cfg(feature = "tokio-runtime")]

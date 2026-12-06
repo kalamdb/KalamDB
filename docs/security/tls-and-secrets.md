@@ -142,3 +142,34 @@ export KALAMDB_JWT_SECRET="<your-random-secret>"
 - Rotate node certs periodically.
 - Validate SAN/CN alignment with `rpc_server_name`.
 - Monitor expiration and alert early (for example at 30/14/7 days).
+
+## 8) Post-quantum TLS (hybrid key exchange)
+
+After the NSA / CISA PQC guidance (December 2026) and the [Rust Foundation note on post-quantum cryptography](https://rustfoundation.org/media/rust-post-quantum-cryptography-and-you/), KalamDB prefers hybrid post-quantum key exchange on every rustls path that terminates TLS in-process.
+
+### What KalamDB does in-process
+
+With **rustls 0.23.48+** and the **aws-lc-rs** CryptoProvider (installed at process start in `kalamdb-server` and `kalam` CLI; clients via `link-common`):
+
+- Cluster RPC mTLS, Postgres wire TLS, and Rust / Python / CLI HTTPS clients prefer **X25519MLKEM768** when the peer offers it.
+- Classical fallback prefers **P-384** ahead of X25519 / P-256 (rustls 0.23.48 aws-lc-rs defaults).
+- The `ring` provider has no PQC groups; KalamDB does not use it as the process default.
+
+### Reverse proxy (client/API plane)
+
+Actix still typically sits behind a TLS terminator. Prefer **TLS 1.3** with **X25519MLKEM768** on that proxy:
+
+| Proxy | Verified requirement | Source |
+| --- | --- | --- |
+| **Caddy** | **2.10.0+** enables `x25519mlkem768` by default | [Caddy 2.10.0 release notes](https://github.com/caddyserver/caddy/releases/tag/v2.10.0); [tls directive `curves`](https://caddyserver.com/docs/caddyfile/directives/tls) |
+| **nginx + OpenSSL** | Build/link against **OpenSSL 3.5.0+**; leave `ssl_ecdh_curve` unset (or include `X25519MLKEM768`) so OpenSSL's default group list applies | [NGINX Community Blog — PQC support](https://blog.nginx.org/blog/pqc-nginx) (updated 4 Dec 2026); OpenSSL 3.5 defaults |
+
+Do not claim a specific nginx *version* alone is enough: the OpenSSL it was linked against decides PQC availability.
+
+### Cluster mTLS certificates
+
+For every multi-node deployment, enable `cluster.rpc_tls` and use **P-384 (ECDSA)** certificates for node identity. Hybrid PQ applies to the key *exchange*; ECDSA P-384 remains a strong classical choice for the certificates themselves under rustls 0.23.48's classical preference order.
+
+### Not a PQ key-exchange concern
+
+Internal JWTs signed with **HS256** and password hashing with **bcrypt** are authentication/integrity mechanisms, not TLS key exchange. Upgrading those algorithms is a separate crypto-agility decision and is out of scope for this TLS PQC path.

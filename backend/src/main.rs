@@ -36,6 +36,11 @@ fn raise_fd_limit() {
 }
 
 fn main() -> Result<()> {
+    // Install aws-lc-rs before any rustls ServerConfig/ClientConfig is built
+    // (pgwire TLS, cluster RPC, OIDC/JWKS HTTPS). Prefer it over ring so
+    // rustls 0.23.48+ can negotiate X25519MLKEM768.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
     // Linux CI's main thread is 8MB. Unoptimized RocksDB overflows that during
     // DB::Open; the optimized build still needs more than the main thread gives
     // the process, so startup runs on an explicit stack.
@@ -64,6 +69,14 @@ mod tests {
 
     #[cfg(feature = "mimalloc")]
     use kalamdb_observability::{collect_runtime_metrics, force_allocator_collection};
+
+    #[test]
+    fn aws_lc_rs_provider_allows_rustls_server_config_builder() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        // With both ring and aws_lc_rs linked, ServerConfig::builder() panics
+        // unless a process default provider is installed (pgwire TLS path).
+        let _ = rustls::ServerConfig::builder().with_no_client_auth();
+    }
 
     #[cfg(unix)]
     #[test]

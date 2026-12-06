@@ -52,7 +52,7 @@ pub(crate) async fn verify_jwt_auth(
     server_url: &str,
     token: &str,
 ) -> std::result::Result<(), String> {
-    let client = reqwest::Client::builder()
+    let client = crate::http::client_builder()
         .timeout(AUTH_REQUEST_TIMEOUT)
         .build()
         .map_err(|error| format!("failed to create HTTP client: {error}"))?;

@@ -24,7 +24,7 @@ async fn oidc_external_token_must_validate_with_kalamdb_before_session_storage()
             .unwrap();
     });
 
-    let client = reqwest::Client::new();
+    let client = kalam_cli::http::client_builder().build().expect("HTTP client");
     let error =
         authenticate_external_token(&client, &server_url, "invalid.external.token".to_string())
             .await

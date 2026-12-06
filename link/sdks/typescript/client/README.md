@@ -19,6 +19,10 @@ Runtime targets:
 - Node.js `>= 18`
 - modern browsers
 
+### Post-quantum TLS
+
+Hybrid post-quantum TLS (X25519MLKEM768) depends on the **runtime TLS stack**, not this package. Official Node.js builds that bundle **OpenSSL 3.5+** offer/prefer it by default with `ecdhCurve: 'auto'`: **Node.js 24.5.0+** and **Node.js 22.20.0+** ([Node.js 24.5.0](https://nodejs.org/en/blog/release/v24.5.0), [Node.js 22.20.0](https://nodejs.org/en/blog/release/v22.20.0)). Distro builds that link a system OpenSSL older than 3.5 do not. Hybrid negotiation also requires peer support and may fall back to a classical group. Chrome 131+ and desktop Firefox 135+ offer the hybrid group through browser-bundled TLS (BoringSSL / NSS), not the OS TLS stack; Firefox on Android enables it from **145+**; Safari uses the operating system's TLS stack.
+
 For React apps, install `@kalamdb/react` on top of this package. It wraps the same `live()` controller with `KalamProvider`, `LiveQuery`, `LiveQueries`, `useLiveQuery`, `useLiveQueries`, and assistant-friendly derived selection helpers.
 
 ## Installation

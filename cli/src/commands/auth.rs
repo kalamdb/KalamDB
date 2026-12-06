@@ -271,12 +271,7 @@ pub(crate) async fn fetch_current_user(
     cli: &Cli,
     auth_context: &AuthContext,
 ) -> Result<CurrentUserResponse> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(cli.timeout))
-        .build()
-        .map_err(|error| {
-            CLIError::ConfigurationError(format!("Failed to create HTTP client: {}", error))
-        })?;
+    let client = api_http_client(cli.timeout)?;
     let url = format!("{}/v1/api/auth/me", auth_context.server_url);
     let response =
         client
@@ -558,6 +553,7 @@ fn save_external_session(
 }
 
 fn oidc_http_client(timeout_secs: u64) -> Result<openidconnect::reqwest::Client> {
+    kalam_cli::http::ensure_rustls_crypto_provider();
     openidconnect::reqwest::ClientBuilder::new()
         .redirect(openidconnect::reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(timeout_secs))
@@ -568,7 +564,7 @@ fn oidc_http_client(timeout_secs: u64) -> Result<openidconnect::reqwest::Client>
 }
 
 fn api_http_client(timeout_secs: u64) -> Result<reqwest::Client> {
-    reqwest::Client::builder()
+    kalam_cli::http::client_builder()
         .timeout(Duration::from_secs(timeout_secs))
         .build()
         .map_err(|error| {
@@ -586,12 +582,7 @@ pub async fn handle_logout(
         resolve_auth_context(cli, credential_store, &config, false).await.ok().flatten();
 
     if let Some(auth_context) = &auth_context {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(cli.timeout))
-            .build()
-            .map_err(|error| {
-            CLIError::ConfigurationError(format!("Failed to create HTTP client: {}", error))
-        })?;
+        let client = api_http_client(cli.timeout)?;
         let _ = client
             .post(format!("{}/v1/api/auth/logout", auth_context.server_url))
             .bearer_auth(&auth_context.access_token)

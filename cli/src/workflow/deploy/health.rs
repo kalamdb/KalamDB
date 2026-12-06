@@ -9,7 +9,7 @@ pub async fn check_deploy_health(url: &str, output: &WorkflowOutput) -> Result<(
     let base = url.trim_end_matches('/');
     let health_url = format!("{base}/ui");
 
-    let client = reqwest::Client::builder()
+    let client = crate::http::client_builder()
         .timeout(std::time::Duration::from_secs(10))
         .build()
         .map_err(|e| CLIError::ConfigurationError(format!("failed to build HTTP client: {e}")))?;

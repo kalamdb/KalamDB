@@ -92,7 +92,7 @@ fn is_keycloak_reachable() -> bool {
     let result = std::thread::spawn(move || {
         let rt = tokio::runtime::Runtime::new().ok()?;
         rt.block_on(async {
-            Client::new()
+            kalam_cli::http::client_builder().build().expect("HTTP client")
                 .get(&url)
                 .timeout(Duration::from_secs(3))
                 .send()
@@ -130,7 +130,7 @@ fn should_run_keycloak_tests() -> bool {
 /// This proves that Keycloak is alive, the realm exists, the client is configured,
 /// and the test user can authenticate.
 async fn get_keycloak_token() -> Result<serde_json::Value, Box<dyn std::error::Error>> {
-    let client = Client::new();
+    let client = kalam_cli::http::client_builder().build().expect("HTTP client");
     let response = client
         .post(&keycloak_token_endpoint())
         .form(&[
@@ -174,7 +174,7 @@ async fn execute_sql_with_bearer(
     token: &str,
     sql: &str,
 ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
-    let client = Client::new();
+    let client = kalam_cli::http::client_builder().build().expect("HTTP client");
     let response = client
         .post(format!("{}/v1/api/sql", server_url()))
         .header("Authorization", format!("Bearer {}", token))
@@ -421,7 +421,7 @@ fn test_hs256_with_external_issuer_rejected() {
 
     let rt = tokio::runtime::Runtime::new().unwrap();
     let (status, body) = rt.block_on(async {
-        let client = Client::new();
+        let client = kalam_cli::http::client_builder().build().expect("HTTP client");
         let resp = client
             .post(format!("{}/v1/api/sql", server_url()))
             .header("Authorization", format!("Bearer {}", forged_token))
@@ -479,7 +479,7 @@ fn test_untrusted_issuer_rejected() {
 
     let rt = tokio::runtime::Runtime::new().unwrap();
     let (status, body) = rt.block_on(async {
-        let client = Client::new();
+        let client = kalam_cli::http::client_builder().build().expect("HTTP client");
         let resp = client
             .post(format!("{}/v1/api/sql", server_url()))
             .header("Authorization", format!("Bearer {}", token))
