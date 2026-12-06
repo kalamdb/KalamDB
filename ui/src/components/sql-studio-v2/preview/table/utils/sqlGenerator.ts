@@ -4,6 +4,15 @@ function escapeSqlString(value: string): string {
   return value.replace(/'/g, "''");
 }
 
+function quoteIdent(name: string): string {
+  if (/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(name)) return name;
+  return `"${name.replace(/"/g, '""')}"`;
+}
+
+function qualifiedName(namespace: string, tableName: string): string {
+  return `${quoteIdent(namespace)}.${quoteIdent(tableName)}`;
+}
+
 function toSqlLiteral(value: unknown): string {
   if (value === null || value === undefined) return "NULL";
   if (typeof value === "boolean") return value ? "TRUE" : "FALSE";
@@ -17,16 +26,16 @@ function toSqlLiteral(value: unknown): string {
 function buildWhereClause(primaryKeyValues: Record<string, unknown>): string {
   const conditions = Object.entries(primaryKeyValues).map(([column, value]) => {
     if (value === null || value === undefined) {
-      return `${column} IS NULL`;
+      return `${quoteIdent(column)} IS NULL`;
     }
-    return `${column} = ${toSqlLiteral(value)}`;
+    return `${quoteIdent(column)} = ${toSqlLiteral(value)}`;
   });
   return conditions.join(" AND ");
 }
 
 function generateUpdate(qualifiedTable: string, rowEdit: RowEdit): string {
   const setClauses = Object.values(rowEdit.cellEdits)
-    .map((edit) => `${edit.columnName} = ${toSqlLiteral(edit.newValue)}`)
+    .map((edit) => `${quoteIdent(edit.columnName)} = ${toSqlLiteral(edit.newValue)}`)
     .join(", ");
 
   const where = buildWhereClause(rowEdit.primaryKeyValues);
@@ -53,7 +62,7 @@ export function generateSqlStatements(
   edits: Map<number, RowEdit>,
   deletions: Map<number, RowDeletion>,
 ): GeneratedSql {
-  const qualifiedTable = `${namespace}.${tableName}`;
+  const qualifiedTable = qualifiedName(namespace, tableName);
   const mutationStatements: string[] = [];
 
   const sortedEdits = Array.from(edits.values()).sort((left, right) => left.rowIndex - right.rowIndex);
@@ -91,9 +100,9 @@ export function generateInsertSql(
   values: Record<string, unknown>,
 ): string {
   const cols = Object.keys(values);
-  const colList = cols.join(", ");
+  const colList = cols.map(quoteIdent).join(", ");
   const valList = cols.map((c) => toSqlLiteral(values[c])).join(", ");
-  return `INSERT INTO ${namespace}.${tableName} (${colList}) VALUES (${valList});`;
+  return `INSERT INTO ${qualifiedName(namespace, tableName)} (${colList}) VALUES (${valList});`;
 }
 
 export function generateAlterTableSql(
@@ -107,24 +116,24 @@ export function generateAlterTableSql(
     nullable?: boolean;
   },
 ): string {
-  const qualifiedTable = `${namespace}.${tableName}`;
+  const qualifiedTable = qualifiedName(namespace, tableName);
 
   switch (operation) {
     case "add_column":
-      return `ALTER TABLE ${qualifiedTable} ADD COLUMN ${params.columnName ?? "new_column"} ${params.dataType ?? "STRING"}${params.nullable === false ? " NOT NULL" : ""};`;
+      return `ALTER TABLE ${qualifiedTable} ADD COLUMN ${quoteIdent(params.columnName ?? "new_column")} ${params.dataType ?? "STRING"}${params.nullable === false ? " NOT NULL" : ""};`;
     case "drop_column":
-      return `ALTER TABLE ${qualifiedTable} DROP COLUMN ${params.columnName};`;
+      return `ALTER TABLE ${qualifiedTable} DROP COLUMN ${quoteIdent(params.columnName ?? "")};`;
     case "rename_column":
-      return `ALTER TABLE ${qualifiedTable} RENAME COLUMN ${params.columnName} TO ${params.newColumnName};`;
+      return `ALTER TABLE ${qualifiedTable} RENAME COLUMN ${quoteIdent(params.columnName ?? "")} TO ${quoteIdent(params.newColumnName ?? "")};`;
     case "modify_column":
-      return `ALTER TABLE ${qualifiedTable} MODIFY COLUMN ${params.columnName} ${params.dataType ?? "STRING"};`;
+      return `ALTER TABLE ${qualifiedTable} MODIFY COLUMN ${quoteIdent(params.columnName ?? "")} ${params.dataType ?? "STRING"};`;
     default:
       return `-- Unknown operation: ${operation}`;
   }
 }
 
 export function generateDropTableSql(namespace: string, tableName: string): string {
-  return `DROP TABLE ${namespace}.${tableName};`;
+  return `DROP TABLE ${qualifiedName(namespace, tableName)};`;
 }
 
 export function generateCreateTableDdl(
@@ -133,7 +142,7 @@ export function generateCreateTableDdl(
   columns: { name: string; dataType: string; nullable?: boolean }[],
 ): string {
   const cols = columns
-    .map((column) => `  ${column.name} ${column.dataType}${column.nullable === false ? " NOT NULL" : ""}`)
+    .map((column) => `  ${quoteIdent(column.name)} ${column.dataType}${column.nullable === false ? " NOT NULL" : ""}`)
     .join(",\n");
-  return `CREATE TABLE ${namespace}.${tableName} (\n${cols}\n);`;
+  return `CREATE TABLE ${qualifiedName(namespace, tableName)} (\n${cols}\n);`;
 }
