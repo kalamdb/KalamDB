@@ -15,6 +15,8 @@ use datafusion::{
     scalar::ScalarValue,
 };
 use kalamdb_commons::conversions::arrow_json_conversion::coerce_scalar_to_field;
+use kalamdb_sql::KalamParser;
+use sqlparser::tokenizer::Token;
 
 use crate::error::KalamDbError;
 
@@ -218,29 +220,22 @@ pub fn bind_placeholders_in_expr(expr: Expr, params: &[ScalarValue]) -> Result<E
 }
 
 /// Highest `$n` placeholder index in SQL (0 when none).
+///
+/// Placeholders come from the dialect tokenizer, so `$n` text inside string
+/// literals, dollar-quoted bodies, comments, or identifiers is not counted.
+/// SQL that does not tokenize reports 0; execution surfaces the parse error.
 pub fn max_placeholder_index(sql: &str) -> usize {
-    let bytes = sql.as_bytes();
-    let mut index = 0usize;
-    let mut max = 0usize;
-    while index < bytes.len() {
-        if bytes[index] == b'$' {
-            index += 1;
-            let start = index;
-            while index < bytes.len() && bytes[index].is_ascii_digit() {
-                index += 1;
-            }
-            if index > start {
-                if let Ok(number) =
-                    std::str::from_utf8(&bytes[start..index]).unwrap_or("").parse::<usize>()
-                {
-                    max = max.max(number);
-                }
-            }
-        } else {
-            index += 1;
-        }
-    }
-    max
+    let Ok(tokens) = KalamParser::tokenize(sql) else {
+        return 0;
+    };
+    tokens
+        .iter()
+        .filter_map(|token| match token {
+            Token::Placeholder(id) => id.strip_prefix('$')?.parse::<usize>().ok(),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -287,6 +282,15 @@ mod tests {
             ),
             2
         );
+    }
+
+    #[test]
+    fn max_placeholder_index_ignores_dollar_text_outside_placeholders() {
+        assert_eq!(max_placeholder_index("SELECT 'costs $5' AS price"), 0);
+        assert_eq!(max_placeholder_index("SELECT 1 -- $3\n"), 0);
+        assert_eq!(max_placeholder_index("SELECT 1 /* $4 */"), 0);
+        assert_eq!(max_placeholder_index("SELECT $$ body $2 $$"), 0);
+        assert_eq!(max_placeholder_index("SELECT col$9 FROM t WHERE id = $1"), 1);
     }
 
     #[test]
