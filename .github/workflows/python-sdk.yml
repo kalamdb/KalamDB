@@ -100,24 +100,26 @@ jobs:
           pytest tests/test_auth.py tests/test_exceptions.py tests/test_agent.py -v
 
   test-macos:
-    name: Test (macos-latest, Python ${{ matrix.python-version }})
+    # One macOS job only: matrix cells still hit GitHub's ~15m "not acquired by
+    # Runner" timeout under arm64 capacity pressure even with max-parallel: 2.
+    # Loop every Python version on a single acquired runner — same coverage.
+    name: Test (macos-latest, Python 3.9-3.14)
     runs-on: macos-latest
-    # Cap concurrency so jobs wait in the workflow queue instead of all
-    # contending for scarce macOS arm64 runners and getting cancelled.
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      max-parallel: 2
-      matrix:
-        python-version: ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14"]
+    timeout-minutes: 180
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Python
+      - name: Set up Python versions
         uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python-version }}
+          python-version: |
+            3.9
+            3.10
+            3.11
+            3.12
+            3.13
+            3.14
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -129,28 +131,23 @@ jobs:
         with:
           workspaces: link/sdks/python -> target
 
-      - name: Create venv and install maturin + pytest
+      - name: Build and test on each Python version
         working-directory: link/sdks/python
         shell: bash
         run: |
-          python -m venv .venv
-          source .venv/bin/activate
-          python -m pip install --upgrade pip
-          pip install maturin pytest pytest-asyncio
-
-      - name: Build SDK in develop mode (inside venv)
-        working-directory: link/sdks/python
-        shell: bash
-        run: |
-          source .venv/bin/activate
-          maturin develop --release
-
-      - name: Run unit tests (no server required)
-        working-directory: link/sdks/python
-        shell: bash
-        run: |
-          source .venv/bin/activate
-          pytest tests/test_auth.py tests/test_exceptions.py tests/test_agent.py -v
+          set -euo pipefail
+          for ver in 3.9 3.10 3.11 3.12 3.13 3.14; do
+            echo "::group::Python ${ver}"
+            rm -rf .venv
+            "python${ver}" -m venv .venv
+            source .venv/bin/activate
+            python -m pip install --upgrade pip
+            pip install maturin pytest pytest-asyncio
+            maturin develop --release
+            pytest tests/test_auth.py tests/test_exceptions.py tests/test_agent.py -v
+            deactivate
+            echo "::endgroup::"
+          done
 
   build-wheels:
     name: Build wheels (${{ matrix.os }})
@@ -161,9 +158,6 @@ jobs:
     timeout-minutes: 90
     strategy:
       fail-fast: false
-      # Only one macOS wheel job; keep it from racing the remaining OS builds
-      # when macOS capacity is tight.
-      max-parallel: 2
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
 
