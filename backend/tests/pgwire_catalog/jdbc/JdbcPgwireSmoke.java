@@ -13,6 +13,7 @@ import java.util.Arrays;
 import java.util.Properties;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
@@ -670,7 +671,7 @@ public final class JdbcPgwireSmoke {
         String bob = suffix + "_bob";
         String writer = suffix + "_writer";
         String promoted = suffix + "_promoted";
-        String password = "JdbcProbeUser123!";
+        String password = "JdbcProbe_" + UUID.randomUUID().toString().replace("-", "") + "!aA1";
         String table = namespace + "." + suffix + "_private";
         String shared = namespace + "." + suffix + "_shared";
         try (Statement sql = admin.createStatement()) {
@@ -689,6 +690,7 @@ public final class JdbcPgwireSmoke {
         config.setMaximumPoolSize(2);
         config.setConnectionTimeout(5_000);
         config.addDataSourceProperty("prepareThreshold", "1");
+        try {
         try (HikariDataSource pool = new HikariDataSource(config);
                 Connection aliceConn = DriverManager.getConnection(jdbcUrl, alice, password);
                 Connection bobConn = DriverManager.getConnection(jdbcUrl, bob, password)) {
@@ -815,12 +817,20 @@ public final class JdbcPgwireSmoke {
                 }
             }
         }
+        } finally {
+            try (Statement sql = admin.createStatement()) {
+                for (String user : new String[] {alice, bob, writer, promoted}) {
+                    sql.execute("DROP USER IF EXISTS '" + user + "'");
+                }
+            }
+        }
     }
 
     private static void requireOneConcurrentCommit(HikariDataSource pool, String table, String user)
             throws Exception {
         var connected = new CountDownLatch(2);
-        try (var workers = Executors.newFixedThreadPool(2)) {
+        ExecutorService workers = Executors.newFixedThreadPool(2);
+        try {
             var results = new ArrayList<Future<Boolean>>();
             for (int worker = 0; worker < 2; worker++) {
                 results.add(workers.submit(() -> {
@@ -859,6 +869,8 @@ public final class JdbcPgwireSmoke {
                     .equals(results.get(1).get(20, TimeUnit.SECONDS))) {
                 throw new IllegalStateException("exactly one duplicate USER insert must commit");
             }
+        } finally {
+            workers.shutdownNow();
         }
     }
 

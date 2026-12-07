@@ -27,7 +27,7 @@ class HibernateExecuteAsTest {
         String bob = "hibernate_b_" + suffix;
         String service = "hibernate_s_" + suffix;
         String schema = "hibernate_" + suffix;
-        String userPassword = "HibernateProbe123!";
+        String userPassword = "HibernateProbe_" + suffix + "!aA1";
         try (var connection = DriverManager.getConnection(url, admin, password);
              var sql = connection.createStatement()) {
             sql.execute("CREATE SCHEMA " + schema);
@@ -37,6 +37,7 @@ class HibernateExecuteAsTest {
             }
             sql.execute("CREATE TABLE " + schema + ".messages (id TEXT PRIMARY KEY, body TEXT NOT NULL) WITH (TYPE = 'USER')");
         }
+        try {
         for (String user : List.of(alice, bob)) {
             try (var connection = DriverManager.getConnection(url, user, userPassword);
                  var insert = connection.prepareStatement("INSERT INTO " + schema + ".messages (id, body) VALUES (?, ?)")) {
@@ -121,6 +122,15 @@ class HibernateExecuteAsTest {
              var query = connection.prepareStatement("EXECUTE AS '" + bob + "' (SELECT body FROM " + schema + ".messages WHERE id = ?)")) {
             query.setString(1, "same-id");
             assertEquals("42501", assertThrows(SQLException.class, query::executeQuery).getSQLState());
+        }
+        } finally {
+            try (var connection = DriverManager.getConnection(url, admin, password);
+                 var sql = connection.createStatement()) {
+                for (String user : List.of(alice, bob, service)) {
+                    sql.execute("DROP USER IF EXISTS '" + user + "'");
+                }
+                sql.execute("DROP SCHEMA IF EXISTS " + schema + " CASCADE");
+            }
         }
     }
 
