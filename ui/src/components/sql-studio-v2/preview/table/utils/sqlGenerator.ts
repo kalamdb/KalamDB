@@ -1,4 +1,62 @@
 import type { RowDeletion, RowEdit } from "@/hooks/useTableChanges";
+import { KALAMDB_TYPES } from "@/components/sql-studio-v2/table-editor/types";
+
+/** Base type names accepted in generated DDL, including common aliases. */
+const ALLOWED_DATA_TYPE_BASES = new Set<string>([
+  ...KALAMDB_TYPES.map((type) => type.toUpperCase()),
+  "STRING",
+  "VARCHAR",
+  "CHAR",
+  "CHARACTER",
+  "INTEGER",
+  "BOOL",
+  "INT2",
+  "INT4",
+  "INT8",
+  "INT64",
+  "FLOAT4",
+  "FLOAT8",
+  "FLOAT64",
+  "DOUBLEPRECISION",
+  "NUMERIC",
+  "JSONB",
+  "BYTEA",
+  "BINARY",
+  "BLOB",
+  "VARBINARY",
+  "REAL",
+  "TINYINT",
+  "INT1",
+  "TIMESTAMPTZ",
+]);
+
+const DATA_TYPE_PATTERN =
+  /^([A-Za-z][A-Za-z0-9_]*(?:\s+[A-Za-z][A-Za-z0-9_]*)*)\s*(?:\(\s*(\d+)\s*(?:,\s*(\d+)\s*)?\))?$/;
+
+/**
+ * Validate a column data type before interpolating it into generated SQL.
+ * Allows known KalamDB type names and optional precision/length, e.g. VARCHAR(255), DECIMAL(10,2).
+ */
+export function assertSafeDataType(dataType: string): string {
+  const trimmed = dataType.trim();
+  const match = DATA_TYPE_PATTERN.exec(trimmed);
+  if (!match) {
+    throw new Error(`Unsupported column data type: ${dataType}`);
+  }
+  const base = match[1].replace(/\s+/g, "").toUpperCase();
+  if (!ALLOWED_DATA_TYPE_BASES.has(base)) {
+    throw new Error(`Unsupported column data type: ${dataType}`);
+  }
+  const displayBase =
+    base === "DOUBLEPRECISION" ? "DOUBLE PRECISION" : base;
+  if (match[2] !== undefined && match[3] !== undefined) {
+    return `${displayBase}(${match[2]},${match[3]})`;
+  }
+  if (match[2] !== undefined) {
+    return `${displayBase}(${match[2]})`;
+  }
+  return displayBase;
+}
 
 function escapeSqlString(value: string): string {
   return value.replace(/'/g, "''");
@@ -120,13 +178,13 @@ export function generateAlterTableSql(
 
   switch (operation) {
     case "add_column":
-      return `ALTER TABLE ${qualifiedTable} ADD COLUMN ${quoteIdent(params.columnName ?? "new_column")} ${params.dataType ?? "STRING"}${params.nullable === false ? " NOT NULL" : ""};`;
+      return `ALTER TABLE ${qualifiedTable} ADD COLUMN ${quoteIdent(params.columnName ?? "new_column")} ${assertSafeDataType(params.dataType ?? "STRING")}${params.nullable === false ? " NOT NULL" : ""};`;
     case "drop_column":
       return `ALTER TABLE ${qualifiedTable} DROP COLUMN ${quoteIdent(params.columnName ?? "")};`;
     case "rename_column":
       return `ALTER TABLE ${qualifiedTable} RENAME COLUMN ${quoteIdent(params.columnName ?? "")} TO ${quoteIdent(params.newColumnName ?? "")};`;
     case "modify_column":
-      return `ALTER TABLE ${qualifiedTable} MODIFY COLUMN ${quoteIdent(params.columnName ?? "")} ${params.dataType ?? "STRING"};`;
+      return `ALTER TABLE ${qualifiedTable} MODIFY COLUMN ${quoteIdent(params.columnName ?? "")} ${assertSafeDataType(params.dataType ?? "STRING")};`;
     default:
       return `-- Unknown operation: ${operation}`;
   }
@@ -142,7 +200,10 @@ export function generateCreateTableDdl(
   columns: { name: string; dataType: string; nullable?: boolean }[],
 ): string {
   const cols = columns
-    .map((column) => `  ${quoteIdent(column.name)} ${column.dataType}${column.nullable === false ? " NOT NULL" : ""}`)
+    .map(
+      (column) =>
+        `  ${quoteIdent(column.name)} ${assertSafeDataType(column.dataType)}${column.nullable === false ? " NOT NULL" : ""}`,
+    )
     .join(",\n");
   return `CREATE TABLE ${qualifiedName(namespace, tableName)} (\n${cols}\n);`;
 }
