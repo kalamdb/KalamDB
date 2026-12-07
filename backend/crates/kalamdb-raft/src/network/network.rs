@@ -13,11 +13,11 @@ use std::{
 
 use kalamdb_commons::models::NodeId;
 use openraft::{
-    error::{NetworkError, RPCError, ReplicationClosed, StreamingError, Unreachable},
-    network::{RPCOption, RaftNetworkFactory as OpenRaftNetworkFactory, RaftNetworkV2},
+    error::{NetworkError, RPCError, ReplicationClosed, StreamingError, Timeout, Unreachable},
+    network::{RPCOption, RPCTypes, RaftNetworkFactory as OpenRaftNetworkFactory, RaftNetworkV2},
     raft::{
-        AppendEntriesRequest, AppendEntriesResponse, SnapshotResponse, TransferLeaderRequest,
-        TransferLeaderResponse, VoteRequest, VoteResponse,
+        AppendEntriesRequest, AppendError, SnapshotResponse, StreamAppendResult,
+        TransferLeaderRequest, TransferLeaderResponse, VoteRequest, VoteResponse,
     },
 };
 use parking_lot::RwLock;
@@ -350,10 +350,31 @@ impl RaftNetwork {
         self.build_raft_rpc_request_from_payload(rpc_kind, payload)
     }
 
+    fn rpc_timeout(
+        &self,
+        rpc_kind: crate::network::service::RaftRpcKind,
+        timeout: Duration,
+    ) -> RPCError<KalamTypeConfig> {
+        let action = match rpc_kind {
+            crate::network::service::RaftRpcKind::Vote => RPCTypes::Vote,
+            crate::network::service::RaftRpcKind::AppendEntries => RPCTypes::AppendEntries,
+            crate::network::service::RaftRpcKind::InstallSnapshot => RPCTypes::InstallSnapshot,
+            crate::network::service::RaftRpcKind::PreVote => RPCTypes::PreVote,
+            crate::network::service::RaftRpcKind::TransferLeader => RPCTypes::TransferLeader,
+        };
+        RPCError::Timeout(Timeout {
+            action,
+            id: self.auth_identity.node_id.as_u64(),
+            target: self.target,
+            timeout,
+        })
+    }
+
     async fn send_raft_rpc<T>(
         &mut self,
         rpc_kind: crate::network::service::RaftRpcKind,
         rpc: &T,
+        budget: Duration,
     ) -> Result<crate::network::service::RaftRpcResponse, RPCError<KalamTypeConfig>>
     where
         T: Serialize,
@@ -370,13 +391,14 @@ impl RaftNetwork {
             .build_raft_rpc_request(rpc_kind, rpc)
             .map_err(|e| RPCError::Network(NetworkError::new(&e)))?;
 
-        self.dispatch_raft_rpc(channel, request).await
+        self.dispatch_raft_rpc(channel, request, rpc_kind, budget).await
     }
 
     async fn send_encoded_raft_rpc(
         &mut self,
         rpc_kind: crate::network::service::RaftRpcKind,
         payload: Vec<u8>,
+        budget: Duration,
     ) -> Result<crate::network::service::RaftRpcResponse, RPCError<KalamTypeConfig>> {
         if !self.connection_tracker.should_attempt(self.target) {
             return Err(RPCError::Unreachable(Unreachable::new(&ConnectionError(
@@ -388,23 +410,33 @@ impl RaftNetwork {
         let request = self
             .build_raft_rpc_request_from_payload(rpc_kind, payload)
             .map_err(|e| RPCError::Network(NetworkError::new(&e)))?;
-        self.dispatch_raft_rpc(channel, request).await
+        self.dispatch_raft_rpc(channel, request, rpc_kind, budget).await
     }
 
     async fn dispatch_raft_rpc(
         &mut self,
         channel: Channel,
-        request: tonic::Request<crate::network::service::RaftRpcRequest>,
+        mut request: tonic::Request<crate::network::service::RaftRpcRequest>,
+        rpc_kind: crate::network::service::RaftRpcKind,
+        budget: Duration,
     ) -> Result<crate::network::service::RaftRpcResponse, RPCError<KalamTypeConfig>> {
+        // OpenRaft 0.10.2 keeps a heartbeat in flight until this call returns.
+        // soft_ttl is the budget the transport must enforce; the 30s channel
+        // timeout is only a backstop.
+        request.set_timeout(budget);
         let mut client = crate::network::service::raft_client::RaftClient::new(channel);
-        let response = match client.raft_rpc(request).await {
-            Ok(response) => {
+        let response = match tokio::time::timeout(budget, client.raft_rpc(request)).await {
+            Ok(Ok(response)) => {
                 self.connection_tracker.record_success(self.target);
                 response
             },
-            Err(e) => {
+            Ok(Err(e)) => {
                 self.connection_tracker.record_failure(self.target, &e.to_string());
                 return Err(RPCError::Network(NetworkError::new(&e)));
+            },
+            Err(_elapsed) => {
+                self.connection_tracker.record_failure(self.target, "soft ttl elapsed");
+                return Err(self.rpc_timeout(rpc_kind, budget));
             },
         };
 
@@ -442,9 +474,8 @@ impl RaftNetworkV2<KalamTypeConfig> for RaftNetwork {
     async fn append_entries(
         &mut self,
         rpc: AppendEntriesRequest<KalamTypeConfig>,
-        _option: RPCOption,
+        option: RPCOption,
     ) -> Result<openraft::raft::AppendResult<KalamTypeConfig>, RPCError<KalamTypeConfig>> {
-        let prev_log_id = rpc.prev_log_id.clone();
         let limit = crate::network::service::RAFT_RPC_MAX_MESSAGE_BYTES;
         let encoded = crate::state_machine::encode(&append_wire(&rpc, rpc.entries.len())).map_err(
             |error| {
@@ -453,9 +484,8 @@ impl RaftNetworkV2<KalamTypeConfig> for RaftNetwork {
                 ))))
             },
         )?;
-        let (payload, last_log_id) = if encoded.len() <= limit {
-            let last_log_id = rpc.last_log_id();
-            (encoded, last_log_id)
+        let payload = if encoded.len() <= limit {
+            encoded
         } else if rpc.entries.len() <= 1 {
             return Err(RPCError::Network(NetworkError::new(&ConnectionError(format!(
                 "append entry exceeds {limit} bytes"
@@ -468,22 +498,24 @@ impl RaftNetworkV2<KalamTypeConfig> for RaftNetwork {
                     "append entry exceeds {limit} bytes"
                 )))));
             }
-            let payload =
-                crate::state_machine::encode(&append_wire(&rpc, send_count)).map_err(|error| {
-                    RPCError::Network(NetworkError::new(&ConnectionError(format!(
-                        "failed to encode AppendEntries: {error}"
-                    ))))
-                })?;
-            (payload, Some(rpc.entries[send_count - 1].log_id.clone()))
+            crate::state_machine::encode(&append_wire(&rpc, send_count)).map_err(|error| {
+                RPCError::Network(NetworkError::new(&ConnectionError(format!(
+                    "failed to encode AppendEntries: {error}"
+                ))))
+            })?
         };
         let response = self
-            .send_encoded_raft_rpc(crate::network::service::RaftRpcKind::AppendEntries, payload)
+            .send_encoded_raft_rpc(
+                crate::network::service::RaftRpcKind::AppendEntries,
+                payload,
+                option.soft_ttl(),
+            )
             .await?;
-        let decoded: AppendEntriesResponse<KalamTypeConfig> = self.decode_raft_rpc_response(
+        let decoded: StreamAppendResult<KalamTypeConfig> = self.decode_raft_rpc_response(
             crate::network::service::RaftRpcKind::AppendEntries,
             response,
         )?;
-        Ok(decoded.into_append_result(prev_log_id, last_log_id))
+        Ok(decoded.map_err(AppendError::from))
     }
 
     async fn full_snapshot(
@@ -491,7 +523,7 @@ impl RaftNetworkV2<KalamTypeConfig> for RaftNetwork {
         vote: KalamVote,
         snapshot: KalamSnapshot,
         cancel: impl std::future::Future<Output = ReplicationClosed> + openraft::OptionalSend + 'static,
-        _option: RPCOption,
+        option: RPCOption,
     ) -> Result<SnapshotResponse<KalamTypeConfig>, StreamingError<KalamTypeConfig>> {
         let data = snapshot.snapshot.into_inner();
         let chunk_count_usize = snapshot_chunk_count(data.len());
@@ -510,8 +542,11 @@ impl RaftNetworkV2<KalamTypeConfig> for RaftNetwork {
                 data: snapshot_chunk(&data, chunk_index),
             };
             let response = {
-                let send = self
-                    .send_raft_rpc(crate::network::service::RaftRpcKind::InstallSnapshot, &message);
+                let send = self.send_raft_rpc(
+                    crate::network::service::RaftRpcKind::InstallSnapshot,
+                    &message,
+                    option.soft_ttl(),
+                );
                 tokio::pin!(send);
                 tokio::select! {
                     result = &mut send => result.map_err(StreamingError::from)?,
@@ -547,20 +582,25 @@ impl RaftNetworkV2<KalamTypeConfig> for RaftNetwork {
     async fn pre_vote(
         &mut self,
         rpc: VoteRequest<KalamTypeConfig>,
-        _option: RPCOption,
+        option: RPCOption,
     ) -> Result<VoteResponse<KalamTypeConfig>, RPCError<KalamTypeConfig>> {
-        let response =
-            self.send_raft_rpc(crate::network::service::RaftRpcKind::PreVote, &rpc).await?;
+        let response = self
+            .send_raft_rpc(crate::network::service::RaftRpcKind::PreVote, &rpc, option.soft_ttl())
+            .await?;
         self.decode_raft_rpc_response(crate::network::service::RaftRpcKind::PreVote, response)
     }
 
     async fn transfer_leader(
         &mut self,
         req: TransferLeaderRequest<KalamTypeConfig>,
-        _option: RPCOption,
+        option: RPCOption,
     ) -> Result<TransferLeaderResponse<KalamTypeConfig>, RPCError<KalamTypeConfig>> {
         let response = self
-            .send_raft_rpc(crate::network::service::RaftRpcKind::TransferLeader, &req)
+            .send_raft_rpc(
+                crate::network::service::RaftRpcKind::TransferLeader,
+                &req,
+                option.soft_ttl(),
+            )
             .await?;
         self.decode_raft_rpc_response(
             crate::network::service::RaftRpcKind::TransferLeader,
@@ -571,9 +611,11 @@ impl RaftNetworkV2<KalamTypeConfig> for RaftNetwork {
     async fn vote(
         &mut self,
         rpc: VoteRequest<KalamTypeConfig>,
-        _option: RPCOption,
+        option: RPCOption,
     ) -> Result<VoteResponse<KalamTypeConfig>, RPCError<KalamTypeConfig>> {
-        let response = self.send_raft_rpc(crate::network::service::RaftRpcKind::Vote, &rpc).await?;
+        let response = self
+            .send_raft_rpc(crate::network::service::RaftRpcKind::Vote, &rpc, option.soft_ttl())
+            .await?;
         self.decode_raft_rpc_response(crate::network::service::RaftRpcKind::Vote, response)
     }
 }
@@ -739,7 +781,13 @@ impl RaftNetworkFactory {
         let mut endpoint = Channel::from_shared(endpoint)
             .map_err(|e| ConnectionError(format!("Invalid {} endpoint: {}", scheme, e)))?
             .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(30));
+            .timeout(Duration::from_secs(30))
+            // A dead peer should fail the shared HTTP/2 connection. OpenRaft 0.10.2
+            // keeps votes and heartbeats in flight, and resetting each one separately
+            // makes an h2 server close the connection.
+            .http2_keep_alive_interval(Duration::from_secs(5))
+            .keep_alive_timeout(Duration::from_secs(5))
+            .keep_alive_while_idle(true);
 
         if let Some(material) = tls_material {
             let server_name =

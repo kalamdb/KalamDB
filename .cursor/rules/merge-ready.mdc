@@ -1,0 +1,41 @@
+---
+description: When the user asks whether a branch or pull request is merge-ready, run this CI and Release gate and report the same checks.
+alwaysApply: false
+---
+
+# Merge readiness
+
+Use this when the user asks if a branch or pull request is ready to merge. Do not merge unless they ask.
+
+The branch is ready when all of these are true for the current commit:
+
+- The pull request is `MERGEABLE` and `mergeStateStatus` is not `DIRTY`.
+- CI on that commit succeeded. Test Suite and License Compliance passed. Format Check and Clippy Check stay skipped.
+- Release on that commit succeeded with the inputs below.
+- Every other check GitHub attached to that commit succeeded or was skipped.
+
+Skipped Format, Clippy, musl, and PostgreSQL extension jobs are expected. Leave CLI Cluster E2E, CodeQL Advanced, and Rust Coverage unrun.
+
+Dispatch a workflow only when that commit has no successful run. If a run is in progress, wait for it.
+
+```bash
+gh pr view --json number,url,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup
+gh workflow run ci.yml --ref BRANCH
+gh workflow run release.yml --ref BRANCH \
+  -f platform_linux_x86_64=true \
+  -f platform_linux_aarch64=true \
+  -f platform_macos_aarch64=true \
+  -f platform_windows_x86_64=true \
+  -f platform_macos_x86_64=true \
+  -f platform_linux_x86_64_musl=false \
+  -f platform_linux_aarch64_musl=false \
+  -f github_release=true \
+  -f draft=true \
+  -f docker_push=true \
+  -f build_pg_extension=false
+gh workflow run versions.yml --ref BRANCH
+```
+
+`versions.yml` is part of the gate only when the diff touches `scripts/versions.py`, `versions.json`, or an SDK manifest. `ci.yml` and `release.yml` start only from `workflow_dispatch`.
+
+Report the commit, both run URLs, any failing job name, and how many commits the branch is behind `origin/main`.

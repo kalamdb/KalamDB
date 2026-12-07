@@ -41,7 +41,7 @@ pgrx-bench = { workspace = true, optional = true }
 regex = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-tokio = { version = "1", default-features = false, features = ["rt"] }
+tokio = { workspace = true }
 
 [dev-dependencies]
 bytes = { workspace = true }

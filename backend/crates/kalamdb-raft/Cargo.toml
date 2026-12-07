@@ -23,10 +23,10 @@ kalamdb-transactions = { path = "../kalamdb-transactions" }
 openraft = { workspace = true }
 
 # gRPC network layer
-axum = { version = "0.8", default-features = false }
-http = "1"
+axum = { workspace = true }
+http = { workspace = true }
 tonic = { workspace = true, features = ["tls-native-roots", "tls-aws-lc"] }
-tower = { version = "0.5", features = ["util"] }
+tower = { workspace = true }
 tonic-prost = { workspace = true }
 prost = { workspace = true }
 

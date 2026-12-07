@@ -21,7 +21,9 @@ use tonic_prost::ProstCodec;
 use tower::{Service, ServiceExt};
 
 /// Current Raft RPC envelope version. A different version is rejected before payload decode.
-pub const RAFT_RPC_PROTOCOL_VERSION: u32 = 1;
+///
+/// Version 2 carries an OpenRaft 0.10 `StreamAppendResult` for append replies.
+pub const RAFT_RPC_PROTOCOL_VERSION: u32 = 2;
 
 /// Largest Raft gRPC message this node will encode or decode.
 pub const RAFT_RPC_MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
