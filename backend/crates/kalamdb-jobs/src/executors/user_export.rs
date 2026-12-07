@@ -78,6 +78,12 @@ impl JobParams for UserExportParams {
 /// completion, then reads the raw Parquet files and bundles them into a ZIP.
 pub struct UserExportExecutor;
 
+impl Default for UserExportExecutor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl UserExportExecutor {
     pub fn new() -> Self {
         Self

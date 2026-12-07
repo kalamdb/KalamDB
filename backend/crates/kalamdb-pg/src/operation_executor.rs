@@ -243,28 +243,43 @@ pub fn update_request_from_rpc(rpc: &UpdateRpcRequest) -> Result<UpdateRequest, 
     })
 }
 
+/// Convert a `DeleteRpcRequest` into a domain `DeleteRequest`.
+pub fn delete_request_from_rpc(rpc: &DeleteRpcRequest) -> Result<DeleteRequest, Status> {
+    let table_id = parse_table_id(&rpc.namespace, &rpc.table_name)?;
+    let table_type = parse_table_type(&rpc.table_type)?;
+    Ok(DeleteRequest {
+        table_id,
+        table_type,
+        session_id: Some(rpc.session_id.clone()),
+        user_id: parse_user_id(rpc.user_id.as_deref()),
+        pk_value: rpc.pk_value.clone(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn ipc_multiple_batches_share_one_stream_and_round_trip() {
-        use std::{io::Cursor, sync::Arc};
         use arrow::{
             array::Int64Array,
             datatypes::{DataType, Field, Schema},
         };
         use arrow_ipc::reader::StreamReader;
+        use std::{io::Cursor, sync::Arc};
 
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
         let first = RecordBatch::try_new(
             Arc::clone(&schema),
             vec![Arc::new(Int64Array::from(vec![Some(1), None]))],
-        ).unwrap();
+        )
+        .unwrap();
         let second = RecordBatch::try_new(
             Arc::clone(&schema),
             vec![Arc::new(Int64Array::from(vec![Some(3)]))],
-        ).unwrap();
+        )
+        .unwrap();
 
         let (ipc, schema_ipc) = encode_batches(&[first.clone(), second.clone()]).unwrap();
         assert_eq!(ipc.len(), 1, "one stream should carry both batches");
@@ -278,9 +293,9 @@ mod tests {
 
     #[test]
     fn ipc_zero_row_batch_preserves_schema() {
-        use std::{io::Cursor, sync::Arc};
         use arrow::datatypes::{DataType, Field, Schema};
         use arrow_ipc::reader::StreamReader;
+        use std::{io::Cursor, sync::Arc};
 
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
         let empty = RecordBatch::new_empty(schema.clone());
@@ -366,17 +381,4 @@ mod tests {
             Some(StoredScalarValue::Int32(Some(110)))
         );
     }
-}
-
-/// Convert a `DeleteRpcRequest` into a domain `DeleteRequest`.
-pub fn delete_request_from_rpc(rpc: &DeleteRpcRequest) -> Result<DeleteRequest, Status> {
-    let table_id = parse_table_id(&rpc.namespace, &rpc.table_name)?;
-    let table_type = parse_table_type(&rpc.table_type)?;
-    Ok(DeleteRequest {
-        table_id,
-        table_type,
-        session_id: Some(rpc.session_id.clone()),
-        user_id: parse_user_id(rpc.user_id.as_deref()),
-        pk_value: rpc.pk_value.clone(),
-    })
 }

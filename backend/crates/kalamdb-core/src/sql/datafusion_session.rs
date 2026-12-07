@@ -108,7 +108,7 @@ impl DataFusionSessionFactory {
         // Higher-order UDFs such as array_transform stay registered. Public
         // `x ->` lambda syntax is rejected because this session parses PostgreSQL.
         let dialect = require_sql_parser_dialect(Some(SQL_PARSER_DIALECT))
-            .map_err(|error| datafusion::error::DataFusionError::Configuration(error))?;
+            .map_err(datafusion::error::DataFusionError::Configuration)?;
         let config = SessionConfig::new()
             .set_str("datafusion.sql_parser.dialect", dialect)
             .with_information_schema(false)
@@ -168,7 +168,7 @@ impl DataFusionSessionFactory {
 
         // `state_ref` checks the registry without cloning SessionState.
         // The guard must drop before registration takes the write lock.
-        if ctx.state_ref().read().udfs().get("json_get").is_some() {
+        if ctx.state_ref().read().udfs().contains("json_get") {
             return;
         }
 

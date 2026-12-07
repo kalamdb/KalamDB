@@ -65,17 +65,14 @@ async fn test_gradual_latency_ramp_forces_reconnect_then_recovers() {
             if baseline_ids.iter().any(|id| id == "baseline") {
                 break;
             }
-            match timeout(Duration::from_millis(1200), sub.next()).await {
-                Ok(Some(Ok(ev))) => {
-                    collect_ids_and_track_seq(
-                        &ev,
-                        &mut baseline_ids,
-                        &mut checkpoint,
-                        None,
-                        "ramp baseline",
-                    );
-                },
-                _ => {},
+            if let Ok(Some(Ok(ev))) = timeout(Duration::from_millis(1200), sub.next()).await {
+                collect_ids_and_track_seq(
+                    &ev,
+                    &mut baseline_ids,
+                    &mut checkpoint,
+                    None,
+                    "ramp baseline",
+                );
             }
         }
         assert!(baseline_ids.iter().any(|id| id == "baseline"));

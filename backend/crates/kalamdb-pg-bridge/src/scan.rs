@@ -75,8 +75,7 @@ pub async fn execute_scan(
         }
 
         if !columns.is_empty() {
-            let col_exprs: Vec<datafusion::prelude::Expr> =
-                columns.iter().map(|c| col(c)).collect();
+            let col_exprs: Vec<datafusion::prelude::Expr> = columns.iter().map(col).collect();
             df = df.select(col_exprs).map_err(OperationError::DataFusion)?;
         }
 

@@ -302,9 +302,9 @@ mod tests {
         test_support::env_lock,
     };
 
-    #[tokio::test]
+    #[test]
     #[ntest::timeout(1500)]
-    async fn empty_folder_reports_no_local_server_without_creating_runtime() {
+    fn empty_folder_reports_no_local_server_without_creating_runtime() {
         let _lock = env_lock::lock();
         let _env = env_lock::unset(ENV_VAR_KALAM_ENV);
         let _url = env_lock::unset(ENV_VAR_KALAM_URL);
@@ -312,8 +312,9 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let output = WorkflowOutput::new(false, crate::config::WorkflowLoggingPolicy::disabled())
             .with_animations(false);
-        show_lifecycle_status(&TargetSelector::new(temp.path()), None, &output)
-            .await
+        tokio::runtime::Runtime::new()
+            .expect("tokio runtime")
+            .block_on(show_lifecycle_status(&TargetSelector::new(temp.path()), None, &output))
             .unwrap();
         let lines = output.test_buffered_terminal_lines().join("\n");
         assert!(lines.contains("No local server is configured"), "{lines}");

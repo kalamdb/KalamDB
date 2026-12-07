@@ -335,12 +335,12 @@ pub fn extract_dml_table_id_from_statement(
         Statement::Delete(delete) => {
             let table_name = match &delete.from {
                 sqlparser::ast::FromTable::WithFromKeyword(tables)
-                | sqlparser::ast::FromTable::WithoutKeyword(tables) => match tables.first() {
-                    Some(table_with_joins) => match &table_with_joins.relation {
+                | sqlparser::ast::FromTable::WithoutKeyword(tables) => {
+                    let table_with_joins = tables.first()?;
+                    match &table_with_joins.relation {
                         TableFactor::Table { name, .. } => name,
                         _ => return None,
-                    },
-                    None => return None,
+                    }
                 },
             };
 
@@ -744,21 +744,17 @@ pub fn extract_qualified_table(table_ref: &str) -> Result<(String, String), Stri
 fn find_whole_word(haystack: &str, needle: &str) -> Option<usize> {
     let mut search_pos = 0;
     loop {
-        match haystack[search_pos..].find(needle) {
-            Some(pos) => {
-                let absolute_pos = search_pos + pos;
-                let is_word_start = absolute_pos == 0
-                    || haystack.chars().nth(absolute_pos - 1).unwrap().is_whitespace();
-                let is_word_end = absolute_pos + needle.len() >= haystack.len()
-                    || haystack.chars().nth(absolute_pos + needle.len()).unwrap().is_whitespace();
+        let pos = haystack[search_pos..].find(needle)?;
+        let absolute_pos = search_pos + pos;
+        let is_word_start =
+            absolute_pos == 0 || haystack.chars().nth(absolute_pos - 1).unwrap().is_whitespace();
+        let is_word_end = absolute_pos + needle.len() >= haystack.len()
+            || haystack.chars().nth(absolute_pos + needle.len()).unwrap().is_whitespace();
 
-                if is_word_start && is_word_end {
-                    return Some(absolute_pos);
-                } else {
-                    search_pos = absolute_pos + 1;
-                }
-            },
-            None => return None,
+        if is_word_start && is_word_end {
+            return Some(absolute_pos);
+        } else {
+            search_pos = absolute_pos + 1;
         }
     }
 }
@@ -1594,7 +1590,7 @@ SELECT pg_catalog.col_description(format('%I.%I', table_schema, table_name)::reg
                    pg_catalog.pg_class ct JOIN pg_catalog.pg_namespace n ON (ct.relnamespace = \
                    n.oid) JOIN pg_catalog.pg_index i ON (ct.oid = i.indrelid) WHERE n.nspname = \
                    'jdbc_e2e' AND ct.relname = 'items' ) AS tmp";
-        let rewritten = rewrite_context_functions_for_datafusion(&sql);
+        let rewritten = rewrite_context_functions_for_datafusion(sql);
         assert!(
             rewritten.contains("kdb_primary_key"),
             "expected JDBC getIndexInfo rewrite to information_schema: {rewritten}"

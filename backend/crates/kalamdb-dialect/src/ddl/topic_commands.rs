@@ -186,7 +186,7 @@ impl DdlAst for ResetConsumerGroupStatement {}
 /// Syntax: CREATE TOPIC [IF NOT EXISTS] <name> [PARTITIONS <count>] [WITH (...)]
 pub fn parse_create_topic(sql: &str) -> Result<CreateTopicStatement, String> {
     let normalized = normalize_sql(sql);
-    let (definition_sql, retention_seconds, retention_max_bytes) =
+    let (definition_sql, (retention_seconds, retention_max_bytes)) =
         split_topic_definition_and_retention(&normalized)?;
     let sql_upper = definition_sql.to_uppercase();
 
@@ -547,17 +547,17 @@ type ParsedRetentionOptions = (Option<Option<i64>>, Option<Option<i64>>);
 
 fn split_topic_definition_and_retention(
     sql: &str,
-) -> Result<(String, Option<Option<i64>>, Option<Option<i64>>), String> {
+) -> Result<(String, ParsedRetentionOptions), String> {
     let sql_upper = sql.to_uppercase();
     if !sql_upper.contains(" WITH ") {
-        return Ok((sql.to_string(), None, None));
+        return Ok((sql.to_string(), (None, None)));
     }
 
     let with_pos = sql_upper.find(" WITH ").ok_or_else(|| "WITH clause not found".to_string())?;
     let definition_sql = sql[..with_pos].trim().to_string();
-    let (retention_seconds, retention_max_bytes) = parse_retention_options_from_sql(sql)?;
+    let retention = parse_retention_options_from_sql(sql)?;
 
-    Ok((definition_sql, retention_seconds, retention_max_bytes))
+    Ok((definition_sql, retention))
 }
 
 fn parse_retention_options_from_sql(sql: &str) -> Result<ParsedRetentionOptions, String> {
@@ -654,16 +654,14 @@ fn parse_payload_mode_from_sql(sql: &str) -> Result<PayloadMode, String> {
     let after_eq = &after_with[eq_pos + 1..].trim();
 
     // Extract quoted or unquoted value
-    let mode_str = if after_eq.starts_with('\'') {
-        let end_quote = after_eq[1..]
-            .find('\'')
-            .ok_or_else(|| "Unclosed quote in payload mode".to_string())?;
-        &after_eq[1..end_quote + 1]
-    } else if after_eq.starts_with('"') {
-        let end_quote = after_eq[1..]
-            .find('"')
-            .ok_or_else(|| "Unclosed quote in payload mode".to_string())?;
-        &after_eq[1..end_quote + 1]
+    let mode_str = if let Some(rest) = after_eq.strip_prefix('\'') {
+        let end_quote =
+            rest.find('\'').ok_or_else(|| "Unclosed quote in payload mode".to_string())?;
+        &rest[..end_quote]
+    } else if let Some(rest) = after_eq.strip_prefix('"') {
+        let end_quote =
+            rest.find('"').ok_or_else(|| "Unclosed quote in payload mode".to_string())?;
+        &rest[..end_quote]
     } else {
         // Unquoted - take until space or )
         let end_pos =
@@ -687,16 +685,12 @@ fn extract_group_id(sql: &str) -> Result<String, String> {
     let after_group = &sql[group_pos + 7..]; // Skip " GROUP "
 
     // Extract quoted or unquoted identifier
-    let group_id = if after_group.starts_with('\'') {
-        let end_quote = after_group[1..]
-            .find('\'')
-            .ok_or_else(|| "Unclosed quote in group ID".to_string())?;
-        after_group[1..end_quote + 1].to_string()
-    } else if after_group.starts_with('"') {
-        let end_quote = after_group[1..]
-            .find('"')
-            .ok_or_else(|| "Unclosed quote in group ID".to_string())?;
-        after_group[1..end_quote + 1].to_string()
+    let group_id = if let Some(rest) = after_group.strip_prefix('\'') {
+        let end_quote = rest.find('\'').ok_or_else(|| "Unclosed quote in group ID".to_string())?;
+        rest[..end_quote].to_string()
+    } else if let Some(rest) = after_group.strip_prefix('"') {
+        let end_quote = rest.find('"').ok_or_else(|| "Unclosed quote in group ID".to_string())?;
+        rest[..end_quote].to_string()
     } else {
         // Unquoted - take until space
         let end_pos = after_group.find(char::is_whitespace).unwrap_or(after_group.len());
@@ -714,18 +708,14 @@ fn extract_reset_group_id(sql: &str) -> Result<String, String> {
         .ok_or_else(|| "RESET CONSUMER GROUP keyword not found".to_string())?;
     let after_group = &sql[group_pos + prefix.len()..];
 
-    if after_group.starts_with('\'') {
-        let end_quote = after_group[1..]
-            .find('\'')
-            .ok_or_else(|| "Unclosed quote in group ID".to_string())?;
-        return Ok(after_group[1..end_quote + 1].to_string());
+    if let Some(rest) = after_group.strip_prefix('\'') {
+        let end_quote = rest.find('\'').ok_or_else(|| "Unclosed quote in group ID".to_string())?;
+        return Ok(rest[..end_quote].to_string());
     }
 
-    if after_group.starts_with('"') {
-        let end_quote = after_group[1..]
-            .find('"')
-            .ok_or_else(|| "Unclosed quote in group ID".to_string())?;
-        return Ok(after_group[1..end_quote + 1].to_string());
+    if let Some(rest) = after_group.strip_prefix('"') {
+        let end_quote = rest.find('"').ok_or_else(|| "Unclosed quote in group ID".to_string())?;
+        return Ok(rest[..end_quote].to_string());
     }
 
     let group_id = after_group

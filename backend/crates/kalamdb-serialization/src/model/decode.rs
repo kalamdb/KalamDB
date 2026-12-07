@@ -30,32 +30,32 @@ fn stores_document(data_type: &KalamDataType) -> bool {
 }
 
 fn is_null(scalar: &ScalarValue) -> bool {
-    match scalar {
+    matches!(
+        scalar,
         ScalarValue::Null
-        | ScalarValue::Boolean(None)
-        | ScalarValue::Int8(None)
-        | ScalarValue::Int16(None)
-        | ScalarValue::Int32(None)
-        | ScalarValue::Int64(None)
-        | ScalarValue::UInt8(None)
-        | ScalarValue::UInt16(None)
-        | ScalarValue::UInt32(None)
-        | ScalarValue::UInt64(None)
-        | ScalarValue::Float32(None)
-        | ScalarValue::Float64(None)
-        | ScalarValue::Utf8(None)
-        | ScalarValue::LargeUtf8(None)
-        | ScalarValue::Binary(None)
-        | ScalarValue::LargeBinary(None)
-        | ScalarValue::TimestampMicrosecond(None, _)
-        | ScalarValue::TimestampMillisecond(None, _)
-        | ScalarValue::TimestampNanosecond(None, _)
-        | ScalarValue::TimestampSecond(None, _)
-        | ScalarValue::Time64Microsecond(None)
-        | ScalarValue::Date32(None)
-        | ScalarValue::Decimal128(None, _, _) => true,
-        _ => false,
-    }
+            | ScalarValue::Boolean(None)
+            | ScalarValue::Int8(None)
+            | ScalarValue::Int16(None)
+            | ScalarValue::Int32(None)
+            | ScalarValue::Int64(None)
+            | ScalarValue::UInt8(None)
+            | ScalarValue::UInt16(None)
+            | ScalarValue::UInt32(None)
+            | ScalarValue::UInt64(None)
+            | ScalarValue::Float32(None)
+            | ScalarValue::Float64(None)
+            | ScalarValue::Utf8(None)
+            | ScalarValue::LargeUtf8(None)
+            | ScalarValue::Binary(None)
+            | ScalarValue::LargeBinary(None)
+            | ScalarValue::TimestampMicrosecond(None, _)
+            | ScalarValue::TimestampMillisecond(None, _)
+            | ScalarValue::TimestampNanosecond(None, _)
+            | ScalarValue::TimestampSecond(None, _)
+            | ScalarValue::Time64Microsecond(None)
+            | ScalarValue::Date32(None)
+            | ScalarValue::Decimal128(None, _, _)
+    )
 }
 
 #[derive(Debug)]

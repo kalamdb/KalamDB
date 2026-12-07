@@ -1,5 +1,6 @@
 //! SQL forwarding to leader node in cluster mode.
 
+#![expect(clippy::result_large_err)] // actix HttpResponse as Err
 use std::{sync::Arc, time::Instant};
 
 use actix_web::{HttpRequest, HttpResponse};
@@ -116,9 +117,7 @@ pub(crate) fn prepared_statement_target_group(
     app_context: &AppContext,
     user_id: &UserId,
 ) -> Option<GroupId> {
-    let Some(classified) = statement.prepared_statement.classified_statement.as_ref() else {
-        return None;
-    };
+    let classified = statement.prepared_statement.classified_statement.as_ref()?;
 
     if matches!(classified.kind(), SqlStatementKind::Select) {
         return prepared_statement_table_type(statement, app_context).and_then(|table_type| {

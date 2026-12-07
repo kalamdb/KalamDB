@@ -109,11 +109,13 @@ fn schemas_match_for_wire(left: &SchemaRef, right: &SchemaRef) -> bool {
             .all(|(a, b)| a.name() == b.name() && a.data_type() == b.data_type())
 }
 
+type CachedWireFields = (Arc<Vec<FieldInfo>>, Arc<Vec<LogicalTypeRef>>);
+
 fn resolve_cached_fields(
     cached: &CachedWireResultLayout,
     schema_ref: &SchemaRef,
     column_format: Option<&Format>,
-) -> Option<(Arc<Vec<FieldInfo>>, Arc<Vec<LogicalTypeRef>>)> {
+) -> Option<CachedWireFields> {
     if !schemas_match_for_wire(&cached.schema, schema_ref) {
         return None;
     }
@@ -453,7 +455,7 @@ struct EncodedRows {
     rows_in_batch: usize,
     row: usize,
     encoder: DataRowEncoder,
-    fields:        Arc<Vec<FieldInfo>>,
+    fields: Arc<Vec<FieldInfo>>,
     logical_types: Vec<LogicalTypeRef>,
 }
 

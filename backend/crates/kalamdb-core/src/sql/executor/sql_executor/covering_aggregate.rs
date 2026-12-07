@@ -254,9 +254,7 @@ fn limit_keeps_scalar_row(limit: &datafusion::logical_expr::Limit) -> bool {
     }
 }
 
-fn input_scan<'a>(
-    plan: &'a LogicalPlan,
-) -> Option<(&'a datafusion::logical_expr::TableScan, Vec<&'a Expr>)> {
+fn input_scan(plan: &LogicalPlan) -> Option<(&datafusion::logical_expr::TableScan, Vec<&Expr>)> {
     let mut predicates = Vec::new();
     let mut current = plan;
     loop {
@@ -499,7 +497,7 @@ fn measure_scalar(
 
 fn exact_f64(value: i128) -> Option<f64> {
     const LIMIT: i128 = 1 << 53;
-    if value > LIMIT || value < -LIMIT {
+    if !(-LIMIT..=LIMIT).contains(&value) {
         return None;
     }
     Some(value as f64)

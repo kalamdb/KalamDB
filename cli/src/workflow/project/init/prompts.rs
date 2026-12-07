@@ -63,7 +63,7 @@ pub(super) fn resolve_schema_mode(options: &InitOptions, color: bool) -> Result<
 
 pub(super) fn resolve_languages(options: &InitOptions, color: bool) -> Result<Vec<String>> {
     if let Some(languages) = &options.languages {
-        return Ok(normalize_languages(languages)?);
+        return normalize_languages(languages);
     }
     if options.yes {
         return Ok(vec!["typescript".into()]);

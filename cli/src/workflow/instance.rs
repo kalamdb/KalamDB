@@ -15,9 +15,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     error::{CLIError, Result},
-    fs_atomic::{FileReadPolicy, FileWriteOptions, write_atomic},
+    fs_atomic::{write_atomic, FileReadPolicy, FileWriteOptions},
     history::get_kalam_config_dir,
-    process::{SupervisedKillScope, pid_is_running, process_matches_executable, request_terminate},
+    process::{pid_is_running, process_matches_executable, request_terminate, SupervisedKillScope},
 };
 
 pub const INSTANCE_SCHEMA_VERSION: u32 = 1;
@@ -473,17 +473,30 @@ pub fn versioned_server_binary_path(version: &str) -> PathBuf {
     versioned_server_install_dir(version).join(name)
 }
 
-pub fn new_instance_record(
-    kind: TargetKind,
-    layout: &ManagedLayout,
-    http_port: u16,
-    postgres_port: Option<u16>,
-    namespace: Option<&str>,
-    started_by: StartedBy,
-    keep_on_dev_exit: bool,
-    server_version: Option<String>,
-    project_root: Option<PathBuf>,
-) -> InstanceRecord {
+pub struct NewInstanceParams<'a> {
+    pub kind: TargetKind,
+    pub layout: &'a ManagedLayout,
+    pub http_port: u16,
+    pub postgres_port: Option<u16>,
+    pub namespace: Option<&'a str>,
+    pub started_by: StartedBy,
+    pub keep_on_dev_exit: bool,
+    pub server_version: Option<String>,
+    pub project_root: Option<PathBuf>,
+}
+
+pub fn new_instance_record(params: NewInstanceParams<'_>) -> InstanceRecord {
+    let NewInstanceParams {
+        kind,
+        layout,
+        http_port,
+        postgres_port,
+        namespace,
+        started_by,
+        keep_on_dev_exit,
+        server_version,
+        project_root,
+    } = params;
     InstanceRecord {
         schema_version: INSTANCE_SCHEMA_VERSION,
         kind,

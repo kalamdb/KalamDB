@@ -63,17 +63,8 @@ async fn test_proxy_server_down_while_reconnecting() {
         if pre_seen.iter().any(|id| id == "pre-1") {
             break;
         }
-        match timeout(Duration::from_millis(1200), sub.next()).await {
-            Ok(Some(Ok(ev))) => {
-                collect_ids_and_track_seq(
-                    &ev,
-                    &mut pre_seen,
-                    &mut pre_seq,
-                    None,
-                    "reconn-drop pre",
-                );
-            },
-            _ => {},
+        if let Ok(Some(Ok(ev))) = timeout(Duration::from_millis(1200), sub.next()).await {
+            collect_ids_and_track_seq(&ev, &mut pre_seen, &mut pre_seq, None, "reconn-drop pre");
         }
     }
     assert!(pre_seen.iter().any(|id| id == "pre-1"), "should see pre-1");
@@ -154,17 +145,14 @@ async fn test_proxy_server_down_while_reconnecting() {
         if resumed_ids.iter().any(|id| id == "gap-double") {
             break;
         }
-        match timeout(Duration::from_millis(2000), sub.next()).await {
-            Ok(Some(Ok(ev))) => {
-                collect_ids_and_track_seq(
-                    &ev,
-                    &mut resumed_ids,
-                    &mut resumed_seq,
-                    Some(resume_from),
-                    "reconn-drop gap",
-                );
-            },
-            _ => {},
+        if let Ok(Some(Ok(ev))) = timeout(Duration::from_millis(2000), sub.next()).await {
+            collect_ids_and_track_seq(
+                &ev,
+                &mut resumed_ids,
+                &mut resumed_seq,
+                Some(resume_from),
+                "reconn-drop gap",
+            );
         }
     }
 
@@ -190,17 +178,14 @@ async fn test_proxy_server_down_while_reconnecting() {
         {
             break;
         }
-        match timeout(Duration::from_millis(2000), sub.next()).await {
-            Ok(Some(Ok(ev))) => {
-                collect_ids_and_track_seq(
-                    &ev,
-                    &mut resumed_ids,
-                    &mut resumed_seq,
-                    Some(resume_from),
-                    "reconn-drop resumed",
-                );
-            },
-            _ => {},
+        if let Ok(Some(Ok(ev))) = timeout(Duration::from_millis(2000), sub.next()).await {
+            collect_ids_and_track_seq(
+                &ev,
+                &mut resumed_ids,
+                &mut resumed_seq,
+                Some(resume_from),
+                "reconn-drop resumed",
+            );
         }
     }
 

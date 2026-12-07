@@ -21,7 +21,7 @@ use kalamdb_sql::ddl::{
     DropDomainStatement,
 };
 use kalamdb_store::EntityStore;
-use kalamdb_system::{CatalogStores, CatalogType, CatalogTypeField};
+use kalamdb_system::{CatalogStores, CatalogType, CatalogTypeField, CatalogTypeFieldInit};
 
 use super::{
     alter::{bump_enclosing_type_revisions, persist_rename_type, persist_set_schema},
@@ -120,17 +120,21 @@ fn persist_create_domain(
 
     let type_id = TypeId::generate();
     let checks = build_initial_domain_checks(&statement.name, &statement.checks)?;
-    let mut base_field = CatalogTypeField::new(
-        type_id.clone(),
-        "__base".to_string(),
-        1,
-        resolve_named_type_id(&stores, &statement.namespace_id, &statement.base_type)?,
-        statement.base_type.builtin_data_type(),
-        statement.base_type.resolved_type_name(&statement.namespace_id),
-        statement.base_type.is_array,
-        statement.not_null,
-        false,
-    )
+    let mut base_field = CatalogTypeField::new(CatalogTypeFieldInit {
+        type_id: type_id.clone(),
+        name: "__base".to_string(),
+        ordinal: 1,
+        field_type_id: resolve_named_type_id(
+            &stores,
+            &statement.namespace_id,
+            &statement.base_type,
+        )?,
+        data_type: statement.base_type.builtin_data_type(),
+        type_name: statement.base_type.resolved_type_name(&statement.namespace_id),
+        is_array: statement.base_type.is_array,
+        not_null: statement.not_null,
+        nonempty: false,
+    })
     .map_err(KalamDbError::InvalidSql)?;
     base_field.element_nullable = !statement.base_type.not_null || statement.base_type.is_array;
 
@@ -217,22 +221,20 @@ fn persist_alter_domain(
         AlterDomainOperation::RenameTo { new_name } => {
             let result = persist_rename_type(app, &stores, catalog_type, new_name)?;
             invalidate_domain_and_dependents(app, &stores, &type_id)?;
-            return Ok((result, vec![type_id]));
+            Ok((result, vec![type_id]))
         },
         AlterDomainOperation::SetSchema { schema } => {
             require_existing_namespace(app, &schema)?;
             let result = persist_set_schema(app, &stores, catalog_type, schema)?;
             invalidate_domain_and_dependents(app, &stores, &type_id)?;
-            return Ok((result, vec![type_id]));
+            Ok((result, vec![type_id]))
         },
-        AlterDomainOperation::OwnerTo { .. } => {
-            return Ok((
-                ExecutionResult::Success {
-                    message: format!("Domain {} owner updated", type_alias(&catalog_type)),
-                },
-                vec![],
-            ));
-        },
+        AlterDomainOperation::OwnerTo { .. } => Ok((
+            ExecutionResult::Success {
+                message: format!("Domain {} owner updated", type_alias(&catalog_type)),
+            },
+            vec![],
+        )),
         other => {
             let prev_fields = stores
                 .list_type_fields(&type_id)
@@ -562,34 +564,34 @@ fn build_domain_catalog_fields(
 
     let mut next_ordinal = 2i32;
     if let Some(expr) = default_expr.filter(|s| !s.trim().is_empty()) {
-        let default_field = CatalogTypeField::new(
-            type_id.clone(),
-            "__default".to_string(),
-            next_ordinal,
-            None,
-            Some(KalamDataType::Text),
-            expr.to_string(),
-            false,
-            false,
-            false,
-        )
+        let default_field = CatalogTypeField::new(CatalogTypeFieldInit {
+            type_id: type_id.clone(),
+            name: "__default".to_string(),
+            ordinal: next_ordinal,
+            field_type_id: None,
+            data_type: Some(KalamDataType::Text),
+            type_name: expr.to_string(),
+            is_array: false,
+            not_null: false,
+            nonempty: false,
+        })
         .map_err(KalamDbError::InvalidSql)?;
         fields.push(default_field);
         next_ordinal += 1;
     }
 
     for check in checks {
-        let check_field = CatalogTypeField::new(
-            type_id.clone(),
-            check.name.clone(),
-            next_ordinal,
-            None,
-            Some(KalamDataType::Text),
-            check.expr.clone(),
-            false,
-            check.validated,
-            false,
-        )
+        let check_field = CatalogTypeField::new(CatalogTypeFieldInit {
+            type_id: type_id.clone(),
+            name: check.name.clone(),
+            ordinal: next_ordinal,
+            field_type_id: None,
+            data_type: Some(KalamDataType::Text),
+            type_name: check.expr.clone(),
+            is_array: false,
+            not_null: check.validated,
+            nonempty: false,
+        })
         .map_err(KalamDbError::InvalidSql)?;
         fields.push(check_field);
         next_ordinal += 1;

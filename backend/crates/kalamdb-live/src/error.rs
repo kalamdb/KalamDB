@@ -64,22 +64,6 @@ impl From<RowFilterError> for LiveError {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn query_parse_error_conversion_keeps_raw_message() {
-        let live_error =
-            LiveError::from(QueryParseError::InvalidSql("Only SELECT is supported".to_string()));
-
-        match live_error {
-            LiveError::InvalidSql(message) => assert_eq!(message, "Only SELECT is supported"),
-            other => panic!("expected invalid SQL error, got {other:?}"),
-        }
-    }
-}
-
 /// Extension trait for Result types to simplify error conversions into LiveError.
 pub trait LiveResultExt<T> {
     /// Convert any error into LiveError::Other with context message.
@@ -103,5 +87,21 @@ impl<T, E: std::fmt::Display> LiveResultExt<T> for Result<T, E> {
 
     fn into_arrow_error_ctx(self, context: &str) -> Result<T, LiveError> {
         self.map_err(|e| LiveError::Other(format!("{}: {}", context, e)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn query_parse_error_conversion_keeps_raw_message() {
+        let live_error =
+            LiveError::from(QueryParseError::InvalidSql("Only SELECT is supported".to_string()));
+
+        match live_error {
+            LiveError::InvalidSql(message) => assert_eq!(message, "Only SELECT is supported"),
+            other => panic!("expected invalid SQL error, got {other:?}"),
+        }
     }
 }

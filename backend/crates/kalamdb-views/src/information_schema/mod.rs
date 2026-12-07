@@ -40,7 +40,7 @@ pub struct KalamInformationSchemaProvider {
     routines: Arc<dyn TableProvider>,
     views: Arc<dyn TableProvider>,
     triggers: Arc<dyn TableProvider>,
-    sequences:  Arc<dyn TableProvider>,
+    sequences: Arc<dyn TableProvider>,
 }
 
 impl KalamInformationSchemaProvider {
@@ -93,7 +93,7 @@ impl KalamInformationSchemaProvider {
             routines: relations.next().expect("routines").1,
             views: relations.next().expect("views").1,
             triggers: relations.next().expect("triggers").1,
-            sequences:  Arc::new(EmptyTable::new(Arc::new(Schema::new(
+            sequences: Arc::new(EmptyTable::new(Arc::new(Schema::new(
                 [
                     "sequence_catalog",
                     "sequence_schema",

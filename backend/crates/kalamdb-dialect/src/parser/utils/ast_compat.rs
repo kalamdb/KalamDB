@@ -44,10 +44,8 @@ fn contains_ast_function_or_keyword_trigger(sql: &str) -> bool {
                     return true;
                 }
             },
-            b'v' | b'V' => {
-                if starts_with_ignore_ascii_case(bytes, i, b"version") {
-                    return true;
-                }
+            b'v' | b'V' if starts_with_ignore_ascii_case(bytes, i, b"version") => {
+                return true;
             },
             _ => {},
         }
@@ -494,14 +492,13 @@ fn simplify_dbeaver_typrelid_filter(expr: &Expr) -> Option<Expr> {
         } else {
             return None;
         }
-    } else if let Some(alias) = typrelid_zero_alias(right) {
+    } else {
+        let alias = typrelid_zero_alias(right)?;
         if is_pg_class_relkind_subquery(left, alias.as_str()) {
             alias
         } else {
             return None;
         }
-    } else {
-        return None;
     };
 
     Some(Expr::Nested(Box::new(make_typrelid_zero_expr(&typrelid_alias))))

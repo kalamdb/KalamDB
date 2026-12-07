@@ -345,10 +345,10 @@ mod tests {
 
     #[test]
     fn proposed_meta_command_matches_meta_encoder() {
-        let command = RaftCommand::Meta(MetaCommand::CreateNamespace {
+        let command = RaftCommand::Meta(Box::new(MetaCommand::CreateNamespace {
             namespace_id: SchemaId::from("ns"),
             created_by: None,
-        });
+        }));
         let RaftCommand::Meta(meta) = &command else {
             panic!("meta");
         };

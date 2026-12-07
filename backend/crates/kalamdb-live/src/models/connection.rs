@@ -224,6 +224,16 @@ pub struct SubscriptionFlowControl {
     gate: Mutex<Gate>,
 }
 
+/// Catch-up handoff failed; the subscription must lapse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlowControlFailed;
+
+impl Default for SubscriptionFlowControl {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SubscriptionFlowControl {
     pub fn new() -> Self {
         Self {
@@ -272,17 +282,17 @@ impl SubscriptionFlowControl {
     }
 
     /// Move the catch-up prefix onto the live channel, then accept live sends.
-    pub fn finish(&self, tx: &NotificationSender) -> Result<usize, ()> {
+    pub fn finish(&self, tx: &NotificationSender) -> Result<usize, FlowControlFailed> {
         let mut gate = self.gate.lock();
         if self.phase.load(Ordering::Acquire) == PHASE_FAILED {
-            return Err(());
+            return Err(FlowControlFailed);
         }
         let pending = take_pending(&mut gate.pending);
         let mut sent = 0usize;
         for item in pending {
             match send_live(&self.phase, item.notification, tx) {
                 Accept::Sent => sent += 1,
-                Accept::Failed => return Err(()),
+                Accept::Failed => return Err(FlowControlFailed),
                 Accept::Closed => {
                     self.phase.store(PHASE_FAILED, Ordering::Release);
                     return Ok(sent);
@@ -718,7 +728,7 @@ impl ConnectionState {
                 }
                 sent
             },
-            Err(()) => {
+            Err(FlowControlFailed) => {
                 self.signal_subscription_lapse(subscription_id, &runtime_metadata);
                 0
             },

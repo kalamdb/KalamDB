@@ -7,15 +7,15 @@ use web_sys::{CloseEvent, Event, MessageEvent, WebSocket};
 use super::{BrowserConnection, Timer};
 
 pub(super) struct SocketSession {
-    pub(super) socket:        WebSocket,
-    pub(super) resume:        Option<(Function, Function)>,
-    pub(super) keepalive:     Option<(Timer, Closure<dyn FnMut()>)>,
+    pub(super) socket: WebSocket,
+    pub(super) resume: Option<(Function, Function)>,
+    pub(super) keepalive: Option<(Timer, Closure<dyn FnMut()>)>,
     pub(super) authenticated: bool,
-    handshake_reject:         Function,
-    _open:                    Closure<dyn FnMut()>,
-    _error:                   Closure<dyn FnMut(Event)>,
-    _close:                   Closure<dyn FnMut(CloseEvent)>,
-    _message:                 Closure<dyn FnMut(MessageEvent)>,
+    handshake_reject: Function,
+    _open: Closure<dyn FnMut()>,
+    _error: Closure<dyn FnMut(Event)>,
+    _close: Closure<dyn FnMut(CloseEvent)>,
+    _message: Closure<dyn FnMut(MessageEvent)>,
 }
 
 impl SocketSession {

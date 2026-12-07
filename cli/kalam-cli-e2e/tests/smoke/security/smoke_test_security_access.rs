@@ -60,42 +60,20 @@ fn subscribe_as_user(username: &str, password: &str, query: &str) -> Result<(), 
         // Wait for the first event: ACK means success, Error means permission denied.
         // The server sends permission errors as WebSocket error events, not as connection
         // failures, so we must read at least one event to detect the server's response.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                // Timeout without receiving any event — treat as success (subscription is alive).
-                return Ok::<(), kalam_client::error::KalamLinkError>(());
-            }
-            match tokio::time::timeout(remaining, subscription.next()).await {
-                Ok(Some(Ok(ChangeEvent::Error { code, message, .. }))) => {
-                    return Err(kalam_client::error::KalamLinkError::WebSocketError(format!(
-                        "{}: {}",
-                        code, message
-                    )));
-                },
-                Ok(Some(Ok(ChangeEvent::Ack { .. }))) => {
-                    // Subscription was accepted by the server.
-                    return Ok(());
-                },
-                Ok(Some(Ok(_))) => {
-                    // Any other event (initial data batch, etc.) means subscription worked.
-                    return Ok(());
-                },
-                Ok(Some(Err(e))) => {
-                    return Err(e);
-                },
-                Ok(None) => {
-                    // Stream closed without ACK — treat as error.
-                    return Err(kalam_client::error::KalamLinkError::WebSocketError(
-                        "Stream closed before receiving ACK".to_string(),
-                    ));
-                },
-                Err(_) => {
-                    // Timeout without any event — subscription is alive.
-                    return Ok(());
-                },
-            }
+        match tokio::time::timeout(Duration::from_secs(10), subscription.next()).await {
+            Ok(Some(Ok(ChangeEvent::Error { code, message, .. }))) => {
+                Err(kalam_client::error::KalamLinkError::WebSocketError(format!(
+                    "{}: {}",
+                    code, message
+                )))
+            },
+            Ok(Some(Ok(ChangeEvent::Ack { .. }))) | Ok(Some(Ok(_))) => Ok(()),
+            Ok(Some(Err(e))) => Err(e),
+            Ok(None) => Err(kalam_client::error::KalamLinkError::WebSocketError(
+                "Stream closed before receiving ACK".to_string(),
+            )),
+            // Timeout without any event — subscription is alive.
+            Err(_) => Ok(()),
         }
     });
     match subscribe_result {

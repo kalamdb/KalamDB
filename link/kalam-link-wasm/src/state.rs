@@ -55,8 +55,8 @@ pub(crate) struct SubscriptionState {
 impl SubscriptionState {
     pub(crate) fn request(&self, id: &str) -> SubscriptionRequest {
         SubscriptionRequest {
-            id:      id.to_owned(),
-            sql:     self.sql.clone(),
+            id: id.to_owned(),
+            sql: self.sql.clone(),
             options: Some(self.options.clone()),
         }
     }
@@ -67,20 +67,20 @@ impl SubscriptionState {
 pub(crate) enum WasmLiveRowsEvent {
     Rows {
         subscription_id: String,
-        rows:            Vec<link_common::models::RowData>,
-        last_seq_id:     Option<VersionId>,
+        rows: Vec<link_common::models::RowData>,
+        last_seq_id: Option<VersionId>,
     },
     Error {
         subscription_id: String,
-        code:            String,
-        message:         String,
+        code: String,
+        message: String,
     },
 }
 
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub(crate) struct WasmLiveRowsOptions {
-    pub(crate) limit:                Option<usize>,
-    pub(crate) key_columns:          Option<Vec<String>>,
+    pub(crate) limit: Option<usize>,
+    pub(crate) key_columns: Option<Vec<String>>,
     pub(crate) subscription_options: Option<SubscriptionOptions>,
 }
 

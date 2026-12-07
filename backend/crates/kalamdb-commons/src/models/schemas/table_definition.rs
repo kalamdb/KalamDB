@@ -573,6 +573,10 @@ impl TableDefinition {
     }
 }
 
+// KSerializable implementation for EntityStore support
+#[cfg(feature = "serialization")]
+impl crate::serialization::KSerializable for TableDefinition {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1033,7 +1037,3 @@ mod tests {
         assert_eq!(left, right);
     }
 }
-
-// KSerializable implementation for EntityStore support
-#[cfg(feature = "serialization")]
-impl crate::serialization::KSerializable for TableDefinition {}

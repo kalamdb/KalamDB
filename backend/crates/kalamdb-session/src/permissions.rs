@@ -200,6 +200,7 @@ pub fn can_impersonate_user(role: Role) -> bool {
 /// - Dba can impersonate Dba, Service, and User.
 /// - Service can impersonate Service and User.
 /// - User and Anonymous cannot impersonate another user.
+///
 /// Self-targeted `EXECUTE AS USER` is allowed by identity before this role
 /// matrix is consulted.
 #[inline]

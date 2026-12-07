@@ -48,7 +48,7 @@ fn cluster_test_final_row_count_consistency() {
                 namespace, table_name
             ),
         )
-        .expect(&format!("Failed to create table {}", table_name));
+        .unwrap_or_else(|_| panic!("Failed to create table {}", table_name));
 
         // Wait for table to replicate before inserting
         if !wait_for_table_on_all_nodes(&namespace, table_name, 10000) {
@@ -145,7 +145,7 @@ fn cluster_test_final_metadata_consistency() {
     let namespaces: Vec<String> = (0..3).map(|i| format!("{}_{}", base_ns, i)).collect();
     for ns in &namespaces {
         execute_on_node(&urls[0], &format!("CREATE SCHEMA {}", ns))
-            .expect(&format!("Failed to create namespace {}", ns));
+            .unwrap_or_else(|_| panic!("Failed to create namespace {}", ns));
     }
 
     // Create tables in each namespace
@@ -174,18 +174,15 @@ fn cluster_test_final_metadata_consistency() {
     for (i, url) in urls.iter().enumerate() {
         let mut ns_set = HashSet::new();
         for _ in 0..10 {
-            match execute_on_node(url, &ns_query) {
-                Ok(result) => {
-                    for ns in &namespaces {
-                        if result.contains(ns) {
-                            ns_set.insert(ns.clone());
-                        }
+            if let Ok(result) = execute_on_node(url, &ns_query) {
+                for ns in &namespaces {
+                    if result.contains(ns) {
+                        ns_set.insert(ns.clone());
                     }
-                    if ns_set.len() >= namespaces.len() {
-                        break;
-                    }
-                },
-                Err(_) => {},
+                }
+                if ns_set.len() >= namespaces.len() {
+                    break;
+                }
             }
         }
         println!("  Node {} sees {} namespaces", i, ns_set.len());
@@ -295,7 +292,7 @@ fn cluster_test_final_mixed_workload_consistency() {
                 namespace, i
             ),
         )
-        .expect(&format!("Failed to update id {}", i));
+        .unwrap_or_else(|_| panic!("Failed to update id {}", i));
     }
 
     println!("  Phase 3: More updates (IDs divisible by 5)...");
@@ -308,7 +305,7 @@ fn cluster_test_final_mixed_workload_consistency() {
                 namespace, i
             ),
         )
-        .expect(&format!("Failed to update id {}", i));
+        .unwrap_or_else(|_| panic!("Failed to update id {}", i));
     }
 
     println!("  Phase 4: Deletes...");
@@ -346,15 +343,12 @@ fn cluster_test_final_mixed_workload_consistency() {
     for (i, url) in urls.iter().enumerate() {
         let mut data = String::new();
         for _ in 0..30 {
-            match execute_on_node(url, &query) {
-                Ok(result) => {
-                    data = result;
-                    let count = get_row_count(url, &full_table);
-                    if count == expected_rows {
-                        break;
-                    }
-                },
-                Err(_) => {},
+            if let Ok(result) = execute_on_node(url, &query) {
+                data = result;
+                let count = get_row_count(url, &full_table);
+                if count == expected_rows {
+                    break;
+                }
             }
         }
         println!("  Node {} data snapshot length: {} chars", i, data.len());

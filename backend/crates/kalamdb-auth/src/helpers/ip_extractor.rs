@@ -368,5 +368,4 @@ mod tests {
             assert!(!is_direct_localhost_request(&req), "{header}");
         }
     }
-
 }

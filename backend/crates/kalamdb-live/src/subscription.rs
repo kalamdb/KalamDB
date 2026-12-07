@@ -40,6 +40,18 @@ pub struct SubscriptionService {
     registry: Arc<ConnectionsManager>,
 }
 
+/// Inputs for [`SubscriptionService::register_subscription`] beyond connection + request.
+pub struct RegisterSubscriptionParams {
+    pub table_id: TableId,
+    pub filter_expr: Option<RowFilter>,
+    pub authorization: Option<Arc<dyn crate::traits::LiveAuthorization>>,
+    pub live_route: LiveRoute,
+    pub projections: Option<Vec<String>>,
+    pub batch_size: usize,
+    pub enable_initial_load: bool,
+    pub table_type: TableType,
+}
+
 impl SubscriptionService {
     pub fn new(registry: Arc<ConnectionsManager>) -> Self {
         Self { registry }
@@ -49,29 +61,22 @@ impl SubscriptionService {
     ///
     /// This method performs all SQL parsing internally and creates the SubscriptionState.
     /// The ws_handler passes the SharedConnectionState directly.
-    ///
-    /// Parameters:
-    /// - connection_state: Shared reference to the connection state
-    /// - request: Client subscription request containing SQL and options
-    /// - table_id: Pre-validated table identifier (validated in ws_handler)
-    /// - filter_expr: Optional compiled row-local WHERE clause
-    /// - projections: Optional column projections (None = SELECT *, i.e., all columns)
-    /// - batch_size: Batch size for initial data fetching
-    /// - enable_initial_load: Whether the subscription needs snapshot and batch state
-    /// - table_type: Type of the table (User, Shared, System, Stream)
     pub async fn register_subscription(
         &self,
         connection_state: &SharedConnectionState,
         request: &SubscriptionRequest,
-        table_id: TableId,
-        filter_expr: Option<RowFilter>,
-        authorization: Option<Arc<dyn crate::traits::LiveAuthorization>>,
-        live_route: LiveRoute,
-        projections: Option<Vec<String>>,
-        batch_size: usize,
-        enable_initial_load: bool,
-        table_type: TableType,
+        params: RegisterSubscriptionParams,
     ) -> Result<LiveQueryId, LiveError> {
+        let RegisterSubscriptionParams {
+            table_id,
+            filter_expr,
+            authorization,
+            live_route,
+            projections,
+            batch_size,
+            enable_initial_load,
+            table_type,
+        } = params;
         // Read connection info from state and check subscription limit
         let (connection_id, user_id, notification_tx, event_tx) = {
             let user_id = connection_state.user_id().cloned().ok_or_else(|| {

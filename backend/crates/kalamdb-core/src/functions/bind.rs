@@ -424,7 +424,7 @@ impl TypeSpec {
         Some(Self {
             display: "return value".to_string(),
             type_id: routine.return_type_id.clone(),
-            data_type: routine.return_data_type.clone(),
+            data_type: routine.return_data_type,
             is_array: routine.return_is_array,
             not_null: routine.return_not_null,
             nonempty: false,
@@ -435,7 +435,7 @@ impl TypeSpec {
         Self {
             display: format!("{} element", self.display),
             type_id: self.type_id.clone(),
-            data_type: self.data_type.clone(),
+            data_type: self.data_type,
             is_array: false,
             not_null: false,
             nonempty: false,
@@ -522,7 +522,7 @@ pub(super) fn bind_sql_routine_call(
     }
 
     let mut resolved = Vec::with_capacity(input_params.len());
-    for (param, slot) in input_params.iter().zip(assigned.into_iter()) {
+    for (param, slot) in input_params.iter().zip(assigned) {
         if let Some(val) = slot {
             resolved.push(val);
         } else if let Some(default_expr) = param.default_expr.as_deref() {
@@ -684,7 +684,7 @@ fn coerce_positional_parameters(
     values: Vec<RoutineValue>,
 ) -> Result<Vec<RoutineValue>, KalamDbError> {
     let mut out = Vec::with_capacity(values.len());
-    for (param, value) in params.iter().zip(values.into_iter()) {
+    for (param, value) in params.iter().zip(values) {
         out.push(coerce_parameter_value(type_registry, stores, param, value)?);
     }
     Ok(out)
@@ -718,7 +718,7 @@ fn coerce_parameter_value(
                         )));
                     }
                     let mut map = serde_json::Map::with_capacity(active_fields.len());
-                    for (field, item) in active_fields.iter().zip(items.into_iter()) {
+                    for (field, item) in active_fields.iter().zip(items) {
                         map.insert(field.name.clone(), item);
                     }
                     return json_to_routine_value(&JsonValue::Object(map), None);

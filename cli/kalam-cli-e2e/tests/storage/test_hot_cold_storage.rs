@@ -83,7 +83,6 @@ fn test_hot_cold_storage_data_integrity() {
             std::time::Duration::from_secs(10)
         };
         verify_job_completed(&job_id, timeout).expect("flush job should complete");
-    } else {
     }
 
     // === Phase 6: SELECT from cold storage and verify all data persisted ===

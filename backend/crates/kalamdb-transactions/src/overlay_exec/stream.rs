@@ -24,7 +24,7 @@ use crate::overlay::{ScopedPkKey, TransactionOverlay};
 
 use super::merge::{
     apply_filter_fetch_projection, batches_stay_columnar, merge_record_batches, overlay_inserts,
-    primary_keys_in_batch, unseen_insert_rows,
+    primary_keys_in_batch, unseen_insert_rows, OverlayMergeParams,
 };
 
 enum OverlayScan {
@@ -54,20 +54,35 @@ pub(super) struct OverlayMergeStream {
     seen_inserts: HashSet<PkBucketKey>,
 }
 
+pub(super) struct OverlayMergeStreamParams {
+    pub output_schema: SchemaRef,
+    pub input_schema: SchemaRef,
+    pub input: Arc<dyn ExecutionPlan>,
+    pub context: Arc<TaskContext>,
+    pub table_id: TableId,
+    pub primary_key_column: Arc<str>,
+    pub overlay: Option<TransactionOverlay>,
+    pub user_scope: Option<UserId>,
+    pub final_projection: Option<Vec<usize>>,
+    pub fetch: Option<usize>,
+    pub residual_filter: Option<Arc<dyn PhysicalExpr>>,
+}
+
 impl OverlayMergeStream {
-    pub(super) fn new(
-        output_schema: SchemaRef,
-        input_schema: SchemaRef,
-        input: Arc<dyn ExecutionPlan>,
-        context: Arc<TaskContext>,
-        table_id: TableId,
-        primary_key_column: Arc<str>,
-        overlay: Option<TransactionOverlay>,
-        user_scope: Option<UserId>,
-        final_projection: Option<Vec<usize>>,
-        fetch: Option<usize>,
-        residual_filter: Option<Arc<dyn PhysicalExpr>>,
-    ) -> Self {
+    pub(super) fn new(params: OverlayMergeStreamParams) -> Self {
+        let OverlayMergeStreamParams {
+            output_schema,
+            input_schema,
+            input,
+            context,
+            table_id,
+            primary_key_column,
+            overlay,
+            user_scope,
+            final_projection,
+            fetch,
+            residual_filter,
+        } = params;
         let partitions = input.output_partitioning().partition_count();
         Self {
             output_schema,
@@ -123,16 +138,18 @@ impl OverlayMergeStream {
         )?;
         let patched = if intersects {
             merge_record_batches(
-                &self.input_schema,
-                &self.table_id,
-                self.primary_key_column.as_ref(),
-                self.overlay.as_ref(),
-                self.user_scope.as_ref(),
+                OverlayMergeParams {
+                    input_schema: &self.input_schema,
+                    table_id: &self.table_id,
+                    primary_key_column: self.primary_key_column.as_ref(),
+                    overlay: self.overlay.as_ref(),
+                    overlay_user_scope: self.user_scope.as_ref(),
+                    final_projection: None,
+                    fetch: None,
+                    residual_filter: None,
+                    append_inserts: false,
+                },
                 vec![batch],
-                None,
-                None,
-                None,
-                false,
             )?
         } else {
             batch

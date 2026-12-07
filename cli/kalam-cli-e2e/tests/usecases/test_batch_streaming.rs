@@ -62,7 +62,7 @@ fn test_websocket_batch_streaming_rows() {
     }
     println!("✓ Table created successfully");
 
-    let batch_count = (TOTAL_ROWS + BATCH_SIZE - 1) / BATCH_SIZE;
+    let batch_count = TOTAL_ROWS.div_ceil(BATCH_SIZE);
     println!(
         "\nInserting {} rows in {} batches of {} rows each...",
         TOTAL_ROWS, batch_count, BATCH_SIZE

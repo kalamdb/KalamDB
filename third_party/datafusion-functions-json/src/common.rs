@@ -2,8 +2,8 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
-    downcast_array, AnyDictionaryArray, Array, ArrayAccessor, ArrayRef, AsArray, DictionaryArray, LargeStringArray,
-    PrimitiveArray, PrimitiveBuilder, RunArray, StringArray, StringViewArray,
+    downcast_array, AnyDictionaryArray, Array, ArrayAccessor, ArrayRef, AsArray, DictionaryArray,
+    LargeStringArray, PrimitiveArray, PrimitiveBuilder, RunArray, StringArray, StringViewArray,
 };
 use datafusion::arrow::compute::kernels::cast;
 use datafusion::arrow::compute::take;
@@ -152,20 +152,23 @@ impl<'s> JsonPathArgs<'s> {
                     // There are two levels here: a scalar list is a `ListArray` holding exactly
                     // one row, and `value(0)` unwraps that row into the array of its elements
                     if list.len() != 1 {
-                        return exec_err!("Expected a scalar list as a JSON path, got {} rows.", list.len());
+                        return exec_err!(
+                            "Expected a scalar list as a JSON path, got {} rows.",
+                            list.len()
+                        );
                     }
                     let elements = list.value(0);
                     for i in 0..elements.len() {
                         let element = ScalarValue::try_from_array(&elements, i)?;
                         path.push(scalar_path(&element, pos)?.into_owned());
                     }
-                }
+                },
                 ColumnarValue::Scalar(scalar) => path.push(scalar_path(scalar, pos)?),
                 ColumnarValue::Array(_) => {
                     // if there was a single arg, which is an array, handled above in the
                     // split_first case. So this is multiple args of which one is an array
                     return exec_err!("More than 1 path element is not supported when querying JSON using an array.");
-                }
+                },
             }
         }
         Ok(Self::Scalars(path))
@@ -221,17 +224,19 @@ pub fn invoke<R: InvokeResult>(
     match (json_arg, path) {
         (ColumnarValue::Array(json_array), JsonPathArgs::Array(path_array)) => {
             invoke_array_array::<R>(json_array, path_array, jiter_find).map(ColumnarValue::Array)
-        }
+        },
         (ColumnarValue::Array(json_array), JsonPathArgs::Scalars(path)) => {
             invoke_array_scalars::<R>(json_array, &path, &mut |json, path, builder| {
                 R::append_value(builder, jiter_find(json, path).ok());
             })
             .map(ColumnarValue::Array)
-        }
+        },
         (ColumnarValue::Scalar(s), JsonPathArgs::Array(path_array)) => {
             invoke_scalar_array::<R>(s, path_array, jiter_find)
-        }
-        (ColumnarValue::Scalar(s), JsonPathArgs::Scalars(path)) => invoke_scalar_scalars::<R>(s, &path, jiter_find),
+        },
+        (ColumnarValue::Scalar(s), JsonPathArgs::Scalars(path)) => {
+            invoke_scalar_scalars::<R>(s, &path, jiter_find)
+        },
     }
 }
 
@@ -263,7 +268,7 @@ fn invoke_array_array<R: InvokeResult>(
             } else {
                 Ok(output)
             }
-        }
+        },
         DataType::Dictionary(_, value_type) if value_type.as_ref() == &DataType::LargeUtf8 => {
             let json_array = cast_to_large_dictionary(json_array.as_any_dictionary())?;
             let output = zip_apply::<R>(
@@ -277,7 +282,7 @@ fn invoke_array_array<R: InvokeResult>(
             } else {
                 Ok(output)
             }
-        }
+        },
         DataType::Dictionary(_, value_type) if value_type.as_ref() == &DataType::Utf8View => {
             let json_array = cast_to_large_dictionary(json_array.as_any_dictionary())?;
             let output = zip_apply::<R>(
@@ -291,7 +296,7 @@ fn invoke_array_array<R: InvokeResult>(
             } else {
                 Ok(output)
             }
-        }
+        },
         other_dict_type @ DataType::Dictionary(_, _) => {
             // Horrible case: dict containing union as input with array for paths, figure
             // out from the path type which union members we should access, repack the
@@ -301,25 +306,30 @@ fn invoke_array_array<R: InvokeResult>(
                 is_object_lookup_array(path_array.data_type()),
             ) {
                 invoke_array_array::<R>(
-                    &(Arc::new(json_array.as_any_dictionary().with_values(child_array.clone())) as _),
+                    &(Arc::new(json_array.as_any_dictionary().with_values(child_array.clone()))
+                        as _),
                     path_array,
                     jiter_find,
                 )
             } else {
                 exec_err!("unexpected json array type {:?}", other_dict_type)
             }
-        }
+        },
         DataType::Utf8 => zip_apply::<R>(json_array.as_string::<i32>(), path_array, jiter_find),
-        DataType::LargeUtf8 => zip_apply::<R>(json_array.as_string::<i64>(), path_array, jiter_find),
+        DataType::LargeUtf8 => {
+            zip_apply::<R>(json_array.as_string::<i64>(), path_array, jiter_find)
+        },
         DataType::Utf8View => zip_apply::<R>(json_array.as_string_view(), path_array, jiter_find),
         DataType::Null => null_result::<R>(json_array.len()),
         other => {
-            if let Some(string_array) = nested_json_array(json_array, is_object_lookup_array(path_array.data_type())) {
+            if let Some(string_array) =
+                nested_json_array(json_array, is_object_lookup_array(path_array.data_type()))
+            {
                 zip_apply::<R>(string_array, path_array, jiter_find)
             } else {
                 exec_err!("unexpected json array type {:?}", other)
             }
-        }
+        },
     }
 }
 
@@ -331,7 +341,10 @@ fn invoke_array_array<R: InvokeResult>(
 /// Arrow / `DataFusion` assumes that dictionary values do not contain nulls, nulls are encoded by the keys.
 /// Not following this invariant causes invalid dictionary arrays to be built later on inside of `DataFusion`
 /// when arrays are concacted and such.
-fn remap_dictionary_key_nulls(keys: PrimitiveArray<Int64Type>, values: ArrayRef) -> DictionaryArray<Int64Type> {
+fn remap_dictionary_key_nulls(
+    keys: PrimitiveArray<Int64Type>,
+    values: ArrayRef,
+) -> DictionaryArray<Int64Type> {
     // fast path: no nulls in values
     if values.null_count() == 0 {
         return DictionaryArray::new(keys, values);
@@ -380,7 +393,8 @@ fn invoke_array_scalars<R: InvokeResult>(
             let values = invoke_array_scalars::<R>(json_array.values(), path, append)?;
             return if R::ACCEPT_DICT_RETURN {
                 // make the keys into i64 to avoid generic bloat here
-                let mut keys: PrimitiveArray<Int64Type> = downcast_array(&cast(json_array.keys(), &DataType::Int64)?);
+                let mut keys: PrimitiveArray<Int64Type> =
+                    downcast_array(&cast(json_array.keys(), &DataType::Int64)?);
                 if is_json_union(values.data_type()) {
                     // JSON union: post-process the array to set keys to null where the union member is null
                     let type_ids = values.as_union().type_ids();
@@ -391,7 +405,7 @@ fn invoke_array_scalars<R: InvokeResult>(
                 // this is what cast would do under the hood to unpack a dictionary into an array of its values
                 Ok(take(&values, json_array.keys(), None)?)
             };
-        }
+        },
         DataType::Utf8 => inner::<R>(json_array.as_string::<i32>(), path, append),
         DataType::LargeUtf8 => inner::<R>(json_array.as_string::<i64>(), path, append),
         DataType::Utf8View => inner::<R>(json_array.as_string_view(), path, append),
@@ -402,7 +416,7 @@ fn invoke_array_scalars<R: InvokeResult>(
             } else {
                 exec_err!("unexpected json array type {:?}", other)
             }
-        }
+        },
     }
 }
 
@@ -430,14 +444,17 @@ fn invoke_scalar_array<R: InvokeResult>(
     jiter_find: impl Fn(Option<&str>, &[JsonPath]) -> Result<R::Item, GetError>,
 ) -> DataFusionResult<ColumnarValue> {
     let s = extract_json_scalar(scalar)?;
-    let arr = s.map_or_else(|| StringArray::new_null(1), |s| StringArray::new_scalar(s).into_inner());
+    let arr =
+        s.map_or_else(|| StringArray::new_null(1), |s| StringArray::new_scalar(s).into_inner());
 
     // TODO: possible optimization here if path_array is a dictionary; can apply against the
     // dictionary values directly for less work
     let output = zip_apply::<R>(
         RunArray::try_new(
-            &PrimitiveArray::<Int64Type>::new_scalar(i64::try_from(path_array.len()).expect("len out of i64 range"))
-                .into_inner(),
+            &PrimitiveArray::<Int64Type>::new_scalar(
+                i64::try_from(path_array.len()).expect("len out of i64 range"),
+            )
+            .into_inner(),
             &arr,
         )?
         .downcast::<StringArray>()
@@ -488,7 +505,11 @@ fn zip_apply<'a, R: InvokeResult>(
             p.value(index).into()
         };
 
-        let json = if j.is_null(index) { None } else { Some(j.value(index)) };
+        let json = if j.is_null(index) {
+            None
+        } else {
+            Some(j.value(index))
+        };
 
         Some((json, path))
     }
@@ -520,7 +541,7 @@ fn zip_apply<'a, R: InvokeResult>(
                 path_array.downcast_dict::<StringArray>().unwrap(),
                 jiter_find,
             )
-        }
+        },
         DataType::Dictionary(_, value_type) if value_type.as_ref() == &DataType::LargeUtf8 => {
             let path_array = cast_to_large_dictionary(path_array.as_any_dictionary())?;
             inner::<_, R>(
@@ -528,7 +549,7 @@ fn zip_apply<'a, R: InvokeResult>(
                 path_array.downcast_dict::<LargeStringArray>().unwrap(),
                 jiter_find,
             )
-        }
+        },
         DataType::Dictionary(_, value_type) if value_type.as_ref() == &DataType::Utf8View => {
             let path_array = cast_to_large_dictionary(path_array.as_any_dictionary())?;
             inner::<_, R>(
@@ -536,44 +557,54 @@ fn zip_apply<'a, R: InvokeResult>(
                 path_array.downcast_dict::<StringViewArray>().unwrap(),
                 jiter_find,
             )
-        }
+        },
         // for integer dictionaries, cast them directly to the inner type because it basically costs
         // the same as building a new key array anyway
-        DataType::Dictionary(_, value_type) if value_type.as_ref() == &DataType::Int64 => inner::<_, R>(
-            json_array,
-            cast(path_array, &DataType::Int64)?.as_primitive::<Int64Type>(),
-            jiter_find,
-        ),
-        DataType::Dictionary(_, value_type) if value_type.as_ref() == &DataType::UInt64 => inner::<_, R>(
-            json_array,
-            cast(path_array, &DataType::UInt64)?.as_primitive::<UInt64Type>(),
-            jiter_find,
-        ),
+        DataType::Dictionary(_, value_type) if value_type.as_ref() == &DataType::Int64 => {
+            inner::<_, R>(
+                json_array,
+                cast(path_array, &DataType::Int64)?.as_primitive::<Int64Type>(),
+                jiter_find,
+            )
+        },
+        DataType::Dictionary(_, value_type) if value_type.as_ref() == &DataType::UInt64 => {
+            inner::<_, R>(
+                json_array,
+                cast(path_array, &DataType::UInt64)?.as_primitive::<UInt64Type>(),
+                jiter_find,
+            )
+        },
         // for basic types, just consume directly
         DataType::Utf8 => inner::<_, R>(json_array, path_array.as_string::<i32>(), jiter_find),
         DataType::LargeUtf8 => inner::<_, R>(json_array, path_array.as_string::<i64>(), jiter_find),
         DataType::Utf8View => inner::<_, R>(json_array, path_array.as_string_view(), jiter_find),
-        DataType::Int64 => inner::<_, R>(json_array, path_array.as_primitive::<Int64Type>(), jiter_find),
-        DataType::UInt64 => inner::<_, R>(json_array, path_array.as_primitive::<UInt64Type>(), jiter_find),
+        DataType::Int64 => {
+            inner::<_, R>(json_array, path_array.as_primitive::<Int64Type>(), jiter_find)
+        },
+        DataType::UInt64 => {
+            inner::<_, R>(json_array, path_array.as_primitive::<UInt64Type>(), jiter_find)
+        },
         other => {
             exec_err!(
                 "unexpected second argument type, expected string or int array, got {:?}",
                 other
             )
-        }
+        },
     }
 }
 
 fn extract_json_scalar(scalar: &ScalarValue) -> DataFusionResult<Option<&str>> {
     match scalar {
         ScalarValue::Dictionary(_, b) => extract_json_scalar(b.as_ref()),
-        ScalarValue::Utf8(s) | ScalarValue::Utf8View(s) | ScalarValue::LargeUtf8(s) => Ok(s.as_deref()),
+        ScalarValue::Utf8(s) | ScalarValue::Utf8View(s) | ScalarValue::LargeUtf8(s) => {
+            Ok(s.as_deref())
+        },
         ScalarValue::Union(type_id_value, union_fields, _) => {
             Ok(json_from_union_scalar(type_id_value.as_ref(), union_fields))
-        }
+        },
         _ => {
             exec_err!("unexpected first argument type, expected string or JSON union")
-        }
+        },
     }
 }
 
@@ -600,7 +631,9 @@ fn is_object_lookup_array(data_type: &DataType) -> bool {
 /// support unsigned integers.
 ///
 /// So we'll just use i64 as the largest signed integer type.
-fn cast_to_large_dictionary(dict_array: &dyn AnyDictionaryArray) -> DataFusionResult<DictionaryArray<Int64Type>> {
+fn cast_to_large_dictionary(
+    dict_array: &dyn AnyDictionaryArray,
+) -> DataFusionResult<DictionaryArray<Int64Type>> {
     let keys = downcast_array(&cast(dict_array.keys(), &DataType::Int64)?);
     Ok(DictionaryArray::<Int64Type>::new(keys, dict_array.values().clone()))
 }
@@ -608,7 +641,9 @@ fn cast_to_large_dictionary(dict_array: &dyn AnyDictionaryArray) -> DataFusionRe
 /// Wrap an array as a dictionary with i64 indices, one key per row, with every null row a null key
 /// (see [`remap_dictionary_key_nulls`]).
 fn wrap_as_large_dictionary(new_values: ArrayRef) -> DictionaryArray<Int64Type> {
-    let mut keys = PrimitiveArray::from_iter_values(0i64..new_values.len().try_into().expect("keys out of i64 range"));
+    let mut keys = PrimitiveArray::from_iter_values(
+        0i64..new_values.len().try_into().expect("keys out of i64 range"),
+    );
     if is_json_union(new_values.data_type()) {
         // JSON union: post-process the array to set keys to null where the union member is null
         let type_ids = new_values.as_union().type_ids();
@@ -622,13 +657,20 @@ fn wrap_as_large_dictionary(new_values: ArrayRef) -> DictionaryArray<Int64Type> 
 ///
 /// jiter stops on ASCII bytes, so the byte range is on char boundaries and the slice needs no
 /// UTF-8 pass over the value.
-pub(crate) fn jiter_skip_str<'j>(json: &'j str, jiter: &mut Jiter<'j>, peek: Peek) -> Result<&'j str, GetError> {
+pub(crate) fn jiter_skip_str<'j>(
+    json: &'j str,
+    jiter: &mut Jiter<'j>,
+    peek: Peek,
+) -> Result<&'j str, GetError> {
     let start = jiter.current_index();
     jiter.known_skip(peek)?;
     json.get(start..jiter.current_index()).ok_or(GetError)
 }
 
-pub fn jiter_json_find<'j>(opt_json: Option<&'j str>, path: &[JsonPath]) -> Option<(Jiter<'j>, Peek)> {
+pub fn jiter_json_find<'j>(
+    opt_json: Option<&'j str>,
+    path: &[JsonPath],
+) -> Option<(Jiter<'j>, Peek)> {
     let json_str = opt_json?;
     let mut jiter = Jiter::new(json_str.as_bytes());
     let mut peek = jiter.peek().ok()?;
@@ -643,11 +685,13 @@ pub fn jiter_json_find<'j>(opt_json: Option<&'j str>, path: &[JsonPath]) -> Opti
                 }
 
                 peek = jiter.peek().ok()?;
-            }
+            },
             (JsonPath::Index(index), Peek::Array) => peek = jiter_array_step(&mut jiter, *index)?,
             // as in postgres's path operators, a text element which reaches an array is
             // used as an index if it spells one, e.g. `j #> '{a,0}'`
-            (JsonPath::Key(key), Peek::Array) => peek = jiter_array_step(&mut jiter, key.parse().ok()?)?,
+            (JsonPath::Key(key), Peek::Array) => {
+                peek = jiter_array_step(&mut jiter, key.parse().ok()?)?
+            },
             _ => return None,
         }
     }
@@ -710,12 +754,15 @@ impl From<JiterError> for GetError {
 ///
 /// That said, doing this might also be an optimization for cases like null-checking without needing
 /// to check the value union array.
-fn mask_dictionary_keys(keys: &PrimitiveArray<Int64Type>, type_ids: &[i8]) -> PrimitiveArray<Int64Type> {
+fn mask_dictionary_keys(
+    keys: &PrimitiveArray<Int64Type>,
+    type_ids: &[i8],
+) -> PrimitiveArray<Int64Type> {
     let mut null_mask = vec![true; keys.len()];
     for (i, k) in keys.iter().enumerate() {
         match k {
             // if the key is non-null and value is non-null, don't mask it out
-            Some(k) if type_ids[k.as_usize()] != TYPE_ID_NULL => {}
+            Some(k) if type_ids[k.as_usize()] != TYPE_ID_NULL => {},
             // i.e. key is null or value is null here
             _ => null_mask[i] = false,
         }
@@ -754,7 +801,8 @@ pub(crate) mod test_util {
                 args.extend(path.iter().cloned().map(ColumnarValue::Scalar));
                 let direct = invoke_array_scalars_direct::<R>(&args, &mut append).unwrap().unwrap();
                 let owned = invoke::<R>(&args, &jiter_find).unwrap();
-                let (ColumnarValue::Array(direct), ColumnarValue::Array(owned)) = (direct, owned) else {
+                let (ColumnarValue::Array(direct), ColumnarValue::Array(owned)) = (direct, owned)
+                else {
                     panic!("array input must produce array output");
                 };
                 assert_eq!(direct.data_type(), owned.data_type(), "path={path:?}");
@@ -773,16 +821,22 @@ mod tests {
     fn into_owned_keeps_non_key_steps() {
         assert!(matches!(JsonPath::Index(-1).into_owned(), JsonPath::Index(-1)));
         assert!(matches!(JsonPath::None.into_owned(), JsonPath::None));
-        assert!(matches!(JsonPath::from("a").into_owned(), JsonPath::Key(Cow::Owned(k)) if k == "a"));
+        assert!(
+            matches!(JsonPath::from("a").into_owned(), JsonPath::Key(Cow::Owned(k)) if k == "a")
+        );
     }
 
     #[test]
     fn list_path_must_be_scalar() {
         // two rows, `[[1], [2]]`, where a scalar list has one
-        let two_rows = ListArray::from_iter_primitive::<Int64Type, _, _>([Some([Some(1)]), Some([Some(2)])]);
+        let two_rows =
+            ListArray::from_iter_primitive::<Int64Type, _, _>([Some([Some(1)]), Some([Some(2)])]);
         let args = [ColumnarValue::Scalar(ScalarValue::List(Arc::new(two_rows)))];
         // a single array argument is a column of keys and takes the other path, so add a key
-        let args_with_key = [args[0].clone(), ColumnarValue::Scalar(ScalarValue::from("k"))];
+        let args_with_key = [
+            args[0].clone(),
+            ColumnarValue::Scalar(ScalarValue::from("k")),
+        ];
         let err = JsonPathArgs::extract_path(&args_with_key).unwrap_err();
         assert_eq!(
             err.to_string(),

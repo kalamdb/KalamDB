@@ -94,7 +94,13 @@ pub enum RaftError {
 
     /// Structured error. Display renders the template; the payload stays the arguments.
     #[error(transparent)]
-    Coded(#[from] kalamdb_commons::CodedError),
+    Coded(Box<kalamdb_commons::CodedError>),
+}
+
+impl From<kalamdb_commons::CodedError> for RaftError {
+    fn from(error: kalamdb_commons::CodedError) -> Self {
+        Self::Coded(Box::new(error))
+    }
 }
 
 impl RaftError {

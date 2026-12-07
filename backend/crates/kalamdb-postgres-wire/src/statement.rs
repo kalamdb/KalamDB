@@ -3,7 +3,6 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use datafusion::logical_expr::LogicalPlan;
 use kalamdb_commons::models::UserId;
-use kalamdb_sql::classifier::SqlStatementKind;
 use kalamdb_core::{
     app_context::AppContext,
     sql::{
@@ -14,6 +13,7 @@ use kalamdb_core::{
         ExecutionContext,
     },
 };
+use kalamdb_sql::classifier::SqlStatementKind;
 use pgwire::{
     api::{
         portal::Format,
@@ -215,7 +215,9 @@ impl KalamQueryParser {
         let plain_dml = metadata.classified_statement.as_ref().is_some_and(|statement| {
             matches!(
                 statement.kind(),
-                SqlStatementKind::Insert(_) | SqlStatementKind::Update(_) | SqlStatementKind::Delete(_)
+                SqlStatementKind::Insert(_)
+                    | SqlStatementKind::Update(_)
+                    | SqlStatementKind::Delete(_)
             )
         });
         if plain_dml || matches!(&plan, LogicalPlan::Dml(_) | LogicalPlan::Ddl(_)) {

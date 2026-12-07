@@ -338,7 +338,7 @@ mod tests {
         assert!(matches!(
             command,
             StartupCommand::Run { config_path }
-                if config_path == std::path::PathBuf::from("ci-server.toml")
+                if config_path.as_os_str() == "ci-server.toml"
         ));
     }
 

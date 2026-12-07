@@ -83,9 +83,11 @@ mod tests {
 
     #[test]
     fn issue_auth_tokens_sets_distinct_token_types_and_expiry_windows() {
-        let mut settings = AuthSettings::default();
-        settings.jwt_secret = "test-secret-with-enough-length-123456".to_string();
-        settings.jwt_expiry_hours = 2;
+        let settings = AuthSettings {
+            jwt_secret: "test-secret-with-enough-length-123456".to_string(),
+            jwt_expiry_hours: 2,
+            ..Default::default()
+        };
 
         let user_id = UserId::new("user_issued");
         let issued = issue_auth_tokens(
@@ -114,12 +116,16 @@ mod tests {
     #[cfg(feature = "http")]
     #[test]
     fn auth_cookie_config_uses_configured_secure_flag_without_request_scheme_downgrade() {
-        let mut settings = AuthSettings::default();
-        settings.cookie_secure = true;
+        let secure = AuthSettings {
+            cookie_secure: true,
+            ..Default::default()
+        };
+        assert!(auth_cookie_config(&secure).secure);
 
-        assert!(auth_cookie_config(&settings).secure);
-
-        settings.cookie_secure = false;
-        assert!(!auth_cookie_config(&settings).secure);
+        let insecure = AuthSettings {
+            cookie_secure: false,
+            ..Default::default()
+        };
+        assert!(!auth_cookie_config(&insecure).secure);
     }
 }

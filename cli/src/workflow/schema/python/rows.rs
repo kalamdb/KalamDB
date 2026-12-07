@@ -193,7 +193,7 @@ impl PyColumn {
         // binds that name before the next line looks the factory up, and the
         // class attribute would win.
         let mut expr = match self.factory() {
-            Some(factory) if factory == "embedding" => format!(
+            Some("embedding") => format!(
                 "{SDK_ALIAS}.embedding(\"{name}\", {})",
                 embedding_dimensions(&self.sql_type)
             ),

@@ -25,24 +25,42 @@ use crate::{
     versioned::covering::hot_storage_holds_every_row,
 };
 
+pub(crate) struct LiteralEqualityUpdatesParams<'a, K: StorageKey, V: KSerializable + 'static> {
+    pub core: &'a TableProviderCore,
+    pub store: &'a IndexedEntityStore<K, V>,
+    pub vector_columns: &'a [(String, u32)],
+    pub table_type: TableType,
+    pub index_user: Option<&'a UserId>,
+    pub transaction_id: &'a TransactionId,
+    pub user_id: &'a UserId,
+    pub snapshot_commit_seq: Option<VersionId>,
+    pub overlay: Option<&'a TransactionOverlay>,
+    pub seek_column: &'a str,
+    pub seek_value: &'a ScalarValue,
+    pub assignments: &'a [(String, ScalarValue)],
+}
+
 pub(crate) async fn plan_literal_equality_updates<K, V>(
-    core: &TableProviderCore,
-    store: &IndexedEntityStore<K, V>,
-    vector_columns: &[(String, u32)],
-    table_type: TableType,
-    index_user: Option<&UserId>,
-    transaction_id: &TransactionId,
-    user_id: &UserId,
-    snapshot_commit_seq: Option<VersionId>,
-    overlay: Option<&TransactionOverlay>,
-    seek_column: &str,
-    seek_value: &ScalarValue,
-    assignments: &[(String, ScalarValue)],
+    params: LiteralEqualityUpdatesParams<'_, K, V>,
 ) -> Result<Option<Vec<StagedMutation>>, KalamDbError>
 where
     K: StorageKey + Clone + Send + Sync + 'static,
     V: KSerializable + ScanRow + Clone + Send + Sync + 'static,
 {
+    let LiteralEqualityUpdatesParams {
+        core,
+        store,
+        vector_columns,
+        table_type,
+        index_user,
+        transaction_id,
+        user_id,
+        snapshot_commit_seq,
+        overlay,
+        seek_column,
+        seek_value,
+        assignments,
+    } = params;
     if assignments.is_empty() || seek_value.is_null() {
         return Ok(None);
     }

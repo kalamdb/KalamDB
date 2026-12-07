@@ -130,18 +130,15 @@ mod tests {
     struct DummyHandler;
 
     impl StatementHandler for DummyHandler {
-        fn execute<'a>(
-            &'a self,
+        async fn execute(
+            &self,
             _statement: SqlStatement,
             _params: Vec<ScalarValue>,
-            _context: &'a ExecutionContext,
-        ) -> impl std::future::Future<Output = Result<ExecutionResult, KalamDbError>> + Send + 'a
-        {
-            async move {
-                Ok(ExecutionResult::Success {
-                    message: "ok".to_string(),
-                })
-            }
+            _context: &ExecutionContext,
+        ) -> Result<ExecutionResult, KalamDbError> {
+            Ok(ExecutionResult::Success {
+                message: "ok".to_string(),
+            })
         }
     }
 

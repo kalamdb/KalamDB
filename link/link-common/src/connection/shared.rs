@@ -34,9 +34,9 @@ use registry::{ConnCmd, ResumeCache, SubscriptionReady};
 const DISCONNECT_TIMEOUT: Duration = Duration::from_millis(500);
 
 pub(crate) struct SharedConnection {
-    cmd_tx:    mpsc::Sender<ConnCmd>,
+    cmd_tx: mpsc::Sender<ConnCmd>,
     connected: watch::Receiver<bool>,
-    _task:     JoinHandle<()>,
+    _task: JoinHandle<()>,
 }
 
 #[derive(Clone)]
@@ -181,7 +181,7 @@ impl SharedConnection {
     pub async fn unsubscribe(&self, id: &str) -> Result<()> {
         self.cmd_tx
             .send(ConnCmd::Unsubscribe {
-                id:         id.to_string(),
+                id: id.to_string(),
                 generation: None,
             })
             .await
@@ -272,8 +272,10 @@ mod tests {
 
     #[test]
     fn startup_deadline_disabled_when_initial_timeout_is_zero() {
-        let mut timeouts = KalamLinkTimeouts::default();
-        timeouts.initial_data_timeout = Duration::ZERO;
+        let timeouts = KalamLinkTimeouts {
+            initial_data_timeout: Duration::ZERO,
+            ..Default::default()
+        };
         assert_eq!(startup_deadline(&timeouts), None);
     }
 

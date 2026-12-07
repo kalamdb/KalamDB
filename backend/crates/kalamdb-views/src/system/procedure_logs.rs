@@ -435,7 +435,7 @@ mod tests {
         let messages =
             batch.column(13).as_any().downcast_ref::<StringArray>().expect("message column");
         let values: Vec<&str> = (0..batch.num_rows()).map(|index| messages.value(index)).collect();
-        assert!(!values.iter().any(|message| *message == "old-0"));
+        assert!(!values.contains(&"old-0"));
         assert_eq!(values.last().copied(), Some("newest"));
     }
 }

@@ -105,7 +105,7 @@ impl VirtualView for LiveView {
         let mut node_ids = Int64Builder::new();
 
         for live_query in snapshot {
-            live_ids.append_value(live_query.live_id.to_string());
+            live_ids.append_value(&live_query.live_id);
             connection_ids.append_value(&live_query.connection_id);
             subscription_ids.append_value(&live_query.subscription_id);
             namespace_ids.append_value(live_query.namespace_id.as_str());

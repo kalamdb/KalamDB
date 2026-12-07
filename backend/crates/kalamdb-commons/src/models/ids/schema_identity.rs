@@ -78,7 +78,7 @@ impl SqlIdent {
         if !is_unquoted_start(first) || !chars.all(is_unquoted_continue) {
             return Err(IdentError::InvalidUnquoted);
         }
-        Self::from_canonical(&truncate_ident(&fold_ascii(name)))
+        Self::from_canonical(truncate_ident(&fold_ascii(name)))
     }
 
     /// Keep the case of an already-unescaped quoted identifier and truncate it.

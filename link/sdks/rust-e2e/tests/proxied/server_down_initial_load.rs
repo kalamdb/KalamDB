@@ -94,14 +94,11 @@ async fn test_proxy_server_down_during_initial_load() {
         if (0..5).all(|i| seen_ids.contains(&format!("seed-{}", i))) {
             break;
         }
-        match timeout(Duration::from_millis(1500), sub.next()).await {
-            Ok(Some(Ok(ev))) => {
-                let mut _seq = None;
-                let mut ids = Vec::new();
-                collect_ids_and_track_seq(&ev, &mut ids, &mut _seq, None, "init-load-drop post");
-                seen_ids.extend(ids);
-            },
-            _ => {},
+        if let Ok(Some(Ok(ev))) = timeout(Duration::from_millis(1500), sub.next()).await {
+            let mut _seq = None;
+            let mut ids = Vec::new();
+            collect_ids_and_track_seq(&ev, &mut ids, &mut _seq, None, "init-load-drop post");
+            seen_ids.extend(ids);
         }
     }
 

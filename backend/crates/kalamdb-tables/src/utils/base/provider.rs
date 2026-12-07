@@ -368,8 +368,8 @@ pub(crate) trait BaseTableProvider<K: StorageKey, V>: Send + Sync {
         // The plan keeps the view, not an overlay snapshot. UPDATE and DELETE
         // stage rows while their input plan is alive, and a held snapshot would
         // make every staged row copy the whole overlay.
-        let Some((overlay_view, overlay)) = extract_transaction_query_context(state)
-            .and_then(|context| {
+        let Some((overlay_view, overlay)) =
+            extract_transaction_query_context(state).and_then(|context| {
                 let overlay = context.overlay_view.overlay_for_table(self.table_id())?;
                 Some((Arc::clone(&context.overlay_view), overlay))
             })
@@ -405,7 +405,8 @@ pub(crate) trait BaseTableProvider<K: StorageKey, V>: Send + Sync {
             filters
         };
         drop(overlay);
-        let base_plan = self.base_scan(state, required.as_deref(), scan_filters, child_limit).await?;
+        let base_plan =
+            self.base_scan(state, required.as_deref(), scan_filters, child_limit).await?;
         let residual_filter = overlay_residual_filter(state, &base_plan.schema(), filters)?;
         let final_projection = match projection {
             Some(indices) if required.is_some() => {
@@ -655,6 +656,15 @@ fn overlay_residual_filter(
     Ok(Some(state.create_physical_expr(filter, &df_schema)?))
 }
 
+fn kalam_error_to_datafusion(error: KalamDbError) -> DataFusionError {
+    match error {
+        KalamDbError::NotLeader { leader_addr } => {
+            DataFusionError::External(Box::new(NotLeaderError::new(leader_addr)))
+        },
+        other => crate::error::into_datafusion(other),
+    }
+}
+
 #[cfg(test)]
 mod overlay_projection_tests {
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
@@ -683,20 +693,11 @@ mod overlay_projection_tests {
             Expr::Column(datafusion::common::Column::from("name")),
             Expr::Literal(datafusion::scalar::ScalarValue::Utf8(Some("keep".into())), None),
         )];
-        let required = overlay_required_projection(&schema, Some(&vec![2]), &filters, "id")
+        let required = overlay_required_projection(&schema, Some(&[2]), &filters, "id")
             .expect("required columns");
         assert_eq!(required, Some(vec![0, 1, 2]));
         assert!(overlay_required_projection(&schema, None, &filters, "id")
             .expect("full scan")
             .is_none());
-    }
-}
-
-fn kalam_error_to_datafusion(error: KalamDbError) -> DataFusionError {
-    match error {
-        KalamDbError::NotLeader { leader_addr } => {
-            DataFusionError::External(Box::new(NotLeaderError::new(leader_addr)))
-        },
-        other => crate::error::into_datafusion(other),
     }
 }

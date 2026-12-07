@@ -299,7 +299,7 @@ fn smoke_subscription_resume_from_seq_id() {
         let ack_seq = ack_events
             .iter()
             .find(|e| matches!(e, ChangeEvent::Ack { .. }))
-            .and_then(|e| seq_id_from_event(e));
+            .and_then(seq_id_from_event);
 
         // Insert a pre-disconnect row and capture its seq_id from the Insert event.
         let pre_val = format!("pre_{}", ns);
@@ -319,7 +319,7 @@ fn smoke_subscription_resume_from_seq_id() {
 
         // Use the most recent seq_id we observed (Insert event seq beats Ack seq).
         let last_seq: Option<VersionId> =
-            change_events.iter().rev().find_map(|e| seq_id_from_event(e)).or(ack_seq);
+            change_events.iter().rev().find_map(seq_id_from_event).or(ack_seq);
 
         // Disconnect.
         client.disconnect().await;

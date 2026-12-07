@@ -191,7 +191,7 @@ fn snapshot_transfer(bytes: usize) -> (usize, f64) {
         finished = kalamdb_raft::network::assemble_snapshot_chunk(
             "t123-large-snapshot",
             kalamdb_raft::network::SnapshotChunk {
-                vote: vote.clone(),
+                vote,
                 last_log_id: None,
                 last_membership: membership.clone(),
                 transfer_id: 1,

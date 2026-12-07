@@ -41,6 +41,9 @@ use crate::error::SystemError;
 /// Result type for DataFusion operations
 pub type DataFusionResult<T> = Result<T, DataFusionError>;
 
+type SystemTableReadFn =
+    Arc<dyn Fn(&[Expr], Option<usize>) -> DataFusionResult<RecordBatch> + Send + Sync>;
+
 /// Exact pushdown strategy for providers that evaluate filters inside their
 /// deferred execution source before returning batches.
 pub fn exact_filter_pushdown(
@@ -218,7 +221,7 @@ struct SystemScanSource {
     table_name: String,
     source_name: &'static str,
     apply_filter_limit: bool,
-    read: Arc<dyn Fn(&[Expr], Option<usize>) -> DataFusionResult<RecordBatch> + Send + Sync>,
+    read: SystemTableReadFn,
     pruning: PruningRequest,
     physical_filter: Option<Arc<dyn PhysicalExpr>>,
     output_schema: arrow::datatypes::SchemaRef,
@@ -269,17 +272,32 @@ impl DeferredBatchSource for SystemScanSource {
 }
 
 /// Plan a system-table scan. Store iteration runs when the plan executes.
+pub(crate) struct DeferredSystemScanArgs<'a> {
+    pub state: &'a dyn Session,
+    pub schema: arrow::datatypes::SchemaRef,
+    pub projection: Option<&'a [usize]>,
+    pub filters: &'a [Expr],
+    pub limit: Option<usize>,
+    pub table_name: String,
+    pub source_name: &'static str,
+    pub apply_filter_limit: bool,
+    pub read: SystemTableReadFn,
+}
+
 pub(crate) async fn deferred_system_scan(
-    state: &dyn Session,
-    schema: arrow::datatypes::SchemaRef,
-    projection: Option<&[usize]>,
-    filters: &[Expr],
-    limit: Option<usize>,
-    table_name: String,
-    source_name: &'static str,
-    apply_filter_limit: bool,
-    read: Arc<dyn Fn(&[Expr], Option<usize>) -> DataFusionResult<RecordBatch> + Send + Sync>,
+    args: DeferredSystemScanArgs<'_>,
 ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+    let DeferredSystemScanArgs {
+        state,
+        schema,
+        projection,
+        filters,
+        limit,
+        table_name,
+        source_name,
+        apply_filter_limit,
+        read,
+    } = args;
     let pruning = PruningRequest::new(
         match projection {
             Some(indices) => ProjectionRequest::columns(indices.to_vec()),
@@ -392,9 +410,11 @@ mod tests {
 
     struct RecordingBackend {
         inner: InMemoryBackend,
-        last_scan: Mutex<Option<(Option<Vec<u8>>, Option<Vec<u8>>, Option<usize>)>>,
+        last_scan: Mutex<Option<RecordedScanBounds>>,
         scan_calls: AtomicUsize,
     }
+
+    type RecordedScanBounds = (Option<Vec<u8>>, Option<Vec<u8>>, Option<usize>);
 
     impl RecordingBackend {
         fn new() -> Self {
@@ -405,7 +425,7 @@ mod tests {
             }
         }
 
-        fn last_scan(&self) -> Option<(Option<Vec<u8>>, Option<Vec<u8>>, Option<usize>)> {
+        fn last_scan(&self) -> Option<RecordedScanBounds> {
             self.last_scan.lock().unwrap().clone()
         }
 
@@ -543,16 +563,16 @@ mod tests {
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
         let store = provider.store.clone();
-        deferred_system_scan(
+        deferred_system_scan(DeferredSystemScanArgs {
             state,
-            dummy_schema(),
-            None,
+            schema: dummy_schema(),
+            projection: None,
             filters,
             limit,
-            "system.dummy".to_string(),
-            "indexed_system_scan",
-            false,
-            Arc::new(move |filters, limit| {
+            table_name: "system.dummy".to_string(),
+            source_name: "indexed_system_scan",
+            apply_filter_limit: false,
+            read: Arc::new(move |filters, limit| {
                 build_indexed_batch(
                     &store,
                     "system.dummy",
@@ -563,7 +583,7 @@ mod tests {
                     dummy_batch,
                 )
             }),
-        )
+        })
         .await
     }
 
@@ -683,16 +703,16 @@ mod tests {
         let state = ctx.state();
         let filter = col("value").eq(lit("match"));
 
-        let plan = deferred_system_scan(
-            &state,
-            Arc::clone(&schema),
-            None,
-            &[filter],
-            Some(1),
-            "system.dummy_simple".to_string(),
-            "simple_system_scan",
-            true,
-            Arc::new(move |_filters, limit| {
+        let plan = deferred_system_scan(DeferredSystemScanArgs {
+            state: &state,
+            schema: Arc::clone(&schema),
+            projection: None,
+            filters: &[filter],
+            limit: Some(1),
+            table_name: "system.dummy_simple".to_string(),
+            source_name: "simple_system_scan",
+            apply_filter_limit: true,
+            read: Arc::new(move |_filters, limit| {
                 recorded.lock().unwrap().push(limit);
                 RecordBatch::try_new(
                     Arc::clone(&schema),
@@ -703,7 +723,7 @@ mod tests {
                 )
                 .map_err(|error| DataFusionError::ArrowError(Box::new(error), None))
             }),
-        )
+        })
         .await
         .unwrap();
 

@@ -143,7 +143,7 @@ impl CLISession {
 
                 Ok(())
             },
-            Err(e) => Err(e.into()),
+            Err(e) => Err(e),
         }
     }
 

@@ -8,8 +8,8 @@ use datafusion::logical_expr::{
 };
 
 use crate::common::{
-    get_err, invoke, invoke_array_scalars_direct, jiter_json_find, jiter_skip_str, return_type_check, GetError,
-    JsonPath,
+    get_err, invoke, invoke_array_scalars_direct, jiter_json_find, jiter_skip_str,
+    return_type_check, GetError, JsonPath,
 };
 use crate::common_macros::make_udf_function;
 use crate::common_union::json_field_metadata;
@@ -50,7 +50,8 @@ impl ScalarUDFImpl for JsonGetJson {
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> DataFusionResult<FieldRef> {
-        let arg_types: Vec<DataType> = args.arg_fields.iter().map(|f| f.data_type().clone()).collect();
+        let arg_types: Vec<DataType> =
+            args.arg_fields.iter().map(|f| f.data_type().clone()).collect();
         let return_type = self.return_type(&arg_types)?;
         Ok(Arc::new(
             Field::new(self.name(), return_type, true).with_metadata(json_field_metadata()),
@@ -58,7 +59,9 @@ impl ScalarUDFImpl for JsonGetJson {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DataFusionResult<ColumnarValue> {
-        if let Some(result) = invoke_array_scalars_direct::<StringArray>(&args.args, append_json_get_json)? {
+        if let Some(result) =
+            invoke_array_scalars_direct::<StringArray>(&args.args, append_json_get_json)?
+        {
             return Ok(result);
         }
         invoke::<StringArray>(&args.args, jiter_json_get_json)
@@ -122,9 +125,17 @@ mod tests {
             vec![ScalarValue::Utf8(Some("a".to_owned()))],
             vec![ScalarValue::Utf8(Some("b".to_owned()))],
             vec![ScalarValue::Utf8(Some("missing".to_owned()))],
-            vec![ScalarValue::Utf8(Some("c".to_owned())), ScalarValue::Int64(Some(1))],
+            vec![
+                ScalarValue::Utf8(Some("c".to_owned())),
+                ScalarValue::Int64(Some(1)),
+            ],
             vec![ScalarValue::Utf8(None)],
         ];
-        assert_direct_matches_owned::<StringArray>(&rows, &paths, append_json_get_json, jiter_json_get_json);
+        assert_direct_matches_owned::<StringArray>(
+            &rows,
+            &paths,
+            append_json_get_json,
+            jiter_json_get_json,
+        );
     }
 }

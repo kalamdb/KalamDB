@@ -38,9 +38,11 @@ impl FileUpload {
     }
 }
 
+/// Owned multipart upload tuple: `(placeholder, filename, data, mime)`.
 #[cfg(feature = "tokio-runtime")]
-pub(crate) fn uploads_to_owned(
-    files: Option<Vec<FileUpload>>,
-) -> Option<Vec<(String, String, Vec<u8>, Option<String>)>> {
+pub(crate) type OwnedFileUpload = (String, String, Vec<u8>, Option<String>);
+
+#[cfg(feature = "tokio-runtime")]
+pub(crate) fn uploads_to_owned(files: Option<Vec<FileUpload>>) -> Option<Vec<OwnedFileUpload>> {
     files.map(|items| items.into_iter().map(FileUpload::into_owned_tuple).collect())
 }

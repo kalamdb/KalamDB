@@ -166,7 +166,7 @@ mod tests {
 
     #[test]
     fn build_vector_upsert_batch_ops_groups_columns() {
-        let rows = vec![
+        let rows = [
             (
                 SeqId::from_i64(1),
                 Row::from_vec(vec![

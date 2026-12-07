@@ -32,7 +32,7 @@ pub fn reset_local_dev_server_data(
 ) -> Result<ResetSummary> {
     let mut removed_paths = 0usize;
     if layout.data_dir.exists() || layout.root.exists() {
-        removed_paths += clear_managed_data(&layout, output)?;
+        removed_paths += clear_managed_data(layout, output)?;
     } else {
         output.detail(format!(
             "skipped {} (not present)",
@@ -55,10 +55,10 @@ pub fn reset_local_dev_server_data(
         ));
     }
 
-    if let Ok(Some(mut record)) = instance::load_instance(&layout) {
+    if let Ok(Some(mut record)) = instance::load_instance(layout) {
         record.seed_sql_hash = None;
         instance::clear_live_pids(&mut record);
-        save_instance(&layout, &record)?;
+        save_instance(layout, &record)?;
     }
 
     if removed_paths == 0 {

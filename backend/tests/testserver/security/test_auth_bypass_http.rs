@@ -25,17 +25,17 @@ async fn login_and_collect_cookies(
     user: &str,
     password: &str,
 ) -> anyhow::Result<(String, JsonValue)> {
-    let response = ({
+    let response = {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         reqwest::Client::builder().build().expect("HTTP client")
-    })
-        .post(format!("{}/v1/api/auth/login", server.base_url()))
-        .json(&json!({
-            "user": user,
-            "password": password,
-        }))
-        .send()
-        .await?;
+    }
+    .post(format!("{}/v1/api/auth/login", server.base_url()))
+    .json(&json!({
+        "user": user,
+        "password": password,
+    }))
+    .send()
+    .await?;
     let status = response.status();
     let cookie_header = response
         .headers()
@@ -119,15 +119,15 @@ async fn test_sql_rejects_cookie_only_and_basic_auth() -> anyhow::Result<()> {
     let (cookie_header, _login_body) =
         login_and_collect_cookies(server, &username, password).await?;
 
-    let cookie_only_response = ({
+    let cookie_only_response = {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         reqwest::Client::builder().build().expect("HTTP client")
-    })
-        .post(format!("{}/v1/api/sql", server.base_url()))
-        .header(COOKIE, &cookie_header)
-        .json(&json!({ "sql": "SELECT 1" }))
-        .send()
-        .await?;
+    }
+    .post(format!("{}/v1/api/sql", server.base_url()))
+    .header(COOKIE, &cookie_header)
+    .json(&json!({ "sql": "SELECT 1" }))
+    .send()
+    .await?;
     assert_eq!(
         cookie_only_response.status(),
         StatusCode::UNAUTHORIZED,
@@ -136,15 +136,15 @@ async fn test_sql_rejects_cookie_only_and_basic_auth() -> anyhow::Result<()> {
 
     let basic_credentials =
         base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", username, password));
-    let basic_response = ({
+    let basic_response = {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         reqwest::Client::builder().build().expect("HTTP client")
-    })
-        .post(format!("{}/v1/api/sql", server.base_url()))
-        .header(AUTHORIZATION, format!("Basic {}", basic_credentials))
-        .json(&json!({ "sql": "SELECT 1" }))
-        .send()
-        .await?;
+    }
+    .post(format!("{}/v1/api/sql", server.base_url()))
+    .header(AUTHORIZATION, format!("Basic {}", basic_credentials))
+    .json(&json!({ "sql": "SELECT 1" }))
+    .send()
+    .await?;
     assert_eq!(
         basic_response.status(),
         StatusCode::UNAUTHORIZED,
@@ -173,30 +173,30 @@ async fn test_refresh_token_is_rejected_as_sql_access_token() -> anyhow::Result<
         .and_then(|value| value.as_str())
         .ok_or_else(|| anyhow::anyhow!("login response missing refresh_token"))?;
 
-    let access_response = ({
+    let access_response = {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         reqwest::Client::builder().build().expect("HTTP client")
-    })
-        .post(format!("{}/v1/api/sql", server.base_url()))
-        .header(AUTHORIZATION, format!("Bearer {}", access_token))
-        .json(&json!({ "sql": "SELECT 1" }))
-        .send()
-        .await?;
+    }
+    .post(format!("{}/v1/api/sql", server.base_url()))
+    .header(AUTHORIZATION, format!("Bearer {}", access_token))
+    .json(&json!({ "sql": "SELECT 1" }))
+    .send()
+    .await?;
     assert_eq!(
         access_response.status(),
         StatusCode::OK,
         "fresh access token should authenticate the control request"
     );
 
-    let refresh_response = ({
+    let refresh_response = {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         reqwest::Client::builder().build().expect("HTTP client")
-    })
-        .post(format!("{}/v1/api/sql", server.base_url()))
-        .header(AUTHORIZATION, format!("Bearer {}", refresh_token))
-        .json(&json!({ "sql": "SELECT 1" }))
-        .send()
-        .await?;
+    }
+    .post(format!("{}/v1/api/sql", server.base_url()))
+    .header(AUTHORIZATION, format!("Bearer {}", refresh_token))
+    .json(&json!({ "sql": "SELECT 1" }))
+    .send()
+    .await?;
     assert_eq!(
         refresh_response.status(),
         StatusCode::UNAUTHORIZED,
@@ -236,10 +236,10 @@ async fn test_authorization_header_sql_injection_is_rejected_without_side_effect
         "Bearerabc.def.ghi",
         "Basic cm9vdDonIE9SIG9yIDE9MSc=",
     ];
-    let client = ({
+    let client = {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         reqwest::Client::builder().build().expect("HTTP client")
-    });
+    };
 
     for header in malicious_headers {
         let response = client
@@ -273,10 +273,10 @@ async fn test_authorization_header_sql_injection_is_rejected_without_side_effect
 #[ntest::timeout(60000)]
 async fn test_login_rejects_invalid_user_ids_and_hidden_password_chars() -> anyhow::Result<()> {
     let server = super::test_support::http_server::get_global_server().await;
-    let client = ({
+    let client = {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         reqwest::Client::builder().build().expect("HTTP client")
-    });
+    };
 
     let invalid_user_response = client
         .post(format!("{}/v1/api/auth/login", server.base_url()))
@@ -319,17 +319,17 @@ async fn test_login_treats_sql_like_password_as_data() -> anyhow::Result<()> {
     let password = "Quote'\";Comment--123!";
     upsert_password_user(server, &username, password, Role::User).await?;
 
-    let response = ({
+    let response = {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         reqwest::Client::builder().build().expect("HTTP client")
-    })
-        .post(format!("{}/v1/api/auth/login", server.base_url()))
-        .json(&json!({
-            "user": username,
-            "password": password,
-        }))
-        .send()
-        .await?;
+    }
+    .post(format!("{}/v1/api/auth/login", server.base_url()))
+    .json(&json!({
+        "user": username,
+        "password": password,
+    }))
+    .send()
+    .await?;
     let status = response.status();
     let body: JsonValue = response.json().await?;
 
@@ -355,20 +355,23 @@ async fn test_files_and_topics_reject_missing_or_cookie_only_auth() -> anyhow::R
         login_and_collect_cookies(server, &username, password).await?;
 
     let file_url = format!("{}/v1/files/nope/table/sub/file.txt", server.base_url());
-    let no_auth_file = ({
+    let no_auth_file = {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         reqwest::Client::builder().build().expect("HTTP client")
-    }).get(&file_url).send().await?;
+    }
+    .get(&file_url)
+    .send()
+    .await?;
     assert_eq!(no_auth_file.status(), StatusCode::UNAUTHORIZED);
 
-    let cookie_only_file = ({
+    let cookie_only_file = {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         reqwest::Client::builder().build().expect("HTTP client")
-    })
-        .get(&file_url)
-        .header(COOKIE, &cookie_header)
-        .send()
-        .await?;
+    }
+    .get(&file_url)
+    .header(COOKIE, &cookie_header)
+    .send()
+    .await?;
     assert_eq!(
         cookie_only_file.status(),
         StatusCode::UNAUTHORIZED,
@@ -380,25 +383,25 @@ async fn test_files_and_topics_reject_missing_or_cookie_only_auth() -> anyhow::R
         "partition_id": 0,
         "limit": 1,
     });
-    let no_auth_topic = ({
+    let no_auth_topic = {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         reqwest::Client::builder().build().expect("HTTP client")
-    })
-        .post(format!("{}/v1/api/topics/consume", server.base_url()))
-        .json(&topic_body)
-        .send()
-        .await?;
+    }
+    .post(format!("{}/v1/api/topics/consume", server.base_url()))
+    .json(&topic_body)
+    .send()
+    .await?;
     assert_eq!(no_auth_topic.status(), StatusCode::UNAUTHORIZED);
 
-    let cookie_only_topic = ({
+    let cookie_only_topic = {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         reqwest::Client::builder().build().expect("HTTP client")
-    })
-        .post(format!("{}/v1/api/topics/consume", server.base_url()))
-        .header(COOKIE, &cookie_header)
-        .json(&topic_body)
-        .send()
-        .await?;
+    }
+    .post(format!("{}/v1/api/topics/consume", server.base_url()))
+    .header(COOKIE, &cookie_header)
+    .json(&topic_body)
+    .send()
+    .await?;
     assert_eq!(
         cookie_only_topic.status(),
         StatusCode::UNAUTHORIZED,

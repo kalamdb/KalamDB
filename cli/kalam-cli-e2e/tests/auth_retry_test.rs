@@ -72,7 +72,7 @@ fn test_auth_failure_with_cli_user() {
     }
 
     let output = Command::new(&binary)
-        .args(&[
+        .args([
             "--user",
             "nonexistent_user_xyz_12345",
             "--password",

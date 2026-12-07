@@ -97,17 +97,16 @@ impl KalamQueryHandler {
                 self.sql_executor.statement_supports_implicit_batch_transaction(stmt, state)
             });
 
-        if can_use_implicit_tx {
-            if self
+        if can_use_implicit_tx
+            && self
                 .sql_executor
                 .session_manager()
                 .begin_block(state.session_id())
                 .await
                 .is_ok()
-            {
-                implicit_tx_active = true;
-                state.session_config().begin();
-            }
+        {
+            implicit_tx_active = true;
+            state.session_config().begin();
         }
 
         let mut batch_failed = false;
@@ -238,19 +237,6 @@ impl SimpleQueryHandler for KalamQueryHandler {
             kalamdb_observability::dml_stage::eprint_and_reset(&query_label(query));
         }
         result
-    }
-}
-
-#[cfg(test)]
-mod insert_batch_candidate_tests {
-    use super::is_insert_batch_candidate;
-
-    #[test]
-    fn recognizes_only_simple_insert_prefixes() {
-        assert!(is_insert_batch_candidate("INSERT INTO items VALUES (1)"));
-        assert!(is_insert_batch_candidate("  insert INTO items VALUES (2)"));
-        assert!(!is_insert_batch_candidate("DELETE FROM items"));
-        assert!(!is_insert_batch_candidate("INSERTED INTO items"));
     }
 }
 
@@ -522,5 +508,18 @@ fn limit_error_to_pg(error: crate::connection::WireConnectionStateError) -> PgWi
 impl Debug for KalamQueryHandler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("KalamQueryHandler").finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod insert_batch_candidate_tests {
+    use super::is_insert_batch_candidate;
+
+    #[test]
+    fn recognizes_only_simple_insert_prefixes() {
+        assert!(is_insert_batch_candidate("INSERT INTO items VALUES (1)"));
+        assert!(is_insert_batch_candidate("  insert INTO items VALUES (2)"));
+        assert!(!is_insert_batch_candidate("DELETE FROM items"));
+        assert!(!is_insert_batch_candidate("INSERTED INTO items"));
     }
 }

@@ -34,7 +34,6 @@ use kalamdb_raft::{
 use kalamdb_sharding::ShardRouter;
 use kalamdb_system::{providers::jobs::models::Job, JobStatus, JobType};
 use openraft::{storage::RaftStateMachine, Entry, EntryPayload, LogId, RaftSnapshotBuilder};
-use serde_json;
 use tokio::time::sleep;
 
 // =============================================================================
@@ -1806,7 +1805,7 @@ async fn snapshot_larger_than_rpc_limit_splits_into_chunks() {
         finished = kalamdb_raft::network::assemble_snapshot_chunk(
             "t110-large-snapshot",
             kalamdb_raft::network::SnapshotChunk {
-                vote: vote.clone(),
+                vote,
                 last_log_id: None,
                 last_membership: membership.clone(),
                 transfer_id,

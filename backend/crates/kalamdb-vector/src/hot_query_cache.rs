@@ -93,7 +93,7 @@ impl HotCacheState {
     fn ensure_capacity_for_next(&self) -> Result<(), String> {
         let size = self.index.size();
         let capacity = self.index.capacity();
-        if size + 1 <= capacity {
+        if size < capacity {
             return Ok(());
         }
         let new_capacity = capacity.saturating_add(HOT_RESERVE_STEP).max(size + 1);
@@ -171,17 +171,32 @@ fn build_cache_key(
     }
 }
 
+pub(crate) struct SearchHotCandidatesParams<'a> {
+    pub backend: Arc<dyn StorageBackend>,
+    pub table_id: &'a TableId,
+    pub column_name: &'a str,
+    pub table_type: TableType,
+    pub session_user: &'a UserId,
+    pub last_applied_seq: SeqId,
+    pub metric: VectorMetric,
+    pub query_vector: &'a [f32],
+    pub candidate_limit: usize,
+}
+
 pub(crate) fn search_hot_candidates(
-    backend: Arc<dyn StorageBackend>,
-    table_id: &TableId,
-    column_name: &str,
-    table_type: TableType,
-    session_user: &UserId,
-    last_applied_seq: SeqId,
-    metric: VectorMetric,
-    query_vector: &[f32],
-    candidate_limit: usize,
+    params: SearchHotCandidatesParams<'_>,
 ) -> Result<HotSearchResult, DataFusionError> {
+    let SearchHotCandidatesParams {
+        backend,
+        table_id,
+        column_name,
+        table_type,
+        session_user,
+        last_applied_seq,
+        metric,
+        query_vector,
+        candidate_limit,
+    } = params;
     if query_vector.is_empty() {
         return Ok(HotSearchResult::default());
     }
@@ -416,17 +431,17 @@ mod tests {
             )
             .expect("insert seq3");
 
-        let first = search_hot_candidates(
-            backend.clone(),
-            &table_id,
-            column,
-            TableType::Shared,
-            &session_user,
-            SeqId::from(0i64),
-            VectorMetric::Cosine,
-            &query,
-            4,
-        )
+        let first = search_hot_candidates(SearchHotCandidatesParams {
+            backend: backend.clone(),
+            table_id: &table_id,
+            column_name: column,
+            table_type: TableType::Shared,
+            session_user: &session_user,
+            last_applied_seq: SeqId::from(0i64),
+            metric: VectorMetric::Cosine,
+            query_vector: &query,
+            candidate_limit: 4,
+        })
         .expect("first hot search");
         assert!(first.touched_pks.contains("1"));
         assert!(first.touched_pks.contains("2"));
@@ -439,17 +454,17 @@ mod tests {
             )
             .expect("insert delete seq4");
 
-        let second = search_hot_candidates(
-            backend.clone(),
-            &table_id,
-            column,
-            TableType::Shared,
-            &session_user,
-            SeqId::from(0i64),
-            VectorMetric::Cosine,
-            &query,
-            4,
-        )
+        let second = search_hot_candidates(SearchHotCandidatesParams {
+            backend: backend.clone(),
+            table_id: &table_id,
+            column_name: column,
+            table_type: TableType::Shared,
+            session_user: &session_user,
+            last_applied_seq: SeqId::from(0i64),
+            metric: VectorMetric::Cosine,
+            query_vector: &query,
+            candidate_limit: 4,
+        })
         .expect("second hot search");
         assert!(second.touched_pks.contains("1"));
         assert!(second.touched_pks.contains("2"));
@@ -462,17 +477,17 @@ mod tests {
             "remaining pk should still be searchable"
         );
 
-        let after_flush = search_hot_candidates(
+        let after_flush = search_hot_candidates(SearchHotCandidatesParams {
             backend,
-            &table_id,
-            column,
-            TableType::Shared,
-            &session_user,
-            SeqId::from(4i64),
-            VectorMetric::Cosine,
-            &query,
-            4,
-        )
+            table_id: &table_id,
+            column_name: column,
+            table_type: TableType::Shared,
+            session_user: &session_user,
+            last_applied_seq: SeqId::from(4i64),
+            metric: VectorMetric::Cosine,
+            query_vector: &query,
+            candidate_limit: 4,
+        })
         .expect("search after flush watermark");
         assert!(after_flush.touched_pks.is_empty());
         assert!(after_flush.candidates.is_empty());
@@ -518,34 +533,34 @@ mod tests {
             )
             .expect("insert u2 op");
 
-        let u1_result = search_hot_candidates(
-            backend.clone(),
-            &table_id,
-            column,
-            TableType::User,
-            &u1,
-            SeqId::from(0i64),
-            VectorMetric::Cosine,
-            &query,
-            4,
-        )
+        let u1_result = search_hot_candidates(SearchHotCandidatesParams {
+            backend: backend.clone(),
+            table_id: &table_id,
+            column_name: column,
+            table_type: TableType::User,
+            session_user: &u1,
+            last_applied_seq: SeqId::from(0i64),
+            metric: VectorMetric::Cosine,
+            query_vector: &query,
+            candidate_limit: 4,
+        })
         .expect("u1 hot search");
         assert!(u1_result.touched_pks.contains("11"));
         assert!(!u1_result.touched_pks.contains("22"));
         assert!(u1_result.candidates.iter().any(|(pk, _)| pk == "11"));
         assert!(!u1_result.candidates.iter().any(|(pk, _)| pk == "22"));
 
-        let u2_result = search_hot_candidates(
+        let u2_result = search_hot_candidates(SearchHotCandidatesParams {
             backend,
-            &table_id,
-            column,
-            TableType::User,
-            &u2,
-            SeqId::from(0i64),
-            VectorMetric::Cosine,
-            &query,
-            4,
-        )
+            table_id: &table_id,
+            column_name: column,
+            table_type: TableType::User,
+            session_user: &u2,
+            last_applied_seq: SeqId::from(0i64),
+            metric: VectorMetric::Cosine,
+            query_vector: &query,
+            candidate_limit: 4,
+        })
         .expect("u2 hot search");
         assert!(u2_result.touched_pks.contains("22"));
         assert!(!u2_result.touched_pks.contains("11"));

@@ -249,7 +249,7 @@ mod tests {
             return;
         };
 
-        crate::workflow::test_support::without_test_env_var(SKIP_PACKAGE_INSTALL_ENV, || {
+        crate::workflow::test_support::env_lock::without_var(SKIP_PACKAGE_INSTALL_ENV, || {
             let temp = TempDir::new().unwrap();
             let output = WorkflowOutput::new(false, WorkflowLoggingPolicy::disabled());
             let mut observed: Option<(PathBuf, PackageManager)> = None;
@@ -292,7 +292,7 @@ mod tests {
             return;
         };
 
-        crate::workflow::test_support::without_test_env_var(SKIP_PACKAGE_INSTALL_ENV, || {
+        crate::workflow::test_support::env_lock::without_var(SKIP_PACKAGE_INSTALL_ENV, || {
             let temp = TempDir::new().unwrap();
             let output = WorkflowOutput::new(false, WorkflowLoggingPolicy::disabled());
             block_on_init(run_init_with_installer(
@@ -339,7 +339,7 @@ mod tests {
             return;
         };
 
-        crate::workflow::test_support::with_test_env_var(SKIP_PACKAGE_INSTALL_ENV, "1", || {
+        crate::workflow::test_support::env_lock::with_var(SKIP_PACKAGE_INSTALL_ENV, "1", || {
             let temp = TempDir::new().unwrap();
             let output = WorkflowOutput::new(false, WorkflowLoggingPolicy::disabled());
             let mut called = false;
@@ -369,7 +369,7 @@ mod tests {
 
     #[test]
     fn install_dependencies_emits_running_and_success_status() {
-        crate::workflow::test_support::without_test_env_var(SKIP_PACKAGE_INSTALL_ENV, || {
+        crate::workflow::test_support::env_lock::without_var(SKIP_PACKAGE_INSTALL_ENV, || {
             let temp = TempDir::new().unwrap();
             let output = WorkflowOutput::new(false, WorkflowLoggingPolicy::disabled())
                 .with_animations(false);

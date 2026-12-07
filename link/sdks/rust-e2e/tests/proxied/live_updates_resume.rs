@@ -71,17 +71,14 @@ async fn test_proxy_server_down_during_live_updates_resumes() {
         {
             break;
         }
-        match timeout(Duration::from_millis(1200), sub.next()).await {
-            Ok(Some(Ok(ev))) => {
-                collect_ids_and_track_seq(
-                    &ev,
-                    &mut pre_seen,
-                    &mut observed_seq,
-                    None,
-                    "live-update pre",
-                );
-            },
-            _ => {},
+        if let Ok(Some(Ok(ev))) = timeout(Duration::from_millis(1200), sub.next()).await {
+            collect_ids_and_track_seq(
+                &ev,
+                &mut pre_seen,
+                &mut observed_seq,
+                None,
+                "live-update pre",
+            );
         }
     }
     assert!(
@@ -162,17 +159,14 @@ async fn test_proxy_server_down_during_live_updates_resumes() {
         {
             break;
         }
-        match timeout(Duration::from_millis(1200), sub.next()).await {
-            Ok(Some(Ok(ev))) => {
-                collect_ids_and_track_seq(
-                    &ev,
-                    &mut resumed_ids,
-                    &mut resumed_seq,
-                    Some(resume_from),
-                    "live-update resumed",
-                );
-            },
-            _ => {},
+        if let Ok(Some(Ok(ev))) = timeout(Duration::from_millis(1200), sub.next()).await {
+            collect_ids_and_track_seq(
+                &ev,
+                &mut resumed_ids,
+                &mut resumed_seq,
+                Some(resume_from),
+                "live-update resumed",
+            );
         }
     }
 

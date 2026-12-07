@@ -41,30 +41,19 @@ fn try_subscribe_as_user(username: &str, password: &str, query: &str) -> Result<
 
         // The server sends permission errors as WebSocket error events, not as connection
         // failures. We must read at least one event to detect the server's response.
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                return Ok::<(), kalam_client::error::KalamLinkError>(());
-            }
-            match tokio::time::timeout(remaining, subscription.next()).await {
-                Ok(Some(Ok(ChangeEvent::Error { code, message, .. }))) => {
-                    return Err(kalam_client::error::KalamLinkError::WebSocketError(format!(
-                        "{}: {}",
-                        code, message
-                    )));
-                },
-                Ok(Some(Ok(ChangeEvent::Ack { .. }))) | Ok(Some(Ok(_))) => {
-                    return Ok(());
-                },
-                Ok(Some(Err(e))) => return Err(e),
-                Ok(None) => {
-                    return Err(kalam_client::error::KalamLinkError::WebSocketError(
-                        "Stream closed before ACK".to_string(),
-                    ));
-                },
-                Err(_) => return Ok(()),
-            }
+        match tokio::time::timeout(std::time::Duration::from_secs(10), subscription.next()).await {
+            Ok(Some(Ok(ChangeEvent::Error { code, message, .. }))) => {
+                Err(kalam_client::error::KalamLinkError::WebSocketError(format!(
+                    "{}: {}",
+                    code, message
+                )))
+            },
+            Ok(Some(Ok(ChangeEvent::Ack { .. }))) | Ok(Some(Ok(_))) => Ok(()),
+            Ok(Some(Err(e))) => Err(e),
+            Ok(None) => Err(kalam_client::error::KalamLinkError::WebSocketError(
+                "Stream closed before ACK".to_string(),
+            )),
+            Err(_) => Ok(()),
         }
     });
     result.map_err(|e| e.to_string())

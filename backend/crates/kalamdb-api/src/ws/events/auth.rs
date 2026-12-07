@@ -35,17 +35,30 @@ use crate::{
 /// Supports:
 /// - JWT token
 /// - Future token-based auth methods (API keys, OAuth, etc.)
-pub async fn handle_authenticate(
-    connection_state: &SharedConnectionState,
-    client_ip: &ConnectionInfo,
-    credentials: WsAuthCredentials,
-    protocol: ProtocolOptions,
-    session: &mut Session,
-    _app_context: &Arc<AppContext>,
-    rate_limiter: &Arc<RateLimiter>,
-    user_repo: &Arc<dyn UserRepository>,
-    compression: bool,
-) -> Result<(), String> {
+pub struct HandleAuthenticateParams<'a> {
+    pub connection_state: &'a SharedConnectionState,
+    pub client_ip: &'a ConnectionInfo,
+    pub credentials: WsAuthCredentials,
+    pub protocol: ProtocolOptions,
+    pub session: &'a mut Session,
+    pub _app_context: &'a Arc<AppContext>,
+    pub rate_limiter: &'a Arc<RateLimiter>,
+    pub user_repo: &'a Arc<dyn UserRepository>,
+    pub compression: bool,
+}
+
+pub async fn handle_authenticate(params: HandleAuthenticateParams<'_>) -> Result<(), String> {
+    let HandleAuthenticateParams {
+        connection_state,
+        client_ip,
+        credentials,
+        protocol,
+        session,
+        _app_context: _,
+        rate_limiter,
+        user_repo,
+        compression,
+    } = params;
     // SECURITY: Rate limit auth attempts per IP to prevent brute-force via WebSocket.
     // This mirrors the rate limiting applied to the HTTP login endpoint.
     if !rate_limiter.check_auth_rate(client_ip) {

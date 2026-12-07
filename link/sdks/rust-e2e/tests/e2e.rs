@@ -2,6 +2,8 @@
 //!
 //! Run: `cargo nextest run -p kalam-client-e2e --test e2e`
 
+#![allow(clippy::single_match_else)]
+
 mod common;
 
 #[path = "connection_lifecycle.rs"]

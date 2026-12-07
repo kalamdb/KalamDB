@@ -47,7 +47,19 @@ pub enum TableError {
 
     /// Structured constraint or data error. Display renders the template.
     #[error(transparent)]
-    Coded(#[from] kalamdb_commons::CodedError),
+    Coded(Box<kalamdb_commons::CodedError>),
+}
+
+impl From<kalamdb_commons::CodedError> for TableError {
+    fn from(error: kalamdb_commons::CodedError) -> Self {
+        Self::Coded(Box::new(error))
+    }
+}
+
+impl From<Box<kalamdb_commons::CodedError>> for TableError {
+    fn from(error: Box<kalamdb_commons::CodedError>) -> Self {
+        Self::Coded(error)
+    }
 }
 
 /// Result type for table operations
@@ -87,7 +99,7 @@ impl From<kalamdb_system::SystemError> for TableError {
 /// Keep catalog errors typed inside DataFusion. Other table errors stay a sentence.
 pub fn into_datafusion(error: impl Into<TableError>) -> datafusion::error::DataFusionError {
     match error.into() {
-        TableError::Coded(coded) => datafusion::error::DataFusionError::External(Box::new(coded)),
+        TableError::Coded(coded) => datafusion::error::DataFusionError::External(coded),
         other => datafusion::error::DataFusionError::Execution(other.to_string()),
     }
 }

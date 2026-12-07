@@ -82,7 +82,7 @@ async fn test_cluster_all_nodes_offline() -> Result<()> {
     let result = cluster.execute_sql_on_random("SELECT 1").await;
     assert!(result.is_err(), "Should fail when all nodes are offline");
 
-    let error_msg = result.err().expect("expected offline error").to_string();
+    let error_msg = result.expect_err("expected offline error").to_string();
     assert!(error_msg.contains("No online nodes"), "Unexpected error: {}", error_msg);
 
     cluster.bring_node_online(0).await?;

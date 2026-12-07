@@ -135,6 +135,18 @@ pub struct RemoteSessionHandle {
 }
 
 #[derive(Debug, Clone)]
+/// Arguments for [`RemoteKalamClient::scan`].
+pub struct ScanParams<'a> {
+    pub namespace: &'a str,
+    pub table_name: &'a str,
+    pub table_type: &'a str,
+    pub session_id: &'a str,
+    pub user_id: Option<&'a str>,
+    pub columns: Vec<String>,
+    pub limit: Option<u64>,
+    pub filters: Vec<(String, String)>,
+}
+
 pub struct RemoteKalamClient {
     channel: Channel,
     config: RemoteServerConfig,
@@ -638,17 +650,17 @@ impl RemoteKalamClient {
         .await
     }
 
-    pub async fn scan(
-        &self,
-        namespace: &str,
-        table_name: &str,
-        table_type: &str,
-        session_id: &str,
-        user_id: Option<&str>,
-        columns: Vec<String>,
-        limit: Option<u64>,
-        filters: Vec<(String, String)>,
-    ) -> Result<ScanResponse, KalamPgError> {
+    pub async fn scan(&self, params: ScanParams<'_>) -> Result<ScanResponse, KalamPgError> {
+        let ScanParams {
+            namespace,
+            table_name,
+            table_type,
+            session_id,
+            user_id,
+            columns,
+            limit,
+            filters,
+        } = params;
         let grpc_filters = filters
             .into_iter()
             .map(|(column, value)| ScanFilterExpression {

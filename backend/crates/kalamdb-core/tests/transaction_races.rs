@@ -86,8 +86,10 @@ async fn repeated_commit_vs_rollback_clears_coordinator_state() {
 #[tokio::test]
 #[ntest::timeout(9000)]
 async fn repeated_timeout_cleanup_drops_staged_state() {
-    let mut config = ServerConfig::default();
-    config.transaction_timeout_secs = 1;
+    let config = ServerConfig {
+        transaction_timeout_secs: 1,
+        ..Default::default()
+    };
 
     let (app_ctx, _test_db) = create_cluster_app_context_with_config(config).await;
     let table_id = create_user_table(&app_ctx, &unique_namespace("tx_race_timeout"), "items").await;

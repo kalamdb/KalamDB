@@ -44,10 +44,16 @@ pub(super) struct CachedBearerIdentity {
 
 struct HotBearer {
     token: Arc<str>,
+    /// Read by the HTTP principal hot path (`lookup_hot`).
+    #[cfg_attr(not(feature = "http"), allow(dead_code))]
     user_id: UserId,
+    #[cfg_attr(not(feature = "http"), allow(dead_code))]
     role: Role,
+    #[cfg_attr(not(feature = "http"), allow(dead_code))]
     exp: usize,
+    #[cfg_attr(not(feature = "http"), allow(dead_code))]
     epoch_slot: Arc<AtomicU64>,
+    #[cfg_attr(not(feature = "http"), allow(dead_code))]
     seen_epoch: u64,
 }
 
@@ -72,7 +78,7 @@ impl CachedBearerIdentity {
         }
     }
 
-    pub(super) fn into_authenticated_user(
+    pub(super) fn to_authenticated_user(
         &self,
         connection_info: &ConnectionInfo,
     ) -> AuthenticatedUser {
@@ -156,6 +162,7 @@ fn install_hot(token: &str, identity: &CachedBearerIdentity) {
     });
 }
 
+#[cfg(feature = "http")]
 fn lookup_hot(token: &str) -> Option<(UserId, Role)> {
     HOT.with_borrow(|entries| {
         let hot = entries.iter().find(|entry| entry.token.as_ref() == token)?;
@@ -172,6 +179,7 @@ pub fn invalidate_bearer_sessions(user_id: &UserId) {
 }
 
 /// Identity fields the SQL hot path needs. Does not clone email or name.
+#[cfg(feature = "http")]
 pub(super) fn lookup_cached_bearer_principal(token: &str) -> Option<(UserId, Role)> {
     if let Some(principal) = lookup_hot(token) {
         return Some(principal);
@@ -196,7 +204,7 @@ pub(super) fn lookup_cached_bearer_session(
         return None;
     }
     install_hot(token, &cached);
-    Some(cached.into_authenticated_user(connection_info))
+    Some(cached.to_authenticated_user(connection_info))
 }
 
 #[cfg(test)]
@@ -205,7 +213,10 @@ pub(super) fn store_cached_bearer_session(token: &str, user: &AuthenticatedUser,
 }
 
 pub(super) fn store_cached_bearer_session_at_generation(
-    token: &str, user: &AuthenticatedUser, exp: usize, generation: u64,
+    token: &str,
+    user: &AuthenticatedUser,
+    exp: usize,
+    generation: u64,
 ) {
     let _publication = PUBLICATION.read().unwrap_or_else(|poisoned| poisoned.into_inner());
     if unix_now() >= exp || generation != cache_generation() {
@@ -213,7 +224,8 @@ pub(super) fn store_cached_bearer_session_at_generation(
     }
     let epoch_slot = epoch_slot(&user.user_id);
     let seen_epoch = epoch_slot.load(Ordering::Acquire);
-    let identity = Arc::new(CachedBearerIdentity::from_authenticated_user(user, exp, epoch_slot, seen_epoch));
+    let identity =
+        Arc::new(CachedBearerIdentity::from_authenticated_user(user, exp, epoch_slot, seen_epoch));
     install_hot(token, &identity);
     SESSION_CACHE.insert(token.to_string(), identity);
 }
@@ -252,7 +264,12 @@ mod tests {
         let user = test_user("publication-race-user", Role::Dba);
         let generation = cache_generation();
         invalidate_bearer_sessions(&user.user_id);
-        store_cached_bearer_session_at_generation("publication-race-token", &user, future_exp(), generation);
+        store_cached_bearer_session_at_generation(
+            "publication-race-token",
+            &user,
+            future_exp(),
+            generation,
+        );
         assert!(lookup_cached_bearer_principal("publication-race-token").is_none());
     }
 

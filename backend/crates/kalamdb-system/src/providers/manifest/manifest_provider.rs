@@ -335,15 +335,13 @@ fn scan_manifest_entries(
         .map_err(|e| SystemError::Storage(e.to_string()))?;
 
     let mut entries = Vec::with_capacity(limit.unwrap_or(256));
-    let mut count = 0usize;
-    for row in iter {
+    for (count, row) in iter.enumerate() {
         if limit.is_some_and(|lim| count >= lim) {
             break;
         }
         let (key, raw_row) = row.map_err(|e| SystemError::Storage(e.to_string()))?;
         let entry = ManifestTableProvider::decode_manifest_row(&raw_row)?;
         entries.push((key, entry));
-        count += 1;
     }
     Ok(entries)
 }

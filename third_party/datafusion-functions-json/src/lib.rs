@@ -23,7 +23,9 @@ mod json_object_keys;
 mod json_union_to_text;
 mod rewrite;
 
-pub use common_union::{json_field_metadata, JsonUnionEncoder, JsonUnionValue, JSON_UNION_DATA_TYPE};
+pub use common_union::{
+    json_field_metadata, JsonUnionEncoder, JsonUnionValue, JSON_UNION_DATA_TYPE,
+};
 
 pub mod functions {
     pub use crate::json_as_text::json_as_text;

@@ -17,47 +17,52 @@ use crate::{
     },
 };
 
-fn push_index_row(
-    index_oids: &mut Int64Builder,
-    table_oids: &mut Int64Builder,
-    natts: &mut Int64Builder,
-    nkeyatts: &mut Int64Builder,
-    unique: &mut BooleanBuilder,
-    primary: &mut BooleanBuilder,
-    exclusion: &mut BooleanBuilder,
-    immediate: &mut BooleanBuilder,
-    clustered: &mut BooleanBuilder,
-    valid: &mut BooleanBuilder,
-    check_xmin: &mut BooleanBuilder,
-    ready: &mut BooleanBuilder,
-    live: &mut BooleanBuilder,
-    replident: &mut BooleanBuilder,
-    indkeys: &mut ListBuilder<Int64Builder>,
+struct IndexRowBuilders<'a> {
+    index_oids: &'a mut Int64Builder,
+    table_oids: &'a mut Int64Builder,
+    natts: &'a mut Int64Builder,
+    nkeyatts: &'a mut Int64Builder,
+    unique: &'a mut BooleanBuilder,
+    primary: &'a mut BooleanBuilder,
+    exclusion: &'a mut BooleanBuilder,
+    immediate: &'a mut BooleanBuilder,
+    clustered: &'a mut BooleanBuilder,
+    valid: &'a mut BooleanBuilder,
+    check_xmin: &'a mut BooleanBuilder,
+    ready: &'a mut BooleanBuilder,
+    live: &'a mut BooleanBuilder,
+    replident: &'a mut BooleanBuilder,
+    indkeys: &'a mut ListBuilder<Int64Builder>,
+}
+
+struct IndexRowValues<'a> {
     index_oid: i64,
     table_oid: i64,
-    attnums: &[i64],
+    attnums: &'a [i64],
     is_unique: bool,
     is_primary: bool,
-) {
-    let key_count = attnums.len() as i64;
-    index_oids.append_value(index_oid);
-    table_oids.append_value(table_oid);
-    natts.append_value(key_count);
-    nkeyatts.append_value(key_count);
-    unique.append_value(is_unique);
-    primary.append_value(is_primary);
-    exclusion.append_value(false);
-    immediate.append_value(true);
-    clustered.append_value(false);
-    valid.append_value(true);
-    check_xmin.append_value(false);
-    ready.append_value(true);
-    live.append_value(true);
-    replident.append_value(false);
-    for attnum in attnums {
-        indkeys.values().append_value(*attnum);
+}
+
+fn push_index_row(builders: &mut IndexRowBuilders<'_>, values: IndexRowValues<'_>) {
+    let key_count = values.attnums.len() as i64;
+    builders.index_oids.append_value(values.index_oid);
+    builders.table_oids.append_value(values.table_oid);
+    builders.natts.append_value(key_count);
+    builders.nkeyatts.append_value(key_count);
+    builders.unique.append_value(values.is_unique);
+    builders.primary.append_value(values.is_primary);
+    builders.exclusion.append_value(false);
+    builders.immediate.append_value(true);
+    builders.clustered.append_value(false);
+    builders.valid.append_value(true);
+    builders.check_xmin.append_value(false);
+    builders.ready.append_value(true);
+    builders.live.append_value(true);
+    builders.replident.append_value(false);
+    for attnum in values.attnums {
+        builders.indkeys.values().append_value(*attnum);
     }
-    indkeys.append(true);
+    builders.indkeys.append(true);
 }
 
 #[table(
@@ -151,26 +156,30 @@ impl PgCatalogView for PgIndexView {
             let primary_attnums = primary_key_attnums(&table);
             if !primary_attnums.is_empty() {
                 push_index_row(
-                    &mut index_oids,
-                    &mut table_oids,
-                    &mut natts,
-                    &mut nkeyatts,
-                    &mut unique,
-                    &mut primary,
-                    &mut exclusion,
-                    &mut immediate,
-                    &mut clustered,
-                    &mut valid,
-                    &mut check_xmin,
-                    &mut ready,
-                    &mut live,
-                    &mut replident,
-                    &mut indkeys,
-                    primary_index_oid(namespace, table_name),
-                    table_oid,
-                    &primary_attnums,
-                    true,
-                    true,
+                    &mut IndexRowBuilders {
+                        index_oids: &mut index_oids,
+                        table_oids: &mut table_oids,
+                        natts: &mut natts,
+                        nkeyatts: &mut nkeyatts,
+                        unique: &mut unique,
+                        primary: &mut primary,
+                        exclusion: &mut exclusion,
+                        immediate: &mut immediate,
+                        clustered: &mut clustered,
+                        valid: &mut valid,
+                        check_xmin: &mut check_xmin,
+                        ready: &mut ready,
+                        live: &mut live,
+                        replident: &mut replident,
+                        indkeys: &mut indkeys,
+                    },
+                    IndexRowValues {
+                        index_oid: primary_index_oid(namespace, table_name),
+                        table_oid,
+                        attnums: &primary_attnums,
+                        is_unique: true,
+                        is_primary: true,
+                    },
                 );
             }
             for index in &table.scalar_indexes {
@@ -178,26 +187,30 @@ impl PgCatalogView for PgIndexView {
                     continue;
                 };
                 push_index_row(
-                    &mut index_oids,
-                    &mut table_oids,
-                    &mut natts,
-                    &mut nkeyatts,
-                    &mut unique,
-                    &mut primary,
-                    &mut exclusion,
-                    &mut immediate,
-                    &mut clustered,
-                    &mut valid,
-                    &mut check_xmin,
-                    &mut ready,
-                    &mut live,
-                    &mut replident,
-                    &mut indkeys,
-                    scalar_index_oid(namespace, table_name, &index.name),
-                    table_oid,
-                    &attnums,
-                    index.unique,
-                    false,
+                    &mut IndexRowBuilders {
+                        index_oids: &mut index_oids,
+                        table_oids: &mut table_oids,
+                        natts: &mut natts,
+                        nkeyatts: &mut nkeyatts,
+                        unique: &mut unique,
+                        primary: &mut primary,
+                        exclusion: &mut exclusion,
+                        immediate: &mut immediate,
+                        clustered: &mut clustered,
+                        valid: &mut valid,
+                        check_xmin: &mut check_xmin,
+                        ready: &mut ready,
+                        live: &mut live,
+                        replident: &mut replident,
+                        indkeys: &mut indkeys,
+                    },
+                    IndexRowValues {
+                        index_oid: scalar_index_oid(namespace, table_name, &index.name),
+                        table_oid,
+                        attnums: &attnums,
+                        is_unique: index.unique,
+                        is_primary: false,
+                    },
                 );
             }
         }

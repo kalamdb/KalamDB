@@ -63,7 +63,6 @@ pub fn extract_bearer_token(auth_header: &str) -> AuthResult<&str> {
 
 pub fn is_basic_authorization(auth_header: &str) -> bool {
     auth_header
-        .trim_start()
         .split_whitespace()
         .next()
         .is_some_and(|scheme| scheme.eq_ignore_ascii_case("Basic"))

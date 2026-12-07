@@ -191,8 +191,8 @@ pub fn strip_keyword_ci<'a>(input: &'a str, keyword: &str) -> Option<&'a str> {
 
 /// Consume `keyword` from the start of `input` when present.
 #[inline]
-pub fn take_keyword_ci<'a>(input: &mut &'a str, keyword: &str) -> bool {
-    match strip_keyword_ci(*input, keyword) {
+pub fn take_keyword_ci(input: &mut &str, keyword: &str) -> bool {
+    match strip_keyword_ci(input, keyword) {
         Some(after) => {
             *input = after;
             true

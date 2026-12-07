@@ -23,7 +23,7 @@ use kalamdb_datafusion_sources::exec::projected_schema;
 
 use crate::query_context::TransactionOverlayView;
 
-use stream::OverlayMergeStream;
+use stream::{OverlayMergeStream, OverlayMergeStreamParams};
 
 /// Physical execution node that merges transaction-local overlay rows with committed scan output.
 #[derive(Debug, Clone)]
@@ -178,7 +178,7 @@ impl ExecutionPlan for TransactionOverlayExec {
         let final_projection = self.final_projection.clone();
         let output_schema = self.schema();
         let input_schema = self.input.schema();
-        Ok(Box::pin(OverlayMergeStream::new(
+        Ok(Box::pin(OverlayMergeStream::new(OverlayMergeStreamParams {
             output_schema,
             input_schema,
             input,
@@ -186,10 +186,10 @@ impl ExecutionPlan for TransactionOverlayExec {
             table_id,
             primary_key_column,
             overlay,
-            self.user_scope.clone(),
+            user_scope: self.user_scope.clone(),
             final_projection,
-            self.fetch,
-            self.residual_filter.clone(),
-        )))
+            fetch: self.fetch,
+            residual_filter: self.residual_filter.clone(),
+        })))
     }
 }

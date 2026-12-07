@@ -12,7 +12,7 @@ use kalam_cli::parser::CommandParser;
 
 use crate::common::*;
 
-#[allow(unused_imports)]
+#[allow(dead_code, unused_imports)]
 #[path = "../../../src/args.rs"]
 mod cli_args;
 

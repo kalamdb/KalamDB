@@ -144,7 +144,7 @@ fn encode_row_body_v2(
     }
     let layout = schema.layout();
     let span = field_count(schema)?;
-    let bitmap_len = (usize::from(span) + 7) / 8;
+    let bitmap_len = usize::from(span).div_ceil(8);
     let mut scratch =
         take_v2_scratch(bitmap_len, layout.fixed_region_len, layout.variable_ordinals.len());
     let mut has_any_null = false;

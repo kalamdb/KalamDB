@@ -33,7 +33,7 @@ use kalamdb_store::StorageBackend;
 use kalamdb_system::VectorMetric;
 
 use crate::{
-    hot_query_cache::search_hot_candidates,
+    hot_query_cache::{search_hot_candidates, SearchHotCandidatesParams},
     snapshot_codec::decode_snapshot,
     usearch_engine::{load_index, search_index},
 };
@@ -256,17 +256,17 @@ impl DeferredBatchSource for VectorSearchScanSource {
 
         let candidate_limit = search_limit.saturating_mul(CANDIDATE_MULTIPLIER).max(search_limit);
 
-        let hot_search = search_hot_candidates(
-            Arc::clone(&scope.backend),
-            &self.args.table_id,
-            &self.args.column_name,
-            scope.table_type,
-            &self.session_user,
-            scope.last_applied_seq,
-            scope.metric,
-            &self.args.query_vector,
+        let hot_search = search_hot_candidates(SearchHotCandidatesParams {
+            backend: Arc::clone(&scope.backend),
+            table_id: &self.args.table_id,
+            column_name: &self.args.column_name,
+            table_type: scope.table_type,
+            session_user: &self.session_user,
+            last_applied_seq: scope.last_applied_seq,
+            metric: scope.metric,
+            query_vector: &self.args.query_vector,
             candidate_limit,
-        )?;
+        })?;
 
         let cold_candidate_limit = candidate_limit
             .saturating_add(hot_search.touched_pks.len())
@@ -293,7 +293,7 @@ impl DeferredBatchSource for VectorSearchScanSource {
         }
 
         let mut best_distance_by_pk: HashMap<String, f32> = HashMap::new();
-        for (pk, distance) in base_candidates.into_iter().chain(hot_search.candidates.into_iter()) {
+        for (pk, distance) in base_candidates.into_iter().chain(hot_search.candidates) {
             match best_distance_by_pk.get_mut(&pk) {
                 Some(existing) => {
                     if distance < *existing {

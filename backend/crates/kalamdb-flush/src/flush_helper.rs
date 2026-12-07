@@ -46,13 +46,6 @@ impl FlushManifestHelper {
         kalamdb_filestore::StorageCached::batch_filename(batch_number)
     }
 
-    /// Mark manifest cache entry as syncing (flush in progress)
-    ///
-    /// This is called BEFORE writing Parquet to temp location.
-    /// If the server crashes during the write, on restart:
-    /// - Manifest with Syncing state indicates incomplete flush
-    /// - Temp files (.parquet.tmp) can be cleaned up
-    /// - Data remains safely in RocksDB
     /// Restart the interval clock after superseded hot versions were dropped.
     pub fn note_retained_hot(
         &self,
@@ -64,6 +57,13 @@ impl FlushManifestHelper {
         })
     }
 
+    /// Mark manifest cache entry as syncing (flush in progress)
+    ///
+    /// This is called BEFORE writing Parquet to temp location.
+    /// If the server crashes during the write, on restart:
+    /// - Manifest with Syncing state indicates incomplete flush
+    /// - Temp files (.parquet.tmp) can be cleaned up
+    /// - Data remains safely in RocksDB
     pub fn mark_syncing(
         &self,
         table_id: &TableId,

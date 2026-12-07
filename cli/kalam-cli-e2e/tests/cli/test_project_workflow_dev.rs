@@ -373,10 +373,9 @@ pub(crate) fn start_migration_tracking_server(
                     let records: Vec<FakeMig> = migs.values().cloned().collect();
                     let body = build_migrations_response(&records);
                     make_response(&body)
-                } else if sql_up.starts_with("DROP SCHEMA") {
-                    migrations.lock().expect("lock migs").clear();
-                    make_response(r#"{"status":"success","results":[]}"#)
-                } else if sql_up.starts_with("DELETE FROM SYSTEM.MIGRATIONS") {
+                } else if sql_up.starts_with("DROP SCHEMA")
+                    || sql_up.starts_with("DELETE FROM SYSTEM.MIGRATIONS")
+                {
                     migrations.lock().expect("lock migs").clear();
                     make_response(r#"{"status":"success","results":[]}"#)
                 } else if sql_up.starts_with("INSERT INTO SYSTEM.MIGRATIONS") {
@@ -847,10 +846,9 @@ fn test_project_workflow_dev_injects_dotenv_into_app_process() {
         &project_dir,
         HashMap::from([(
             "app".into(),
-            format!(
-                "printf 'captured-password=%s\\n' \"$KALAM_PASSWORD\"; while true; do sleep 0.5; \
+            "printf 'captured-password=%s\\n' \"$KALAM_PASSWORD\"; while true; do sleep 0.5; \
                  done"
-            ),
+                .to_string(),
         )]),
     );
 

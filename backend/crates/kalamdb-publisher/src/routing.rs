@@ -109,7 +109,7 @@ impl RouteCache {
             if let Some(entry) = build_route_entry(&topic, route_index) {
                 self.table_routes
                     .entry(topic.routes[route_index].table_id.clone())
-                    .or_insert_with(Vec::new)
+                    .or_default()
                     .push(entry);
             }
         }

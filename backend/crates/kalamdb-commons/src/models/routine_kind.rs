@@ -4,19 +4,14 @@
 use serde::{Deserialize, Serialize};
 
 /// PostgreSQL-style routine kind (`pg_proc.prokind`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum RoutineKind {
     /// Callable via `SELECT` / scalar expressions (`prokind = 'f'`).
     Function,
     /// Callable via `CALL` (`prokind = 'p'`).
+    #[default]
     Procedure,
-}
-
-impl Default for RoutineKind {
-    fn default() -> Self {
-        Self::Procedure
-    }
 }
 
 impl RoutineKind {

@@ -193,7 +193,7 @@ async fn test_file_datatype_upload_and_download() {
 
     // 5.3 Downloading a missing file should return 404
     let missing_url =
-        format!("{}/v1/files/{}/{}/{}/{}", &base_url, ns, table, subfolder, "missing-file.bin");
+        format!("{}/v1/files/{}/{}/{}/{}", base_url, ns, table, subfolder, "missing-file.bin");
     let missing_response = client
         .get(&missing_url)
         .bearer_auth(&token)

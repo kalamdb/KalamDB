@@ -55,7 +55,7 @@ unsafe extern "C" fn open_segfault_trace(
 #[cfg(all(target_os = "linux", debug_assertions))]
 fn install_open_segfault_trace() -> libc::sigaction {
     let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
-    action.sa_sigaction = open_segfault_trace as libc::sighandler_t;
+    action.sa_sigaction = open_segfault_trace as *const () as libc::sighandler_t;
     action.sa_flags = SA_SIGINFO | SA_ONSTACK;
     // SAFETY: `action.sa_mask` is a valid sigset_t from the zeroed struct.
     unsafe {
@@ -79,14 +79,15 @@ fn restore_open_segfault_trace(previous: libc::sigaction) {
     }
 }
 
+type RocksDbOpenJoinHandle =
+    std::thread::JoinHandle<Result<(Arc<DB>, Vec<String>, Cache, WriteBufferManager)>>;
+
 #[cfg(all(target_os = "linux", debug_assertions))]
 fn spawn_rocksdb_open(
     stack_size: usize,
     db_path: String,
     settings: RocksDbSettings,
-) -> std::io::Result<
-    std::thread::JoinHandle<Result<(Arc<DB>, Vec<String>, Cache, WriteBufferManager)>>,
-> {
+) -> std::io::Result<RocksDbOpenJoinHandle> {
     std::thread::Builder::new()
         .name("kalamdb-rocksdb-open".to_string())
         .stack_size(stack_size)
@@ -159,7 +160,9 @@ impl RocksDbInit {
                     log::debug!("startup: rocksdb 512MB open thread failed: {error}");
                     spawn_rocksdb_open(128 * 1024 * 1024, db_path, settings)
                 })
-                .map_err(|error| anyhow::anyhow!("failed to start the rocksdb open thread: {error}"))?;
+                .map_err(|error| {
+                    anyhow::anyhow!("failed to start the rocksdb open thread: {error}")
+                })?;
             return match handle.join() {
                 Ok(result) => result,
                 Err(payload) => std::panic::resume_unwind(payload),
@@ -201,8 +204,7 @@ impl RocksDbInit {
         log::debug!("startup: rocksdb listing column families");
         let cf_names = self.collect_column_family_names(db_opts, path)?;
         log::debug!("startup: rocksdb opening {} column families", cf_names.len());
-        let write_buffer_manager =
-            install_write_buffer_manager(db_opts, &self.settings, &cf_names);
+        let write_buffer_manager = install_write_buffer_manager(db_opts, &self.settings, &cf_names);
 
         log::debug!("startup: rocksdb building column family options");
         let cf_descriptors: Vec<_> = cf_names
@@ -210,13 +212,13 @@ impl RocksDbInit {
             .map(|name| {
                 let mut cf_opts = Options::default();
                 apply_cf_settings(&mut cf_opts, &self.settings, name);
-                cf_opts.set_block_based_table_factory(&create_block_options_with_cache(&cache));
+                cf_opts.set_block_based_table_factory(&create_block_options_with_cache(cache));
                 ColumnFamilyDescriptor::new(name, cf_opts)
             })
             .collect();
 
         log::debug!("startup: rocksdb calling DB::open");
-        let db = DB::open_cf_descriptors(&db_opts, path, cf_descriptors)?;
+        let db = DB::open_cf_descriptors(db_opts, path, cf_descriptors)?;
         log::debug!("startup: rocksdb DB::open returned");
         self.validate_partition_layout(&db)?;
         let db = Arc::new(db);
@@ -380,7 +382,7 @@ mod canonical_cf_tests {
         }
 
         let init = RocksDbInit::with_defaults(temp.path().to_string_lossy());
-        let error = init.open().err().expect("legacy shared-hot layout must fail");
+        let error = init.open().expect_err("legacy shared-hot layout must fail");
         let message = format!("{error:#}");
         assert!(message.contains("shared_gc:old_hot"), "{message}");
         assert!(message.contains("dedicated"), "{message}");
@@ -396,7 +398,7 @@ mod canonical_cf_tests {
         drop(db);
 
         let init = RocksDbInit::with_defaults(temp.path().to_string_lossy());
-        let error = init.open().err().expect("old physical system table CF must fail startup");
+        let error = init.open().expect_err("old physical system table CF must fail startup");
         let message = format!("{error:#}");
         assert!(message.contains("system_users"), "{message}");
         assert!(message.contains("system_meta"), "{message}");

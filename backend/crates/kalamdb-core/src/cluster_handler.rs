@@ -512,7 +512,7 @@ impl ClusterMessageHandler for CoreClusterHandler {
                     ));
                 },
             };
-            let execute_as_username = execute_as_username.as_ref().map(|value| value.as_str());
+            let execute_as_username = execute_as_username.as_deref();
             let effective_username =
                 Self::resolve_result_username(exec_ctx.user_id(), execute_as_username);
             let effective_role = if execute_as_user.is_some() {

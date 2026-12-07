@@ -110,7 +110,7 @@ impl TableProvider for StreamTableEngine {
             versions.push(version);
         }
         let inserted = self
-            .insert_batch(&user_id, rows, &versions)
+            .insert_batch(user_id, rows, &versions)
             .await
             .map_err(crate::error::into_datafusion)?;
         kalamdb_datafusion_sources::dml::rows_affected_plan(state, inserted.len() as u64).await

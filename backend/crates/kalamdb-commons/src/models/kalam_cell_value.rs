@@ -174,8 +174,8 @@ mod tests {
 
     #[test]
     fn test_float() {
-        let cell = KalamCellValue::float(3.14).unwrap();
-        assert!((cell.as_f64().unwrap() - 3.14).abs() < f64::EPSILON);
+        let cell = KalamCellValue::float(2.75).unwrap();
+        assert!((cell.as_f64().unwrap() - 2.75).abs() < f64::EPSILON);
     }
 
     #[test]

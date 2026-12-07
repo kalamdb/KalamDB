@@ -130,8 +130,10 @@ fn numeric_to_text(bytes: &[u8]) -> Result<String, &'static str> {
         return Err("non-finite binary NUMERIC is unsupported");
     }
     let groups = digits
-        .chunks_exact(2)
-        .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_be_bytes(*pair))
         .collect::<Vec<_>>();
     if groups.iter().any(|digit| *digit >= 10_000) {
         return Err("invalid binary NUMERIC digit");

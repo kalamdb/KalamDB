@@ -198,11 +198,8 @@ mod tests {
 
     #[test]
     fn credential_management_handler_matches_local_credential_modes() {
-        for flag in ["--list-instances"] {
-            let cli = parse_cli(&[flag]);
-
-            assert_eq!(pre_session_command(&cli), Some(PreSessionCommand::CredentialManagement));
-        }
+        let cli = parse_cli(&["--list-instances"]);
+        assert_eq!(pre_session_command(&cli), Some(PreSessionCommand::CredentialManagement));
     }
 
     #[test]

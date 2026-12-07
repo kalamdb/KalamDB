@@ -37,9 +37,9 @@ use super::{
 
 #[derive(Serialize)]
 struct BorrowedQueryRequest<'a> {
-    sql:          &'a str,
+    sql: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    params:       Option<&'a [serde_json::Value]>,
+    params: Option<&'a [serde_json::Value]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     namespace_id: Option<&'a str>,
 }
@@ -98,7 +98,7 @@ struct BorrowedQueryRequest<'a> {
 /// ```
 #[wasm_bindgen]
 pub struct KalamClient {
-    realtime:          Rc<BrowserConnection>,
+    realtime: Rc<BrowserConnection>,
     default_namespace: RefCell<Option<String>>,
 }
 
@@ -151,8 +151,8 @@ impl KalamClient {
         if let Some(ws) = self.realtime.socket().as_ref() {
             let subscribe_msg = ClientMessage::Subscribe {
                 subscription: SubscriptionRequest {
-                    id:      subscription_id.clone(),
-                    sql:     sql.clone(),
+                    id: subscription_id.clone(),
+                    sql: sql.clone(),
                     options: Some(subscription_options),
                 },
             };
@@ -186,7 +186,7 @@ impl KalamClient {
 
     fn new_with_auth(url: String, auth: WasmAuthProvider) -> KalamClient {
         KalamClient {
-            realtime:          Rc::new(BrowserConnection::new(url, auth)),
+            realtime: Rc::new(BrowserConnection::new(url, auth)),
             default_namespace: RefCell::default(),
         }
     }
@@ -259,7 +259,7 @@ fn find_subscription_from_clause(sql: &str) -> Option<usize> {
                 let candidate = &sql[index..];
                 if candidate.len() >= 4
                     && candidate[..4].eq_ignore_ascii_case("from")
-                    && candidate[4..].chars().next().map_or(true, char::is_whitespace)
+                    && candidate[4..].chars().next().is_none_or(char::is_whitespace)
                 {
                     return Some(index + 4);
                 }
@@ -397,11 +397,11 @@ pub(crate) fn reject_pending_subscriptions(
 
 pub(crate) struct SubscriptionDispatch {
     pub(crate) recovery: Option<SubscriptionRequest>,
-    callback:            Option<js_sys::Function>,
-    payload:             Option<String>,
-    resolve_subscribe:   Option<js_sys::Function>,
-    reject_subscribe:    Option<(js_sys::Function, String)>,
-    next_batch:          Option<(String, Option<link_common::VersionId>)>,
+    callback: Option<js_sys::Function>,
+    payload: Option<String>,
+    resolve_subscribe: Option<js_sys::Function>,
+    reject_subscribe: Option<(js_sys::Function, String)>,
+    next_batch: Option<(String, Option<link_common::VersionId>)>,
 }
 
 impl SubscriptionDispatch {
@@ -1387,7 +1387,7 @@ impl KalamClient {
             parsed_options.subscription_options.unwrap_or_default(),
             callback,
             SubscriptionCallbackMode::live_rows(link_common::subscription::LiveRowsConfig {
-                limit:       parsed_options.limit,
+                limit: parsed_options.limit,
                 key_columns: parsed_options.key_columns,
             }),
         )

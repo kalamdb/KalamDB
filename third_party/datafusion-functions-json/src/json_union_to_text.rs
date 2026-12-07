@@ -8,7 +8,9 @@ use datafusion::logical_expr::{
 };
 
 use crate::common_macros::make_udf_function;
-use crate::common_union::{is_json_union, json_field_metadata, JsonUnionEncoder, JsonUnionValue, JSON_UNION_DATA_TYPE};
+use crate::common_union::{
+    is_json_union, json_field_metadata, JsonUnionEncoder, JsonUnionValue, JSON_UNION_DATA_TYPE,
+};
 
 make_udf_function!(
     JsonUnionToText,
@@ -53,12 +55,15 @@ impl ScalarUDFImpl for JsonUnionToText {
     fn return_type(&self, arg_types: &[DataType]) -> DataFusionResult<DataType> {
         match arg_types {
             [t] if is_json_union(t) => Ok(DataType::Utf8View),
-            _ => plan_err!("json_union_to_text expects a single JSON-union argument, got {arg_types:?}"),
+            _ => plan_err!(
+                "json_union_to_text expects a single JSON-union argument, got {arg_types:?}"
+            ),
         }
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> DataFusionResult<FieldRef> {
-        let arg_types: Vec<DataType> = args.arg_fields.iter().map(|f| f.data_type().clone()).collect();
+        let arg_types: Vec<DataType> =
+            args.arg_fields.iter().map(|f| f.data_type().clone()).collect();
         let return_type = self.return_type(&arg_types)?;
         Ok(Arc::new(
             Field::new(self.name(), return_type, true).with_metadata(json_field_metadata()),
@@ -98,7 +103,7 @@ fn json_union_to_text_array(array: &ArrayRef) -> DataFusionResult<ArrayRef> {
             JsonUnionValue::JsonNull => {
                 builder.append_null();
                 continue;
-            }
+            },
             JsonUnionValue::Bool(b) => serde_json::to_writer(&mut scratch, &b),
             JsonUnionValue::Int(i) => serde_json::to_writer(&mut scratch, &i),
             JsonUnionValue::Float(f) => serde_json::to_writer(&mut scratch, &f),
@@ -106,12 +111,15 @@ fn json_union_to_text_array(array: &ArrayRef) -> DataFusionResult<ArrayRef> {
             JsonUnionValue::Array(s) | JsonUnionValue::Object(s) => {
                 builder.append_value(s);
                 continue;
-            }
+            },
         };
-        write_result.map_err(|e| exec_datafusion_err!("json_union_to_text: failed to encode JSON value: {e}"))?;
+        write_result.map_err(|e| {
+            exec_datafusion_err!("json_union_to_text: failed to encode JSON value: {e}")
+        })?;
         // `serde_json` always emits valid UTF-8.
-        let text = std::str::from_utf8(&scratch)
-            .map_err(|e| exec_datafusion_err!("json_union_to_text: encoded value was not UTF-8: {e}"))?;
+        let text = std::str::from_utf8(&scratch).map_err(|e| {
+            exec_datafusion_err!("json_union_to_text: encoded value was not UTF-8: {e}")
+        })?;
         builder.append_value(text);
     }
     Ok(Arc::new(builder.finish()))

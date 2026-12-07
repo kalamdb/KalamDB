@@ -283,6 +283,7 @@ pub mod helpers {
     use crate::{error::FlushResultExt, Result};
 
     pub type LatestVersions<R> = HashMap<PkBucketKey, (Vec<u8>, R, i64)>;
+    pub type FlushRowsAndTombstones = (Vec<(Vec<u8>, Row)>, HashSet<Vec<u8>>);
 
     /// Row behavior shared by user/shared flush version resolution.
     pub trait FlushVersionRow {
@@ -437,7 +438,7 @@ pub mod helpers {
         latest_versions: LatestVersions<R>,
         stats: &mut FlushDedupStats,
         mut preserve_tombstone: F,
-    ) -> (Vec<(Vec<u8>, Row)>, HashSet<Vec<u8>>)
+    ) -> FlushRowsAndTombstones
     where
         R: FlushVersionRow,
         F: FnMut(&PkBucketKey) -> bool,
@@ -467,7 +468,7 @@ pub mod helpers {
         latest_versions: &LatestVersions<R>,
     ) -> HashSet<Vec<u8>> {
         let mut keys = HashSet::with_capacity(latest_versions.len());
-        for (_, (key_bytes, _, _)) in latest_versions {
+        for (key_bytes, _, _) in latest_versions.values() {
             keys.insert(key_bytes.clone());
         }
         keys
@@ -538,8 +539,8 @@ pub mod helpers {
 
             let live = live_hot_keys(&latest);
             assert_eq!(live.len(), 2);
-            assert!(live.contains(&1_i64.to_be_bytes().to_vec()));
-            assert!(live.contains(&2_i64.to_be_bytes().to_vec()));
+            assert!(live.contains(1_i64.to_be_bytes().as_slice()));
+            assert!(live.contains(2_i64.to_be_bytes().as_slice()));
         }
 
         #[test]
@@ -554,7 +555,7 @@ pub mod helpers {
 
             assert_eq!(stats.tombstones_filtered, 2);
             assert_eq!(preserved.len(), 1);
-            assert!(preserved.contains(&1_i64.to_be_bytes().to_vec()));
+            assert!(preserved.contains(1_i64.to_be_bytes().as_slice()));
         }
     }
 }

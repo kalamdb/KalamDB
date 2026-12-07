@@ -37,7 +37,7 @@ impl SessionSettings {
             .get("search_path")
             .or_else(|| state.session.get("search_path"))?
             .clone();
-        Some(parsed_path(&mut state, &text)?)
+        parsed_path(&mut state, &text)
     }
 
     /// Schema selected by `search_path` for `user`.

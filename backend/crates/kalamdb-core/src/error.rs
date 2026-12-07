@@ -170,13 +170,27 @@ pub enum KalamDbError {
 
     /// Code, template arguments, and the cause. The sentence is rendered on display.
     #[error(transparent)]
-    Coded(#[from] kalamdb_commons::CodedError),
+    Coded(Box<kalamdb_commons::CodedError>),
+}
+
+impl From<kalamdb_commons::CodedError> for KalamDbError {
+    fn from(error: kalamdb_commons::CodedError) -> Self {
+        Self::Coded(Box::new(error))
+    }
+}
+
+impl From<Box<kalamdb_commons::CodedError>> for KalamDbError {
+    fn from(error: Box<kalamdb_commons::CodedError>) -> Self {
+        Self::Coded(error)
+    }
 }
 
 impl From<kalamdb_functions::FunctionsError> for KalamDbError {
     fn from(error: kalamdb_functions::FunctionsError) -> Self {
         if let kalamdb_functions::FunctionsError::Catalog { code, message, .. } = error {
-            return KalamDbError::Coded(kalamdb_commons::CodedError::pre_rendered(code, message));
+            return KalamDbError::Coded(Box::new(kalamdb_commons::CodedError::pre_rendered(
+                code, message,
+            )));
         }
         KalamDbError::Function {
             code: error.code(),
@@ -963,7 +977,7 @@ mod tests {
 
     #[test]
     fn coded_user_message_is_the_rendered_template() {
-        let err = KalamDbError::Coded(kalamdb_commons::CodedError::not_null("id", 1));
+        let err = KalamDbError::Coded(Box::new(kalamdb_commons::CodedError::not_null("id", 1)));
         assert_eq!(err.user_message(), "column 'id' cannot be NULL (row 1)");
     }
 

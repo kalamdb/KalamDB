@@ -87,7 +87,7 @@ mod tests {
 
     #[test]
     fn test_scalar_to_f64_float() {
-        assert_eq!(scalar_to_f64(&ScalarValue::Float64(Some(3.14))), Some(3.14));
+        assert_eq!(scalar_to_f64(&ScalarValue::Float64(Some(2.75))), Some(2.75));
         assert_eq!(scalar_to_f64(&ScalarValue::Float32(Some(2.5))), Some(2.5));
     }
 

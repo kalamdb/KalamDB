@@ -3,10 +3,14 @@ use std::sync::Arc;
 use datafusion::arrow::array::{ArrayRef, Int64Array, Int64Builder};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::{Result as DataFusionResult, ScalarValue};
-use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility};
+use datafusion::logical_expr::{
+    ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
+};
 use jiter::{NumberAny, NumberInt, Peek};
 
-use crate::common::{get_err, invoke, jiter_json_find, return_type_check, GetError, InvokeResult, JsonPath};
+use crate::common::{
+    get_err, invoke, jiter_json_find, return_type_check, GetError, InvokeResult, JsonPath,
+};
 use crate::common_macros::make_udf_function;
 
 make_udf_function!(
@@ -102,12 +106,18 @@ fn jiter_json_get_int(json_data: Option<&str>, path: &[JsonPath]) -> Result<i64,
             Peek::String => {
                 let s = jiter.known_str()?;
                 s.parse::<i64>().map_err(|_| GetError)
-            }
+            },
             // Valid JSON numbers are represented by all other `Peek` variants (including `Minus`),
             // so we only need to explicitly reject non-numeric values (and non-standard `Infinity`/`NaN`).
-            Peek::Null | Peek::True | Peek::False | Peek::Infinity | Peek::NaN | Peek::Array | Peek::Object => {
+            Peek::Null
+            | Peek::True
+            | Peek::False
+            | Peek::Infinity
+            | Peek::NaN
+            | Peek::Array
+            | Peek::Object => {
                 get_err!()
-            }
+            },
             _ => match jiter.known_number(peek)? {
                 NumberAny::Int(NumberInt::Int(i)) => Ok(i),
                 // jiter returns `BigInt` for any integer its fast path couldn't decode, which
@@ -144,10 +154,7 @@ mod tests {
         assert_eq!(float_to_int(-0.0).ok(), Some(0));
         assert_eq!(float_to_int(2e3).ok(), Some(2000));
         // the largest f64 below 2^63, and -2^63 itself, both fit
-        assert_eq!(
-            float_to_int(9_223_372_036_854_774_784.0).ok(),
-            Some(9_223_372_036_854_774_784)
-        );
+        assert_eq!(float_to_int(9_223_372_036_854_774_784.0).ok(), Some(9_223_372_036_854_774_784));
         assert_eq!(float_to_int(-9_223_372_036_854_775_808.0).ok(), Some(i64::MIN));
         // 2^63 is one past i64::MAX, and the next f64 below -2^63 is out of range too
         assert!(float_to_int(9_223_372_036_854_775_808.0).is_err());

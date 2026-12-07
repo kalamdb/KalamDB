@@ -2,6 +2,14 @@ use std::{collections::HashMap, sync::Arc};
 
 use kalamdb_commons::{TransactionId, UserId};
 
+/// Named savepoint snapshot of session/local settings and optional local user.
+pub(crate) type SavepointSnapshot = (
+    String,
+    Arc<HashMap<String, String>>,
+    Arc<HashMap<String, String>>,
+    Option<(TransactionId, UserId)>,
+);
+
 /// Copy-on-write snapshots keep savepoints cheap until a setting is changed.
 #[derive(Debug, Default)]
 pub(crate) struct SettingsState {
@@ -13,12 +21,7 @@ pub(crate) struct SettingsState {
     pub local: Arc<HashMap<String, String>>,
     pub baseline: Option<Arc<HashMap<String, String>>>,
     pub local_user: Option<(TransactionId, UserId)>,
-    pub savepoints: Vec<(
-        String,
-        Arc<HashMap<String, String>>,
-        Arc<HashMap<String, String>>,
-        Option<(TransactionId, UserId)>,
-    )>,
+    pub savepoints: Vec<SavepointSnapshot>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

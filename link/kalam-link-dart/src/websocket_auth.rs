@@ -6,7 +6,7 @@ use kalam_client::{AuthProvider, DynamicAuthProvider, KalamLinkError, Result};
 use crate::models::DartAuthProvider;
 
 pub(crate) struct WebSocketAuth {
-    pending:  Mutex<Option<AuthProvider>>,
+    pending: Mutex<Option<AuthProvider>>,
     provider: Box<dyn Fn() -> DartFnFuture<Option<DartAuthProvider>> + Send + Sync>,
 }
 
@@ -16,7 +16,7 @@ impl WebSocketAuth {
         provider: impl Fn() -> DartFnFuture<Option<DartAuthProvider>> + Send + Sync + 'static,
     ) -> Self {
         Self {
-            pending:  Mutex::new(Some(initial)),
+            pending: Mutex::new(Some(initial)),
             provider: Box::new(provider),
         }
     }

@@ -368,9 +368,7 @@ mod tests {
             core.split('.').map(|part| part.parse::<i64>().unwrap_or(0)).collect::<Vec<_>>();
         parts.resize(3, 0);
 
-        if delta.is_positive() {
-            parts[2] += delta;
-        } else if parts[2] > 0 {
+        if delta.is_positive() || parts[2] > 0 {
             parts[2] += delta;
         } else if parts[1] > 0 {
             parts[1] += delta;

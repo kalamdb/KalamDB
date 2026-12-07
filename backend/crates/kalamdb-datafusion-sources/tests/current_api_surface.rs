@@ -58,5 +58,4 @@ fn current_api_surface_is_reachable() {
     // Presence of this test is the guard: if any of the `use` statements
     // above stop compiling, the build fails at the crate's contract-test
     // boundary instead of deep inside a provider implementation.
-    assert!(true);
 }

@@ -36,11 +36,7 @@ struct MintedFileEntry {
     staged_raw: Option<Bytes>,
 }
 
-fn authorize_file_entry(
-    entry: &MintedFileEntry,
-    user_id: &UserId,
-    role: Role,
-) -> Result<()> {
+fn authorize_file_entry(entry: &MintedFileEntry, user_id: &UserId, role: Role) -> Result<()> {
     if role == Role::System {
         return Ok(());
     }
@@ -338,8 +334,7 @@ impl FileStorageService {
             sha256,
         );
 
-        self.staged_placeholders
-            .insert(placeholder_key, file_ref.clone());
+        self.staged_placeholders.insert(placeholder_key, file_ref.clone());
         self.minted_files.insert(
             file_id,
             MintedFileEntry {
@@ -557,8 +552,7 @@ impl FileStorageService {
         let storage = self.get_storage(storage_id)?;
         storage.delete(table_type, table_id, user_id, &relative_path).await?;
 
-        self.staged_placeholders
-            .retain(|_, staged_ref| staged_ref.id != file_ref.id);
+        self.staged_placeholders.retain(|_, staged_ref| staged_ref.id != file_ref.id);
         self.minted_files.remove(&file_ref.id);
 
         log::debug!(

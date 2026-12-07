@@ -49,7 +49,7 @@ impl TypedStatementHandler<ExportUserDataStatement> for ExportUserDataHandler {
 
         // Idempotency: one export per user per day
         let idempotency_key =
-            format!("user_export:{}:{}", &user_id, chrono::Utc::now().format("%Y%m%d"));
+            format!("user_export:{}:{}", user_id, chrono::Utc::now().format("%Y%m%d"));
 
         let job_manager = self.app_context.job_manager();
         let job_id: Option<JobId> = match job_manager

@@ -81,5 +81,4 @@ mod tests {
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert_eq!(body["error"], "Access denied. Health endpoint is localhost-only.");
     }
-
 }

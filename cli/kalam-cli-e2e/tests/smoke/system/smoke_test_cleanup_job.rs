@@ -41,7 +41,7 @@ fn parse_cleanup_job_id(output: &str) -> Result<String, Box<dyn std::error::Erro
             .split_whitespace()
             .next()
             .ok_or("Missing cleanup job id after marker")?
-            .trim_end_matches(|c: char| c == '.' || c == ',' || c == ';')
+            .trim_end_matches(['.', ',', ';'])
             .to_string();
         if job_id.is_empty() {
             return Err("Cleanup job id was empty".into());

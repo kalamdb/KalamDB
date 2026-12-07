@@ -151,10 +151,10 @@ async fn execute_sql_multipart(
     files: Vec<(&str, &str, Vec<u8>, &str)>,
 ) -> anyhow::Result<SqlResponse> {
     let url = format!("{}/v1/api/sql", server.base_url());
-    let client = ({
+    let client = {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         reqwest::Client::builder().build().expect("HTTP client")
-    });
+    };
 
     let mut form = multipart::Form::new().text("sql", sql.to_string());
     for (field, filename, data, mime) in files {

@@ -64,7 +64,7 @@ pub fn read_bytes(path: &Path, policy: FileReadPolicy) -> io::Result<Vec<u8>> {
         let mut file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path)?;
         let mut contents = Vec::new();
         file.read_to_end(&mut contents)?;
-        return Ok(contents);
+        Ok(contents)
     }
 
     #[cfg(not(unix))]
@@ -106,7 +106,7 @@ fn write_staging_file(path: &Path, contents: &[u8], options: FileWriteOptions) -
         let mut file = OpenOptions::new().write(true).create_new(true).mode(mode).open(path)?;
         file.write_all(contents)?;
         file.sync_all()?;
-        return Ok(());
+        Ok(())
     }
 
     #[cfg(not(unix))]

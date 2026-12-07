@@ -117,17 +117,14 @@ async fn test_latency_spike_during_initial_snapshot_recovers() {
             if live_ids.iter().any(|id| id == "live-after-latency") {
                 break;
             }
-            match timeout(Duration::from_millis(2000), sub.next()).await {
-                Ok(Some(Ok(ev))) => {
-                    collect_ids_and_track_seq(
-                        &ev,
-                        &mut live_ids,
-                        &mut live_seq,
-                        None,
-                        "post-latency live",
-                    );
-                },
-                _ => {},
+            if let Ok(Some(Ok(ev))) = timeout(Duration::from_millis(2000), sub.next()).await {
+                collect_ids_and_track_seq(
+                    &ev,
+                    &mut live_ids,
+                    &mut live_seq,
+                    None,
+                    "post-latency live",
+                );
             }
         }
 

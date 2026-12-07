@@ -24,7 +24,7 @@ use kalamdb_store::{entity_store::EntityStore, IndexedEntityStore, StorageBacken
 use super::models::{
     CatalogFunctionArtifact, CatalogFunctionModule, CatalogFunctionRevision, CatalogRoutine,
     CatalogRoutineGrant, CatalogRoutineParameter, CatalogSchedule, CatalogTrigger,
-    CatalogTriggerAttempt, CatalogType, CatalogTypeField,
+    CatalogTriggerAttempt, CatalogType, CatalogTypeField, CatalogTypeFieldInit,
 };
 use crate::error::SystemError;
 
@@ -161,7 +161,11 @@ impl CatalogStores {
                     .expect("FunctionArtifacts is a table"),
                 Vec::new(),
             )?,
-            schedules: IndexedEntityStore::try_new(backend.clone(), "system_schedules", Vec::new())?,
+            schedules: IndexedEntityStore::try_new(
+                backend.clone(),
+                "system_schedules",
+                Vec::new(),
+            )?,
             triggers: IndexedEntityStore::try_new(
                 backend.clone(),
                 SystemTable::Triggers.column_family_name().expect("Triggers is a table"),
@@ -840,17 +844,17 @@ impl CatalogStores {
                 (7, "shard", "int", KalamDataType::Int, false),
             ];
             for (slot, name, type_name, data_type, not_null) in file_fields {
-                let field = CatalogTypeField::new(
-                    file_type_id.clone(),
-                    name,
-                    slot,
-                    None,
-                    Some(data_type),
-                    type_name,
-                    false,
+                let field = CatalogTypeField::new(CatalogTypeFieldInit {
+                    type_id: file_type_id.clone(),
+                    name: name.into(),
+                    ordinal: slot,
+                    field_type_id: None,
+                    data_type: Some(data_type),
+                    type_name: type_name.into(),
+                    is_array: false,
                     not_null,
-                    false,
-                )
+                    nonempty: false,
+                })
                 .map_err(SystemError::InvalidOperation)?;
                 self.upsert_type_field(field)?;
             }

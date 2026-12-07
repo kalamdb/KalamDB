@@ -128,7 +128,7 @@ impl MetaApplier for ProviderMetaApplier {
         // For Raft replication, we don't have the old version, so pass 0
         self.executor
             .ddl()
-            .alter_table(table_id, &table_def, 0)
+            .alter_table(table_id, table_def, 0)
             .await
             .map_err(|e: ApplierError| RaftError::Internal(e.to_string()))
     }

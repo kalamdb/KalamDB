@@ -80,6 +80,12 @@ impl std::fmt::Debug for TransactionsView {
     }
 }
 
+impl Default for TransactionsView {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl TransactionsView {
     pub fn new() -> Self {
         Self {

@@ -31,8 +31,11 @@ use crate::ws::{
     models::{Notification, WsErrorCode},
 };
 
+#[derive(Debug, Clone, Copy)]
+pub struct WsSendError;
+
 /// Send auth error and close (takes ownership of session to close it)
-pub async fn send_auth_error(mut session: Session, message: &str) -> Result<(), ()> {
+pub async fn send_auth_error(mut session: Session, message: &str) -> Result<(), WsSendError> {
     let msg = WebSocketMessage::AuthError {
         message: message.to_string(),
     };
@@ -45,7 +48,7 @@ pub async fn send_auth_error(mut session: Session, message: &str) -> Result<(), 
             description: Some("Authentication failed".into()),
         }))
         .await
-        .map_err(|_| ())
+        .map_err(|_| WsSendError)
 }
 
 /// Send error notification
@@ -55,7 +58,7 @@ pub async fn send_error(
     code: WsErrorCode,
     message: &str,
     compress: bool,
-) -> Result<(), ()> {
+) -> Result<(), WsSendError> {
     let msg = Notification::error(id.to_string(), code.to_string(), message.to_string());
     send_json(session, &msg, compress).await
 }
@@ -68,11 +71,11 @@ pub async fn send_json<T: serde::Serialize>(
     session: &mut Session,
     msg: &T,
     compress: bool,
-) -> Result<(), ()> {
+) -> Result<(), WsSendError> {
     if let Ok(json) = serde_json::to_vec(msg) {
         send_data(session, json, compress).await
     } else {
-        Err(())
+        Err(WsSendError)
     }
 }
 
@@ -86,7 +89,7 @@ pub async fn send_wire_notification(
     notif: &kalamdb_commons::websocket::WireNotification,
     serialization: SerializationType,
     compress: bool,
-) -> Result<(), ()> {
+) -> Result<(), WsSendError> {
     let bytes = match serialization {
         SerializationType::Domain => {
             let cached = notif
@@ -105,14 +108,14 @@ pub async fn send_wire_notification(
                         },
                     ))
                 })
-                .map_err(|_| ())?;
+                .map_err(|_| WsSendError)?;
             let bytes = kalamdb_serialization::encode_change_frame(
                 &notif.subscription_id,
                 notif.payload.change_type.as_str(),
                 cached.0.as_deref(),
                 cached.1.as_deref(),
             )
-            .map_err(|_| ())?;
+            .map_err(|_| WsSendError)?;
             let len = bytes.len();
             send_data_binary(session, bytes, compress).await?;
             len
@@ -221,12 +224,13 @@ pub async fn send_message(
     msg: &WebSocketMessage,
     serialization: SerializationType,
     compress: bool,
-) -> Result<(), ()> {
+) -> Result<(), WsSendError> {
     match serialization {
         SerializationType::Json => send_json(session, msg, compress).await,
         SerializationType::Domain => {
             let server = msg.to_server_message();
-            let bytes = kalamdb_serialization::encode_server_message(&server).map_err(|_| ())?;
+            let bytes =
+                kalamdb_serialization::encode_server_message(&server).map_err(|_| WsSendError)?;
             send_data_binary(session, bytes, compress).await
         },
     }
@@ -237,7 +241,11 @@ pub async fn send_message(
 /// When `compress` is `true`, messages over 512 bytes are gzip compressed and
 /// sent as binary frames.  When `false`, the raw payload is always sent as a
 /// text frame, which is easier to inspect during development.
-async fn send_data(session: &mut Session, data: Vec<u8>, compress: bool) -> Result<(), ()> {
+async fn send_data(
+    session: &mut Session,
+    data: Vec<u8>,
+    compress: bool,
+) -> Result<(), WsSendError> {
     // Fast path: no compression — reuse the encoded buffer as the text frame.
     // `String::from_utf8` keeps the allocation when the bytes are valid UTF-8.
     if !compress {
@@ -245,31 +253,35 @@ async fn send_data(session: &mut Session, data: Vec<u8>, compress: bool) -> Resu
             Ok(text) => text,
             Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
         };
-        return session.text(owned).await.map_err(|_| ());
+        return session.text(owned).await.map_err(|_| WsSendError);
     }
 
     let (payload, compressed) = maybe_compress(data);
 
     if compressed && is_gzip(&payload) {
         // Send compressed data as binary frame
-        session.binary(payload).await.map_err(|_| ())
+        session.binary(payload).await.map_err(|_| WsSendError)
     } else {
         let owned = match String::from_utf8(payload) {
             Ok(text) => text,
             Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
         };
-        session.text(owned).await.map_err(|_| ())
+        session.text(owned).await.map_err(|_| WsSendError)
     }
 }
 
 /// Send binary data (msgpack or already-binary) with optional gzip compression.
 ///
 /// Always sends as a binary WebSocket frame (never text).
-async fn send_data_binary(session: &mut Session, data: Vec<u8>, compress: bool) -> Result<(), ()> {
+async fn send_data_binary(
+    session: &mut Session,
+    data: Vec<u8>,
+    compress: bool,
+) -> Result<(), WsSendError> {
     if !compress {
-        return session.binary(data).await.map_err(|_| ());
+        return session.binary(data).await.map_err(|_| WsSendError);
     }
 
     let (payload, _compressed) = maybe_compress(data);
-    session.binary(payload).await.map_err(|_| ())
+    session.binary(payload).await.map_err(|_| WsSendError)
 }

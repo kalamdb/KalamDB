@@ -892,7 +892,7 @@ fn sql_string_literal(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use std::{
-        path::PathBuf,
+        path::{Path, PathBuf},
         sync::{Arc, Mutex},
     };
 
@@ -1039,7 +1039,7 @@ mod tests {
         )
     }
 
-    fn parse_cli(args: &[&str], server_url: &str, config_path: &PathBuf) -> Cli {
+    fn parse_cli(args: &[&str], server_url: &str, config_path: &Path) -> Cli {
         let argv = std::iter::once("kalam").chain(args.iter().copied()).chain([
             "--url",
             server_url,
@@ -1189,7 +1189,15 @@ mod tests {
         );
         store.set_credentials(&saved).expect("save admin credentials");
         let cli = parse_cli(
-            &["--json", "token", "create", "--name", "ci-prod", "--instance", "prod"],
+            &[
+                "--json",
+                "token",
+                "create",
+                "--name",
+                "ci-prod",
+                "--instance",
+                "prod",
+            ],
             &server.base_url,
             &config_path,
         );

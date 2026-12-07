@@ -191,7 +191,7 @@ mod tests {
                     VersionId::try_from_i64((user_i * 1000 + row_i) as i64).unwrap(),
                 );
                 let row = create_test_row(
-                    &UserId::new(&format!("user{}", user_i)),
+                    &UserId::new(format!("user{}", user_i)),
                     (user_i * 1000 + row_i) as i64,
                 );
                 store.put(&key, &row).unwrap();

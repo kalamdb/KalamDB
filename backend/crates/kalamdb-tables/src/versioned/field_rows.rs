@@ -149,7 +149,7 @@ pub(crate) fn validate_encoded_not_null(
                 continue;
             };
             if row.get(ordinal).is_none_or(ScalarValue::is_null) {
-                return Err(KalamDbError::Coded(kalamdb_commons::CodedError::not_null(
+                return Err(KalamDbError::from(kalamdb_commons::CodedError::not_null(
                     name.clone(),
                     (row_index + 1) as i64,
                 )));

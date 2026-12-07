@@ -493,7 +493,7 @@ pub async fn run(
             {
                 warn!("Startup cleanup failed after HTTP bind error: {cleanup_error}");
             }
-            return Err(error.into());
+            return Err(error);
         },
     };
     debug!("Admin UI: {} (at /ui)", http_server.ui_status());

@@ -11,19 +11,10 @@ use smallvec::SmallVec;
 
 use crate::RoutineValue;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct HttpResponseOverrides {
     pub status: Option<u16>,
     pub headers: HashMap<String, String>,
-}
-
-impl Default for HttpResponseOverrides {
-    fn default() -> Self {
-        Self {
-            status: None,
-            headers: HashMap::new(),
-        }
-    }
 }
 
 #[derive(Debug, Clone)]

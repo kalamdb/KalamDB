@@ -131,9 +131,7 @@ fn removable_storage_dir(base_directory: &str) -> Option<std::path::PathBuf> {
         return None;
     }
     let canonical = path.canonicalize().ok()?;
-    if canonical.parent().is_none() {
-        return None;
-    }
+    canonical.parent()?;
     let cwd = env::current_dir().ok()?;
     let cwd = cwd.canonicalize().unwrap_or(cwd);
     if canonical == cwd || cwd.starts_with(&canonical) {

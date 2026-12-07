@@ -395,10 +395,10 @@ impl CLISession {
 
                                     match &event {
                                         kalam_client::ChangeEvent::InitialDataBatch { batch_control, .. }
-                                        | kalam_client::ChangeEvent::Ack { batch_control, .. } => {
-                                            if !batch_control.has_more {
-                                                initial_data_complete = true;
-                                            }
+                                        | kalam_client::ChangeEvent::Ack { batch_control, .. }
+                                            if !batch_control.has_more =>
+                                        {
+                                            initial_data_complete = true;
                                         },
                                         _ => {},
                                     }
@@ -472,10 +472,10 @@ impl CLISession {
 
                             match &event {
                                 kalam_client::ChangeEvent::InitialDataBatch { batch_control, .. }
-                                | kalam_client::ChangeEvent::Ack { batch_control, .. } => {
-                                    if !batch_control.has_more {
-                                        initial_data_complete = true;
-                                    }
+                                | kalam_client::ChangeEvent::Ack { batch_control, .. }
+                                    if !batch_control.has_more =>
+                                {
+                                    initial_data_complete = true;
                                 },
                                 _ => {},
                             }

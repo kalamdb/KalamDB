@@ -59,7 +59,9 @@ mod tests {
     use super::*;
     use crate::{
         config::WorkflowLoggingPolicy,
-        workflow::instance::{new_instance_record, project_layout, StartedBy, TargetKind},
+        workflow::instance::{
+            new_instance_record, project_layout, NewInstanceParams, StartedBy, TargetKind,
+        },
     };
 
     #[tokio::test]
@@ -68,17 +70,17 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let layout = project_layout(temp.path());
         layout.ensure_dirs().unwrap();
-        let record = new_instance_record(
-            TargetKind::ProjectLocal,
-            &layout,
-            2900,
-            None,
-            None,
-            StartedBy::Up,
-            true,
-            None,
-            None,
-        );
+        let record = new_instance_record(NewInstanceParams {
+            kind: TargetKind::ProjectLocal,
+            layout: &layout,
+            http_port: 2900,
+            postgres_port: None,
+            namespace: None,
+            started_by: StartedBy::Up,
+            keep_on_dev_exit: true,
+            server_version: None,
+            project_root: None,
+        });
         save_instance(&layout, &record).unwrap();
         let output =
             WorkflowOutput::new(false, WorkflowLoggingPolicy::disabled()).with_animations(false);

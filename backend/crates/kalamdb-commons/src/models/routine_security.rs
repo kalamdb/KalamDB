@@ -4,19 +4,14 @@
 use serde::{Deserialize, Serialize};
 
 /// PostgreSQL-style routine security.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum RoutineSecurityMode {
     /// Run as the calling principal (`SECURITY INVOKER`).
+    #[default]
     Invoker,
     /// Run as the routine owner (`SECURITY DEFINER`).
     Definer,
-}
-
-impl Default for RoutineSecurityMode {
-    fn default() -> Self {
-        Self::Invoker
-    }
 }
 
 impl RoutineSecurityMode {

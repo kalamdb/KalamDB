@@ -19,5 +19,7 @@ fn uses_current_pushdown_surface() {
 
 #[test]
 fn current_api_surface_is_reachable() {
-    assert!(true);
+    uses_current_table_provider_surface();
+    uses_current_execution_plan_surface();
+    uses_current_pushdown_surface();
 }

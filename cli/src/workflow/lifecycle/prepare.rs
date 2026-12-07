@@ -12,10 +12,10 @@ use crate::{
     output::WorkflowOutput,
     workflow::{
         instance::{
-            self, InstanceRecord, ManagedLayout, StartedBy, allocate_companion_port,
-            allocate_http_port, browser_http_url, default_http_url, live_instance,
-            new_instance_record, parse_server_listen_ports, preferred_postgres_port,
-            relative_layout_path, save_instance, stop_recorded_processes,
+            self, allocate_companion_port, allocate_http_port, browser_http_url, default_http_url,
+            live_instance, new_instance_record, parse_server_listen_ports, preferred_postgres_port,
+            relative_layout_path, save_instance, stop_recorded_processes, InstanceRecord,
+            ManagedLayout, NewInstanceParams, StartedBy,
         },
         target::ResolvedTarget,
     },
@@ -81,17 +81,17 @@ pub fn prepare_managed_server(
 
     let program = PathBuf::new();
 
-    let mut record = new_instance_record(
-        target.kind,
-        &layout,
+    let mut record = new_instance_record(NewInstanceParams {
+        kind: target.kind,
+        layout: &layout,
         http_port,
         postgres_port,
-        Some(target.namespace.as_str()),
+        namespace: Some(target.namespace.as_str()),
         started_by,
         keep_on_dev_exit,
         server_version,
-        target.project_root.clone(),
-    );
+        project_root: target.project_root.clone(),
+    });
     if let Some(existing) = instance::load_instance(&layout)? {
         record.seed_sql_hash = existing.seed_sql_hash;
     }
@@ -180,9 +180,8 @@ pub async fn attach_or_start_managed_server(
 
     crate::workflow::dev::server::wait_for_http_ready(&prepared.record.url, Some(pid))
         .await
-        .map_err(|error| {
+        .inspect_err(|_| {
             stop_recorded_processes(&prepared.record);
-            error
         })?;
     drop(spinner);
     super::track_server(&prepared.layout, output);

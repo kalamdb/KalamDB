@@ -48,7 +48,7 @@ pub fn init_package_manager_not_on_path(
     let requested_name = requested.as_str();
     let mut fixes = vec![
         format!("Install {requested_name} and open a new terminal"),
-        format!("Or choose another installed manager: kalam init --package-manager <name>"),
+        "Or choose another installed manager: kalam init --package-manager <name>".to_string(),
         format!("Detected on PATH: {detected}"),
     ];
     if !installed.is_empty() {

@@ -111,17 +111,14 @@ async fn test_proxy_blackhole_keeps_socket_open_until_client_times_out() {
             if baseline_ids.iter().any(|id| id == "baseline") {
                 break;
             }
-            match timeout(Duration::from_millis(1200), sub.next()).await {
-                Ok(Some(Ok(ev))) => {
-                    collect_ids_and_track_seq(
-                        &ev,
-                        &mut baseline_ids,
-                        &mut checkpoint,
-                        None,
-                        "blackhole baseline",
-                    );
-                },
-                _ => {},
+            if let Ok(Some(Ok(ev))) = timeout(Duration::from_millis(1200), sub.next()).await {
+                collect_ids_and_track_seq(
+                    &ev,
+                    &mut baseline_ids,
+                    &mut checkpoint,
+                    None,
+                    "blackhole baseline",
+                );
             }
         }
         assert!(baseline_ids.iter().any(|id| id == "baseline"));
@@ -282,11 +279,8 @@ async fn test_proxy_latency_does_not_false_positive_disconnect() {
             if ids.iter().any(|id| id == "slow-network") {
                 break;
             }
-            match timeout(Duration::from_millis(1500), sub.next()).await {
-                Ok(Some(Ok(ev))) => {
-                    collect_ids_and_track_seq(&ev, &mut ids, &mut seq, None, "moderate latency");
-                },
-                _ => {},
+            if let Ok(Some(Ok(ev))) = timeout(Duration::from_millis(1500), sub.next()).await {
+                collect_ids_and_track_seq(&ev, &mut ids, &mut seq, None, "moderate latency");
             }
         }
 
@@ -360,17 +354,14 @@ async fn test_proxy_packet_loss_style_stalls_resume_without_replay() {
             if baseline_ids.iter().any(|id| id == "baseline-lossy") {
                 break;
             }
-            match timeout(Duration::from_millis(1200), sub.next()).await {
-                Ok(Some(Ok(ev))) => {
-                    collect_ids_and_track_seq(
-                        &ev,
-                        &mut baseline_ids,
-                        &mut checkpoint,
-                        None,
-                        "lossy baseline",
-                    );
-                },
-                _ => {},
+            if let Ok(Some(Ok(ev))) = timeout(Duration::from_millis(1200), sub.next()).await {
+                collect_ids_and_track_seq(
+                    &ev,
+                    &mut baseline_ids,
+                    &mut checkpoint,
+                    None,
+                    "lossy baseline",
+                );
             }
         }
         assert!(baseline_ids.iter().any(|id| id == "baseline-lossy"));
@@ -599,17 +590,14 @@ async fn test_tokio_netem_bandwidth_collapse_forces_resume_without_replay() {
             if baseline_ids.iter().any(|id| id == "baseline-throttle") {
                 break;
             }
-            match timeout(Duration::from_millis(1200), sub.next()).await {
-                Ok(Some(Ok(ev))) => {
-                    collect_ids_and_track_seq(
-                        &ev,
-                        &mut baseline_ids,
-                        &mut checkpoint,
-                        None,
-                        "netem throttle baseline",
-                    );
-                },
-                _ => {},
+            if let Ok(Some(Ok(ev))) = timeout(Duration::from_millis(1200), sub.next()).await {
+                collect_ids_and_track_seq(
+                    &ev,
+                    &mut baseline_ids,
+                    &mut checkpoint,
+                    None,
+                    "netem throttle baseline",
+                );
             }
         }
         assert!(baseline_ids.iter().any(|id| id == "baseline-throttle"));
@@ -732,17 +720,14 @@ async fn test_tokio_netem_forced_transport_termination_recovers() {
             if baseline_ids.iter().any(|id| id == "baseline-term") {
                 break;
             }
-            match timeout(Duration::from_millis(1200), sub.next()).await {
-                Ok(Some(Ok(ev))) => {
-                    collect_ids_and_track_seq(
-                        &ev,
-                        &mut baseline_ids,
-                        &mut checkpoint,
-                        None,
-                        "netem termination baseline",
-                    );
-                },
-                _ => {},
+            if let Ok(Some(Ok(ev))) = timeout(Duration::from_millis(1200), sub.next()).await {
+                collect_ids_and_track_seq(
+                    &ev,
+                    &mut baseline_ids,
+                    &mut checkpoint,
+                    None,
+                    "netem termination baseline",
+                );
             }
         }
         assert!(baseline_ids.iter().any(|id| id == "baseline-term"));

@@ -118,153 +118,6 @@ impl TypedStatementHandler<CreateProcedureStatement> for CreateProcedureHandler 
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use kalamdb_commons::{
-        models::{SchemaId, UserId},
-        Role,
-    };
-    use kalamdb_core::test_helpers::{create_test_session_for, test_app_context_simple};
-
-    use super::*;
-
-    #[test]
-    fn bodyless_contract_does_not_compile_javascript() {
-        assert!(!should_compile_javascript(None));
-        assert!(!should_compile_javascript(Some("SQL")));
-        assert!(!should_compile_javascript(Some("TYPESCRIPT")));
-        assert!(should_compile_javascript(Some("JAVASCRIPT")));
-    }
-
-    #[test]
-    fn ddl_message_distinguishes_create_and_replace() {
-        let created = format_procedure_ddl_message(
-            "api.health",
-            false,
-            false,
-            Some("JAVASCRIPT"),
-            Some("abc"),
-            Some("def"),
-            "inline javascript",
-            None,
-            1,
-        );
-        assert!(created.starts_with("Procedure api.health created\n"), "{created}");
-        assert!(created.contains("inline javascript"), "{created}");
-        assert!(!created.contains("module_revision"), "{created}");
-
-        let replaced = format_procedure_ddl_message(
-            "api.health",
-            true,
-            false,
-            Some("JAVASCRIPT"),
-            Some("abc"),
-            Some("def"),
-            "inline javascript",
-            Some("backend:rev1"),
-            4,
-        );
-        assert!(replaced.starts_with("Procedure api.health replaced\n"), "{replaced}");
-        assert!(replaced.contains("source: changed"), "{replaced}");
-        assert!(
-            replaced.contains("module_revision: backend:rev1 (not created by this statement)"),
-            "{replaced}"
-        );
-        assert!(replaced.contains("active_set_generation: 4"), "{replaced}");
-
-        let unchanged = format_procedure_ddl_message(
-            "api.health",
-            true,
-            true,
-            Some("JAVASCRIPT"),
-            Some("abc"),
-            Some("def"),
-            "inline javascript",
-            None,
-            2,
-        );
-        assert!(
-            unchanged.starts_with("Procedure api.health replaced (source unchanged)\n"),
-            "{unchanged}"
-        );
-    }
-
-    #[tokio::test]
-    async fn missing_namespace_returns_error() {
-        let app_ctx = test_app_context_simple();
-        let handler = CreateProcedureHandler::new(Arc::clone(&app_ctx));
-        let ctx = ExecutionContext::new(
-            UserId::new("test_user"),
-            Role::Dba,
-            create_test_session_for(&app_ctx),
-        );
-        let statement = CreateProcedureStatement::parse(
-            "CREATE PROCEDURE missing_ns.echo(msg TEXT) LANGUAGE JAVASCRIPT AS $$ return input; $$",
-            &SchemaId::default(),
-        )
-        .expect("parse create procedure");
-        let error = handler.execute(statement, vec![], &ctx).await.unwrap_err();
-        let message = error.to_string();
-        assert!(message.contains("does not exist"), "{message}");
-        assert!(message.contains("CREATE NAMESPACE missing_ns"), "{message}");
-    }
-
-    #[tokio::test]
-    async fn unknown_parameter_type_is_rejected() {
-        let app_ctx = test_app_context_simple();
-        let namespaces = app_ctx.system_tables().namespaces();
-        let ns = SchemaId::new("app");
-        if namespaces.get_namespace(&ns).unwrap().is_none() {
-            namespaces.create_namespace(kalamdb_system::Namespace::new("app")).unwrap();
-        }
-        let handler = CreateProcedureHandler::new(Arc::clone(&app_ctx));
-        let ctx = ExecutionContext::new(
-            UserId::new("test_user"),
-            Role::Dba,
-            create_test_session_for(&app_ctx),
-        );
-        let statement = CreateProcedureStatement::parse(
-            "CREATE PROCEDURE app.echo_status(s app.missing_status) LANGUAGE JAVASCRIPT AS $$ \
-             return input; $$",
-            &ns,
-        )
-        .expect("parse create procedure");
-        let error = handler.execute(statement, vec![], &ctx).await.unwrap_err();
-        let message = error.to_string();
-        assert!(message.contains("app.missing_status"), "{message}");
-        assert!(message.contains("not found"), "{message}");
-    }
-
-    #[tokio::test]
-    async fn topic_payload_type_can_be_used_as_return_type() {
-        let app_ctx = test_app_context_simple();
-        let namespaces = app_ctx.system_tables().namespaces();
-        let ns = SchemaId::new("app");
-        if namespaces.get_namespace(&ns).unwrap().is_none() {
-            namespaces.create_namespace(kalamdb_system::Namespace::new("app")).unwrap();
-        }
-        app_ctx
-            .system_tables()
-            .catalog_stores()
-            .ensure_implicit_topic_payload_type(&kalamdb_commons::models::TopicId::new("app.inbox"))
-            .unwrap();
-        let handler = CreateProcedureHandler::new(Arc::clone(&app_ctx));
-        let ctx = ExecutionContext::new(
-            UserId::new("test_user"),
-            Role::Dba,
-            create_test_session_for(&app_ctx),
-        );
-        let statement = CreateProcedureStatement::parse(
-            "CREATE FUNCTION app.send() RETURNS app.inbox SECURITY INVOKER",
-            &ns,
-        )
-        .expect("parse create function");
-        handler.execute(statement, vec![], &ctx).await.expect("create function");
-    }
-}
-
 fn catalog_routine(
     stores: &CatalogStores,
     statement: &CreateProcedureStatement,
@@ -389,30 +242,43 @@ fn procedure_ddl_message(
     };
     let module_revision =
         set.module_revision.as_ref().map(|revision| revision.revision_id.to_string());
-    format_procedure_ddl_message(
-        routine.routine_id.as_str(),
+    format_procedure_ddl_message(ProcedureDdlMessageParams {
+        routine_id: routine.routine_id.as_str(),
         replaced,
         source_unchanged,
-        routine.language.as_deref(),
-        routine.inline_source_hash.as_deref(),
-        routine.inline_artifact_id.as_ref().map(|id| id.as_str()),
-        &implementation,
-        module_revision.as_deref(),
-        set.generation,
-    )
+        language: routine.language.as_deref(),
+        source_hash: routine.inline_source_hash.as_deref(),
+        inline_artifact: routine.inline_artifact_id.as_ref().map(|id| id.as_str()),
+        implementation: &implementation,
+        module_revision: module_revision.as_deref(),
+        generation: set.generation,
+    })
 }
 
-fn format_procedure_ddl_message(
-    routine_id: &str,
+struct ProcedureDdlMessageParams<'a> {
+    routine_id: &'a str,
     replaced: bool,
     source_unchanged: bool,
-    language: Option<&str>,
-    source_hash: Option<&str>,
-    inline_artifact: Option<&str>,
-    implementation: &str,
-    module_revision: Option<&str>,
+    language: Option<&'a str>,
+    source_hash: Option<&'a str>,
+    inline_artifact: Option<&'a str>,
+    implementation: &'a str,
+    module_revision: Option<&'a str>,
     generation: u64,
-) -> String {
+}
+
+fn format_procedure_ddl_message(params: ProcedureDdlMessageParams<'_>) -> String {
+    let ProcedureDdlMessageParams {
+        routine_id,
+        replaced,
+        source_unchanged,
+        language,
+        source_hash,
+        inline_artifact,
+        implementation,
+        module_revision,
+        generation,
+    } = params;
     let mut lines = Vec::with_capacity(8);
     if replaced && source_unchanged {
         lines.push(format!("Procedure {routine_id} replaced (source unchanged)"));
@@ -474,4 +340,151 @@ async fn compile_inline_javascript(
         .await
         .map_err(|error| KalamDbError::ExecutionError(error.to_string()))?;
     Ok(artifact.artifact_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use kalamdb_commons::{
+        models::{SchemaId, UserId},
+        Role,
+    };
+    use kalamdb_core::test_helpers::{create_test_session_for, test_app_context_simple};
+
+    use super::*;
+
+    #[test]
+    fn bodyless_contract_does_not_compile_javascript() {
+        assert!(!should_compile_javascript(None));
+        assert!(!should_compile_javascript(Some("SQL")));
+        assert!(!should_compile_javascript(Some("TYPESCRIPT")));
+        assert!(should_compile_javascript(Some("JAVASCRIPT")));
+    }
+
+    #[test]
+    fn ddl_message_distinguishes_create_and_replace() {
+        let created = format_procedure_ddl_message(ProcedureDdlMessageParams {
+            routine_id: "api.health",
+            replaced: false,
+            source_unchanged: false,
+            language: Some("JAVASCRIPT"),
+            source_hash: Some("abc"),
+            inline_artifact: Some("def"),
+            implementation: "inline javascript",
+            module_revision: None,
+            generation: 1,
+        });
+        assert!(created.starts_with("Procedure api.health created\n"), "{created}");
+        assert!(created.contains("inline javascript"), "{created}");
+        assert!(!created.contains("module_revision"), "{created}");
+
+        let replaced = format_procedure_ddl_message(ProcedureDdlMessageParams {
+            routine_id: "api.health",
+            replaced: true,
+            source_unchanged: false,
+            language: Some("JAVASCRIPT"),
+            source_hash: Some("abc"),
+            inline_artifact: Some("def"),
+            implementation: "inline javascript",
+            module_revision: Some("backend:rev1"),
+            generation: 4,
+        });
+        assert!(replaced.starts_with("Procedure api.health replaced\n"), "{replaced}");
+        assert!(replaced.contains("source: changed"), "{replaced}");
+        assert!(
+            replaced.contains("module_revision: backend:rev1 (not created by this statement)"),
+            "{replaced}"
+        );
+        assert!(replaced.contains("active_set_generation: 4"), "{replaced}");
+
+        let unchanged = format_procedure_ddl_message(ProcedureDdlMessageParams {
+            routine_id: "api.health",
+            replaced: true,
+            source_unchanged: true,
+            language: Some("JAVASCRIPT"),
+            source_hash: Some("abc"),
+            inline_artifact: Some("def"),
+            implementation: "inline javascript",
+            module_revision: None,
+            generation: 2,
+        });
+        assert!(
+            unchanged.starts_with("Procedure api.health replaced (source unchanged)\n"),
+            "{unchanged}"
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_namespace_returns_error() {
+        let app_ctx = test_app_context_simple();
+        let handler = CreateProcedureHandler::new(Arc::clone(&app_ctx));
+        let ctx = ExecutionContext::new(
+            UserId::new("test_user"),
+            Role::Dba,
+            create_test_session_for(&app_ctx),
+        );
+        let statement = CreateProcedureStatement::parse(
+            "CREATE PROCEDURE missing_ns.echo(msg TEXT) LANGUAGE JAVASCRIPT AS $$ return input; $$",
+            &SchemaId::default(),
+        )
+        .expect("parse create procedure");
+        let error = handler.execute(statement, vec![], &ctx).await.unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("does not exist"), "{message}");
+        assert!(message.contains("CREATE NAMESPACE missing_ns"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn unknown_parameter_type_is_rejected() {
+        let app_ctx = test_app_context_simple();
+        let namespaces = app_ctx.system_tables().namespaces();
+        let ns = SchemaId::new("app");
+        if namespaces.get_namespace(&ns).unwrap().is_none() {
+            namespaces.create_namespace(kalamdb_system::Namespace::new("app")).unwrap();
+        }
+        let handler = CreateProcedureHandler::new(Arc::clone(&app_ctx));
+        let ctx = ExecutionContext::new(
+            UserId::new("test_user"),
+            Role::Dba,
+            create_test_session_for(&app_ctx),
+        );
+        let statement = CreateProcedureStatement::parse(
+            "CREATE PROCEDURE app.echo_status(s app.missing_status) LANGUAGE JAVASCRIPT AS $$ \
+             return input; $$",
+            &ns,
+        )
+        .expect("parse create procedure");
+        let error = handler.execute(statement, vec![], &ctx).await.unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("app.missing_status"), "{message}");
+        assert!(message.contains("not found"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn topic_payload_type_can_be_used_as_return_type() {
+        let app_ctx = test_app_context_simple();
+        let namespaces = app_ctx.system_tables().namespaces();
+        let ns = SchemaId::new("app");
+        if namespaces.get_namespace(&ns).unwrap().is_none() {
+            namespaces.create_namespace(kalamdb_system::Namespace::new("app")).unwrap();
+        }
+        app_ctx
+            .system_tables()
+            .catalog_stores()
+            .ensure_implicit_topic_payload_type(&kalamdb_commons::models::TopicId::new("app.inbox"))
+            .unwrap();
+        let handler = CreateProcedureHandler::new(Arc::clone(&app_ctx));
+        let ctx = ExecutionContext::new(
+            UserId::new("test_user"),
+            Role::Dba,
+            create_test_session_for(&app_ctx),
+        );
+        let statement = CreateProcedureStatement::parse(
+            "CREATE FUNCTION app.send() RETURNS app.inbox SECURITY INVOKER",
+            &ns,
+        )
+        .expect("parse create function");
+        handler.execute(statement, vec![], &ctx).await.expect("create function");
+    }
 }

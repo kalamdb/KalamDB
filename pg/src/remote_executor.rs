@@ -41,16 +41,16 @@ impl KalamBackendExecutor for RemoteBackendExecutor {
             .collect();
 
         self.client
-            .scan(
-                request.table_id.namespace_id().as_str(),
-                request.table_id.table_name().as_str(),
-                request.table_type.as_str(),
-                &self.session_id,
-                user_id.as_deref(),
+            .scan(kalam_pg_client::ScanParams {
+                namespace: request.table_id.namespace_id().as_str(),
+                table_name: request.table_id.table_name().as_str(),
+                table_type: request.table_type.as_str(),
+                session_id: &self.session_id,
+                user_id: user_id.as_deref(),
                 columns,
                 limit,
                 filters,
-            )
+            })
             .await
     }
 

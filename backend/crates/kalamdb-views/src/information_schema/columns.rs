@@ -132,18 +132,6 @@ pub(crate) fn extension_column_order() -> &'static [&'static str] {
     ColumnsExtension::ordinal_column_order()
 }
 
-#[cfg(test)]
-mod schema_order {
-    use super::*;
-
-    #[test]
-    fn extension_schema_follows_table_macro() {
-        let schema = ColumnsExtension::arrow_schema();
-        let names: Vec<_> = schema.fields().iter().map(|field| field.name().as_str()).collect();
-        assert_eq!(names, ColumnsExtension::ordinal_column_order());
-    }
-}
-
 fn columns_extension(
     index: &CatalogMetadataIndex,
     schema: &str,
@@ -358,4 +346,16 @@ fn copy_optional_u64(
 
 fn plan_err(error: arrow::error::ArrowError) -> DataFusionError {
     DataFusionError::Plan(format!("information_schema.columns missing column: {error}"))
+}
+
+#[cfg(test)]
+mod schema_order {
+    use super::*;
+
+    #[test]
+    fn extension_schema_follows_table_macro() {
+        let schema = ColumnsExtension::arrow_schema();
+        let names: Vec<_> = schema.fields().iter().map(|field| field.name().as_str()).collect();
+        assert_eq!(names, ColumnsExtension::ordinal_column_order());
+    }
 }

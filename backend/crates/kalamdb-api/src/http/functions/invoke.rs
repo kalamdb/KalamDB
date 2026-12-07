@@ -1,5 +1,6 @@
 //! POST /v1/functions/{namespace}/{procedure}
 
+#![expect(clippy::result_large_err)] // actix HttpResponse as Err
 use std::{collections::HashMap, sync::Arc};
 
 use actix_web::{web, HttpRequest, HttpResponse, Responder};

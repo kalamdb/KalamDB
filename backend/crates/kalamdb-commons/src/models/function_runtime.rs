@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 /// Runtime that executes a function module artifact.
 ///
 /// Functions execute TypeScript bundled to JavaScript in a sandboxed V8 isolate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[cfg_attr(
     feature = "serde",
     derive(Serialize, Deserialize),
@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 )]
 pub enum FunctionRuntime {
     /// Bundled JavaScript executed in V8.
+    #[default]
     Typescript,
 }
 
@@ -37,12 +38,6 @@ impl FunctionRuntime {
 impl fmt::Display for FunctionRuntime {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
-    }
-}
-
-impl Default for FunctionRuntime {
-    fn default() -> Self {
-        Self::Typescript
     }
 }
 

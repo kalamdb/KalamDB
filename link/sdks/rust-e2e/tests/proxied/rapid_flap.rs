@@ -66,17 +66,14 @@ async fn test_rapid_flapping_connection_stabilises_and_resumes() {
             if baseline_ids.iter().any(|id| id == "baseline") {
                 break;
             }
-            match timeout(Duration::from_millis(1200), sub.next()).await {
-                Ok(Some(Ok(ev))) => {
-                    collect_ids_and_track_seq(
-                        &ev,
-                        &mut baseline_ids,
-                        &mut checkpoint,
-                        None,
-                        "rapid-flap baseline",
-                    );
-                },
-                _ => {},
+            if let Ok(Some(Ok(ev))) = timeout(Duration::from_millis(1200), sub.next()).await {
+                collect_ids_and_track_seq(
+                    &ev,
+                    &mut baseline_ids,
+                    &mut checkpoint,
+                    None,
+                    "rapid-flap baseline",
+                );
             }
         }
         assert!(baseline_ids.iter().any(|id| id == "baseline"));

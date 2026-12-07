@@ -19,5 +19,5 @@ pub use config::StreamLogConfig;
 pub use error::{Result, StreamLogError};
 pub use file_store::FileStreamLogStore;
 pub use memory_store::MemoryStreamLogStore;
-pub use store_trait::StreamLogStore;
+pub use store_trait::{StreamLogStore, WalkOrderedParams};
 pub use time_bucket::{bucket_for_ttl, StreamTimeBucket};

@@ -128,7 +128,7 @@ impl TypedStatementHandler<ShowExportStatement> for ShowExportHandler {
             };
             all_jobs.extend(job_manager.list_jobs(filter).await?);
         }
-        all_jobs.sort_by(|left, right| right.created_at.cmp(&left.created_at));
+        all_jobs.sort_by_key(|job| std::cmp::Reverse(job.created_at));
 
         let visible_jobs: Vec<&Job> = all_jobs
             .iter()

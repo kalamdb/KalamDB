@@ -236,14 +236,14 @@ pub fn build_table_definition(
             opts.use_user_storage = stmt.use_user_storage;
             opts.flush_policy = stmt.flush_policy.clone();
             if let Some(compression) = &stmt.compression {
-                opts.compression = compression.clone();
+                opts.compression = *compression;
             }
         },
         (TableOptions::Shared(opts), TableType::Shared) => {
             opts.storage_id = storage_id.clone();
             opts.flush_policy = stmt.flush_policy.clone();
             if let Some(compression) = &stmt.compression {
-                opts.compression = compression.clone();
+                opts.compression = *compression;
             }
         },
         (TableOptions::Stream(opts), TableType::Stream) => {

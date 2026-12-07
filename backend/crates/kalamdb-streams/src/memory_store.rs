@@ -64,11 +64,7 @@ impl MemoryStreamLogStore {
         (hash.finish() as usize) % USER_SHARDS
     }
 
-    fn write_user<R>(
-        &self,
-        user_id: &UserId,
-        action: impl FnOnce(&mut UserLog) -> R,
-    ) -> Result<R> {
+    fn write_user<R>(&self, user_id: &UserId, action: impl FnOnce(&mut UserLog) -> R) -> Result<R> {
         let mut shard = self.shards[Self::shard_index(user_id)]
             .write()
             .map_err(|err| StreamLogError::Io(format!("stream shard write lock: {err}")))?;
@@ -186,10 +182,10 @@ impl MemoryStreamLogStore {
             let state = shard
                 .read()
                 .map_err(|err| StreamLogError::Io(format!("stream shard read lock: {err}")))?;
-            if state.values().any(|rows| {
-                rows.first_key_value()
-                    .is_some_and(|((ts, _), _)| *ts < before_time)
-            }) {
+            if state
+                .values()
+                .any(|rows| rows.first_key_value().is_some_and(|((ts, _), _)| *ts < before_time))
+            {
                 return Ok(true);
             }
         }
@@ -302,16 +298,19 @@ impl MemoryStreamLogStore {
     /// retained after it returns.
     pub fn walk_ordered(
         &self,
-        user_id: &UserId,
-        start_time: u64,
-        end_time: u64,
-        start_seq: Option<i64>,
-        ttl_ms: Option<u64>,
-        now_ms: u64,
-        page_rows: usize,
-        max_rows: Option<usize>,
+        params: crate::WalkOrderedParams<'_>,
         mut on_page: impl FnMut(Vec<(StreamTableRowId, StreamTableRow)>) -> Result<bool>,
     ) -> Result<()> {
+        let crate::WalkOrderedParams {
+            user_id,
+            start_time,
+            end_time,
+            start_seq,
+            ttl_ms,
+            now_ms,
+            page_rows,
+            max_rows,
+        } = params;
         if page_rows == 0 || start_time > end_time {
             return Ok(());
         }

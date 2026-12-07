@@ -78,15 +78,15 @@ async fn post_login(
     user: &str,
     password: &str,
 ) -> Result<(StatusCode, String)> {
-    let response = ({
+    let response = {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         reqwest::Client::builder().build().expect("HTTP client")
-    })
-        .post(format!("{}/v1/api/auth/login", server.base_url()))
-        .json(&json!({ "user": user, "password": password }))
-        .send()
-        .await
-        .context("Failed to call /auth/login")?;
+    }
+    .post(format!("{}/v1/api/auth/login", server.base_url()))
+    .json(&json!({ "user": user, "password": password }))
+    .send()
+    .await
+    .context("Failed to call /auth/login")?;
 
     let status = response.status();
     let body = response.text().await.context("Failed to read login response")?;
@@ -196,10 +196,10 @@ async fn local_disabled_blocks_password_setup_bootstrap() -> Result<()> {
         },
         |server| {
             Box::pin(async move {
-                let client = ({
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        reqwest::Client::builder().build().expect("HTTP client")
-    });
+                let client = {
+                    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+                    reqwest::Client::builder().build().expect("HTTP client")
+                };
                 let status = client
                     .get(format!("{}/v1/api/auth/status", server.base_url()))
                     .send()

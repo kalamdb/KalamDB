@@ -643,6 +643,26 @@ fn clear_terminal_error(error: io::Error) -> CLIError {
     CLIError::FileError(format!("failed to clear terminal: {error}"))
 }
 
+/// Redact likely secret values before writing logs to disk.
+pub fn redact_secrets(line: &str) -> String {
+    let lower = line.to_ascii_lowercase();
+    if SECRET_PATTERNS.iter().any(|pattern| lower.contains(pattern)) {
+        return "[REDACTED]".to_string();
+    }
+    line.to_string()
+}
+
+pub fn append_workflow_log(path: &Path, line: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut file = OpenOptions::new().create(true).append(true).open(path).map_err(|e| {
+        CLIError::FileError(format!("failed to open log '{}': {e}", path.display()))
+    })?;
+    writeln!(file, "{line}").map_err(|e| CLIError::FileError(e.to_string()))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -840,24 +860,4 @@ mod tests {
         assert!(!spinner.is_animating());
         assert!(output.buffered_terminal_lines().is_empty());
     }
-}
-
-/// Redact likely secret values before writing logs to disk.
-pub fn redact_secrets(line: &str) -> String {
-    let lower = line.to_ascii_lowercase();
-    if SECRET_PATTERNS.iter().any(|pattern| lower.contains(pattern)) {
-        return "[REDACTED]".to_string();
-    }
-    line.to_string()
-}
-
-pub fn append_workflow_log(path: &Path, line: &str) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let mut file = OpenOptions::new().create(true).append(true).open(path).map_err(|e| {
-        CLIError::FileError(format!("failed to open log '{}': {e}", path.display()))
-    })?;
-    writeln!(file, "{line}").map_err(|e| CLIError::FileError(e.to_string()))?;
-    Ok(())
 }

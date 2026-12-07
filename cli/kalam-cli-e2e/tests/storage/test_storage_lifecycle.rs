@@ -81,7 +81,6 @@ fn test_storage_drop_requires_detached_tables() {
             std::time::Duration::from_secs(10)
         };
         verify_job_completed(&job_id, timeout).expect("user table flush job should complete");
-    } else {
     }
 
     // For user tables we only require the table directory itself to exist eagerly; the per-user
@@ -118,7 +117,6 @@ fn test_storage_drop_requires_detached_tables() {
             std::time::Duration::from_secs(10)
         };
         verify_job_completed(&job_id, timeout).expect("shared table flush job should complete");
-    } else {
     }
 
     let shared_table_path = base_dir

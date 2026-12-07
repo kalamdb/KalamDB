@@ -109,10 +109,7 @@ impl SchemaRegistry {
             app_context: OnceLock::new(),
             table_cache: DashMap::with_capacity(initial_capacity),
             table_cache_counter: AtomicU64::new(0),
-            table_cache_max_entries: std::cmp::max(
-                1,
-                std::cmp::min(max_size, TABLE_CACHE_MAX_ENTRIES),
-            ),
+            table_cache_max_entries: max_size.clamp(1, TABLE_CACHE_MAX_ENTRIES),
             version_cache: DashMap::with_capacity(std::cmp::min(VERSION_CACHE_MAX_ENTRIES, 64)),
             version_cache_counter: AtomicU64::new(0),
             type_registry: TypeRegistry::new(),
@@ -1084,7 +1081,7 @@ impl SchemaRegistry {
 
     /// Get total number of cached entries (latest + versioned)
     pub fn total_len(&self) -> usize {
-        (self.table_cache.len() + self.version_cache.len()) as usize
+        self.table_cache.len() + self.version_cache.len()
     }
 
     /// Check if cache is empty
@@ -1127,9 +1124,7 @@ impl SchemaRegistry {
         &self,
         table_id: &TableId,
     ) -> Option<Arc<kalamdb_tables::KalamTableProvider>> {
-        let Some(cached) = self.get(table_id) else {
-            return None;
-        };
+        let cached = self.get(table_id)?;
         if let Some(provider) = cached.get_kalam_provider() {
             return Some(provider);
         }

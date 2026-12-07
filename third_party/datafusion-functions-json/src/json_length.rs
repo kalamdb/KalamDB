@@ -3,11 +3,14 @@ use std::sync::Arc;
 use datafusion::arrow::array::{ArrayRef, UInt64Array, UInt64Builder};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::{Result as DataFusionResult, ScalarValue};
-use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility};
+use datafusion::logical_expr::{
+    ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
+};
 use jiter::Peek;
 
 use crate::common::{
-    get_err, invoke, jiter_array_len, jiter_json_find, return_type_check, GetError, InvokeResult, JsonPath,
+    get_err, invoke, jiter_array_len, jiter_json_find, return_type_check, GetError, InvokeResult,
+    JsonPath,
 };
 use crate::common_macros::make_udf_function;
 
@@ -112,7 +115,7 @@ fn jiter_json_length(opt_json: Option<&str>, path: &[JsonPath]) -> Result<u64, G
                     opt_key = jiter.next_key()?;
                 }
                 Ok(length)
-            }
+            },
             _ => get_err!(),
         }
     } else {

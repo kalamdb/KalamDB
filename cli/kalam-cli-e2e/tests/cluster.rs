@@ -192,7 +192,7 @@ pub(crate) mod cluster_common {
 
     /// Create a client connected to a specific cluster node
     pub fn create_cluster_client(base_url: &str) -> KalamLinkClient {
-        cached_cluster_client(base_url, &default_username(), &default_password())
+        cached_cluster_client(base_url, default_username(), default_password())
     }
 
     /// Create a client connected to a specific cluster node with custom credentials
@@ -651,9 +651,9 @@ pub(crate) mod cluster_common {
 
         for _ in 0..5 {
             let urls = ordered_urls_for_query(base_url, &sql, enforce_leader);
-            for url in urls.iter().cloned() {
+            for url in urls.iter() {
                 attempts += 1;
-                let client = create_cluster_client_with_auth(&url, username, password);
+                let client = create_cluster_client_with_auth(url, username, password);
                 let sql_value = sql.clone();
                 match cluster_runtime().block_on(async move {
                     client.execute_query(&sql_value, None, None, None).await
@@ -753,9 +753,9 @@ pub(crate) mod cluster_common {
 
         for _ in 0..5 {
             let urls = ordered_urls_for_query(base_url, &sql, enforce_leader);
-            for url in urls.iter().cloned() {
+            for url in urls.iter() {
                 attempts += 1;
-                let client = create_cluster_client_with_auth(&url, username, password);
+                let client = create_cluster_client_with_auth(url, username, password);
                 let sql_value = sql.clone();
                 match cluster_runtime().block_on(async move {
                     client.execute_query(&sql_value, None, None, None).await

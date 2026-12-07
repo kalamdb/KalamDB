@@ -121,7 +121,7 @@ fn file_path(
     user_id: Option<&UserId>,
     file_ref: &FileRef,
 ) -> PathBuf {
-    let mut path = PathBuf::from(test_db.storage_dir().expect("storage dir"));
+    let mut path = test_db.storage_dir().expect("storage dir");
     match table_type {
         TableType::User => {
             path.push("user");

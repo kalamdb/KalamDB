@@ -158,7 +158,7 @@ async fn test_scenario_01_chat_app_core() -> anyhow::Result<()> {
         let resp = u1_client.execute_query(&sql, None, None, None).await?;
         assert!(resp.success(), "u1 send_message {id}: {:?}", resp.error);
     }
-    match u1_client
+    if let Ok(resp) = u1_client
         .execute_query(
             &format!("CALL {ns}.send_message(999, 1, 'hacker', 'should fail')"),
             None,
@@ -167,12 +167,9 @@ async fn test_scenario_01_chat_app_core() -> anyhow::Result<()> {
         )
         .await
     {
-        Ok(resp) => {
-            assert!(!resp.success(), "invalid message_role must fail CALL: {:?}", resp.error)
-        },
-        Err(_) => {},
+        assert!(!resp.success(), "invalid message_role must fail CALL: {:?}", resp.error);
     }
-    match u1_client
+    if let Ok(resp) = u1_client
         .execute_query(
             &format!("CALL {ns}.send_message(998, 1, NULL, 'should fail null')"),
             None,
@@ -181,12 +178,7 @@ async fn test_scenario_01_chat_app_core() -> anyhow::Result<()> {
         )
         .await
     {
-        Ok(resp) => assert!(
-            !resp.success(),
-            "NOT NULL message_role must reject NULL CALL: {:?}",
-            resp.error
-        ),
-        Err(_) => {},
+        assert!(!resp.success(), "NOT NULL message_role must reject NULL CALL: {:?}", resp.error);
     }
 
     // u2: 1 conversation, 20 messages

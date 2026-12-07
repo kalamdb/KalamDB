@@ -440,33 +440,36 @@ impl CreateProcedureStatement {
                     "RETURNS record requires OUT/INOUT parameters or RETURNS TABLE".to_string()
                 );
             }
-            if !out_params.is_empty() && return_type.is_some() && returns_table.is_empty() {
-                if saw_returns_void {
-                    return Err("function result type cannot be void when OUT/INOUT parameters \
+            if !out_params.is_empty() && returns_table.is_empty() {
+                if let Some(actual) = return_type.as_ref() {
+                    if saw_returns_void {
+                        return Err(
+                            "function result type cannot be void when OUT/INOUT parameters \
                                 are present"
-                        .to_string());
-                }
-                if out_params.len() == 1 && !saw_returns_record {
-                    let expected = &out_params[0].type_ref;
-                    let actual = return_type.as_ref().unwrap();
-                    let matches_type = match (&expected.data_type, &actual.data_type) {
-                        (Some(a), Some(b)) => a == b && expected.is_array == actual.is_array,
-                        _ => {
-                            expected.name.eq_ignore_ascii_case(&actual.name)
-                                && expected.namespace_id == actual.namespace_id
-                                && expected.is_array == actual.is_array
-                        },
-                    };
-                    if !matches_type {
-                        return Err(format!(
-                            "function result type must be {} because of OUT parameters",
-                            expected.name
-                        ));
+                                .to_string(),
+                        );
                     }
-                } else if out_params.len() > 1 && !saw_returns_record {
-                    return Err("function result type must be record because of multiple OUT \
+                    if out_params.len() == 1 && !saw_returns_record {
+                        let expected = &out_params[0].type_ref;
+                        let matches_type = match (&expected.data_type, &actual.data_type) {
+                            (Some(a), Some(b)) => a == b && expected.is_array == actual.is_array,
+                            _ => {
+                                expected.name.eq_ignore_ascii_case(&actual.name)
+                                    && expected.namespace_id == actual.namespace_id
+                                    && expected.is_array == actual.is_array
+                            },
+                        };
+                        if !matches_type {
+                            return Err(format!(
+                                "function result type must be {} because of OUT parameters",
+                                expected.name
+                            ));
+                        }
+                    } else if out_params.len() > 1 && !saw_returns_record {
+                        return Err("function result type must be record because of multiple OUT \
                                 parameters"
-                        .to_string());
+                            .to_string());
+                    }
                 }
             }
             // RoutineKind::Function requires a return type unless OUT/INOUT parameters determine it
@@ -877,8 +880,7 @@ fn looks_like_source_file_mapping(input: &str) -> bool {
 
 fn parse_procedure_body(input: &str) -> DdlResult<(String, &str)> {
     let input = skip_ws_and_comments(input);
-    if input.starts_with('$') {
-        let after_first = &input[1..];
+    if let Some(after_first) = input.strip_prefix('$') {
         let tag_end = after_first
             .find('$')
             .ok_or_else(|| "Unterminated dollar-quote tag in routine body".to_string())?;

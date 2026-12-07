@@ -65,22 +65,38 @@ pub(crate) fn decode_user_version(bytes: &[u8]) -> Option<VersionId> {
     UserTableRowId::from_storage_key(bytes).ok().map(|id| id.version())
 }
 
+pub(crate) struct ColumnarHotScanParams<'a, K: StorageKey, V: KSerializable + 'static> {
+    pub core: &'a TableProviderCore,
+    pub store: &'a Arc<IndexedEntityStore<K, V>>,
+    pub user_id: Option<&'a UserId>,
+    pub snapshot: Option<VersionId>,
+    pub projection: Option<&'a [usize]>,
+    pub filter: Option<&'a Expr>,
+    pub limit: Option<usize>,
+    pub keep_deleted: bool,
+    pub chunk_rows: usize,
+    pub decode_version: fn(&[u8]) -> Option<VersionId>,
+}
+
 pub(crate) async fn run_columnar_hot_scan<K, V>(
-    core: &TableProviderCore,
-    store: &Arc<IndexedEntityStore<K, V>>,
-    user_id: Option<&UserId>,
-    snapshot: Option<VersionId>,
-    projection: Option<&[usize]>,
-    filter: Option<&Expr>,
-    limit: Option<usize>,
-    keep_deleted: bool,
-    chunk_rows: usize,
-    decode_version: fn(&[u8]) -> Option<VersionId>,
+    params: ColumnarHotScanParams<'_, K, V>,
 ) -> Result<Option<(Vec<RecordBatch>, usize)>, KalamDbError>
 where
     K: StorageKey + Clone + Send + Sync + 'static,
     V: KSerializable + Clone + Send + Sync + 'static,
 {
+    let ColumnarHotScanParams {
+        core,
+        store,
+        user_id,
+        snapshot,
+        projection,
+        filter,
+        limit,
+        keep_deleted,
+        chunk_rows,
+        decode_version,
+    } = params;
     if authoritative_hot_index_plan(store.as_ref(), filter, user_id, keep_deleted, None).is_some() {
         return Ok(None);
     }
@@ -107,17 +123,17 @@ where
     let storage = Arc::clone(core.storage_schema());
     let prefix = user_id.map(UserTableRowId::user_prefix);
     tokio::task::spawn_blocking(move || {
-        scan_hot_columnar(
-            store.as_ref(),
-            storage.as_ref(),
-            &prepared,
-            prefix.as_deref(),
+        scan_hot_columnar(ScanHotColumnarParams {
+            store: store.as_ref(),
+            storage: storage.as_ref(),
+            prepared: &prepared,
+            prefix: prefix.as_deref(),
             snapshot,
             limit,
             keep_deleted,
             chunk_rows,
             decode_version,
-        )
+        })
     })
     .await
     .map_err(|error| {
@@ -210,21 +226,36 @@ fn intern_ordinal(
     slot
 }
 
-fn scan_hot_columnar<K, V>(
-    store: &IndexedEntityStore<K, V>,
-    storage: &StorageSchema,
-    prepared: &PreparedScan,
-    prefix: Option<&[u8]>,
+struct ScanHotColumnarParams<'a, K: StorageKey, V: KSerializable + 'static> {
+    store: &'a IndexedEntityStore<K, V>,
+    storage: &'a StorageSchema,
+    prepared: &'a PreparedScan,
+    prefix: Option<&'a [u8]>,
     snapshot: Option<VersionId>,
     limit: Option<usize>,
     keep_deleted: bool,
     chunk_rows: usize,
     decode_version: fn(&[u8]) -> Option<VersionId>,
+}
+
+fn scan_hot_columnar<K, V>(
+    params: ScanHotColumnarParams<'_, K, V>,
 ) -> Result<Option<(Vec<RecordBatch>, usize)>, KalamDbError>
 where
     K: StorageKey + Clone + Send + Sync + 'static,
     V: KSerializable + Clone + Send + Sync + 'static,
 {
+    let ScanHotColumnarParams {
+        store,
+        storage,
+        prepared,
+        prefix,
+        snapshot,
+        limit,
+        keep_deleted,
+        chunk_rows,
+        decode_version,
+    } = params;
     let scan_limit = calculate_scan_limit(limit);
     let partition = store.partition();
     let iter =
@@ -394,7 +425,7 @@ pub(crate) fn record_batches_from_columns(
 
 fn suppress_winner(
     winners: &mut HashMap<PkBucketKey, WinnerSlot>,
-    dead: &mut Vec<bool>,
+    dead: &mut [bool],
     pk_key: PkBucketKey,
     version: VersionId,
 ) {

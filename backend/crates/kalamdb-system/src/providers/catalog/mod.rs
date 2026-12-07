@@ -6,7 +6,7 @@ mod stores;
 pub use models::{
     CatalogFunctionArtifact, CatalogFunctionModule, CatalogFunctionRevision, CatalogRoutine,
     CatalogRoutineGrant, CatalogRoutineParameter, CatalogSchedule, CatalogTrigger,
-    CatalogTriggerAttempt, CatalogType, CatalogTypeField,
+    CatalogTriggerAttempt, CatalogType, CatalogTypeField, CatalogTypeFieldInit,
 };
 pub use sql_providers::{
     function_artifacts_provider, function_modules_provider, function_revisions_provider,

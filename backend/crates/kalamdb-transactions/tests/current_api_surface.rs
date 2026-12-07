@@ -22,5 +22,5 @@ fn uses_shared_exec_surface() {
 
 #[test]
 fn current_api_surface_is_reachable() {
-    assert!(true);
+    // Presence of this test is the compile-surface guard.
 }

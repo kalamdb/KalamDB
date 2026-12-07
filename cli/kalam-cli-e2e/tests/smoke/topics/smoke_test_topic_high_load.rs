@@ -471,7 +471,7 @@ async fn test_topic_high_load_concurrent_publishers() {
             let mut consumer = client
                 .consumer()
                 .topic(&topic)
-                .group_id(&format!("highload-test-group-{}", common::random_string(8)))
+                .group_id(format!("highload-test-group-{}", common::random_string(8)))
                 .auto_offset_reset(AutoOffsetReset::Earliest)
                 .max_poll_records(100)
                 .build()
@@ -820,7 +820,7 @@ async fn test_topic_high_load_concurrent_publishers() {
                             "INSERT INTO {} (session_id, user_id, duration, active, score) VALUES \
                              ({}, {}, {}, {}, {})",
                             session_table,
-                            record_id as i64,
+                            { record_id },
                             record_id % 10000,
                             record_id % 3600,
                             record_id % 2 == 1,
@@ -941,7 +941,7 @@ async fn test_topic_high_load_concurrent_publishers() {
 
     // Check coverage
     let mut missing_events = Vec::new();
-    for (expected_key, _expected_info) in expected_lock.iter() {
+    for expected_key in expected_lock.keys() {
         if !received_events.contains_key(expected_key) {
             missing_events.push(expected_key.clone());
         }

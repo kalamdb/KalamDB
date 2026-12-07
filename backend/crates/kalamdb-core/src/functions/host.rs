@@ -596,51 +596,6 @@ impl FunctionHost for CoreFunctionHost {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn blocked_request_headers_are_hidden() {
-        assert!(is_blocked_request_header("Authorization"));
-        assert!(is_blocked_request_header("proxy-authorization"));
-        assert!(is_blocked_request_header("Cookie"));
-        assert!(!is_blocked_request_header("x-client-version"));
-    }
-
-    #[test]
-    fn blocked_response_headers_are_rejected() {
-        assert!(is_blocked_response_header("Connection"));
-        assert!(is_blocked_response_header("Transfer-Encoding"));
-        assert!(is_blocked_response_header("Content-Length"));
-        assert!(is_blocked_response_header("Host"));
-        assert!(is_blocked_response_header("Set-Cookie"));
-        assert!(!is_blocked_response_header("x-kalam-trace"));
-        assert!(is_allowed_response_header("x-kalam-trace", "ok"));
-        assert!(!is_allowed_response_header("x-evil", "a\r\nSet-Cookie: session=1"));
-        assert!(!is_allowed_response_header("bad name", "ok"));
-    }
-
-    #[test]
-    fn host_sql_errors_keep_the_catalog_sentence() {
-        let coded = super::map_core(crate::error::KalamDbError::Coded(
-            kalamdb_commons::CodedError::not_null("id", 1),
-        ));
-        match coded {
-            FunctionsError::Catalog { code, message, .. } => {
-                assert_eq!(code.as_str(), "NOT_NULL_VIOLATION");
-                assert_eq!(message, "column 'id' cannot be NULL (row 1)");
-            },
-            other => panic!("expected catalog error, got {other}"),
-        }
-
-        let execution = super::map_core(crate::error::KalamDbError::ExecutionError(
-            "relation \"notes\" does not exist".into(),
-        ));
-        assert_eq!(execution.to_string(), "relation \"notes\" does not exist");
-    }
-}
-
 pub(super) fn resolve_routine_id(name: &str, default_ns: &SchemaId) -> RoutineId {
     let trimmed = name.trim();
     if let Some((schema, rest)) = trimmed.split_once('.') {
@@ -756,5 +711,48 @@ pub(super) fn frame_principal(
     match security {
         RoutineSecurityMode::Invoker => (caller_user, caller_role),
         RoutineSecurityMode::Definer => (owner, owner_role),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocked_request_headers_are_hidden() {
+        assert!(is_blocked_request_header("Authorization"));
+        assert!(is_blocked_request_header("proxy-authorization"));
+        assert!(is_blocked_request_header("Cookie"));
+        assert!(!is_blocked_request_header("x-client-version"));
+    }
+
+    #[test]
+    fn blocked_response_headers_are_rejected() {
+        assert!(is_blocked_response_header("Connection"));
+        assert!(is_blocked_response_header("Transfer-Encoding"));
+        assert!(is_blocked_response_header("Content-Length"));
+        assert!(is_blocked_response_header("Host"));
+        assert!(is_blocked_response_header("Set-Cookie"));
+        assert!(!is_blocked_response_header("x-kalam-trace"));
+        assert!(is_allowed_response_header("x-kalam-trace", "ok"));
+        assert!(!is_allowed_response_header("x-evil", "a\r\nSet-Cookie: session=1"));
+        assert!(!is_allowed_response_header("bad name", "ok"));
+    }
+
+    #[test]
+    fn host_sql_errors_keep_the_catalog_sentence() {
+        let coded = super::map_core(kalamdb_commons::CodedError::not_null("id", 1).into());
+        match coded {
+            FunctionsError::Catalog { code, message, .. } => {
+                assert_eq!(code.as_str(), "NOT_NULL_VIOLATION");
+                assert_eq!(message, "column 'id' cannot be NULL (row 1)");
+            },
+            other => panic!("expected catalog error, got {other}"),
+        }
+
+        let execution = super::map_core(crate::error::KalamDbError::ExecutionError(
+            "relation \"notes\" does not exist".into(),
+        ));
+        assert_eq!(execution.to_string(), "relation \"notes\" does not exist");
     }
 }

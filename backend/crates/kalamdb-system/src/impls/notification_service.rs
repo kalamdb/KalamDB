@@ -17,8 +17,10 @@ pub trait NotificationService: Send + Sync {
     type Notification: Send + Sync + 'static;
 
     /// Check if there are any subscribers (live queries or topics) for a table.
+    ///
     /// - If `user_id` is provided: checks both user-scoped live queries AND table-scoped topics
     /// - If `user_id` is None: checks only table-scoped topics
+    ///
     /// Returns true if at least one subscriber exists.
     fn has_subscribers(&self, user_id: Option<&UserId>, table_id: &TableId) -> bool;
 

@@ -280,8 +280,13 @@ async fn test_storage_compact_table_and_all_commands() -> Result<()> {
     let resp = server.execute_sql(&compact_user_sql).await;
     assert_eq!(resp.status, ResponseStatus::Success, "compact user table failed");
 
-    wait_for_compact_jobs(&server, &namespace, &[user_table.clone()], Duration::from_secs(20))
-        .await?;
+    wait_for_compact_jobs(
+        &server,
+        &namespace,
+        std::slice::from_ref(&user_table),
+        Duration::from_secs(20),
+    )
+    .await?;
 
     let compact_all_sql = format!("STORAGE COMPACT ALL IN {}", namespace);
     let resp = server.execute_sql(&compact_all_sql).await;

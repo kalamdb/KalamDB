@@ -9,8 +9,7 @@ use kalamdb_core::app_context::AppContext;
 use kalamdb_system::{providers::storages::models::StorageType, Storage};
 use log::{debug, info};
 
-const RETIRED_JWT_SECRETS: &[&str] =
-    &["kalamdb-local-dev-2026-02-23-strong-jwt-secret-32plus"];
+const RETIRED_JWT_SECRETS: &[&str] = &["kalamdb-local-dev-2026-02-23-strong-jwt-secret-32plus"];
 
 fn validate_retired_jwt_secret(secret: &str) -> Result<()> {
     if RETIRED_JWT_SECRETS.contains(&secret) {

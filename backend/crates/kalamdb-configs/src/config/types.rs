@@ -251,9 +251,9 @@ impl std::str::FromStr for ServerProfile {
         match value.trim().to_ascii_lowercase().as_str() {
             "standard" | "default" => Ok(Self::Standard),
             "micro" => Ok(Self::Micro),
-            other => Err(format!(
-                "unsupported server profile '{other}'; expected 'standard' or 'micro'"
-            )),
+            other => {
+                Err(format!("unsupported server profile '{other}'; expected 'standard' or 'micro'"))
+            },
         }
     }
 }
@@ -344,7 +344,7 @@ pub struct StorageSettings {
 }
 
 /// Parquet writer settings for cold segment files.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ParquetWriteSettings {
     /// Enable content-defined chunking (CDC) for Parquet page boundaries.
     ///
@@ -352,14 +352,6 @@ pub struct ParquetWriteSettings {
     /// during compaction. Disables parallel column encoding in the Parquet writer.
     #[serde(default)]
     pub content_defined_chunking: bool,
-}
-
-impl Default for ParquetWriteSettings {
-    fn default() -> Self {
-        Self {
-            content_defined_chunking: false,
-        }
-    }
 }
 
 impl StorageSettings {
@@ -1290,17 +1282,11 @@ pub struct PostgresWireSettings {
 ///
 /// This is the FDW/extension service mounted on the cluster RPC port.
 /// It is separate from [`PostgresWireSettings`], which is the native wire listener.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PgExtensionSettings {
     /// Mount `PgService` on the cluster RPC listener. Default: false.
     #[serde(default)]
     pub enabled: bool,
-}
-
-impl Default for PgExtensionSettings {
-    fn default() -> Self {
-        Self { enabled: false }
-    }
 }
 
 impl Default for PostgresWireSettings {

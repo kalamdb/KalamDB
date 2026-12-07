@@ -254,7 +254,8 @@ impl JobsTableProvider {
         }
 
         // Fallback to full scan
-        let all_rows = self.sql.store().scan_iterator(None, None)?.collect::<Result<Vec<_>, _>>()?;
+        let all_rows =
+            self.sql.store().scan_iterator(None, None)?.collect::<Result<Vec<_>, _>>()?;
         let mut jobs: Vec<Job> = all_rows
             .into_iter()
             .map(|(_, row)| Self::decode_job_row(&row))

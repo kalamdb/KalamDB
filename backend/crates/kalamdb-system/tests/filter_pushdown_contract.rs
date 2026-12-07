@@ -12,7 +12,7 @@ fn users_provider_reports_exact_filter_pushdown_for_representative_predicates() 
     let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
     let provider = UsersTableProvider::new(backend);
 
-    let filters = vec![
+    let filters = [
         col("user_id").eq(lit("filter-user")),
         col("role").eq(lit("user")),
         col("created_at").eq(lit(1_i64)).and(col("updated_at").eq(lit(1_i64))),

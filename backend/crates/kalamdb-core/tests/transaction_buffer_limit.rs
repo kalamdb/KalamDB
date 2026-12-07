@@ -15,8 +15,10 @@ use kalamdb_pg_bridge::OperationService;
 #[tokio::test]
 #[ntest::timeout(4000)]
 async fn transaction_buffer_limit_aborts_transaction_and_rejects_follow_up_writes() {
-    let mut config = ServerConfig::default();
-    config.max_transaction_buffer_bytes = 256;
+    let config = ServerConfig {
+        max_transaction_buffer_bytes: 256,
+        ..Default::default()
+    };
 
     let (app_ctx, _test_db) = create_cluster_app_context_with_config(config).await;
     let table_id = create_shared_table_with_public_policy(

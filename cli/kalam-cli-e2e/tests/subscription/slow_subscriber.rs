@@ -924,7 +924,7 @@ fn subscription_stable_after_idle_pause() {
         let (evs, hit_error) =
             drain_with_delay(&mut sub, 5, Duration::from_millis(0), Duration::from_secs(10)).await;
 
-        assert!(!hit_error, "No errors expected after idle pause. Events: {:?}", &evs);
+        assert!(!hit_error, "No errors expected after idle pause. Events: {:?}", evs);
         evs.iter().any(|e| e.contains(&wake_marker))
     });
 

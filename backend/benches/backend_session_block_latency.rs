@@ -40,7 +40,7 @@ impl TransactionEngine for FakeTransactionEngine {
         let transaction_id = TransactionId::new(Uuid::now_v7().to_string());
         let handle = TransactionHandle::new(
             transaction_id.clone(),
-            owner_key.clone(),
+            owner_key,
             owner_id,
             origin,
             TransactionRaftBinding::LocalSingleNode { group_id: None },

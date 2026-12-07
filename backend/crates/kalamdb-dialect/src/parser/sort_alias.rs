@@ -166,9 +166,8 @@ fn colliding_sort_exprs(
     exprs
         .iter()
         .enumerate()
-        .filter_map(|(index, item)| {
-            expr_collides(projection, &item.expr).then(|| (index, item.expr.clone()))
-        })
+        .filter(|&(_, item)| expr_collides(projection, &item.expr))
+        .map(|(index, item)| (index, item.expr.clone()))
         .collect()
 }
 

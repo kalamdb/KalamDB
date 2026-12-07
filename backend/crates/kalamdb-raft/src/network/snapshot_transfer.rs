@@ -106,7 +106,7 @@ pub fn assemble_snapshot_chunk(
         guard.clear();
     }
     let partial = guard.entry(key.clone()).or_insert_with(|| PartialSnapshot {
-        vote: chunk.vote.clone(),
+        vote: chunk.vote,
         last_log_id: chunk.last_log_id,
         last_membership: chunk.last_membership.clone(),
         parts: vec![None; chunk.chunk_count as usize],
@@ -143,7 +143,7 @@ mod tests {
         let pending = assemble_snapshot_chunk(
             "meta",
             SnapshotChunk {
-                vote: vote.clone(),
+                vote,
                 last_log_id: None,
                 last_membership: membership.clone(),
                 transfer_id,

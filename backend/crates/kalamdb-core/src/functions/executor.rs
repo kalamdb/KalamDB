@@ -213,19 +213,19 @@ impl FunctionService {
         let schedule_id = origin.schedule_id().map(str::to_owned);
         kalamdb_observability::begin_function_run();
         let started = std::time::Instant::now();
-        let invoke_result = invoke_root(
-            Arc::clone(&app),
+        let invoke_result = invoke_root(InvokeRootParams {
+            app: Arc::clone(&app),
             exec_ctx,
             origin,
-            routine_id.clone(),
+            routine_id: routine_id.clone(),
             args,
             pinned,
-            &mut request_state,
-            &coordinator,
+            request_state: &mut request_state,
+            coordinator: &coordinator,
             owned_tx,
-            &mut began_owned_tx,
-            &owned_tx_guard,
-        )
+            began_owned_tx: &mut began_owned_tx,
+            owned_tx_guard: &owned_tx_guard,
+        })
         .await;
         if let Err(error) = &invoke_result {
             if error.function_error_code()
@@ -330,19 +330,36 @@ impl FunctionService {
     }
 }
 
-async fn invoke_root(
+struct InvokeRootParams<'a, 'b, 'c, 'd> {
     app: Arc<AppContext>,
     exec_ctx: ExecutionContext,
     origin: FunctionCallOrigin,
     routine_id: RoutineId,
     args: Vec<RoutineValue>,
     pinned: Option<Arc<PinnedRoutineDescriptor>>,
-    request_state: &mut RequestTransactionState<'_>,
-    coordinator: &AppContextRequestTransactionCoordinator<'_>,
+    request_state: &'a mut RequestTransactionState<'b>,
+    coordinator: &'c AppContextRequestTransactionCoordinator<'d>,
     owned_tx: bool,
-    began_owned_tx: &mut bool,
-    owned_tx_guard: &OwnedFunctionTx,
+    began_owned_tx: &'a mut bool,
+    owned_tx_guard: &'a OwnedFunctionTx,
+}
+
+async fn invoke_root(
+    params: InvokeRootParams<'_, '_, '_, '_>,
 ) -> Result<FunctionCallResult, KalamDbError> {
+    let InvokeRootParams {
+        app,
+        exec_ctx,
+        origin,
+        routine_id,
+        args,
+        pinned,
+        request_state,
+        coordinator,
+        owned_tx,
+        began_owned_tx,
+        owned_tx_guard,
+    } = params;
     if app.function_runtime().active_set().generation == 0 {
         rebuild_active_function_set(&app).await?;
     }
@@ -607,11 +624,13 @@ async fn invoke_on_host(
     }
 }
 
+type NestedV8Call = (Invocation, Arc<dyn kalamdb_functions::FunctionHost>);
+
 pub(super) fn prepare_nested_v8_call(
     host: &CoreFunctionHost,
     routine_id: RoutineId,
     args: &[RoutineValue],
-) -> Result<Option<(Invocation, Arc<dyn kalamdb_functions::FunctionHost>)>, KalamDbError> {
+) -> Result<Option<NestedV8Call>, KalamDbError> {
     match prepare_call_target(host, routine_id, args, None)? {
         PreparedCall::V8 {
             invocation, child, ..

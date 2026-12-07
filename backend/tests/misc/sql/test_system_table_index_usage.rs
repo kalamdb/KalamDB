@@ -50,7 +50,7 @@ async fn test_system_users_user_id_index() {
     for i in 1..=50 {
         let now = chrono::Utc::now().timestamp_millis();
         let user = User {
-            user_id: UserId::new(&format!("{}_{}", id_prefix, i)),
+            user_id: UserId::new(format!("{}_{}", id_prefix, i)),
             password_hash: password_hash.clone(),
             role: Role::User,
             name: None,
@@ -136,7 +136,7 @@ async fn test_system_jobs_status_index() {
     let job_prefix = format!("statusidx{}", run_id);
 
     // Insert 100 jobs with different statuses
-    let statuses = vec![
+    let statuses = [
         JobStatus::New,
         JobStatus::Queued,
         JobStatus::Running,
@@ -147,9 +147,9 @@ async fn test_system_jobs_status_index() {
     let now = chrono::Utc::now().timestamp_millis();
 
     for i in 1..=100 {
-        let status = statuses[i % statuses.len()].clone();
+        let status = statuses[i % statuses.len()];
         let job = Job {
-            job_id: JobId::new(&format!("{}_{}", job_prefix, i)),
+            job_id: JobId::new(format!("{}_{}", job_prefix, i)),
             job_type: JobType::Unknown,
             status,
             leader_status: None,
@@ -242,7 +242,7 @@ async fn test_system_jobs_status_index() {
     // We inserted 100 jobs cycling through 5 statuses, so ~20 of each
     // But if we only see the jobs that already existed, adjust expectations
     if total_jobs >= 90 {
-        if count >= 15 && count <= 25 {
+        if (15..=25).contains(&count) {
             println!("✓ Running jobs count is in expected range (15-25)");
         } else {
             println!("⚠ Expected ~20 running jobs, got {}", count);
@@ -263,7 +263,7 @@ async fn test_system_jobs_status_index() {
 
     assert_eq!(response2.status, ResponseStatus::Success);
     let rows2 = response2.rows_as_maps();
-    assert!(rows2.len() > 0, "Expected at least 1 completed job");
+    assert!(!rows2.is_empty(), "Expected at least 1 completed job");
 
     // Verify all returned rows have status='completed'
     for row in &rows2 {
@@ -370,7 +370,7 @@ async fn test_system_live_basic() {
 
     // We inserted 10 queries cycling through 3 tables (0,1,2), so ~3-4 per table
     assert!(
-        table_count >= 3 && table_count <= 4,
+        (3..=4).contains(&table_count),
         "Expected ~3-4 queries for table0, got {}",
         table_count
     );
@@ -404,7 +404,7 @@ async fn test_index_performance_scaling() {
     for i in 1..=50 {
         let now = chrono::Utc::now().timestamp_millis();
         let user = User {
-            user_id: UserId::new(&format!("{}_{}", user_prefix, i)),
+            user_id: UserId::new(format!("{}_{}", user_prefix, i)),
             password_hash: password_hash.clone(),
             role: Role::User,
             name: None,
@@ -462,7 +462,7 @@ async fn test_index_performance_scaling() {
     for i in 51..=250 {
         let now = chrono::Utc::now().timestamp_millis();
         let user = User {
-            user_id: UserId::new(&format!("{}_{}", user_prefix, i)),
+            user_id: UserId::new(format!("{}_{}", user_prefix, i)),
             password_hash: password_hash.clone(),
             role: Role::User,
             name: None,

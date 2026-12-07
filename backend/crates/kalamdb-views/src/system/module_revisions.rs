@@ -97,7 +97,7 @@ impl VirtualView for ModuleRevisionsView {
         let mut revisions = stores.list_function_revisions().map_err(|error| {
             RegistryError::Other(format!("failed to list system.function_revisions: {error}"))
         })?;
-        revisions.sort_by(|left, right| right.created_at.cmp(&left.created_at));
+        revisions.sort_by_key(|left| std::cmp::Reverse(left.created_at));
 
         let mut module_ids = StringBuilder::new();
         let mut revision_ids = StringBuilder::new();

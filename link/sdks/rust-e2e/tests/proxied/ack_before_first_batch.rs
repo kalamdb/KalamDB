@@ -85,20 +85,17 @@ async fn test_disconnect_after_ack_before_first_initial_batch() {
         proxy.drop_active_connections().await;
 
         for _ in 0..40 {
-            match timeout(Duration::from_millis(100), sub.next()).await {
-                Ok(Some(Ok(ev))) => {
-                    let mut scratch = None;
-                    let mut ids = Vec::new();
-                    collect_ids_and_track_seq(
-                        &ev,
-                        &mut ids,
-                        &mut scratch,
-                        None,
-                        "ack-gap before disconnect observed",
-                    );
-                    seen_ids.extend(ids);
-                },
-                _ => {},
+            if let Ok(Some(Ok(ev))) = timeout(Duration::from_millis(100), sub.next()).await {
+                let mut scratch = None;
+                let mut ids = Vec::new();
+                collect_ids_and_track_seq(
+                    &ev,
+                    &mut ids,
+                    &mut scratch,
+                    None,
+                    "ack-gap before disconnect observed",
+                );
+                seen_ids.extend(ids);
             }
             if disconnect_count.load(Ordering::SeqCst) >= expected_disconnects {
                 break;

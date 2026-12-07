@@ -518,10 +518,8 @@ pub async fn start_rpc_server(
             (addr, advertise_addr.clone())
         },
         Err(_) => {
-            let advertised_host = advertise_addr
-                .rsplit_once(':')
-                .map(|(host, _)| host)
-                .unwrap_or_default();
+            let advertised_host =
+                advertise_addr.rsplit_once(':').map(|(host, _)| host).unwrap_or_default();
             let bind_host = if advertised_host.eq_ignore_ascii_case("localhost") {
                 "127.0.0.1"
             } else {

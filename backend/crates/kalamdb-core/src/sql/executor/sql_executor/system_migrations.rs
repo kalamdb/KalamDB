@@ -86,7 +86,7 @@ impl SqlExecutor {
                         "INSERT system.migrations supports VALUES only".to_string(),
                     ));
                 }
-                let row = kalamdb_sql::single_values_insert_row(&insert).map_err(|reason| {
+                let row = kalamdb_sql::single_values_insert_row(insert).map_err(|reason| {
                     KalamDbError::InvalidSql(match reason {
                         "insert requires values" => {
                             "INSERT system.migrations requires VALUES".to_string()

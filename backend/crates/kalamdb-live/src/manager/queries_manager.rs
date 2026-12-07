@@ -34,7 +34,7 @@ use crate::{
     manager::ConnectionsManager,
     models::{LiveRoute, SharedConnectionState, SubscriptionResult},
     subscription::SubscriptionService,
-    traits::{LiveApplyBarrier, LiveAuthorization, LiveAuthorizationBinder, LiveSchemaLookup},
+    traits::{LiveApplyBarrier, LiveAuthorizationBinder, LiveSchemaLookup},
 };
 
 /// Live query manager
@@ -192,36 +192,14 @@ impl LiveQueryManager {
     /// - connection_state: Shared reference to connection state
     /// - request: Client subscription request
     /// - table_id: Pre-validated table identifier
-    /// - filter_expr: Optional compiled row-local WHERE clause
-    /// - projections: Optional column projections (None = SELECT *, all columns)
-    /// - batch_size: Batch size for initial data loading
-    /// - table_type: Type of the table (User, Shared, System, Stream)
     pub async fn register_subscription(
         &self,
         connection_state: &SharedConnectionState,
         request: &SubscriptionRequest,
-        table_id: TableId,
-        filter_expr: Option<RowFilter>,
-        authorization: Option<Arc<dyn LiveAuthorization>>,
-        live_route: LiveRoute,
-        projections: Option<Vec<String>>,
-        batch_size: usize,
-        enable_initial_load: bool,
-        table_type: kalamdb_commons::TableType,
+        params: crate::subscription::RegisterSubscriptionParams,
     ) -> Result<LiveQueryId, LiveError> {
         self.subscription_service
-            .register_subscription(
-                connection_state,
-                request,
-                table_id,
-                filter_expr,
-                authorization,
-                live_route,
-                projections,
-                batch_size,
-                enable_initial_load,
-                table_type,
-            )
+            .register_subscription(connection_state, request, params)
             .await
     }
 
@@ -342,14 +320,16 @@ impl LiveQueryManager {
             .register_subscription(
                 connection_state,
                 request,
-                table_id.clone(),
-                filter_expr,
-                authorization,
-                live_route,
-                projections.clone(),
-                batch_size,
-                initial_data_options.is_some(),
-                table_def.table_type,
+                crate::subscription::RegisterSubscriptionParams {
+                    table_id: table_id.clone(),
+                    filter_expr,
+                    authorization,
+                    live_route,
+                    projections: projections.clone(),
+                    batch_size,
+                    enable_initial_load: initial_data_options.is_some(),
+                    table_type: table_def.table_type,
+                },
             )
             .await?;
 

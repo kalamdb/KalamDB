@@ -639,7 +639,8 @@ impl RaftManager {
             start_tasks.spawn(async move { shard.start(node_id, &config).await });
         }
         while let Some(joined) = start_tasks.join_next().await {
-            joined.map_err(|e| RaftError::Internal(format!("Raft group start task failed: {e}")))??;
+            joined
+                .map_err(|e| RaftError::Internal(format!("Raft group start task failed: {e}")))??;
         }
 
         self.cache_group_progress(GroupId::Meta, &self.meta);
@@ -1353,7 +1354,7 @@ impl RaftManager {
 
     /// Get the current leader for a group
     pub fn current_leader(&self, group_id: GroupId) -> Option<NodeId> {
-        let leader = match group_id {
+        match group_id {
             GroupId::Meta => self.meta.current_leader(),
             GroupId::DataUserShard(shard) if shard < self.user_shards_count => {
                 self.user_data_shards[shard as usize].current_leader()
@@ -1362,8 +1363,7 @@ impl RaftManager {
                 self.shared_data_shards[shard as usize].current_leader()
             },
             _ => None,
-        };
-        leader
+        }
     }
 
     /// Meta→Data materialization watermark.
@@ -1395,7 +1395,7 @@ impl RaftManager {
         &self,
         command: crate::MetaCommand,
     ) -> Result<crate::MetaResponse, RaftError> {
-        let cmd = crate::RaftCommand::Meta(command);
+        let cmd = crate::RaftCommand::Meta(Box::new(command));
         let response = self.propose_to_group(&self.meta, cmd).await?;
         match response {
             crate::RaftResponse::Meta(r) => Ok(r),
@@ -1937,7 +1937,7 @@ impl RaftManager {
         };
 
         let chunk: SnapshotChunk = decode(payload)?;
-        let ack_vote = chunk.vote.clone();
+        let ack_vote = chunk.vote;
         let Some(message) = assemble_snapshot_chunk(&group_id.to_string(), chunk)
             .map_err(RaftError::Serialization)?
         else {
@@ -2392,7 +2392,8 @@ mod tests {
         let transaction_id = TransactionId::new("01960f7b-3d15-7d6d-b26c-7e4db6f25f8d");
         let user_id = UserId::new("user123");
         let mutation = staged_user_mutation(transaction_id.clone(), "users", user_id);
-        let resolved_group = manager.resolve_transaction_group_id(&[mutation.clone()]).unwrap();
+        let resolved_group =
+            manager.resolve_transaction_group_id(std::slice::from_ref(&mutation)).unwrap();
         let wrong_group = match resolved_group {
             GroupId::DataUserShard(0) => GroupId::DataUserShard(1),
             GroupId::DataUserShard(_) => GroupId::DataUserShard(0),
@@ -2449,10 +2450,12 @@ mod tests {
             node_id,
             "127.0.0.1:61000".parse::<SocketAddr>().unwrap(),
         ));
-        assert!(!manager.is_allowed_peer_remote_addr(
-            node_id,
-            "10.0.0.2:61000".parse::<SocketAddr>().unwrap(),
-        ));
+        assert!(
+            !manager.is_allowed_peer_remote_addr(
+                node_id,
+                "10.0.0.2:61000".parse::<SocketAddr>().unwrap(),
+            )
+        );
     }
 
     #[test]
@@ -2461,10 +2464,8 @@ mod tests {
 
         assert!(RaftManager::validate_authenticated_node_identity(node_id, "2").is_ok());
         for invalid_identity in ["1", "02"] {
-            assert!(
-                RaftManager::validate_authenticated_node_identity(node_id, invalid_identity)
-                    .is_err()
-            );
+            assert!(RaftManager::validate_authenticated_node_identity(node_id, invalid_identity)
+                .is_err());
         }
     }
 

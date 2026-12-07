@@ -75,14 +75,11 @@ pub(super) fn function_http_status(error: &KalamDbError) -> (StatusCode, &'stati
 }
 
 pub(super) fn check_epoch_header(http_req: &HttpRequest) -> Option<HttpResponse> {
-    let Some(raw_epoch) = http_req
+    let raw_epoch = http_req
         .headers()
         .get("x-kalam-epoch")
         .and_then(|value| value.to_str().ok())
-        .filter(|value| !value.is_empty())
-    else {
-        return None;
-    };
+        .filter(|value| !value.is_empty())?;
     if raw_epoch.parse::<u16>().ok() == Some(DOMAIN_EPOCH) {
         return None;
     }

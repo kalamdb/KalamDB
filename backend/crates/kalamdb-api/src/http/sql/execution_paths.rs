@@ -1,3 +1,4 @@
+#![expect(clippy::result_large_err)] // actix HttpResponse as Err
 use std::{
     collections::HashMap,
     sync::Arc,
@@ -5,7 +6,6 @@ use std::{
 };
 
 use actix_web::{http::StatusCode, HttpRequest, HttpResponse};
-use bytes::Bytes;
 use kalamdb_commons::{models::SchemaId, schemas::TableType};
 use kalamdb_core::{
     app_context::AppContext,
@@ -459,7 +459,7 @@ fn build_statement_error_response(
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_file_upload_path(
     is_multipart: bool,
-    mut files: Option<HashMap<String, (String, Bytes, Option<String>)>>,
+    mut files: Option<HashMap<String, super::models::UploadedFileEntry>>,
     required_files: &[String],
     prepared_statements: &[PreparedApiExecutionStatement],
     app_context: &Arc<AppContext>,
@@ -500,7 +500,7 @@ pub(super) async fn execute_file_upload_path(
 
     let mut files_map = files.take().unwrap_or_default();
     if !required_files.is_empty() {
-        files_map = files_map.into_iter().filter(|(key, _)| required_files.contains(key)).collect();
+        files_map.retain(|key, _| required_files.contains(key));
     }
 
     let table_id = match stmt.prepared_statement.table_id.clone() {

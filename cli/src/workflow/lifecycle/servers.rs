@@ -57,7 +57,7 @@ fn read_registry(registry: &Path, output: &WorkflowOutput) -> Result<Vec<Tracked
         }
         let parsed = (|| -> Result<TrackedServer> {
             let contents = crate::fs_atomic::read_to_string(&path, FileReadPolicy::LocalSecrets)?;
-            Ok(serde_json::from_str(&contents).map_err(registry_json_error)?)
+            serde_json::from_str(&contents).map_err(registry_json_error)
         })();
         match parsed {
             Ok(entry) => {
@@ -113,17 +113,17 @@ mod tests {
     fn registry_preserves_global_identity_and_ignores_corrupt_entries() {
         let temp = tempfile::tempdir().unwrap();
         let layout = instance::project_layout(&temp.path().join("global"));
-        let mut record = instance::new_instance_record(
-            TargetKind::SharedLocal,
-            &layout,
-            2900,
-            None,
-            None,
-            instance::StartedBy::Up,
-            true,
-            None,
-            None,
-        );
+        let mut record = instance::new_instance_record(instance::NewInstanceParams {
+            kind: TargetKind::SharedLocal,
+            layout: &layout,
+            http_port: 2900,
+            postgres_port: None,
+            namespace: None,
+            started_by: instance::StartedBy::Up,
+            keep_on_dev_exit: true,
+            server_version: None,
+            project_root: None,
+        });
         record.pid = Some(std::process::id());
         record.exe = Some(std::env::current_exe().unwrap());
         instance::save_instance(&layout, &record).unwrap();
@@ -150,17 +150,17 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let folder = temp.path().join("project");
         let layout = instance::project_layout(&folder);
-        let mut record = instance::new_instance_record(
-            TargetKind::ProjectLocal,
-            &layout,
-            2900,
-            None,
-            None,
-            instance::StartedBy::Up,
-            true,
-            None,
-            Some(folder.clone()),
-        );
+        let mut record = instance::new_instance_record(instance::NewInstanceParams {
+            kind: TargetKind::ProjectLocal,
+            layout: &layout,
+            http_port: 2900,
+            postgres_port: None,
+            namespace: None,
+            started_by: instance::StartedBy::Up,
+            keep_on_dev_exit: true,
+            server_version: None,
+            project_root: Some(folder.clone()),
+        });
         instance::save_instance(&layout, &record).unwrap();
         let registry = temp.path().join("registry");
         register(&registry, &layout).unwrap();

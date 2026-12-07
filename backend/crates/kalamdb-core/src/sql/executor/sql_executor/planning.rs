@@ -426,25 +426,26 @@ impl SqlExecutor {
         let default_query_limit = self.app_context.config().limits.default_query_limit;
         let has_explicit_limit = Self::logical_plan_has_limit(df.logical_plan());
 
-        if !has_explicit_limit && default_query_limit > 0 {
-            if !Self::logical_plan_is_client_catalog_introspection(df.logical_plan()) {
-                let effective_default_limit = if max_query_limit > 0 {
-                    default_query_limit.min(max_query_limit)
-                } else {
-                    default_query_limit
-                };
+        if !has_explicit_limit
+            && default_query_limit > 0
+            && !Self::logical_plan_is_client_catalog_introspection(df.logical_plan())
+        {
+            let effective_default_limit = if max_query_limit > 0 {
+                default_query_limit.min(max_query_limit)
+            } else {
+                default_query_limit
+            };
 
-                log::debug!(
-                    target: "sql::exec",
-                    "Applying default query limit {} to unbounded SELECT | sql='{}'",
-                    effective_default_limit,
-                    sql
-                );
+            log::debug!(
+                target: "sql::exec",
+                "Applying default query limit {} to unbounded SELECT | sql='{}'",
+                effective_default_limit,
+                sql
+            );
 
-                return df
-                    .limit(0, Some(effective_default_limit))
-                    .map_err(Self::datafusion_to_execution_error);
-            }
+            return df
+                .limit(0, Some(effective_default_limit))
+                .map_err(Self::datafusion_to_execution_error);
         }
 
         if max_query_limit > 0 {

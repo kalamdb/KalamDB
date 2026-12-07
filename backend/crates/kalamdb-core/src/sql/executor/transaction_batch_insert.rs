@@ -86,7 +86,7 @@ fn build_insert_metadata(
         available_columns.iter().map(|column| (*column).to_string()).collect()
     } else {
         for column_name in requested_columns {
-            if !available_columns.iter().any(|candidate| *candidate == column_name.as_str()) {
+            if !available_columns.contains(&column_name.as_str()) {
                 return Err(KalamDbError::InvalidOperation(format!(
                     "Column '{}' does not exist",
                     column_name
@@ -114,7 +114,7 @@ fn build_insert_metadata(
     let pk_columns = cached_table.table.get_primary_key_columns();
 
     Ok(FastInsertMetadata {
-        table_type: cached_table.table.table_type.into(),
+        table_type: cached_table.table.table_type,
         column_names,
         missing_defaults,
         primary_key_column: if pk_columns.len() == 1 {
@@ -666,7 +666,7 @@ fn build_default_values_metadata(
 
     let pk_columns = cached_table.table.get_primary_key_columns();
     Ok(FastInsertMetadata {
-        table_type: cached_table.table.table_type.into(),
+        table_type: cached_table.table.table_type,
         column_names: Vec::new(),
         missing_defaults,
         primary_key_column: if pk_columns.len() == 1 {
@@ -1014,12 +1014,9 @@ pub(crate) fn build_on_conflict_staged_mutation_for_action(
                 None,
             )?))
         },
-        ParsedOnConflictAction::DoUpdate {
-            assignments,
-            where_clause,
-        } => {
+        ParsedOnConflictAction::DoUpdate(update) => {
             if existing_row.is_some()
-                && !on_conflict_update_should_apply(where_clause)
+                && !on_conflict_update_should_apply(&update.where_clause)
                     .map_err(KalamDbError::InvalidOperation)?
             {
                 return Ok(None);
@@ -1031,7 +1028,7 @@ pub(crate) fn build_on_conflict_staged_mutation_for_action(
                 mutation_user_id,
                 primary_key,
                 inserted_row,
-                assignments,
+                &update.assignments,
                 existing_row,
             )?))
         },

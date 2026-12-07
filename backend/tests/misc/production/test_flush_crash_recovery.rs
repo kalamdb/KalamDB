@@ -117,7 +117,11 @@ timeout = 5
 
 fn command_for_config(config_path: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_kalamdb-server"));
-    command.arg(config_path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    command
+        .arg(config_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     for key in [
         "KALAMDB_SERVER_HOST",
         "KALAMDB_SERVER_PORT",
@@ -134,7 +138,9 @@ fn command_for_config(config_path: &Path) -> Command {
 }
 
 fn spawn_server(config_path: &Path) -> Result<ProcessGuard> {
-    let child = command_for_config(config_path).spawn().context("failed to spawn kalamdb-server")?;
+    let child = command_for_config(config_path)
+        .spawn()
+        .context("failed to spawn kalamdb-server")?;
 
     Ok(ProcessGuard::new(child))
 }

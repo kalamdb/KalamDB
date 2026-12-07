@@ -201,7 +201,7 @@ impl SqlExecutor {
             return Ok(false);
         };
 
-        let table_type: TableType = cached_table.table.table_type.into();
+        let table_type: TableType = cached_table.table.table_type;
         Ok(matches!(table_type, TableType::User | TableType::Shared))
     }
 

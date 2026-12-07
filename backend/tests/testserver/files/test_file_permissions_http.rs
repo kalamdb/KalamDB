@@ -100,7 +100,7 @@ async fn uploaded_file_download_url(
     let resp = server.execute_sql_with_auth(&select_sql, auth_header).await?;
     assert_eq!(resp.status, LinkResponseStatus::Success, "SELECT doc failed");
     let rows = resp.rows_as_maps();
-    let file_value = rows.get(0).and_then(|row| row.get("doc")).expect("doc should be present");
+    let file_value = rows.first().and_then(|row| row.get("doc")).expect("doc should be present");
     let file_ref = parse_file_ref(file_value)?;
     let stored_name = file_ref.stored_name();
 
@@ -127,10 +127,10 @@ async fn execute_sql_multipart(
     files: Vec<(&str, &str, &'static [u8], &str)>,
 ) -> anyhow::Result<SqlResponse> {
     let url = format!("{}/v1/api/sql", server.base_url());
-    let client = ({
+    let client = {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         reqwest::Client::builder().build().expect("HTTP client")
-    });
+    };
 
     let mut form = multipart::Form::new().text("sql", sql.to_string());
     for (field, filename, data, mime) in files {
@@ -195,7 +195,8 @@ async fn test_file_download_permissions_user_table() -> anyhow::Result<()> {
         let resp = server.execute_sql_with_auth(&select_sql, &alice_auth).await?;
         assert_eq!(resp.status, LinkResponseStatus::Success, "SELECT failed");
         let rows = resp.rows_as_maps();
-        let file_value = rows.get(0).and_then(|row| row.get("doc")).expect("doc should be present");
+        let file_value =
+            rows.first().and_then(|row| row.get("doc")).expect("doc should be present");
         let file_ref = parse_file_ref(file_value)?;
         let stored_name = file_ref.stored_name();
 
@@ -208,10 +209,10 @@ async fn test_file_download_permissions_user_table() -> anyhow::Result<()> {
             stored_name,
             alice_id
         );
-        let client = ({
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        reqwest::Client::builder().build().expect("HTTP client")
-    });
+        let client = {
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+            reqwest::Client::builder().build().expect("HTTP client")
+        };
 
         let bob_resp = client.get(&download_url).header("Authorization", bob_auth).send().await?;
         assert_eq!(bob_resp.status(), reqwest::StatusCode::FORBIDDEN);
@@ -415,7 +416,7 @@ async fn test_user_file_access_matrix() -> anyhow::Result<()> {
         assert_eq!(resp_a.status, LinkResponseStatus::Success, "SELECT usera failed");
         let rows_a = resp_a.rows_as_maps();
         let file_value_a = rows_a
-            .get(0)
+            .first()
             .and_then(|row| row.get("doc"))
             .expect("usera doc should be present");
         let file_ref_a = parse_file_ref(file_value_a)?;
@@ -425,16 +426,16 @@ async fn test_user_file_access_matrix() -> anyhow::Result<()> {
         assert_eq!(resp_b.status, LinkResponseStatus::Success, "SELECT userb failed");
         let rows_b = resp_b.rows_as_maps();
         let file_value_b = rows_b
-            .get(0)
+            .first()
             .and_then(|row| row.get("doc"))
             .expect("userb doc should be present");
         let file_ref_b = parse_file_ref(file_value_b)?;
         let stored_name_b = file_ref_b.stored_name();
 
-        let client = ({
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        reqwest::Client::builder().build().expect("HTTP client")
-    });
+        let client = {
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+            reqwest::Client::builder().build().expect("HTTP client")
+        };
         let download_a_owner_scope = format!(
             "{}/v1/files/{}/{}/{}/{}",
             server.base_url(),
@@ -565,10 +566,10 @@ async fn test_file_download_rejects_invalid_user_id_query() -> anyhow::Result<()
             Some(&alice_id),
         )
         .await?;
-        let client = ({
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        reqwest::Client::builder().build().expect("HTTP client")
-    });
+        let client = {
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+            reqwest::Client::builder().build().expect("HTTP client")
+        };
         let valid = client
             .get(&valid_url)
             .header("Authorization", alice_auth.clone())
@@ -632,14 +633,14 @@ async fn test_multibyte_file_upload_and_owner_download() -> anyhow::Result<()> {
         let download_url =
             uploaded_file_download_url(&server, &alice_auth, &namespace, &table_name, 1, None)
                 .await?;
-        let response = ({
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        reqwest::Client::builder().build().expect("HTTP client")
-    })
-            .get(&download_url)
-            .header("Authorization", alice_auth)
-            .send()
-            .await?;
+        let response = {
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+            reqwest::Client::builder().build().expect("HTTP client")
+        }
+        .get(&download_url)
+        .header("Authorization", alice_auth)
+        .send()
+        .await?;
         assert_eq!(response.status(), reqwest::StatusCode::OK);
         let body = response.bytes().await?;
         assert_eq!(body.as_ref(), content.as_bytes());
@@ -670,10 +671,10 @@ async fn test_export_download_path_validation_and_owner_boundary() -> anyhow::Re
         let export_path = export_dir.join(format!("{}.zip", export_id));
         std::fs::write(&export_path, b"zip-bytes")?;
 
-        let client = ({
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        reqwest::Client::builder().build().expect("HTTP client")
-    });
+        let client = {
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+            reqwest::Client::builder().build().expect("HTTP client")
+        };
         let download_url = format!("{}/v1/exports/{}/{}", server.base_url(), alice_id, export_id);
 
         let owner = client

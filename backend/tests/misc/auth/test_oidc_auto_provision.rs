@@ -366,10 +366,14 @@ where
 
 async fn local_dex_provider_if_available() -> Result<Option<DexProviderInfo>> {
     let discovery_url = format!("{DEX_ISSUER}/.well-known/openid-configuration");
-    let response = match ({
+    let response = match {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         reqwest::Client::builder().build().expect("HTTP client")
-    }).get(&discovery_url).send().await {
+    }
+    .get(&discovery_url)
+    .send()
+    .await
+    {
         Ok(response) => response,
         Err(_) => return Ok(None),
     };
@@ -437,10 +441,11 @@ async fn issue_dex_token(provider: &DexProviderInfo) -> Result<String> {
         form.push(("client_id", provider.client_id.as_str()));
     }
 
-    let mut request = ({
+    let mut request = {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         reqwest::Client::builder().build().expect("HTTP client")
-    }).post(&provider.token_url);
+    }
+    .post(&provider.token_url);
     if let Some(client_secret) = &provider.client_secret {
         request = request.basic_auth(&provider.client_id, Some(client_secret));
     }
@@ -471,16 +476,16 @@ pub(super) async fn post_sql_raw(
     auth_header: &str,
     sql: &str,
 ) -> Result<(StatusCode, String)> {
-    let response = ({
+    let response = {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         reqwest::Client::builder().build().expect("HTTP client")
-    })
-        .post(format!("{}/v1/api/sql", server.base_url()))
-        .header("Authorization", auth_header)
-        .json(&json!({ "sql": sql }))
-        .send()
-        .await
-        .context("Failed to POST SQL request")?;
+    }
+    .post(format!("{}/v1/api/sql", server.base_url()))
+    .header("Authorization", auth_header)
+    .json(&json!({ "sql": sql }))
+    .send()
+    .await
+    .context("Failed to POST SQL request")?;
 
     let status = response.status();
     let body = response.text().await.context("Failed to read SQL response body")?;
@@ -554,18 +559,18 @@ async fn login_password_user(
     user: &str,
     password: &str,
 ) -> Result<PasswordLoginArtifacts> {
-    let response = ({
+    let response = {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         reqwest::Client::builder().build().expect("HTTP client")
-    })
-        .post(format!("{}/v1/api/auth/login", server.base_url()))
-        .json(&json!({
-            "user": user,
-            "password": password,
-        }))
-        .send()
-        .await
-        .context("Failed to login password user")?;
+    }
+    .post(format!("{}/v1/api/auth/login", server.base_url()))
+    .json(&json!({
+        "user": user,
+        "password": password,
+    }))
+    .send()
+    .await
+    .context("Failed to login password user")?;
 
     let status = response.status();
     let cookie_header = collect_cookie_header(response.headers());
@@ -588,10 +593,11 @@ async fn get_me_raw(
     auth_header: Option<&str>,
     cookie_header: Option<&str>,
 ) -> Result<(StatusCode, String)> {
-    let mut request = ({
+    let mut request = {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         reqwest::Client::builder().build().expect("HTTP client")
-    }).get(format!("{}/v1/api/auth/me", server.base_url()));
+    }
+    .get(format!("{}/v1/api/auth/me", server.base_url()));
     if let Some(auth_header) = auth_header {
         request = request.header(AUTHORIZATION, auth_header);
     }
@@ -606,14 +612,14 @@ async fn get_me_raw(
 }
 
 async fn get_login_options(server: &HttpTestServer) -> Result<JsonValue> {
-    let response = ({
+    let response = {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         reqwest::Client::builder().build().expect("HTTP client")
-    })
-        .get(format!("{}/v1/api/auth/login-options", server.base_url()))
-        .send()
-        .await
-        .context("Failed to call /auth/login-options")?;
+    }
+    .get(format!("{}/v1/api/auth/login-options", server.base_url()))
+    .send()
+    .await
+    .context("Failed to call /auth/login-options")?;
 
     let status = response.status();
     let body = response
@@ -630,15 +636,15 @@ async fn get_login_options(server: &HttpTestServer) -> Result<JsonValue> {
 }
 
 async fn post_oidc_device_start(server: &HttpTestServer) -> Result<JsonValue> {
-    let response = ({
+    let response = {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         reqwest::Client::builder().build().expect("HTTP client")
-    })
-        .post(format!("{}/v1/api/auth/oidc/device/start", server.base_url()))
-        .json(&json!({ "scopes": ["openid", "email"] }))
-        .send()
-        .await
-        .context("Failed to call /auth/oidc/device/start")?;
+    }
+    .post(format!("{}/v1/api/auth/oidc/device/start", server.base_url()))
+    .json(&json!({ "scopes": ["openid", "email"] }))
+    .send()
+    .await
+    .context("Failed to call /auth/oidc/device/start")?;
 
     let status = response.status();
     let body = response
@@ -658,15 +664,15 @@ async fn post_oidc_device_poll(
     server: &HttpTestServer,
     device_session_id: &str,
 ) -> Result<JsonValue> {
-    let response = ({
+    let response = {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         reqwest::Client::builder().build().expect("HTTP client")
-    })
-        .post(format!("{}/v1/api/auth/oidc/device/poll", server.base_url()))
-        .json(&json!({ "device_session_id": device_session_id }))
-        .send()
-        .await
-        .context("Failed to call /auth/oidc/device/poll")?;
+    }
+    .post(format!("{}/v1/api/auth/oidc/device/poll", server.base_url()))
+    .json(&json!({ "device_session_id": device_session_id }))
+    .send()
+    .await
+    .context("Failed to call /auth/oidc/device/poll")?;
 
     let status = response.status();
     let body = response
@@ -686,15 +692,15 @@ async fn logout_and_collect_cookies(
     server: &HttpTestServer,
     cookie_header: &str,
 ) -> Result<String> {
-    let response = ({
+    let response = {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         reqwest::Client::builder().build().expect("HTTP client")
-    })
-        .post(format!("{}/v1/api/auth/logout", server.base_url()))
-        .header(COOKIE, cookie_header)
-        .send()
-        .await
-        .context("Failed to call /auth/logout")?;
+    }
+    .post(format!("{}/v1/api/auth/logout", server.base_url()))
+    .header(COOKIE, cookie_header)
+    .send()
+    .await
+    .context("Failed to call /auth/logout")?;
 
     let status = response.status();
     let cleared_cookie_header = collect_cookie_header(response.headers());
@@ -711,15 +717,15 @@ async fn post_refresh_raw(
     server: &HttpTestServer,
     auth_header: &str,
 ) -> Result<(StatusCode, String)> {
-    let response = ({
+    let response = {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         reqwest::Client::builder().build().expect("HTTP client")
-    })
-        .post(format!("{}/v1/api/auth/refresh", server.base_url()))
-        .header(AUTHORIZATION, auth_header)
-        .send()
-        .await
-        .context("Failed to call /auth/refresh")?;
+    }
+    .post(format!("{}/v1/api/auth/refresh", server.base_url()))
+    .header(AUTHORIZATION, auth_header)
+    .send()
+    .await
+    .context("Failed to call /auth/refresh")?;
 
     let status = response.status();
     let body = response.text().await.context("Failed to read /auth/refresh response body")?;

@@ -41,14 +41,19 @@ impl DataWatermark<'_> {
     }
 }
 
+/// Log identity and watermark state for one data-group apply.
+pub struct ApplyDataEntryParams<'a> {
+    pub label: &'static str,
+    pub shard: u32,
+    pub watermark: DataWatermark<'a>,
+    pub index: u64,
+    pub term: u64,
+    pub command: &'a [u8],
+}
+
 /// Apply one data command, or buffer its bytes while the meta watermark is behind.
 pub async fn apply_data_entry<C, Decode, Meta, Slots, Apply, Fut>(
-    label: &'static str,
-    shard: u32,
-    watermark: DataWatermark<'_>,
-    index: u64,
-    term: u64,
-    command: &[u8],
+    params: ApplyDataEntryParams<'_>,
     decode: Decode,
     required_meta: Meta,
     row_slots: Slots,
@@ -61,6 +66,14 @@ where
     Apply: Fn(C, Vec<VersionId>) -> Fut,
     Fut: Future<Output = Result<DataResponse, RaftError>> + Send,
 {
+    let ApplyDataEntryParams {
+        label,
+        shard,
+        watermark,
+        index,
+        term,
+        command,
+    } = params;
     let last_applied = watermark.last_applied_index.load(Ordering::Acquire);
     if index <= last_applied {
         log::debug!(

@@ -70,11 +70,19 @@ pub enum LogFormat {
 }
 
 impl LogFormat {
-    pub fn from_str(s: &str) -> Self {
+    pub fn parse(s: &str) -> Self {
         match s.to_lowercase().as_str() {
             "json" | "jsonl" => LogFormat::Json,
             _ => LogFormat::Compact,
         }
+    }
+}
+
+impl std::str::FromStr for LogFormat {
+    type Err = std::convert::Infallible;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(Self::parse(s))
     }
 }
 
@@ -195,7 +203,7 @@ pub fn init_logging(
     format: &str,
     otlp: &OtlpSettings,
 ) -> anyhow::Result<()> {
-    let log_format = LogFormat::from_str(format);
+    let log_format = LogFormat::parse(format);
 
     // SubscriberInitExt::try_init installs the log bridge after the subscriber.
     // Installing it here first makes try_init report a logger conflict even

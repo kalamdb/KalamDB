@@ -588,7 +588,10 @@ mod tests {
         let plan = plan_for(&index, &expr);
         let conversation = scalar_value_to_bytes(&ScalarValue::Int64(Some(1)));
         let created_at = scalar_value_to_bytes(&ScalarValue::Int64(Some(15)));
-        assert_eq!(plan.prefix, index.encode_column_prefix(None, &[conversation.clone()]));
+        assert_eq!(
+            plan.prefix,
+            index.encode_column_prefix(None, std::slice::from_ref(&conversation))
+        );
         assert!(plan.start_key.is_none());
         assert_eq!(
             plan.exclusive_end.as_deref(),

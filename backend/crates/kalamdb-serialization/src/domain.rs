@@ -1554,7 +1554,7 @@ mod tests {
                 for (slot, fval) in fields {
                     encode_varint_u64(&mut inner, (1 << 3) | 2);
                     let mut entry = Vec::new();
-                    encode_varint_u64(&mut entry, (1 << 3) | 0);
+                    encode_varint_u64(&mut entry, 1 << 3);
                     encode_varint_u64(&mut entry, u64::from(*slot));
                     encode_varint_u64(&mut entry, (2 << 3) | 2);
                     let mut vbytes = Vec::new();

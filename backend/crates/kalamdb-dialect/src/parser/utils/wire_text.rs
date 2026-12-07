@@ -768,10 +768,8 @@ pub fn sql_needs_wire_catalog_text_rewrite(sql: &str) -> bool {
                     return true;
                 }
             },
-            b'<' => {
-                if starts_with_ignore_ascii_case(bytes, i, b"<>") {
-                    return true;
-                }
+            b'<' if starts_with_ignore_ascii_case(bytes, i, b"<>") => {
+                return true;
             },
             _ => {},
         }

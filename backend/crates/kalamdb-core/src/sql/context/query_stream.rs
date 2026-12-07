@@ -25,14 +25,14 @@ impl std::fmt::Debug for QueryBatchStream {
     }
 }
 
+type QueryBatchInner = Pin<Box<dyn Stream<Item = Result<RecordBatch, String>> + Send>>;
+
 impl QueryBatchStream {
     pub fn schema(&self) -> SchemaRef {
         Arc::clone(&self.schema)
     }
 
-    pub fn into_inner(
-        self,
-    ) -> (SchemaRef, Pin<Box<dyn Stream<Item = Result<RecordBatch, String>> + Send>>) {
+    pub fn into_inner(self) -> (SchemaRef, QueryBatchInner) {
         (self.schema, self.inner)
     }
 

@@ -15,8 +15,10 @@ use kalamdb_pg_bridge::OperationService;
 #[tokio::test]
 #[ntest::timeout(6000)]
 async fn transaction_timeout_aborts_staged_writes_and_blocks_follow_up_operations() {
-    let mut config = ServerConfig::default();
-    config.transaction_timeout_secs = 1;
+    let config = ServerConfig {
+        transaction_timeout_secs: 1,
+        ..Default::default()
+    };
 
     let (app_ctx, _test_db) = create_cluster_app_context_with_config(config).await;
     let table_id =

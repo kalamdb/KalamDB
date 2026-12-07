@@ -92,6 +92,12 @@ impl std::fmt::Debug for SessionsView {
     }
 }
 
+impl Default for SessionsView {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SessionsView {
     pub fn new() -> Self {
         Self {

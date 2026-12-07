@@ -44,7 +44,7 @@ use kalamdb_tables::{
     TableRowDml, UserTableRow,
 };
 use kalamdb_transactions::{
-    CommitSequenceSource, TransactionAccessError, TransactionAccessValidator,
+    CommitSequenceSource, StagedMutation, TransactionAccessError, TransactionAccessValidator,
     TransactionMutationSink, TransactionOverlay, TransactionOverlayEntry, TransactionOverlayExec,
     TransactionQueryContext, TransactionQueryExtension,
 };
@@ -280,17 +280,7 @@ impl CommitSequenceSource for TestCommitSequence {
 struct NoopMutationSink;
 
 impl TransactionMutationSink for NoopMutationSink {
-    fn stage_mutation(
-        &self,
-        _transaction_id: &TransactionId,
-        _table_id: &TableId,
-        _table_type: TableType,
-        _user_id: Option<UserId>,
-        _operation_kind: OperationKind,
-        _primary_key: String,
-        _row: Row,
-        _is_deleted: bool,
-    ) -> Result<(), TransactionAccessError> {
+    fn stage_mutation(&self, _mutation: StagedMutation) -> Result<(), TransactionAccessError> {
         Ok(())
     }
 }
@@ -1780,11 +1770,7 @@ async fn user_sql_dml_writes_each_version_once_with_statement_commit_seq() {
     let before = recording.batch_calls();
     let plan = provider.delete_from(&state, vec![col("id").gt(lit(0_i64))]).await.unwrap();
     collect(plan, state.task_ctx()).await.unwrap();
-    assert_eq!(
-        recording.batch_calls() - before,
-        1,
-        "one storage batch writes every tombstone"
-    );
+    assert_eq!(recording.batch_calls() - before, 1, "one storage batch writes every tombstone");
     let mut delete_commit = None;
     for id in 1_i64..=2 {
         let (_, prefix) = store
@@ -1922,11 +1908,7 @@ async fn shared_sql_dml_writes_each_version_once_with_statement_commit_seq() {
     let before = recording.batch_calls();
     let plan = provider.delete_from(&state, vec![col("id").gt(lit(0_i64))]).await.unwrap();
     collect(plan, state.task_ctx()).await.unwrap();
-    assert_eq!(
-        recording.batch_calls() - before,
-        1,
-        "one storage batch writes every tombstone"
-    );
+    assert_eq!(recording.batch_calls() - before, 1, "one storage batch writes every tombstone");
     let mut delete_commit = None;
     for id in 1_i64..=2 {
         let (_, prefix) =

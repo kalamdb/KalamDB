@@ -88,6 +88,12 @@ pub struct HandlerRegistry {
     handlers: DashMap<HandlerKey, Arc<dyn SqlStatementHandler>>,
 }
 
+impl Default for HandlerRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl HandlerRegistry {
     /// Create an empty handler registry.
     ///
