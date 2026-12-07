@@ -145,7 +145,7 @@ datafusion-common = { version = "56.0.0", default-features = false }
 datafusion-expr = { version = "56.0.0" }
 datafusion-functions-json = { path = "third_party/datafusion-functions-json" }
 jiter = "0.17.0"
-paste = "1.0.15"
+pastey = "0.1.1"
 sqlparser = { version = ">=0.63.0, <0.64.0" }
 parquet = { version = ">=60.1.0", default-features = false, features = ["snap", "zstd", "arrow", "async"] }
 
@@ -180,7 +180,7 @@ openidconnect = { version = "4.1.0", default-features = false, features = ["reqw
 
 # Configuration
 toml = "1.1.2"
-dotenv = "0.15"
+dotenvy = "0.15"
 
 # CLI tools
 clap = { version = "4.6.10", features = ["derive", "color"] }
@@ -248,7 +248,7 @@ fern = "0.7"
 indicatif = "0.18.6"
 rpassword = "7.5.5"
 dirs = "7.0.0"
-term_size = "0.3"
+terminal_size = "0.4"
 crossterm = "0.29.0"
 assert_cmd = "2.2.2"
 predicates = "3.1.4"

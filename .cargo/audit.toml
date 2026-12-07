@@ -20,4 +20,11 @@ ignore = [
     # PrivateJar, SignedJar or Key. Remove this entry when actix-web moves to
     # cookie >= 0.18.3.
     "RUSTSEC-2026-0594",
+    # serde_cbor is pulled only by pgrx. It may encode extension metadata that
+    # must stay wire-compatible, so do not swap to ciborium here. Drop when
+    # pgrx stops depending on serde_cbor.
+    "RUSTSEC-2021-0127",
+    # paste remains only via the v8 crate; first-party code uses pastey.
+    # Remove when v8 stops depending on paste.
+    "RUSTSEC-2024-0436",
 ]

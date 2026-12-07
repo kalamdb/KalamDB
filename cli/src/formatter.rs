@@ -67,8 +67,8 @@ impl OutputFormatter {
 
     /// Get terminal width, defaulting to 80 if unavailable
     fn get_terminal_width() -> usize {
-        if let Some((w, _h)) = term_size::dimensions() {
-            w
+        if let Some((terminal_size::Width(w), _)) = terminal_size::terminal_size() {
+            usize::from(w)
         } else {
             80 // Default fallback
         }

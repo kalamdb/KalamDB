@@ -33,7 +33,7 @@ fn load_env_file() {
     ENV_LOADED.get_or_init(|| {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".env");
         if path.exists() {
-            let _ = dotenv::from_path(&path);
+            let _ = dotenvy::from_path(&path);
             eprintln!("[TEST] Loaded environment from: {}", path.display());
         }
     });
