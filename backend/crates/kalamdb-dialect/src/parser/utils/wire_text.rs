@@ -110,11 +110,14 @@ static PG_NOT_ALL_TEXT_ARRAY_RE: Lazy<Regex> = Lazy::new(|| {
     )
     .expect("valid regex")
 });
+// JDBC drivers use varying aliases (`n`/`ns`, `ct`/`t`); match any `<alias>.nspname|relname`.
 static JDBC_PK_SCHEMA_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)n\.nspname\s*=\s*(?:'((?:[^']|'')*)'|(\$\d+))").expect("valid regex")
+    Regex::new(r"(?i)(?:[A-Za-z_][A-Za-z0-9_]*\.)?nspname\s*=\s*(?:'((?:[^']|'')*)'|(\$\d+))")
+        .expect("valid regex")
 });
 static JDBC_PK_TABLE_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)ct\.relname\s*=\s*(?:'((?:[^']|'')*)'|(\$\d+))").expect("valid regex")
+    Regex::new(r"(?i)(?:[A-Za-z_][A-Za-z0-9_]*\.)?relname\s*=\s*(?:'((?:[^']|'')*)'|(\$\d+))")
+        .expect("valid regex")
 });
 static TABULARIS_SCHEMA_FILTER_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)(?:n|src_nsp)\.nspname\s*=\s*(?:'((?:[^']|'')*)'|(\$\d+))")
@@ -356,19 +359,29 @@ fn is_tabularis_fkey_probe(sql: &str) -> bool {
 }
 
 fn rewrite_jdbc_get_primary_keys(sql: &str) -> std::borrow::Cow<'static, str> {
+    let schema = JDBC_PK_SCHEMA_RE.captures(sql);
+    let table = JDBC_PK_TABLE_RE.captures(sql);
     let mut rewritten = String::from(
         "SELECT current_database() AS \"TABLE_CAT\", table_schema AS \"TABLE_SCHEM\", table_name \
          AS \"TABLE_NAME\", column_name AS \"COLUMN_NAME\", COALESCE(kdb_primary_key_pos, \
          ordinal_position) AS \"KEY_SEQ\", concat(table_name, '_pkey') AS \"PK_NAME\" FROM \
          information_schema.columns WHERE kdb_primary_key",
     );
-    append_captured_filter(&mut rewritten, "table_schema", JDBC_PK_SCHEMA_RE.captures(sql));
-    append_captured_filter(&mut rewritten, "table_name", JDBC_PK_TABLE_RE.captures(sql));
+    // Fail closed: without schema/table filters the rewrite would leak every visible PK.
+    if schema.is_none() || table.is_none() {
+        rewritten.push_str(" AND false");
+        rewritten.push_str(" ORDER BY table_name, \"PK_NAME\", \"KEY_SEQ\"");
+        return std::borrow::Cow::Owned(rewritten);
+    }
+    append_captured_filter(&mut rewritten, "table_schema", schema);
+    append_captured_filter(&mut rewritten, "table_name", table);
     rewritten.push_str(" ORDER BY table_name, \"PK_NAME\", \"KEY_SEQ\"");
     std::borrow::Cow::Owned(rewritten)
 }
 
 fn rewrite_jdbc_get_index_info(sql: &str) -> std::borrow::Cow<'static, str> {
+    let schema = JDBC_PK_SCHEMA_RE.captures(sql);
+    let table = JDBC_PK_TABLE_RE.captures(sql);
     let mut rewritten = String::from(
         "SELECT current_database() AS \"TABLE_CAT\", table_schema AS \"TABLE_SCHEM\", table_name \
          AS \"TABLE_NAME\", false AS \"NON_UNIQUE\", CAST(NULL AS VARCHAR) AS \
@@ -378,13 +391,21 @@ fn rewrite_jdbc_get_index_info(sql: &str) -> std::borrow::Cow<'static, str> {
          CAST(NULL AS INTEGER) AS \"PAGES\", CAST(NULL AS VARCHAR) AS \"FILTER_CONDITION\" FROM \
          information_schema.columns WHERE kdb_primary_key",
     );
-    append_captured_filter(&mut rewritten, "table_schema", JDBC_PK_SCHEMA_RE.captures(sql));
-    append_captured_filter(&mut rewritten, "table_name", JDBC_PK_TABLE_RE.captures(sql));
+    if schema.is_none() || table.is_none() {
+        rewritten.push_str(" AND false");
+        rewritten
+            .push_str(" ORDER BY \"NON_UNIQUE\", \"TYPE\", \"INDEX_NAME\", \"ORDINAL_POSITION\"");
+        return std::borrow::Cow::Owned(rewritten);
+    }
+    append_captured_filter(&mut rewritten, "table_schema", schema);
+    append_captured_filter(&mut rewritten, "table_name", table);
     rewritten.push_str(" ORDER BY \"NON_UNIQUE\", \"TYPE\", \"INDEX_NAME\", \"ORDINAL_POSITION\"");
     std::borrow::Cow::Owned(rewritten)
 }
 
 fn rewrite_jdbc_best_row_identifier(sql: &str) -> std::borrow::Cow<'static, str> {
+    let schema = JDBC_PK_SCHEMA_RE.captures(sql);
+    let table = JDBC_PK_TABLE_RE.captures(sql);
     let mut rewritten = String::from(
         "SELECT a.attname, a.atttypid, a.atttypmod FROM pg_catalog.pg_attribute a JOIN \
          pg_catalog.pg_class ct ON ct.oid = a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid = \
@@ -392,8 +413,12 @@ fn rewrite_jdbc_best_row_identifier(sql: &str) -> std::borrow::Cow<'static, str>
          c.table_name = ct.relname AND c.column_name = a.attname WHERE c.kdb_primary_key AND \
          ct.relkind = 'r'",
     );
-    append_captured_filter(&mut rewritten, "c.table_schema", JDBC_PK_SCHEMA_RE.captures(sql));
-    append_captured_filter(&mut rewritten, "c.table_name", JDBC_PK_TABLE_RE.captures(sql));
+    if schema.is_none() || table.is_none() {
+        rewritten.push_str(" AND false ORDER BY a.attnum");
+        return std::borrow::Cow::Owned(rewritten);
+    }
+    append_captured_filter(&mut rewritten, "c.table_schema", schema);
+    append_captured_filter(&mut rewritten, "c.table_name", table);
     rewritten.push_str(" ORDER BY a.attnum");
     std::borrow::Cow::Owned(rewritten)
 }

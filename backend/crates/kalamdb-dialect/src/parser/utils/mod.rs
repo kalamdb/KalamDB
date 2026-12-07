@@ -1359,6 +1359,44 @@ SELECT t.typname FROM pg_catalog.pg_type t WHERE (t.typrelid = 0 OR (SELECT c.re
     }
 
     #[test]
+    fn test_rewrite_jdbc_get_primary_keys_scopes_alternate_aliases() {
+        let sql = "SELECT current_database() AS TABLE_CAT, ns.nspname AS TABLE_SCHEM, t.relname \
+                   AS TABLE_NAME, a.attname AS COLUMN_NAME, \
+                   (information_schema._pg_expandarray(i.indkey)).n AS KEY_SEQ, ci.relname AS \
+                   PK_NAME FROM pg_catalog.pg_class t JOIN pg_catalog.pg_attribute a ON \
+                   (t.oid = a.attrelid) JOIN pg_catalog.pg_namespace ns ON (t.relnamespace = \
+                   ns.oid) JOIN pg_catalog.pg_index i ON (a.attrelid = i.indrelid) JOIN \
+                   pg_catalog.pg_class ci ON (ci.oid = i.indexrelid) WHERE true AND ns.nspname = \
+                   'jdbc_e2e' AND t.relname = 'items' AND i.indisprimary";
+        let rewritten = rewrite_context_functions_for_datafusion(sql);
+        assert!(
+            rewritten.contains("table_schema = 'jdbc_e2e'"),
+            "expected schema filter from ns.nspname: {rewritten}"
+        );
+        assert!(
+            rewritten.contains("table_name = 'items'"),
+            "expected table filter from t.relname: {rewritten}"
+        );
+        assert!(
+            !rewritten.contains(" AND false"),
+            "scoped rewrite must not fail-closed when aliases differ: {rewritten}"
+        );
+    }
+
+    #[test]
+    fn test_rewrite_jdbc_get_primary_keys_fail_closed_without_filters() {
+        let sql = "SELECT (information_schema._pg_expandarray(i.indkey)).n AS KEY_SEQ, \
+                   ci.relname AS PK_NAME FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class ci \
+                   ON (ci.oid = i.indexrelid) WHERE i.indisprimary AND \
+                   information_schema._pg_expandarray(i.indkey) IS NOT NULL";
+        let rewritten = rewrite_context_functions_for_datafusion(sql);
+        assert!(
+            rewritten.contains(" AND false"),
+            "unscoped getPrimaryKeys rewrite must not return every table: {rewritten}"
+        );
+    }
+
+    #[test]
     fn test_rewrite_dbeaver_column_metadata_query_for_datafusion() {
         let sql = "\
 SELECT pg_catalog.col_description(format('%I.%I', table_schema, table_name)::regclass::oid, \
