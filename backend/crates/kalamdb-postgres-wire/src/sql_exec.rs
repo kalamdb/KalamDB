@@ -297,32 +297,67 @@ impl WireSqlExecutor {
                         .statement_error(state, local_user_error("42501", error.user_message()))
                 },
             };
+            // Re-check DML against the table resolved under the current search_path.
+            if matches!(
+                scoped_metadata.classified_statement.as_ref().map(|statement| statement.kind()),
+                Some(
+                    SqlStatementKind::Insert(_)
+                        | SqlStatementKind::Update(_)
+                        | SqlStatementKind::Delete(_),
+                )
+            ) {
+                if let Err(error) =
+                    require_user_statement(&self.app_context, &scoped_metadata, &exec_ctx)
+                {
+                    return match error {
+                        PgWireError::UserError(error) => {
+                            self.mark_statement_failed_if_in_block(state);
+                            Ok(vec![Response::Error(error)])
+                        },
+                        other => Err(other),
+                    };
+                }
+            }
             &scoped_metadata
-        } else {
-            metadata
-        };
-
-        if let Some(user) = delegated_user {
-            let delegated_context = match resolve_delegate(&self.app_context, state, user.as_str())
-                .await
-            {
-                Ok(user_id) => {
-                    let context = exec_ctx
-                        .with_effective_identity(user_id, Role::User)
-                        .with_missing_partition_user(false);
-                    require_user_statement(&self.app_context, metadata, &context).map(|()| context)
-                },
-                Err(error) => Err(error),
-            };
-            match delegated_context {
-                Ok(context) => exec_ctx = context,
+        } else if let Some(user) = delegated_user {
+            // Re-prepare under the current session search_path so unqualified DML cannot
+            // keep a Parse-time USER/STREAM table_id while Execute resolves a SHARED table.
+            let user_id = match resolve_delegate(&self.app_context, state, user.as_str()).await {
+                Ok(user_id) => user_id,
                 Err(PgWireError::UserError(error)) => {
                     self.mark_statement_failed_if_in_block(state);
                     return Ok(vec![Response::Error(error)]);
                 },
                 Err(error) => return Err(error),
+            };
+            exec_ctx = exec_ctx
+                .with_effective_identity(user_id, Role::User)
+                .with_missing_partition_user(false);
+            scoped_metadata = match self
+                .sql_executor
+                .prepare_statement_metadata(&metadata.sql, &exec_ctx)
+            {
+                Ok(metadata) => metadata,
+                Err(error) => {
+                    return self
+                        .statement_error(state, local_user_error("42501", error.user_message()))
+                },
+            };
+            if let Err(error) =
+                require_user_statement(&self.app_context, &scoped_metadata, &exec_ctx)
+            {
+                return match error {
+                    PgWireError::UserError(error) => {
+                        self.mark_statement_failed_if_in_block(state);
+                        Ok(vec![Response::Error(error)])
+                    },
+                    other => Err(other),
+                };
             }
-        }
+            &scoped_metadata
+        } else {
+            metadata
+        };
         if let Some(transaction_id) = transaction_id {
             exec_ctx = exec_ctx.with_transaction_id(transaction_id);
         }
@@ -577,7 +612,7 @@ fn require_user_statement(
     Err(PgWireError::UserError(Box::new(error_info(
         "ERROR",
         "0A000",
-        "PGWire EXECUTE AS supports a single-table SELECT or INSERT, UPDATE, or DELETE on a USER or STREAM table",
+        "PGWire EXECUTE AS and SET LOCAL kalam.user_id support a single-table SELECT or INSERT, UPDATE, or DELETE on a USER or STREAM table",
     ))))
 }
 
