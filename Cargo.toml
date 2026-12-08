@@ -146,7 +146,7 @@ datafusion-expr = { version = "56.0.0" }
 datafusion-functions-json = { path = "third_party/datafusion-functions-json" }
 jiter = "0.17.0"
 pastey = "0.1.1"
-sqlparser = { version = ">=0.63.0, <0.64.0" }
+sqlparser = { version = ">=0.63.0, <0.65.0" }
 parquet = { version = ">=60.1.0", default-features = false, features = ["snap", "zstd", "arrow", "async"] }
 
 # Web framework
