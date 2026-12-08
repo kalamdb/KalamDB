@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
 use kalam_client::{
-    AuthProvider, AutoOffsetReset, FileDownload, FileRef, FileUpload, KalamLinkClient,
-    KalamLinkError, LiveRowsConfig, LiveRowsEvent, LiveRowsSubscription, QueryParam,
-    SubscriptionConfig, SubscriptionManager, SubscriptionOptions, TopicConsumer, VersionId,
-    query::models::query_param::from_json_value,
+    query::models::query_param::from_json_value, AuthProvider, AutoOffsetReset, FileDownload,
+    FileRef, FileUpload, KalamLinkClient, KalamLinkError, LiveRowsConfig, LiveRowsEvent,
+    LiveRowsSubscription, QueryParam, SubscriptionConfig, SubscriptionManager, SubscriptionOptions,
+    TopicConsumer, VersionId,
 };
 use pyo3::{
     create_exception,
@@ -408,7 +408,7 @@ impl PyFileUpload {
 }
 
 impl PyFileUpload {
-    fn into_upload(&self) -> FileUpload {
+    fn to_upload(&self) -> FileUpload {
         let mut upload =
             FileUpload::new(self.placeholder.clone(), self.filename.clone(), self.data.clone());
         if let Some(mime) = &self.mime {
@@ -752,7 +752,7 @@ impl KalamClient {
         for (key, value) in files.iter() {
             let placeholder: String = key.extract()?;
             if let Ok(upload) = value.extract::<PyRef<PyFileUpload>>() {
-                owned_files.push(upload.into_upload());
+                owned_files.push(upload.to_upload());
                 continue;
             }
 
@@ -1017,6 +1017,7 @@ impl KalamClient {
 
     /// Open a low-level live event stream for a SQL query.
     #[pyo3(signature = (sql, *, batch_size=None, last_rows=None, from_=None, auto_fetch_batches=None, on_checkpoint=None, on_error=None))]
+    #[allow(clippy::too_many_arguments)] // kwargs mirror the Python SDK surface
     fn live_events<'py>(
         &self,
         py: Python<'py>,
@@ -1061,6 +1062,7 @@ impl KalamClient {
 
     /// Open a materialized live row stream for a SQL query.
     #[pyo3(signature = (sql, *, batch_size=None, last_rows=None, from_=None, auto_fetch_batches=None, limit=None, key_columns=None, on_checkpoint=None))]
+    #[allow(clippy::too_many_arguments)] // kwargs mirror the Python SDK surface
     fn live<'py>(
         &self,
         py: Python<'py>,
@@ -1101,6 +1103,7 @@ impl KalamClient {
 
     /// Open a materialized live row stream for `SELECT * FROM namespace.table`.
     #[pyo3(signature = (table, *, batch_size=None, last_rows=None, from_=None, auto_fetch_batches=None, limit=None, key_columns=None, on_checkpoint=None))]
+    #[allow(clippy::too_many_arguments)] // kwargs mirror the Python SDK surface
     fn live_table<'py>(
         &self,
         py: Python<'py>,

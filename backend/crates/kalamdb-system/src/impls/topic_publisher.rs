@@ -57,7 +57,7 @@ pub trait TopicPublisher: Send + Sync {
     ) -> std::result::Result<usize, String> {
         let mut total = 0;
         for row in rows {
-            total += self.publish_for_table(table_id, operation.clone(), row, user_id)?;
+            total += self.publish_for_table(table_id, operation, row, user_id)?;
         }
         Ok(total)
     }

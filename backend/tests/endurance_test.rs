@@ -127,6 +127,15 @@ async fn run_subscriber(
     Ok(())
 }
 
+struct ChatUserMetrics {
+    inserts: Arc<AtomicU64>,
+    updates: Arc<AtomicU64>,
+    deletes: Arc<AtomicU64>,
+    queries: Arc<AtomicU64>,
+    typing_events: Arc<AtomicU64>,
+    errors: Arc<AtomicU64>,
+}
+
 async fn run_chat_user(
     client: KalamLinkClient,
     namespace: String,
@@ -135,12 +144,7 @@ async fn run_chat_user(
     conversation_count: usize,
     stop_at: Instant,
     next_message_id: Arc<AtomicI64>,
-    inserts: Arc<AtomicU64>,
-    updates: Arc<AtomicU64>,
-    deletes: Arc<AtomicU64>,
-    queries: Arc<AtomicU64>,
-    typing_events: Arc<AtomicU64>,
-    errors: Arc<AtomicU64>,
+    metrics: ChatUserMetrics,
 ) -> Result<()> {
     let mut rng = StdRng::seed_from_u64(0xC0FFEE_u64 + user_index as u64);
     let mut own_messages = VecDeque::new();
@@ -167,8 +171,8 @@ async fn run_chat_user(
                 chrono::Utc::now().timestamp_millis()
             );
 
-            if execute_write(&client, &sql, &errors).await? {
-                inserts.fetch_add(1, Ordering::Relaxed);
+            if execute_write(&client, &sql, &metrics.errors).await? {
+                metrics.inserts.fetch_add(1, Ordering::Relaxed);
                 own_messages.push_back(message_id);
                 if own_messages.len() > 32 {
                     own_messages.pop_front();
@@ -186,15 +190,15 @@ async fn run_chat_user(
                     message_id
                 );
 
-                if execute_write(&client, &sql, &errors).await? {
-                    updates.fetch_add(1, Ordering::Relaxed);
+                if execute_write(&client, &sql, &metrics.errors).await? {
+                    metrics.updates.fetch_add(1, Ordering::Relaxed);
                 }
             }
         } else if operation < 82 {
             if let Some(message_id) = own_messages.pop_front() {
                 let sql = format!("DELETE FROM {}.messages WHERE id = {}", namespace, message_id);
-                if execute_write(&client, &sql, &errors).await? {
-                    deletes.fetch_add(1, Ordering::Relaxed);
+                if execute_write(&client, &sql, &metrics.errors).await? {
+                    metrics.deletes.fetch_add(1, Ordering::Relaxed);
                 }
             }
         } else if operation < 92 {
@@ -208,8 +212,8 @@ async fn run_chat_user(
                 chrono::Utc::now().timestamp_millis()
             );
 
-            if execute_write(&client, &sql, &errors).await? {
-                typing_events.fetch_add(1, Ordering::Relaxed);
+            if execute_write(&client, &sql, &metrics.errors).await? {
+                metrics.typing_events.fetch_add(1, Ordering::Relaxed);
             }
         } else {
             let sql = format!(
@@ -218,13 +222,13 @@ async fn run_chat_user(
             );
             let response = client.execute_query(&sql, None, None, None).await?;
             if response.success() {
-                queries.fetch_add(1, Ordering::Relaxed);
+                metrics.queries.fetch_add(1, Ordering::Relaxed);
             } else {
-                errors.fetch_add(1, Ordering::Relaxed);
+                metrics.errors.fetch_add(1, Ordering::Relaxed);
             }
         }
 
-        if op_counter % 20 == 0 {
+        if op_counter.is_multiple_of(20) {
             sleep(Duration::from_millis(rng.random_range(5..25))).await;
         }
     }
@@ -455,17 +459,20 @@ async fn test_chat_app_endurance_with_100_parallel_users() -> Result<()> {
             conversation_count,
             stop_at,
             Arc::clone(&next_message_id),
-            Arc::clone(&inserts),
-            Arc::clone(&updates),
-            Arc::clone(&deletes),
-            Arc::clone(&queries),
-            Arc::clone(&typing_events),
-            Arc::clone(&errors),
+            ChatUserMetrics {
+                inserts: Arc::clone(&inserts),
+                updates: Arc::clone(&updates),
+                deletes: Arc::clone(&deletes),
+                queries: Arc::clone(&queries),
+                typing_events: Arc::clone(&typing_events),
+                errors: Arc::clone(&errors),
+            },
         )));
     }
 
-    for subscriber_index in 0..subscriber_count {
-        let (_, client) = user_clients[subscriber_index].clone();
+    for (subscriber_index, (_, client)) in
+        user_clients.iter().take(subscriber_count).cloned().enumerate()
+    {
         let conversation_id = (subscriber_index % conversation_count) as i64 + 1;
         tasks.push(tokio::spawn(run_subscriber(
             client,

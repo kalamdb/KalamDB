@@ -166,7 +166,7 @@ pub async fn delete_file_refs_best_effort(
         .delete_files(file_refs, &storage_id, table_type, table_id, user_id)
         .await;
 
-    for (file_ref, result) in file_refs.iter().zip(results.into_iter()) {
+    for (file_ref, result) in file_refs.iter().zip(results) {
         if let Err(err) = result {
             log::warn!("Failed to delete file {} for {}: {}", file_ref.id, table_id, err);
         }

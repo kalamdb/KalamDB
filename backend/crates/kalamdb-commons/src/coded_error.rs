@@ -218,7 +218,7 @@ impl CodedError {
         for frame in frames.into_iter().rev() {
             out.push_str(frame.code.as_str());
             out.push('\n');
-            let _ = write!(out, "{}\n", frame.args.len());
+            let _ = writeln!(out, "{}", frame.args.len());
             out.push(if frame.verbatim { '1' } else { '0' });
             out.push('\n');
             for arg in &frame.args {
@@ -369,7 +369,7 @@ impl<'a> Cursor<'a> {
 fn write_field(out: &mut String, kind: char, text: &str) {
     out.push(kind);
     out.push('\n');
-    let _ = write!(out, "{}\n", text.len());
+    let _ = writeln!(out, "{}", text.len());
     out.push_str(text);
     out.push('\n');
 }

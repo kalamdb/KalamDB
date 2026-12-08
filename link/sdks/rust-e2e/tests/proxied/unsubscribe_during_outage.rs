@@ -86,17 +86,14 @@ async fn test_unsubscribe_during_outage_prevents_resubscribe() {
             if keep_ids.iter().any(|id| id == "keep-pre") {
                 break;
             }
-            match timeout(Duration::from_millis(1200), sub_keep.next()).await {
-                Ok(Some(Ok(ev))) => {
-                    collect_ids_and_track_seq(
-                        &ev,
-                        &mut keep_ids,
-                        &mut keep_seq,
-                        None,
-                        "unsub keep pre",
-                    );
-                },
-                _ => {},
+            if let Ok(Some(Ok(ev))) = timeout(Duration::from_millis(1200), sub_keep.next()).await {
+                collect_ids_and_track_seq(
+                    &ev,
+                    &mut keep_ids,
+                    &mut keep_seq,
+                    None,
+                    "unsub keep pre",
+                );
             }
         }
         assert!(keep_ids.iter().any(|id| id == "keep-pre"));
@@ -107,17 +104,14 @@ async fn test_unsubscribe_during_outage_prevents_resubscribe() {
             if drop_ids.iter().any(|id| id == "drop-pre") {
                 break;
             }
-            match timeout(Duration::from_millis(1200), sub_drop.next()).await {
-                Ok(Some(Ok(ev))) => {
-                    collect_ids_and_track_seq(
-                        &ev,
-                        &mut drop_ids,
-                        &mut drop_seq,
-                        None,
-                        "unsub drop pre",
-                    );
-                },
-                _ => {},
+            if let Ok(Some(Ok(ev))) = timeout(Duration::from_millis(1200), sub_drop.next()).await {
+                collect_ids_and_track_seq(
+                    &ev,
+                    &mut drop_ids,
+                    &mut drop_seq,
+                    None,
+                    "unsub drop pre",
+                );
             }
         }
         assert!(drop_ids.iter().any(|id| id == "drop-pre"));
@@ -189,17 +183,14 @@ async fn test_unsubscribe_during_outage_prevents_resubscribe() {
             {
                 break;
             }
-            match timeout(Duration::from_millis(2000), sub_keep.next()).await {
-                Ok(Some(Ok(ev))) => {
-                    collect_ids_and_track_seq(
-                        &ev,
-                        &mut keep_resumed,
-                        &mut keep_resumed_seq,
-                        None,
-                        "unsub keep resumed",
-                    );
-                },
-                _ => {},
+            if let Ok(Some(Ok(ev))) = timeout(Duration::from_millis(2000), sub_keep.next()).await {
+                collect_ids_and_track_seq(
+                    &ev,
+                    &mut keep_resumed,
+                    &mut keep_resumed_seq,
+                    None,
+                    "unsub keep resumed",
+                );
             }
         }
         assert!(

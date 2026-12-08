@@ -33,7 +33,7 @@ pub use user_data::UserDataCommand;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum RaftCommand {
     /// Metadata operation (namespaces, tables, users, jobs)
-    Meta(MetaCommand),
+    Meta(Box<MetaCommand>),
     /// User table data operation
     UserData(UserDataCommand),
     /// Shared table data operation

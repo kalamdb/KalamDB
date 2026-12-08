@@ -174,7 +174,7 @@ impl AutoCompleter {
     pub fn new() -> Self {
         let keywords = SQL_KEYWORDS.iter().map(|s| s.to_string()).collect::<Vec<String>>();
 
-        let meta_commands = meta_command_completions().iter().cloned().collect();
+        let meta_commands = meta_command_completions().to_vec();
 
         Self {
             keywords,

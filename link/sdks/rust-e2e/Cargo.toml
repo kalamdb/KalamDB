@@ -25,3 +25,6 @@ serde_json = { workspace = true }
 [[test]]
 name = "e2e"
 path = "tests/e2e.rs"
+
+[lints.clippy]
+single_match_else = "allow"

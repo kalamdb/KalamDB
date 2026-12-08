@@ -152,7 +152,7 @@ fn cluster_test_system_namespaces_replication() {
 
     for ns in &namespaces {
         execute_on_node(&urls[0], &format!("CREATE SCHEMA {}", ns))
-            .expect(&format!("Failed to create namespace {}", ns));
+            .unwrap_or_else(|_| panic!("Failed to create namespace {}", ns));
     }
 
     // Wait for replication

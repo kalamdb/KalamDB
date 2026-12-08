@@ -951,7 +951,7 @@ impl AppContext {
 
         // Create connections manager for tests
         let connection_registry = ConnectionsManager::new(
-            (*node_id).clone(),
+            *node_id,
             Duration::from_secs(30), // client_timeout
             Duration::from_secs(10), // auth_timeout
             Duration::from_secs(5),  // heartbeat_interval

@@ -48,6 +48,18 @@ use super::{
 
 type HotFuture<'a, K, V> =
     Pin<Box<dyn Future<Output = Result<Vec<(K, V)>, KalamDbError>> + Send + 'a>>;
+
+pub(super) struct ScanWithVersionResolutionParams<'a> {
+    pub actor: Option<&'a UserId>,
+    pub filter: Option<&'a Expr>,
+    pub since_seq: Option<VersionId>,
+    pub limit: Option<usize>,
+    pub keep_deleted: bool,
+    pub cold_columns: Option<&'a [String]>,
+    pub snapshot_commit_seq: Option<VersionId>,
+    pub include_diagnostics: bool,
+    pub storage_ordinals: Option<Vec<usize>>,
+}
 type CountFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Vec<RowMetadata>, KalamDbError>> + Send + 'a>>;
 
@@ -58,7 +70,7 @@ pub(crate) trait ScopeScan: Send + Sync {
     type Context: Clone + Send + Sync + 'static;
 
     fn build_context(&self, state: &dyn Session) -> Result<Self::Context, KalamDbError>;
-    fn snapshot_of<'a>(&self, ctx: &'a Self::Context) -> Option<VersionId>;
+    fn snapshot_of(&self, ctx: &Self::Context) -> Option<VersionId>;
     fn cold_scope<'a>(&self, ctx: &'a Self::Context) -> Option<&'a UserId>;
     fn allow_columnar(&self, ctx: &Self::Context) -> bool;
     fn allow_count_fast(&self, ctx: &Self::Context) -> bool;
@@ -142,16 +154,18 @@ where
     ) -> Result<Option<(RecordBatch, usize)>, KalamDbError> {
         let scope = self.storage_user(actor)?;
         crate::versioned::columnar::run_columnar_hot_scan(
-            &self.core,
-            &self.store,
-            scope,
-            snapshot,
-            projection,
-            filter,
-            limit,
-            keep_deleted,
-            usize::MAX,
-            S::decode_version,
+            crate::versioned::columnar::ColumnarHotScanParams {
+                core: &self.core,
+                store: &self.store,
+                user_id: scope,
+                snapshot,
+                projection,
+                filter,
+                limit,
+                keep_deleted,
+                chunk_rows: usize::MAX,
+                decode_version: S::decode_version,
+            },
         )
         .await
         .map(|scanned| scanned.map(|(mut batches, visited)| (batches.remove(0), visited)))
@@ -186,34 +200,39 @@ where
     ) -> Result<Option<Vec<kalamdb_transactions::StagedMutation>>, KalamDbError> {
         let scope = self.storage_user(Some(user_id))?;
         crate::versioned::equality::plan_literal_equality_updates(
-            &self.core,
-            &self.store,
-            &self.vector_columns,
-            S::TABLE_TYPE,
-            scope,
-            transaction_id,
-            user_id,
-            snapshot_commit_seq,
-            overlay,
-            seek_column,
-            seek_value,
-            assignments,
+            crate::versioned::equality::LiteralEqualityUpdatesParams {
+                core: &self.core,
+                store: &self.store,
+                vector_columns: &self.vector_columns,
+                table_type: S::TABLE_TYPE,
+                index_user: scope,
+                transaction_id,
+                user_id,
+                snapshot_commit_seq,
+                overlay,
+                seek_column,
+                seek_value,
+                assignments,
+            },
         )
         .await
     }
 
     pub(super) async fn scan_with_version_resolution_to_kvs_result_async(
         &self,
-        actor: Option<&UserId>,
-        filter: Option<&Expr>,
-        since_seq: Option<VersionId>,
-        limit: Option<usize>,
-        keep_deleted: bool,
-        cold_columns: Option<&[String]>,
-        snapshot_commit_seq: Option<VersionId>,
-        include_diagnostics: bool,
-        storage_ordinals: Option<Vec<usize>>,
+        params: ScanWithVersionResolutionParams<'_>,
     ) -> Result<MvccScanResult<S::RowId, S::Row>, KalamDbError> {
+        let ScanWithVersionResolutionParams {
+            actor,
+            filter,
+            since_seq,
+            limit,
+            keep_deleted,
+            cold_columns,
+            snapshot_commit_seq,
+            include_diagnostics,
+            storage_ordinals,
+        } = params;
         let scope = self.storage_user(actor)?;
         let scan_limit = base::calculate_scan_limit(limit);
         let pk_name = self.primary_key_field_name();
@@ -332,7 +351,7 @@ impl ScopeScan for VersionedTable<UserScope> {
         })
     }
 
-    fn snapshot_of<'a>(&self, ctx: &'a Self::Context) -> Option<VersionId> {
+    fn snapshot_of(&self, ctx: &Self::Context) -> Option<VersionId> {
         ctx.snapshot_commit_seq
     }
     fn cold_scope<'a>(&self, ctx: &'a Self::Context) -> Option<&'a UserId> {
@@ -589,7 +608,7 @@ impl ScopeScan for VersionedTable<SharedScope> {
         })
     }
 
-    fn snapshot_of<'a>(&self, ctx: &'a Self::Context) -> Option<VersionId> {
+    fn snapshot_of(&self, ctx: &Self::Context) -> Option<VersionId> {
         ctx.snapshot_commit_seq
     }
     fn cold_scope<'a>(&self, _ctx: &'a Self::Context) -> Option<&'a UserId> {
@@ -872,17 +891,17 @@ where
         cold_columns: Option<&[String]>,
         snapshot_commit_seq: Option<VersionId>,
     ) -> Result<Vec<(S::RowId, S::Row)>, KalamDbError> {
-        self.scan_with_version_resolution_to_kvs_result_async(
-            S::storage_user(Some(user_id))?,
+        self.scan_with_version_resolution_to_kvs_result_async(ScanWithVersionResolutionParams {
+            actor: S::storage_user(Some(user_id))?,
             filter,
             since_seq,
             limit,
             keep_deleted,
             cold_columns,
             snapshot_commit_seq,
-            false,
-            None,
-        )
+            include_diagnostics: false,
+            storage_ordinals: None,
+        })
         .await
         .map(|result| result.rows)
     }
@@ -962,16 +981,18 @@ where
             return Ok(None);
         }
         crate::versioned::columnar::run_columnar_hot_scan(
-            &self.core,
-            &self.store,
-            self.scan_actor(scan_context),
-            self.snapshot_of(scan_context),
-            projection,
-            filter,
-            limit,
-            keep_deleted,
-            chunk_rows,
-            S::decode_version,
+            crate::versioned::columnar::ColumnarHotScanParams {
+                core: &self.core,
+                store: &self.store,
+                user_id: self.scan_actor(scan_context),
+                snapshot: self.snapshot_of(scan_context),
+                projection,
+                filter,
+                limit,
+                keep_deleted,
+                chunk_rows,
+                decode_version: S::decode_version,
+            },
         )
         .await
     }
@@ -1033,17 +1054,17 @@ where
         }
         let owned_cold = self.projected_cold(scan_context, cold_columns);
         let cold = owned_cold.as_deref().or(cold_columns);
-        self.scan_with_version_resolution_to_kvs_result_async(
-            self.scan_actor(scan_context),
+        self.scan_with_version_resolution_to_kvs_result_async(ScanWithVersionResolutionParams {
+            actor: self.scan_actor(scan_context),
             filter,
             since_seq,
-            self.projected_limit(scan_context, limit),
+            limit: self.projected_limit(scan_context, limit),
             keep_deleted,
-            cold,
-            self.snapshot_of(scan_context),
-            false,
-            storage_ordinals.map(|ordinals| ordinals.to_vec()),
-        )
+            cold_columns: cold,
+            snapshot_commit_seq: self.snapshot_of(scan_context),
+            include_diagnostics: false,
+            storage_ordinals: storage_ordinals.map(|ordinals| ordinals.to_vec()),
+        })
         .await
         .map(|result| result.rows)
     }
@@ -1072,17 +1093,17 @@ where
         }
         let owned_cold = self.projected_cold(scan_context, cold_columns);
         let cold = owned_cold.as_deref().or(cold_columns);
-        self.scan_with_version_resolution_to_kvs_result_async(
-            self.scan_actor(scan_context),
+        self.scan_with_version_resolution_to_kvs_result_async(ScanWithVersionResolutionParams {
+            actor: self.scan_actor(scan_context),
             filter,
             since_seq,
-            self.projected_limit(scan_context, limit),
+            limit: self.projected_limit(scan_context, limit),
             keep_deleted,
-            cold,
-            self.snapshot_of(scan_context),
-            true,
-            storage_ordinals.map(|ordinals| ordinals.to_vec()),
-        )
+            cold_columns: cold,
+            snapshot_commit_seq: self.snapshot_of(scan_context),
+            include_diagnostics: true,
+            storage_ordinals: storage_ordinals.map(|ordinals| ordinals.to_vec()),
+        })
         .await
     }
 }

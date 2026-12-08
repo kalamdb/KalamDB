@@ -297,11 +297,10 @@ impl AlterTableHandler {
         let vector_snapshot_prefix = format!("vec-{}-snapshot-", normalized_column);
 
         for listed_path in listed.paths {
-            let relative_path = if listed_path.starts_with(prefix) {
-                listed_path[prefix.len()..].trim_start_matches('/').to_string()
-            } else {
-                listed_path
-            };
+            let relative_path = listed_path
+                .strip_prefix(prefix)
+                .map(|rest| rest.trim_start_matches('/').to_string())
+                .unwrap_or(listed_path);
 
             let is_current_snapshot = (relative_path.starts_with(&vector_snapshot_prefix)
                 && relative_path.ends_with(".vix"))
@@ -1156,17 +1155,32 @@ fn eq_names(left: &[String], right: &[String]) -> bool {
 /// foreign key. The names are already `Ident` values from `KalamParser` /
 /// `KalamDbDialect` (`TableConstraint::ForeignKey`). This function does not
 /// parse SQL.
-fn align_foreign_key_columns(
-    app_context: &Arc<AppContext>,
-    table_def: &mut TableDefinition,
-    name: &str,
-    columns: &[String],
-    referenced_namespace: &SchemaId,
-    referenced_table: &TableName,
-    referenced_columns: &[String],
+struct AlignForeignKeyColumnsParams<'a> {
+    app_context: &'a Arc<AppContext>,
+    table_def: &'a mut TableDefinition,
+    name: &'a str,
+    columns: &'a [String],
+    referenced_namespace: &'a SchemaId,
+    referenced_table: &'a TableName,
+    referenced_columns: &'a [String],
     on_update: ForeignKeyAction,
     on_delete: ForeignKeyAction,
+}
+
+fn align_foreign_key_columns(
+    params: AlignForeignKeyColumnsParams<'_>,
 ) -> Result<(String, bool), KalamDbError> {
+    let AlignForeignKeyColumnsParams {
+        app_context,
+        table_def,
+        name,
+        columns,
+        referenced_namespace,
+        referenced_table,
+        referenced_columns,
+        on_update,
+        on_delete,
+    } = params;
     let summary = format!(
         "ADD FOREIGN KEY ({}) REFERENCES {}",
         columns.join(", "),
@@ -1295,7 +1309,7 @@ fn apply_alter_operation(
                     column_name
                 )));
             }
-            let kalam_type = data_type.clone();
+            let kalam_type = *data_type;
             let default = default_value.clone().unwrap_or(ColumnDefault::None);
             crate::helpers::table_creation::validate_column_default(app_context, &default)?;
             if table_def.next_column_id > u64::from(u16::MAX) {
@@ -1415,7 +1429,7 @@ fn apply_alter_operation(
                 })?;
 
             let prev_logical_type = col.logical_type.clone();
-            let new_type = new_data_type.clone();
+            let new_type = *new_data_type;
             col.set_data_type(new_type);
             if let Some(type_ref) = type_ref {
                 crate::helpers::table_creation::apply_column_type_ref(
@@ -1641,7 +1655,7 @@ fn apply_alter_operation(
             referenced_columns,
             on_update,
             on_delete,
-        } => align_foreign_key_columns(
+        } => align_foreign_key_columns(AlignForeignKeyColumnsParams {
             app_context,
             table_def,
             name,
@@ -1649,9 +1663,9 @@ fn apply_alter_operation(
             referenced_namespace,
             referenced_table,
             referenced_columns,
-            *on_update,
-            *on_delete,
-        ),
+            on_update: *on_update,
+            on_delete: *on_delete,
+        }),
         ColumnOperation::DropConstraint { name } => {
             // A primary key cannot be removed on its own: every table keeps one.
             // `DROP CONSTRAINT {table}_pkey` is acknowledged, and the following
@@ -1851,7 +1865,7 @@ fn apply_table_property_updates(
             }
             if let Some(compression) = &updates.compression {
                 changed |= &opts.compression != compression;
-                opts.compression = compression.clone();
+                opts.compression = *compression;
                 changes.push(format!("COMPRESSION={}", compression));
             }
 
@@ -1878,7 +1892,7 @@ fn apply_table_property_updates(
             }
             if let Some(compression) = &updates.compression {
                 changed |= &opts.compression != compression;
-                opts.compression = compression.clone();
+                opts.compression = *compression;
                 changes.push(format!("COMPRESSION={}", compression));
             }
 
@@ -2072,17 +2086,17 @@ async fn apply_alter_data_migrations(
                             Some(ColumnDefault::Literal(json_val));
                     } else {
                         let col_name = new_def.columns[col_idx].column_name.clone();
-                        backfill_volatile_added_column(
+                        backfill_volatile_added_column(BackfillVolatileAddedColumnParams {
                             app_context,
                             context,
                             table_id,
                             prev_def,
                             new_def,
-                            &new_arrow_schema,
-                            &col_name,
+                            new_arrow_schema: &new_arrow_schema,
+                            col_name: &col_name,
                             new_field,
                             call,
-                        )
+                        })
                         .await?;
                     }
                 },
@@ -2338,17 +2352,32 @@ fn table_has_live_rows(
     }
 }
 
+struct BackfillVolatileAddedColumnParams<'a> {
+    app_context: &'a Arc<AppContext>,
+    context: &'a ExecutionContext,
+    table_id: &'a TableId,
+    prev_def: &'a TableDefinition,
+    new_def: &'a TableDefinition,
+    new_arrow_schema: &'a datafusion::arrow::datatypes::SchemaRef,
+    col_name: &'a str,
+    new_field: &'a datafusion::arrow::datatypes::Field,
+    call: &'a kalamdb_commons::models::RoutineCall,
+}
+
 async fn backfill_volatile_added_column(
-    app_context: &Arc<AppContext>,
-    context: &ExecutionContext,
-    table_id: &TableId,
-    prev_def: &TableDefinition,
-    new_def: &TableDefinition,
-    new_arrow_schema: &datafusion::arrow::datatypes::SchemaRef,
-    col_name: &str,
-    new_field: &datafusion::arrow::datatypes::Field,
-    call: &kalamdb_commons::models::RoutineCall,
+    params: BackfillVolatileAddedColumnParams<'_>,
 ) -> Result<(), KalamDbError> {
+    let BackfillVolatileAddedColumnParams {
+        app_context,
+        context,
+        table_id,
+        prev_def,
+        new_def,
+        new_arrow_schema,
+        col_name,
+        new_field,
+        call,
+    } = params;
     let Some(pk_col) = prev_def
         .columns
         .iter()

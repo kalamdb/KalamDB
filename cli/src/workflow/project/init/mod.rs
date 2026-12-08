@@ -165,7 +165,7 @@ where
 
     let config =
         build_config(&name, schema_mode, &languages, server_mode, &server_url, package_manager)?;
-    config.validate().map_err(|error| map_init_config_validation_error(error))?;
+    config.validate().map_err(map_init_config_validation_error)?;
     if let Some(connection) = config.connection.get("dev") {
         if connection.namespace.as_str() != name {
             output.detail(format!(
@@ -336,7 +336,7 @@ mod tests {
     use super::*;
     use crate::{
         config::WorkflowLoggingPolicy,
-        workflow::{project::ts::SKIP_PACKAGE_INSTALL_ENV, test_support::with_test_env_var},
+        workflow::{project::ts::SKIP_PACKAGE_INSTALL_ENV, test_support::env_lock},
     };
 
     fn block_on_init<T>(future: impl std::future::Future<Output = T>) -> T {
@@ -345,7 +345,7 @@ mod tests {
 
     #[test]
     fn init_scaffolds_project_files() {
-        with_test_env_var(SKIP_PACKAGE_INSTALL_ENV, "1", || {
+        env_lock::with_var(SKIP_PACKAGE_INSTALL_ENV, "1", || {
             let temp = TempDir::new().unwrap();
             let output = WorkflowOutput::new(false, WorkflowLoggingPolicy::disabled());
             block_on_init(run_init(
@@ -396,7 +396,7 @@ mod tests {
 
     #[test]
     fn init_creates_project_env_file_and_ignores_it() {
-        with_test_env_var(SKIP_PACKAGE_INSTALL_ENV, "1", || {
+        env_lock::with_var(SKIP_PACKAGE_INSTALL_ENV, "1", || {
             let temp = TempDir::new().unwrap();
             let output = WorkflowOutput::new(false, WorkflowLoggingPolicy::disabled());
             block_on_init(run_init(
@@ -440,7 +440,7 @@ mod tests {
 
     #[test]
     fn init_dart_project_omits_package_manager_from_kalam_toml() {
-        with_test_env_var(SKIP_PACKAGE_INSTALL_ENV, "1", || {
+        env_lock::with_var(SKIP_PACKAGE_INSTALL_ENV, "1", || {
             let temp = TempDir::new().unwrap();
             let output = WorkflowOutput::new(false, WorkflowLoggingPolicy::disabled());
 
@@ -514,7 +514,7 @@ mod tests {
 
     #[test]
     fn init_normalizes_namespace_for_hyphenated_project_name() {
-        with_test_env_var(SKIP_PACKAGE_INSTALL_ENV, "1", || {
+        env_lock::with_var(SKIP_PACKAGE_INSTALL_ENV, "1", || {
             let temp = TempDir::new().unwrap();
             let output = WorkflowOutput::new(false, WorkflowLoggingPolicy::disabled());
             block_on_init(run_init(
@@ -547,7 +547,7 @@ mod tests {
 
     #[test]
     fn remote_server_mode_disables_auto_start_db() {
-        with_test_env_var(SKIP_PACKAGE_INSTALL_ENV, "1", || {
+        env_lock::with_var(SKIP_PACKAGE_INSTALL_ENV, "1", || {
             let temp = TempDir::new().unwrap();
             let output = WorkflowOutput::new(false, WorkflowLoggingPolicy::disabled());
             block_on_init(run_init(

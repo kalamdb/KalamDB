@@ -141,6 +141,16 @@ fn read_export_metadata<R: Read + Seek>(
     Ok(metadata)
 }
 
+fn is_safe_zip_entry(value: &str) -> bool {
+    if value.is_empty() || value.starts_with('/') || value.contains('\\') {
+        return false;
+    }
+
+    Path::new(value)
+        .components()
+        .all(|component| matches!(component, Component::Normal(_)))
+}
+
 #[cfg(test)]
 mod tests {
     use kalamdb_commons::{
@@ -188,14 +198,4 @@ mod tests {
         assert_eq!(second.data, b"bbbb");
         assert!(reader.read_next_file().expect("read").is_none());
     }
-}
-
-fn is_safe_zip_entry(value: &str) -> bool {
-    if value.is_empty() || value.starts_with('/') || value.contains('\\') {
-        return false;
-    }
-
-    Path::new(value)
-        .components()
-        .all(|component| matches!(component, Component::Normal(_)))
 }

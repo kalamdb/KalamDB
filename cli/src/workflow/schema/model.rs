@@ -41,7 +41,11 @@ impl LanguageTarget {
 /// Canonical target names for error messages, derived from [`LanguageTarget::ALL`]
 /// so the list cannot drift when a language is added.
 pub fn supported_languages_hint() -> String {
-    LanguageTarget::ALL.iter().map(|language| language.as_str()).collect::<Vec<_>>().join(", ")
+    LanguageTarget::ALL
+        .iter()
+        .map(|language| language.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 pub fn parse_language_list(values: &[String]) -> Vec<LanguageTarget> {

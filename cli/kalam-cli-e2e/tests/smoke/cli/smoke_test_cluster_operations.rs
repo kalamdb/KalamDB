@@ -54,10 +54,10 @@ fn query_count_on_url(base_url: &str, sql: &str) -> i64 {
             client.execute_query(&sql, None, None, None).await
         })
         .map(|response| {
-            let result = response.results.get(0).expect("Missing query result for count");
+            let result = response.results.first().expect("Missing query result for count");
             let rows =
-                result.rows.as_ref().and_then(|rows| rows.get(0)).expect("Missing count row");
-            let value = rows.get(0).expect("Missing count column");
+                result.rows.as_ref().and_then(|rows| rows.first()).expect("Missing count row");
+            let value = rows.first().expect("Missing count column");
             let unwrapped = extract_typed_value(value);
             match unwrapped {
                 serde_json::Value::String(s) => s.parse::<i64>().expect("Invalid count string"),

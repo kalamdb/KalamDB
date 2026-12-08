@@ -37,7 +37,19 @@ pub enum ApplierError {
 
     /// Structured error carried through Raft without rendering it early.
     #[error(transparent)]
-    Coded(#[from] kalamdb_commons::CodedError),
+    Coded(Box<kalamdb_commons::CodedError>),
+}
+
+impl From<kalamdb_commons::CodedError> for ApplierError {
+    fn from(error: kalamdb_commons::CodedError) -> Self {
+        Self::Coded(Box::new(error))
+    }
+}
+
+impl From<Box<kalamdb_commons::CodedError>> for ApplierError {
+    fn from(error: Box<kalamdb_commons::CodedError>) -> Self {
+        Self::Coded(error)
+    }
 }
 
 impl ApplierError {
@@ -58,7 +70,7 @@ impl ApplierError {
 
     pub fn from_raft_message(message: &str) -> Self {
         match kalamdb_commons::CodedError::decode(message) {
-            Some(error) => Self::Coded(error),
+            Some(error) => Self::Coded(Box::new(error)),
             None => Self::Raft(message.to_string()),
         }
     }
@@ -73,7 +85,7 @@ impl ApplierError {
 
     pub fn into_coded(self) -> kalamdb_commons::CodedError {
         match self {
-            Self::Coded(error) => error,
+            Self::Coded(error) => *error,
             other => kalamdb_commons::CodedError::detail(other.to_string()),
         }
     }

@@ -506,10 +506,10 @@ impl ConnectionsManager {
         let mut sent = false;
 
         for state in self.connections.iter() {
-            if state.user_id() == Some(user_id) {
-                if state.notification_tx.try_send(Arc::clone(&notification)).is_ok() {
-                    sent = true;
-                }
+            if state.user_id() == Some(user_id)
+                && state.notification_tx.try_send(Arc::clone(&notification)).is_ok()
+            {
+                sent = true;
             }
         }
 
@@ -648,8 +648,7 @@ impl ConnectionsManager {
             });
         }
 
-        live_queries
-            .sort_by(|left, right| left.live_id.to_string().cmp(&right.live_id.to_string()));
+        live_queries.sort_by_key(|left| left.live_id.to_string());
         live_queries
     }
 
@@ -1275,8 +1274,8 @@ mod tests {
         let mut receivers = Vec::new();
 
         for i in 0..subscriber_count {
-            let conn_id = ConnectionId::new(&format!("conn_{}", i));
-            let user_id = UserId::new(&format!("user_{}", i));
+            let conn_id = ConnectionId::new(format!("conn_{}", i));
+            let user_id = UserId::new(format!("user_{}", i));
             let live_id = LiveQueryId::new(user_id, conn_id.clone(), format!("sub_{}", i));
 
             let _reg = registry
@@ -1319,8 +1318,8 @@ mod tests {
         let mut receivers = Vec::with_capacity(subscriber_count);
 
         for i in 0..subscriber_count {
-            let conn_id = ConnectionId::new(&format!("perf_conn_{}", i));
-            let user_id = UserId::new(&format!("perf_user_{}", i));
+            let conn_id = ConnectionId::new(format!("perf_conn_{}", i));
+            let user_id = UserId::new(format!("perf_user_{}", i));
             let live_id = LiveQueryId::new(user_id, conn_id.clone(), format!("perf_sub_{}", i));
 
             let _reg = registry
@@ -1386,8 +1385,8 @@ mod tests {
                 let registry = Arc::clone(&registry);
                 let table_id = table_id.clone();
                 tokio::spawn(async move {
-                    let conn_id = ConnectionId::new(&format!("parallel_conn_{}", i));
-                    let user_id = UserId::new(&format!("parallel_user_{}", i));
+                    let conn_id = ConnectionId::new(format!("parallel_conn_{}", i));
+                    let user_id = UserId::new(format!("parallel_user_{}", i));
                     registry
                         .register_connection(conn_id.clone(), ConnectionInfo::new(None))
                         .unwrap();

@@ -485,15 +485,15 @@ mod tests {
 
     #[test]
     fn test_staging_directory_guard_cleans_up_on_early_return() {
-        let staging_dir = std::env::temp_dir()
-            .join(format!("kalamdb-staging-guard-{}", uuid::Uuid::new_v4()));
+        let staging_dir =
+            std::env::temp_dir().join(format!("kalamdb-staging-guard-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&staging_dir).unwrap();
         std::fs::write(staging_dir.join("upload"), b"rejected body").unwrap();
 
-        let result: Result<(), ()> = (|| {
+        let result: Result<(), ()> = {
             let _guard = StagingDirectoryGuard::new(staging_dir.clone());
             Err(())
-        })();
+        };
 
         assert!(result.is_err());
         assert!(!staging_dir.exists());

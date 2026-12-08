@@ -298,7 +298,16 @@ async fn scan_returns_arrow_batches() {
     let session = client.open_session(None, Some("app")).await.expect("open session");
 
     let response = client
-        .scan("app", "messages", "shared", &session.session_id, None, vec![], None, vec![])
+        .scan(kalam_pg_client::ScanParams {
+            namespace: "app",
+            table_name: "messages",
+            table_type: "shared",
+            session_id: &session.session_id,
+            user_id: None,
+            columns: vec![],
+            limit: None,
+            filters: vec![],
+        })
         .await
         .expect("scan");
 
@@ -326,16 +335,16 @@ async fn scan_with_projection_and_limit() {
     let session = client.open_session(None, Some("app")).await.expect("open session");
 
     let response = client
-        .scan(
-            "app",
-            "messages",
-            "shared",
-            &session.session_id,
-            None,
-            vec!["id".to_string()],
-            Some(1),
-            vec![],
-        )
+        .scan(kalam_pg_client::ScanParams {
+            namespace: "app",
+            table_name: "messages",
+            table_type: "shared",
+            session_id: &session.session_id,
+            user_id: None,
+            columns: vec!["id".to_string()],
+            limit: Some(1),
+            filters: vec![],
+        })
         .await
         .expect("scan with projection");
 
@@ -355,7 +364,16 @@ async fn scan_follows_leader_redirect_hint() {
     let session = client.open_session(None, Some("app")).await.expect("open session");
 
     let response = client
-        .scan("app", "messages", "shared", &session.session_id, None, vec![], None, vec![])
+        .scan(kalam_pg_client::ScanParams {
+            namespace: "app",
+            table_name: "messages",
+            table_type: "shared",
+            session_id: &session.session_id,
+            user_id: None,
+            columns: vec![],
+            limit: None,
+            filters: vec![],
+        })
         .await
         .expect("scan should follow leader redirect");
 

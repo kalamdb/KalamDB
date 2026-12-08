@@ -283,12 +283,12 @@ impl TransactionCoordinator {
             .entry(transaction_id.clone())
             .or_insert_with(|| TransactionWriteSet::new(transaction_id.clone()));
 
-        for (mutation, estimated_bytes) in mutations.into_iter().zip(estimated_sizes.into_iter()) {
+        for (mutation, estimated_bytes) in mutations.into_iter().zip(estimated_sizes) {
             write_set.stage_with_estimated_size(mutation, estimated_bytes);
         }
 
         handle.record_staged_write_batch(
-            touched_tables.into_iter(),
+            touched_tables,
             write_set.affected_rows(),
             write_set.buffer_bytes,
         );
@@ -367,10 +367,12 @@ impl TransactionCoordinator {
             Err(error) => {
                 self.abort_open_commit(&owner_key, transaction_id);
                 let source = error.into_coded();
-                return Err(KalamDbError::Coded(source.with_context(
-                    kalamdb_commons::ErrorCode::CommitFailed,
-                    [kalamdb_commons::ErrorArg::text(transaction_id.to_string())],
-                )));
+                return Err(source
+                    .with_context(
+                        kalamdb_commons::ErrorCode::CommitFailed,
+                        [kalamdb_commons::ErrorArg::text(transaction_id.to_string())],
+                    )
+                    .into());
             },
         };
 
@@ -1110,7 +1112,10 @@ impl kalamdb_transactions::TransactionEngine for TransactionCoordinator {
         TransactionCoordinator::commit(self, transaction_id)
             .await
             .map(|_| ())
-            .map_err(kalamdb_transactions::TransactionEngineError::operation)
+            .map_err(|error| kalamdb_transactions::TransactionEngineError::Sql {
+                sqlstate: error.sqlstate(),
+                message: error.user_message().into_owned(),
+            })
     }
 
     async fn rollback(

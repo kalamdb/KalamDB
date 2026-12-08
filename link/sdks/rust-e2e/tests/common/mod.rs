@@ -11,7 +11,6 @@ use std::{
 
 use kalamdb_configs::ServerConfig;
 use kalamdb_server::lifecycle::RunningTestHttpServer;
-use reqwest::Client;
 use serde_json::json;
 use tempfile::TempDir;
 use tokio::{
@@ -149,7 +148,12 @@ async fn ensure_server_setup(
     base_url: &str,
     root_password: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let client = ({ ensure_rustls_crypto_provider(); reqwest::Client::builder() }).timeout(AUTO_SERVER_HTTP_TIMEOUT).build()?;
+    let client = {
+        ensure_rustls_crypto_provider();
+        reqwest::Client::builder()
+    }
+    .timeout(AUTO_SERVER_HTTP_TIMEOUT)
+    .build()?;
     let deadline = Instant::now() + AUTO_SERVER_READY_TIMEOUT;
     let mut last_err = String::new();
 
@@ -223,7 +227,12 @@ async fn fetch_access_token(
     username: &str,
     password: &str,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let client = ({ ensure_rustls_crypto_provider(); reqwest::Client::builder() }).timeout(AUTO_SERVER_HTTP_TIMEOUT).build()?;
+    let client = {
+        ensure_rustls_crypto_provider();
+        reqwest::Client::builder()
+    }
+    .timeout(AUTO_SERVER_HTTP_TIMEOUT)
+    .build()?;
     let deadline = Instant::now() + AUTO_SERVER_READY_TIMEOUT;
     let mut last_err = String::new();
 
@@ -382,14 +391,14 @@ pub fn isolated_server_url() -> &'static str {
 
 pub async fn is_server_running() -> bool {
     // Use the status endpoint which doesn't require authentication
-    match ({
+    match {
         ensure_rustls_crypto_provider();
         reqwest::Client::builder().build().expect("HTTP client")
-    })
-        .get(format!("{}/v1/api/auth/status", server_url()))
-        .timeout(Duration::from_secs(2))
-        .send()
-        .await
+    }
+    .get(format!("{}/v1/api/auth/status", server_url()))
+    .timeout(Duration::from_secs(2))
+    .send()
+    .await
     {
         Ok(resp) => resp.status().is_success() || resp.status().as_u16() == 428,
         Err(_) => false,

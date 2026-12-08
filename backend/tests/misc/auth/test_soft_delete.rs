@@ -370,7 +370,7 @@ async fn test_count_excludes_deleted_rows() {
                 .find(|(k, _)| k.to_lowercase() == "count" || k.contains("COUNT(*)"))
                 .map(|(_, v)| v)
         })
-        .expect(&format!("Missing count column. Available columns: {:?}", rows[0].keys()));
+        .unwrap_or_else(|| panic!("Missing count column. Available columns: {:?}", rows[0].keys()));
 
     let count = match count_val.inner() {
         serde_json::Value::Number(n) => n.as_i64().unwrap(),
@@ -412,10 +412,9 @@ async fn test_count_excludes_deleted_rows() {
                     .find(|(k, _)| k.to_lowercase() == "count" || k.contains("COUNT(*)"))
                     .map(|(_, v)| v)
             })
-            .expect(&format!(
-                "Missing count column after delete. Available columns: {:?}",
-                rows[0].keys()
-            ));
+            .unwrap_or_else(|| {
+                panic!("Missing count column after delete. Available columns: {:?}", rows[0].keys())
+            });
 
         let current = match count_val.inner() {
             serde_json::Value::Number(n) => n.as_i64().unwrap(),

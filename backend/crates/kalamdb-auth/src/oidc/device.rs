@@ -85,6 +85,12 @@ impl DeviceBrokerState {
     }
 }
 
+impl Default for DeviceBrokerState {
+    fn default() -> Self {
+        Self::new(1024)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -113,11 +119,5 @@ mod tests {
             token_result: None,
             message: None,
         }
-    }
-}
-
-impl Default for DeviceBrokerState {
-    fn default() -> Self {
-        Self::new(1024)
     }
 }

@@ -481,7 +481,7 @@ impl CLISession {
             builder = builder.auto_offset_reset(auto_offset);
         }
 
-        let mut consumer = builder.build().map_err(|e| CLIError::LinkError(e))?;
+        let mut consumer = builder.build().map_err(CLIError::LinkError)?;
 
         // Print header
         println!("{}", format!("Consuming from topic: {}", topic).bright_green().bold());

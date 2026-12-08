@@ -18,6 +18,7 @@ pub use permissions::{
     check_shared_table_access, check_shared_table_write_access, check_system_table_access,
     check_system_table_access_by_name, check_user_table_access, check_user_table_write_access,
     extract_full_user_context, extract_session_context, extract_user_context, extract_user_id,
-    extract_user_role, session_error_to_datafusion, PermissionChecker,
+    extract_user_role, missing_partition_user, session_error_to_datafusion, PermissionChecker,
+    PARTITION_USER_REQUIRED,
 };
 pub use secured_provider::{secure_provider, SecuredSystemTableProvider};

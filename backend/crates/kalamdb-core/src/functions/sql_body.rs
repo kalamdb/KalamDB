@@ -174,20 +174,22 @@ async fn eval_plpgsql_bool(
     Ok(matches!(val.value, ScalarValue::Boolean(Some(true))))
 }
 
-pub(super) fn execute_plpgsql_block<'a>(
-    executor: &'a crate::sql::executor::SqlExecutor,
-    ctx: &'a ExecutionContext,
-    routine: &'a CatalogRoutine,
-    block_sql: &'a str,
-    env_args: &'a mut Vec<(kalamdb_system::CatalogRoutineParameter, RoutineValue)>,
-) -> std::pin::Pin<
+type PlpgsqlBlockFuture<'a> = std::pin::Pin<
     Box<
         dyn std::future::Future<
                 Output = Result<(Option<RoutineValue>, Option<ExecutionResult>), KalamDbError>,
             > + Send
             + 'a,
     >,
-> {
+>;
+
+pub(super) fn execute_plpgsql_block<'a>(
+    executor: &'a crate::sql::executor::SqlExecutor,
+    ctx: &'a ExecutionContext,
+    routine: &'a CatalogRoutine,
+    block_sql: &'a str,
+    env_args: &'a mut Vec<(kalamdb_system::CatalogRoutineParameter, RoutineValue)>,
+) -> PlpgsqlBlockFuture<'a> {
     Box::pin(async move {
         let statements = split_plpgsql_statements(block_sql);
         let mut last_result = None;
@@ -387,7 +389,7 @@ fn substitute_sql_routine_parameters(
     if named.is_empty() {
         return sql.to_string();
     }
-    named.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+    named.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
 
     let mut out = String::with_capacity(sql.len() + 16);
     let bytes = sql.as_bytes();

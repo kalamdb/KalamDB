@@ -1,11 +1,21 @@
-use std::sync::Arc;
+use std::{ops::ControlFlow, sync::Arc};
 
+use datafusion::sql::sqlparser::ast::{Query, SetExpr, Statement, TableFactor, Visit, Visitor};
 use kalamdb_backend::manager::{BackendSessionError, BackendSessionManager};
+use kalamdb_commons::{
+    models::{TransactionId, UserId},
+    schemas::TableType,
+    Role,
+};
 use kalamdb_core::{
     app_context::AppContext,
-    sql::{executor::PreparedExecutionStatement, ExecutionContext, ScalarValue, SqlExecutor},
+    sql::{
+        executor::PreparedExecutionStatement, ExecutionContext, ScalarValue, SqlExecutor,
+        SqlImpersonationService,
+    },
 };
-use kalamdb_sql::classifier::SqlStatementKind;
+use kalamdb_session::session_settings::LOCAL_USER_SETTING;
+use kalamdb_sql::{classifier::SqlStatementKind, PostgresSetting};
 use pgwire::{
     api::{
         portal::Format,
@@ -40,6 +50,7 @@ pub(crate) fn execution_context_for_wire(
         state.current_schema(),
         app_context.base_session_context(),
     )
+    .with_missing_partition_user(state.auth().role != Role::User)
     .with_request_id(state.wire_request_id().to_owned())
     .with_session_config(state.session_config());
     // `with_postgres_star` is the plan-cache boundary. HTTP SQL leaves the flag
@@ -104,6 +115,10 @@ impl WireSqlExecutor {
             return Ok(None);
         };
 
+        // Scoped statements must take the same authorization path as individual executes.
+        if local_user(state, Some(&transaction_id)).is_some() {
+            return Ok(None);
+        }
         let context = self.execution_context(state).with_transaction_id(transaction_id.clone());
         let mut metadata = Vec::with_capacity(statements.len());
         let mut table_id = None;
@@ -153,6 +168,51 @@ impl WireSqlExecutor {
         }
     }
 
+    pub(crate) async fn prepare_statement(
+        app_context: &Arc<AppContext>,
+        executor: &SqlExecutor,
+        state: &WireConnectionState,
+        sql: &str,
+    ) -> PgWireResult<(PreparedExecutionStatement, Option<UserId>, ExecutionContext)> {
+        let mut context = execution_context_for_wire(app_context, state);
+        let envelope = if kalamdb_sql::execute_as::is_execute_as(sql) {
+            kalamdb_sql::execute_as::parse_execute_as(sql).map_err(|error| {
+                PgWireError::UserError(Box::new(error_info("ERROR", "42601", error)))
+            })?
+        } else {
+            None
+        };
+        let target = if let Some(envelope) = &envelope {
+            let target = resolve_delegate(app_context, state, &envelope.username).await?;
+            context = context
+                .with_effective_identity(target.clone(), Role::User)
+                .with_missing_partition_user(false);
+            Some(target)
+        } else {
+            None
+        };
+        let statement = envelope.as_ref().map_or(sql, |envelope| envelope.inner_sql.as_str());
+        let metadata =
+            executor.prepare_statement_metadata(statement, &context).map_err(|error| {
+                PgWireError::UserError(Box::new(error_info("ERROR", "42601", error.user_message())))
+            })?;
+        if target.is_some() {
+            require_user_statement(app_context, &metadata, &context)?;
+        }
+        if target.is_none() {
+            if let Some((transaction, user)) = state.session_config().authorized_local_user() {
+                let active =
+                    app_context.backend_session_manager().transaction_id(state.session_id());
+                if matches!(active, Ok(Some(id)) if id == transaction) {
+                    context = context
+                        .with_effective_identity(user, Role::User)
+                        .with_missing_partition_user(false);
+                }
+            }
+        }
+        Ok((metadata, target, context))
+    }
+
     pub async fn execute_metadata(
         &self,
         state: &WireConnectionState,
@@ -160,7 +220,8 @@ impl WireSqlExecutor {
         params: Vec<ScalarValue>,
         column_format: Option<&Format>,
     ) -> PgWireResult<Vec<Response>> {
-        self.execute_metadata_with_layout(state, metadata, params, column_format, None).await
+        self.execute_metadata_with_layout(state, metadata, params, column_format, None, None)
+            .await
     }
 
     pub(crate) async fn execute_metadata_with_layout(
@@ -170,6 +231,7 @@ impl WireSqlExecutor {
         params: Vec<ScalarValue>,
         column_format: Option<&Format>,
         cached_layout: Option<&CachedWireResultLayout>,
+        delegated_user: Option<&UserId>,
     ) -> PgWireResult<Vec<Response>> {
         if let Some(control) = connection_transaction_control(metadata) {
             return self.execute_connection_transaction(state, control).await;
@@ -198,7 +260,104 @@ impl WireSqlExecutor {
             }
         };
 
+        if let Some((value, local)) = user_setting(metadata) {
+            let result = self.set_local_user(state, transaction_id.as_ref(), value, local).await;
+            return match result {
+                Ok(()) => Ok(vec![Response::Execution(Tag::new("SET"))]),
+                Err(error) => self.statement_error(state, error),
+            };
+        }
+
         let mut exec_ctx = self.execution_context(state);
+        let selected_user = local_user(state, transaction_id.as_ref());
+        let scoped_metadata;
+        let metadata = if let Some(user) = selected_user.filter(|_| !is_rollback_to_savepoint) {
+            if delegated_user.is_some() {
+                return self.statement_error(
+                    state,
+                    local_user_error(
+                        "0A000",
+                        "EXECUTE AS cannot be combined with SET LOCAL kalam.user_id",
+                    ),
+                );
+            }
+            if let Err(error) = resolve_local_user(&self.app_context, state, user.as_str()).await {
+                return self.statement_error(state, error);
+            }
+            exec_ctx = exec_ctx
+                .with_effective_identity(user, Role::User)
+                .with_missing_partition_user(false);
+            scoped_metadata = match self
+                .sql_executor
+                .prepare_statement_metadata(&metadata.sql, &exec_ctx)
+            {
+                Ok(metadata) => metadata,
+                Err(error) => {
+                    return self
+                        .statement_error(state, local_user_error("42501", error.user_message()))
+                },
+            };
+            // Re-check DML against the table resolved under the current search_path.
+            if matches!(
+                scoped_metadata.classified_statement.as_ref().map(|statement| statement.kind()),
+                Some(
+                    SqlStatementKind::Insert(_)
+                        | SqlStatementKind::Update(_)
+                        | SqlStatementKind::Delete(_),
+                )
+            ) {
+                if let Err(error) =
+                    require_user_statement(&self.app_context, &scoped_metadata, &exec_ctx)
+                {
+                    return match error {
+                        PgWireError::UserError(error) => {
+                            self.mark_statement_failed_if_in_block(state);
+                            Ok(vec![Response::Error(error)])
+                        },
+                        other => Err(other),
+                    };
+                }
+            }
+            &scoped_metadata
+        } else if let Some(user) = delegated_user {
+            // Re-prepare under the current session search_path so unqualified DML cannot
+            // keep a Parse-time USER/STREAM table_id while Execute resolves a SHARED table.
+            let user_id = match resolve_delegate(&self.app_context, state, user.as_str()).await {
+                Ok(user_id) => user_id,
+                Err(PgWireError::UserError(error)) => {
+                    self.mark_statement_failed_if_in_block(state);
+                    return Ok(vec![Response::Error(error)]);
+                },
+                Err(error) => return Err(error),
+            };
+            exec_ctx = exec_ctx
+                .with_effective_identity(user_id, Role::User)
+                .with_missing_partition_user(false);
+            scoped_metadata = match self
+                .sql_executor
+                .prepare_statement_metadata(&metadata.sql, &exec_ctx)
+            {
+                Ok(metadata) => metadata,
+                Err(error) => {
+                    return self
+                        .statement_error(state, local_user_error("42501", error.user_message()))
+                },
+            };
+            if let Err(error) =
+                require_user_statement(&self.app_context, &scoped_metadata, &exec_ctx)
+            {
+                return match error {
+                    PgWireError::UserError(error) => {
+                        self.mark_statement_failed_if_in_block(state);
+                        Ok(vec![Response::Error(error)])
+                    },
+                    other => Err(other),
+                };
+            }
+            &scoped_metadata
+        } else {
+            metadata
+        };
         if let Some(transaction_id) = transaction_id {
             exec_ctx = exec_ctx.with_transaction_id(transaction_id);
         }
@@ -237,25 +396,91 @@ impl WireSqlExecutor {
         state: &WireConnectionState,
         sql: &str,
     ) -> PgWireResult<Vec<Response>> {
-        let exec_ctx = self.execution_context(state);
-        let metadata = match self.sql_executor.prepare_statement_metadata(sql, &exec_ctx) {
-            Ok(metadata) => metadata,
-            Err(error) => {
-                return Ok(vec![Response::Error(Box::new(error_info(
-                    "ERROR",
-                    "42601",
-                    error.user_message(),
-                )))]);
+        let prepared =
+            Self::prepare_statement(&self.app_context, &self.sql_executor, state, sql).await;
+        let (metadata, target, _) = match prepared {
+            Ok(prepared) => prepared,
+            Err(PgWireError::UserError(error)) => {
+                self.mark_statement_failed_if_in_block(state);
+                return Ok(vec![Response::Error(error)]);
             },
+            Err(error) => return Err(error),
         };
-        self.execute_metadata(state, &metadata, Vec::new(), None).await
+        self.execute_metadata_with_layout(state, &metadata, Vec::new(), None, None, target.as_ref())
+            .await
+    }
+
+    async fn set_local_user(
+        &self,
+        state: &WireConnectionState,
+        transaction: Option<&TransactionId>,
+        value: Option<&str>,
+        local: bool,
+    ) -> PgWireResult<()> {
+        if !local {
+            return Err(local_user_error("0A000", "kalam.user_id requires SET LOCAL"));
+        }
+        let transaction = transaction.ok_or_else(|| {
+            local_user_error("25000", "SET LOCAL kalam.user_id requires an explicit transaction")
+        })?;
+        let user = match value {
+            Some(value) => Some(resolve_local_user(&self.app_context, state, value).await?),
+            None => None,
+        };
+        state.session_config().set_authorized_local_user(transaction, user);
+        Ok(())
+    }
+
+    fn statement_error(
+        &self,
+        state: &WireConnectionState,
+        error: PgWireError,
+    ) -> PgWireResult<Vec<Response>> {
+        match error {
+            PgWireError::UserError(error) => {
+                self.mark_statement_failed_if_in_block(state);
+                Ok(vec![Response::Error(error)])
+            },
+            error => Err(error),
+        }
+    }
+
+    pub(crate) fn current_local_scope(
+        &self,
+        state: &WireConnectionState,
+    ) -> Option<(TransactionId, UserId)> {
+        let (transaction, user) = state.session_config().authorized_local_user()?;
+        let active = self.session_manager.transaction_id(state.session_id());
+        matches!(active, Ok(Some(id)) if id == transaction).then_some((transaction, user))
+    }
+
+    pub(crate) async fn check_suspended_scope(
+        &self,
+        state: &WireConnectionState,
+        portal: &str,
+    ) -> PgWireResult<()> {
+        let scope = self.current_local_scope(state);
+        if scope != state.suspended_scope(portal) {
+            self.mark_statement_failed_if_in_block(state);
+            return Err(local_user_error("34000", "portal user context changed"));
+        }
+        if let Some((_, user)) = scope {
+            if let Err(error) = resolve_local_user(&self.app_context, state, user.as_str()).await {
+                self.mark_statement_failed_if_in_block(state);
+                return Err(error);
+            }
+        }
+        if let Err(error) = self.session_manager.ensure_block_allows_work(state.session_id()) {
+            return Err(local_user_error(IN_FAILED_SQLSTATE, error.to_string()));
+        }
+        Ok(())
     }
 
     fn execution_context(&self, state: &WireConnectionState) -> ExecutionContext {
         execution_context_for_wire(&self.app_context, state)
     }
 
-    fn mark_statement_failed_if_in_block(&self, state: &WireConnectionState) {
+    pub(crate) fn mark_statement_failed_if_in_block(&self, state: &WireConnectionState) {
         if matches!(self.session_manager.transaction_id(state.session_id()), Ok(Some(_))) {
             let _ = self.session_manager.mark_statement_failed(state.session_id());
         }
@@ -270,10 +495,11 @@ impl WireSqlExecutor {
         let Ok(metadata) = self.sql_executor.prepare_statement_metadata(sql, &exec_ctx) else {
             return true;
         };
-        metadata
-            .classified_statement
-            .as_ref()
-            .is_none_or(|statement| statement.kind().joins_implicit_transaction())
+        user_setting(&metadata).is_none()
+            && metadata
+                .classified_statement
+                .as_ref()
+                .is_none_or(|statement| statement.kind().joins_implicit_transaction())
     }
 
     async fn execute_connection_transaction(
@@ -296,9 +522,132 @@ impl WireSqlExecutor {
                 state.session_config().rollback();
                 Response::TransactionEnd(Tag::new("ROLLBACK"))
             },
-            Err(error) => backend_session_error_to_response(error),
+            Err(error) => {
+                if matches!(control, WireTransactionControl::Commit)
+                    && matches!(
+                        self.session_manager().has_open_block(state.session_id()),
+                        Ok(false)
+                    )
+                {
+                    state.session_config().rollback();
+                }
+                backend_session_error_to_response(error)
+            },
         }])
     }
+}
+
+fn user_setting(metadata: &PreparedExecutionStatement) -> Option<(Option<&str>, bool)> {
+    let SqlStatementKind::PostgresSetting(PostgresSetting::Set { name, value, local }) =
+        metadata.classified_statement.as_ref()?.kind()
+    else {
+        return None;
+    };
+    (name == LOCAL_USER_SETTING).then_some((value.as_deref(), *local))
+}
+
+fn local_user(state: &WireConnectionState, transaction: Option<&TransactionId>) -> Option<UserId> {
+    let (selected_transaction, user) = state.session_config().authorized_local_user()?;
+    (transaction == Some(&selected_transaction)).then_some(user)
+}
+
+fn local_user_error(code: &str, message: impl Into<String>) -> PgWireError {
+    PgWireError::UserError(Box::new(error_info("ERROR", code, message)))
+}
+
+async fn resolve_local_user(
+    app_context: &Arc<AppContext>,
+    state: &WireConnectionState,
+    username: &str,
+) -> PgWireResult<UserId> {
+    let user = resolve_delegate(app_context, state, username).await?;
+    let role = app_context.system_tables().users().role_for_impersonation_target(&user);
+    if role != Role::User {
+        return Err(local_user_error("42501", "kalam.user_id can only select an ordinary user"));
+    }
+    Ok(user)
+}
+
+async fn resolve_delegate(
+    app_context: &Arc<AppContext>,
+    state: &WireConnectionState,
+    username: &str,
+) -> PgWireResult<UserId> {
+    SqlImpersonationService::new(Arc::clone(app_context))
+        .resolve_execute_as_user(&state.auth().user_id, state.auth().role, username)
+        .await
+        .map_err(|error| PgWireError::UserError(Box::new(sql_error_info(&error))))
+}
+
+fn require_user_statement(
+    app_context: &AppContext,
+    metadata: &PreparedExecutionStatement,
+    context: &ExecutionContext,
+) -> PgWireResult<()> {
+    let table_id = match metadata.classified_statement.as_ref().map(|statement| statement.kind()) {
+        Some(SqlStatementKind::Select) => metadata
+            .datafusion_statement
+            .as_deref()
+            .filter(|statement| is_single_table_select(statement))
+            .and_then(|statement| {
+                kalamdb_sql::extract_query_table_id_from_statement(
+                    statement,
+                    &context.default_namespace(),
+                )
+            }),
+        Some(
+            SqlStatementKind::Insert(_) | SqlStatementKind::Update(_) | SqlStatementKind::Delete(_),
+        ) => metadata.table_id.clone(),
+        _ => None,
+    };
+    if table_id
+        .as_ref()
+        .and_then(|id| app_context.schema_registry().get(id))
+        .is_some_and(|table| {
+            matches!(table.table_entry().table_type, TableType::User | TableType::Stream)
+        })
+    {
+        return Ok(());
+    }
+    Err(PgWireError::UserError(Box::new(error_info(
+        "ERROR",
+        "0A000",
+        "PGWire EXECUTE AS and SET LOCAL kalam.user_id support a single-table SELECT or INSERT, UPDATE, or DELETE on a USER or STREAM table",
+    ))))
+}
+
+fn is_single_table_select(statement: &Statement) -> bool {
+    let Statement::Query(query) = statement else {
+        return false;
+    };
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return false;
+    };
+    let [from] = select.from.as_slice() else {
+        return false;
+    };
+    if query.with.is_some()
+        || select.into.is_some()
+        || !from.joins.is_empty()
+        || !matches!(from.relation, TableFactor::Table { args: None, .. })
+    {
+        return false;
+    }
+
+    // Cover subqueries inside projections, predicates, and ordering without
+    // letting their tables escape the scope check on the outer FROM item.
+    struct RejectNestedQuery(bool);
+    impl Visitor for RejectNestedQuery {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+            if std::mem::replace(&mut self.0, true) {
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    statement.visit(&mut RejectNestedQuery(false)).is_continue()
 }
 
 fn connection_transaction_control(
@@ -315,6 +664,10 @@ fn connection_transaction_control(
 pub fn backend_session_error_to_response(error: BackendSessionError) -> Response {
     let sqlstate = match &error {
         BackendSessionError::FailedBlock(_) => IN_FAILED_SQLSTATE,
+        BackendSessionError::TransactionEngine {
+            sqlstate: Some(sqlstate),
+            ..
+        } => sqlstate,
         BackendSessionError::ActiveBlock(msg) if msg.contains("no active") => "25P01",
         BackendSessionError::ActiveBlock(_) => "25001",
         _ => SQL_ERROR_SQLSTATE,
@@ -355,7 +708,24 @@ fn error_info(
 mod tests {
     use kalamdb_core::error::KalamDbError;
 
-    use super::sql_error_info;
+    use super::{is_single_table_select, sql_error_info};
+
+    #[test]
+    fn delegated_read_requires_a_single_select_from_one_table() {
+        for (sql, expected) in [
+            ("SELECT current_user, m.body FROM app.messages m WHERE m.id = $1", true),
+            ("SELECT m.body FROM app.messages m ORDER BY m.id FETCH FIRST 10 ROWS ONLY", true),
+            ("SELECT 1", false),
+            ("SELECT * INTO app.copy FROM app.messages", false),
+            ("SELECT * FROM app.messages JOIN app.other ON true", false),
+            ("SELECT * FROM app.messages WHERE EXISTS (SELECT 1 FROM app.other)", false),
+            ("SELECT * FROM app.messages UNION ALL SELECT * FROM app.other", false),
+            ("WITH m AS (SELECT * FROM app.messages) SELECT * FROM m", false),
+        ] {
+            let statement = kalamdb_sql::parser::KalamParser::parse_one(sql).unwrap();
+            assert_eq!(is_single_table_select(&statement), expected, "{sql}");
+        }
+    }
 
     #[test]
     fn foreign_key_error_puts_the_column_in_the_first_detail_group() {

@@ -42,8 +42,8 @@ use self::{
 };
 
 struct Flight {
-    promise:   Promise,
-    abort:     AbortHandle,
+    promise: Promise,
+    abort: AbortHandle,
     automatic: bool,
 }
 

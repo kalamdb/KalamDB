@@ -67,7 +67,7 @@ pub use providers::{
         ActivateFunctionOutcome, CatalogFunctionArtifact, CatalogFunctionModule,
         CatalogFunctionRevision, CatalogRoutine, CatalogRoutineGrant, CatalogRoutineParameter,
         CatalogSchedule, CatalogStores, CatalogTrigger, CatalogTriggerAttempt, CatalogType,
-        CatalogTypeField,
+        CatalogTypeField, CatalogTypeFieldInit,
     },
     job_nodes::models::JobNode,
     manifest::models::{

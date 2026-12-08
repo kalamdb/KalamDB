@@ -37,7 +37,9 @@ struct Hit {
     authorization: String,
 }
 
-fn start_mock_server(mode: ServerMode) -> (String, Arc<Mutex<ServerMode>>, Arc<Mutex<Vec<Hit>>>) {
+type MockServerHandle = (String, Arc<Mutex<ServerMode>>, Arc<Mutex<Vec<Hit>>>);
+
+fn start_mock_server(mode: ServerMode) -> MockServerHandle {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
     let url = format!("http://{}", listener.local_addr().expect("mock addr"));
     let mode = Arc::new(Mutex::new(mode));
@@ -161,7 +163,7 @@ fn init_project(home: &Path, root: &Path, name: &str, template: Option<&str>) ->
     fs::create_dir_all(&dir).expect("project dir");
     fs::create_dir_all(home.join(".kalam")).expect("home");
     let credentials_path = home.join(".kalam/credentials.toml");
-    let mut init = cli(&home, &credentials_path);
+    let mut init = cli(home, &credentials_path);
     init.current_dir(&dir).args([
         "init",
         "--yes",

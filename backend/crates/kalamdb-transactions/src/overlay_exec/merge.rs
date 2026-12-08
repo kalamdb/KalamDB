@@ -25,6 +25,18 @@ use kalamdb_commons::{
 
 use crate::overlay::{ScopedPkKey, TransactionOverlay, TransactionOverlayEntry};
 
+pub(super) struct OverlayMergeParams<'a> {
+    pub input_schema: &'a SchemaRef,
+    pub table_id: &'a TableId,
+    pub primary_key_column: &'a str,
+    pub overlay: Option<&'a TransactionOverlay>,
+    pub overlay_user_scope: Option<&'a UserId>,
+    pub final_projection: Option<&'a [usize]>,
+    pub fetch: Option<usize>,
+    pub residual_filter: Option<&'a Arc<dyn PhysicalExpr>>,
+    pub append_inserts: bool,
+}
+
 #[cfg(test)]
 pub(super) fn merge_batches_with_overlay(
     input_schema: &SchemaRef,
@@ -37,64 +49,41 @@ pub(super) fn merge_batches_with_overlay(
     fetch: Option<usize>,
 ) -> DataFusionResult<RecordBatch> {
     merge_record_batches(
-        input_schema,
-        table_id,
-        primary_key_column,
-        Some(overlay),
-        overlay_user_scope,
+        OverlayMergeParams {
+            input_schema,
+            table_id,
+            primary_key_column,
+            overlay: Some(overlay),
+            overlay_user_scope,
+            final_projection,
+            fetch,
+            residual_filter: None,
+            append_inserts: true,
+        },
         batches.to_vec(),
-        final_projection,
-        fetch,
-        None,
-        true,
     )
 }
 
 pub(super) fn merge_record_batches(
-    input_schema: &SchemaRef,
-    table_id: &TableId,
-    primary_key_column: &str,
-    overlay: Option<&TransactionOverlay>,
-    overlay_user_scope: Option<&UserId>,
+    params: OverlayMergeParams<'_>,
     batches: Vec<RecordBatch>,
-    final_projection: Option<&[usize]>,
-    fetch: Option<usize>,
-    residual_filter: Option<&Arc<dyn PhysicalExpr>>,
-    append_inserts: bool,
 ) -> DataFusionResult<RecordBatch> {
-    if batches_stay_columnar(&batches, table_id, primary_key_column, overlay, overlay_user_scope)? {
-        return finish_columnar_batches(
-            input_schema,
-            table_id,
-            primary_key_column,
-            overlay,
-            overlay_user_scope,
-            batches,
-            final_projection,
-            fetch,
-            residual_filter,
-            append_inserts,
-        );
+    if batches_stay_columnar(
+        &batches,
+        params.table_id,
+        params.primary_key_column,
+        params.overlay,
+        params.overlay_user_scope,
+    )? {
+        return finish_columnar_batches(params, batches);
     }
 
     let mut rows: Vec<Option<Row>> = Vec::new();
     let mut row_index_by_pk: HashMap<PkBucketKey, usize> = HashMap::new();
     for batch in &batches {
-        merge_batch_into_rows(&mut rows, &mut row_index_by_pk, batch, primary_key_column)?;
+        merge_batch_into_rows(&mut rows, &mut row_index_by_pk, batch, params.primary_key_column)?;
     }
-    finalize_overlay_rows(
-        input_schema,
-        table_id,
-        primary_key_column,
-        overlay,
-        overlay_user_scope,
-        rows,
-        row_index_by_pk,
-        final_projection,
-        fetch,
-        residual_filter,
-        append_inserts,
-    )
+    finalize_overlay_rows(params, rows, row_index_by_pk)
 }
 
 pub(super) fn batches_stay_columnar(
@@ -157,17 +146,20 @@ pub(super) fn primary_keys_in_batch(
 }
 
 fn finish_columnar_batches(
-    input_schema: &SchemaRef,
-    table_id: &TableId,
-    primary_key_column: &str,
-    overlay: Option<&TransactionOverlay>,
-    overlay_user_scope: Option<&UserId>,
+    params: OverlayMergeParams<'_>,
     batches: Vec<RecordBatch>,
-    final_projection: Option<&[usize]>,
-    fetch: Option<usize>,
-    residual_filter: Option<&Arc<dyn PhysicalExpr>>,
-    append_inserts: bool,
 ) -> DataFusionResult<RecordBatch> {
+    let OverlayMergeParams {
+        input_schema,
+        table_id,
+        primary_key_column,
+        overlay,
+        overlay_user_scope,
+        final_projection,
+        fetch,
+        residual_filter,
+        append_inserts,
+    } = params;
     let inserts = if append_inserts {
         overlay_inserts(overlay, table_id, overlay_user_scope)
     } else {
@@ -289,18 +281,21 @@ fn merge_batch_into_rows(
 }
 
 fn finalize_overlay_rows(
-    input_schema: &SchemaRef,
-    table_id: &TableId,
-    primary_key_column: &str,
-    overlay: Option<&TransactionOverlay>,
-    overlay_user_scope: Option<&UserId>,
+    params: OverlayMergeParams<'_>,
     mut rows: Vec<Option<Row>>,
     mut row_index_by_pk: HashMap<PkBucketKey, usize>,
-    final_projection: Option<&[usize]>,
-    fetch: Option<usize>,
-    residual_filter: Option<&Arc<dyn PhysicalExpr>>,
-    append_inserts: bool,
 ) -> DataFusionResult<RecordBatch> {
+    let OverlayMergeParams {
+        input_schema,
+        table_id,
+        primary_key_column,
+        overlay,
+        overlay_user_scope,
+        final_projection,
+        fetch,
+        residual_filter,
+        append_inserts,
+    } = params;
     if let Some((overlay, entries)) =
         overlay.and_then(|overlay| Some((overlay, overlay.table_entries(table_id)?)))
     {

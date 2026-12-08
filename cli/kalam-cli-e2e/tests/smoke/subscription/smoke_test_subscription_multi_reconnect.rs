@@ -117,9 +117,7 @@ fn smoke_subscription_multi_reconnect_parallel() {
         .expect("tokio runtime");
 
     rt.block_on(async {
-        let mut row_id = 1;
-
-        for cycle in 0..RECONNECT_CYCLES {
+        for (row_id, cycle) in (1..).zip(0..RECONNECT_CYCLES) {
             eprintln!("[cycle {}/{}] connecting...", cycle + 1, RECONNECT_CYCLES);
 
             let client = build_reconnect_client().expect("build client");
@@ -203,8 +201,6 @@ fn smoke_subscription_multi_reconnect_parallel() {
             let _ = sub_a.close().await;
             let _ = sub_b.close().await;
             client.disconnect().await;
-
-            row_id += 1;
 
             // Brief pause between cycles to let the server clean up.
             tokio::time::sleep(Duration::from_millis(200)).await;

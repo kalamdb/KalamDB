@@ -60,10 +60,10 @@ async fn test_audit_log_for_admin_login_only() {
     let admin_username = format!("audit_admin_login_{}", Uuid::new_v4().simple());
     let user_username = format!("audit_regular_login_{}", Uuid::new_v4().simple());
     let password = "StrongPass123!";
-    let client = ({
+    let client = {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         reqwest::Client::builder().build().expect("HTTP client")
-    });
+    };
     let login_url = format!("{}/v1/api/auth/login", http_server.base_url());
 
     server.create_user(&admin_username, password, Role::Dba).await;

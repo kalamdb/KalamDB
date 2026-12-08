@@ -435,9 +435,7 @@ fn trailing_lines(text: &str, lines: usize) -> String {
     let collected: Vec<&str> = text.lines().collect();
     let start = collected.len().saturating_sub(lines);
     let mut out = collected[start..].join("\n");
-    if text.ends_with('\n') && !out.ends_with('\n') {
-        out.push('\n');
-    } else if !out.is_empty() && !out.ends_with('\n') {
+    if (text.ends_with('\n') || !out.is_empty()) && !out.ends_with('\n') {
         out.push('\n');
     }
     out

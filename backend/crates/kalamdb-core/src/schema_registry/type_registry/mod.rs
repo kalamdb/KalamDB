@@ -161,7 +161,7 @@ mod tests {
         TypeId,
     };
     use kalamdb_store::test_utils::InMemoryBackend;
-    use kalamdb_system::{CatalogStores, CatalogType, CatalogTypeField};
+    use kalamdb_system::{CatalogStores, CatalogType, CatalogTypeField, CatalogTypeFieldInit};
 
     use super::TypeRegistry;
 
@@ -180,17 +180,17 @@ mod tests {
             .unwrap();
         stores
             .upsert_type_field(
-                CatalogTypeField::new(
-                    type_id.clone(),
-                    "line1",
-                    1,
-                    None,
-                    Some(kalamdb_commons::KalamDataType::Text),
-                    "text",
-                    false,
-                    false,
-                    false,
-                )
+                CatalogTypeField::new(CatalogTypeFieldInit {
+                    type_id: type_id.clone(),
+                    name: "line1".to_string(),
+                    ordinal: 1,
+                    field_type_id: None,
+                    data_type: Some(kalamdb_commons::KalamDataType::Text),
+                    type_name: "text".to_string(),
+                    is_array: false,
+                    not_null: false,
+                    nonempty: false,
+                })
                 .unwrap(),
             )
             .unwrap();
@@ -223,17 +223,17 @@ mod tests {
         for (ordinal, label) in [(1, "active"), (2, "blocked")] {
             stores
                 .upsert_type_field(
-                    CatalogTypeField::new(
-                        type_id.clone(),
-                        label,
+                    CatalogTypeField::new(CatalogTypeFieldInit {
+                        type_id: type_id.clone(),
+                        name: label.into(),
                         ordinal,
-                        None,
-                        None,
-                        label,
-                        false,
-                        true,
-                        false,
-                    )
+                        field_type_id: None,
+                        data_type: None,
+                        type_name: label.into(),
+                        is_array: false,
+                        not_null: true,
+                        nonempty: false,
+                    })
                     .unwrap(),
                 )
                 .unwrap();
@@ -384,17 +384,17 @@ mod tests {
             .unwrap();
         stores
             .upsert_type_field(
-                CatalogTypeField::new(
-                    type_id.clone(),
-                    "open",
-                    1,
-                    None,
-                    None,
-                    "open",
-                    false,
-                    true,
-                    false,
-                )
+                CatalogTypeField::new(CatalogTypeFieldInit {
+                    type_id: type_id.clone(),
+                    name: "open".to_string(),
+                    ordinal: 1,
+                    field_type_id: None,
+                    data_type: None,
+                    type_name: "open".to_string(),
+                    is_array: false,
+                    not_null: true,
+                    nonempty: false,
+                })
                 .unwrap(),
             )
             .unwrap();
@@ -453,17 +453,17 @@ mod tests {
                 .unwrap();
             stores
                 .upsert_type_field(
-                    CatalogTypeField::new(
-                        type_id.clone(),
-                        "open",
-                        1,
-                        None,
-                        None,
-                        "open",
-                        false,
-                        true,
-                        false,
-                    )
+                    CatalogTypeField::new(CatalogTypeFieldInit {
+                        type_id: type_id.clone(),
+                        name: "open".to_string(),
+                        ordinal: 1,
+                        field_type_id: None,
+                        data_type: None,
+                        type_name: "open".to_string(),
+                        is_array: false,
+                        not_null: true,
+                        nonempty: false,
+                    })
                     .unwrap(),
                 )
                 .unwrap();

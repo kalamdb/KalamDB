@@ -353,7 +353,7 @@ impl ServerConfig {
     pub fn from_toml_str(content: &str) -> anyhow::Result<Self> {
         reject_legacy_oauth_config(content)?;
 
-        let mut config: ServerConfig = toml::from_str(&content)
+        let mut config: ServerConfig = toml::from_str(content)
             .map_err(|e| anyhow::anyhow!("Failed to parse config file: {}", e))?;
 
         config.finalize()?;
@@ -418,16 +418,10 @@ impl ServerConfig {
         self.performance.backlog = self.performance.backlog.min(512);
 
         // Micro RocksDB profile: 512 KiB shared block cache, 16-64 KiB memtables, 1 bg job.
-        if matches!(
-            self.storage.rocksdb.memory_mode,
-            super::types::RocksDbMemoryMode::Compact
-        ) {
+        if matches!(self.storage.rocksdb.memory_mode, super::types::RocksDbMemoryMode::Compact) {
             self.storage.rocksdb.memory_mode = super::types::RocksDbMemoryMode::Micro;
         }
-        if matches!(
-            self.storage.rocksdb.memory_mode,
-            super::types::RocksDbMemoryMode::Micro
-        ) {
+        if matches!(self.storage.rocksdb.memory_mode, super::types::RocksDbMemoryMode::Micro) {
             self.storage.rocksdb.apply_micro_caps();
         }
 
@@ -450,15 +444,17 @@ impl ServerConfig {
         // Low background job concurrency and tighter V8 isolate budgets.
         self.jobs.max_concurrent = self.jobs.max_concurrent.clamp(1, 2);
         let rt = &mut self.functions.runtime;
-        rt.workers = if rt.workers == 0 { 1 } else { rt.workers.min(1) };
+        rt.workers = if rt.workers == 0 {
+            1
+        } else {
+            rt.workers.min(1)
+        };
         rt.max_active = rt.max_active.clamp(1, 2);
         rt.max_queued = rt.max_queued.min(16);
         rt.heap_soft_mb = rt.heap_soft_mb.clamp(4, 8);
         rt.heap_hard_mb = rt.heap_hard_mb.clamp(rt.heap_soft_mb, 32);
-        rt.max_memory_mb = rt
-            .max_memory_mb
-            .min(64)
-            .max(rt.max_active.saturating_mul(rt.heap_hard_mb));
+        rt.max_memory_mb =
+            rt.max_memory_mb.min(64).max(rt.max_active.saturating_mul(rt.heap_hard_mb));
         rt.max_idle_per_lane = rt.max_idle_per_lane.min(1);
         rt.idle_ttl_secs = rt.idle_ttl_secs.min(10);
     }
@@ -507,6 +503,7 @@ impl ServerConfig {
 }
 
 #[cfg(test)]
+#[allow(clippy::field_reassign_with_default)]
 mod tests {
     use super::{
         super::cluster::{ClusterConfig, PeerConfig},
@@ -595,8 +592,10 @@ mod tests {
         assert_eq!(auth.oidc.client_id_str(), Some("kalamdb"));
         assert!(auth.oidc.broker_device_flow_enabled);
 
-        let mut config = ServerConfig::default();
-        config.auth = auth;
+        let config = ServerConfig {
+            auth,
+            ..Default::default()
+        };
         config.validate().expect("unified auth config should validate");
     }
 
@@ -907,9 +906,7 @@ mod tests {
             ..local_cluster_config()
         });
 
-        let err = config
-            .validate()
-            .expect_err("external peerless cluster should require rpc_tls");
+        let err = config.validate().expect_err("external peerless cluster should require rpc_tls");
         assert!(err.to_string().contains("rpc_tls.enabled = true"));
     }
 
@@ -935,8 +932,10 @@ mod tests {
 
     #[test]
     fn test_local_cluster_allows_disabled_rpc_tls() {
-        let mut config = ServerConfig::default();
-        config.cluster = Some(local_cluster_config());
+        let config = ServerConfig {
+            cluster: Some(local_cluster_config()),
+            ..Default::default()
+        };
 
         assert!(config.validate().is_ok());
     }

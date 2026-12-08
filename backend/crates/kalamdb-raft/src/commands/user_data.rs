@@ -191,7 +191,7 @@ mod tests {
         let table_id = TableId::new(SchemaId::from("n"), TableName::from("t"));
         let user_id = UserId::from("u");
 
-        let commands = vec![
+        let commands = [
             UserDataCommand::Insert {
                 required_meta_index: 1,
                 transaction_id: None,

@@ -10,17 +10,17 @@ use std::{
     net::TcpListener,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{Mutex, OnceLock, mpsc as std_mpsc},
+    sync::{mpsc as std_mpsc, Mutex, OnceLock},
     thread,
     time::{Duration, Instant, SystemTime},
 };
 
 #[cfg(unix)]
-use libc::{LOCK_EX, LOCK_UN, flock};
-use rand::{RngExt, distr::Alphanumeric};
+use libc::{flock, LOCK_EX, LOCK_UN};
+use rand::{distr::Alphanumeric, RngExt};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System};
 use tokio::{
     runtime::{Handle, Runtime},
@@ -33,7 +33,7 @@ fn load_env_file() {
     ENV_LOADED.get_or_init(|| {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".env");
         if path.exists() {
-            let _ = dotenv::from_path(&path);
+            let _ = dotenvy::from_path(&path);
             eprintln!("[TEST] Loaded environment from: {}", path.display());
         }
     });
@@ -78,7 +78,12 @@ struct ExclusiveFileLock {
 #[cfg(unix)]
 impl ExclusiveFileLock {
     fn acquire(path: &Path) -> Result<Self, Box<dyn std::error::Error>> {
-        let file = OpenOptions::new().create(true).read(true).write(true).open(path)?;
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(path)?;
         unsafe {
             if flock(file.as_raw_fd(), LOCK_EX) != 0 {
                 return Err(format!("Failed to acquire lock {}", path.display()).into());
@@ -103,9 +108,9 @@ pub use std::os::unix::fs::PermissionsExt;
 
 pub use kalam_cli::FileCredentialStore;
 pub use kalam_client::{
-    AuthProvider, KalamLinkClient, KalamLinkTimeouts,
     client::KalamLinkClientBuilder,
     credentials::{CredentialStore, Credentials},
+    AuthProvider, KalamLinkClient, KalamLinkTimeouts,
 };
 pub use tempfile::TempDir;
 
@@ -174,7 +179,7 @@ pub fn decode_unverified_token_claims(
     let _header = parts.next().ok_or("token is missing header")?;
     let payload = parts.next().ok_or("token is missing payload")?;
 
-    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
     let decoded = URL_SAFE_NO_PAD.decode(payload)?;
     Ok(serde_json::from_slice(&decoded)?)
 }
@@ -279,8 +284,12 @@ impl TestAuthManager {
         #[cfg(unix)]
         {
             let lock_path = shared_token_cache_lock_path();
-            let _lock_file =
-                OpenOptions::new().create(true).read(true).write(true).open(&lock_path)?;
+            let _lock_file = OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(&lock_path)?;
 
             unsafe {
                 if flock(_lock_file.as_raw_fd(), LOCK_EX) != 0 {
@@ -491,7 +500,7 @@ impl TestAuthManager {
         &self,
         base_url: &str,
     ) -> Result<bool, Box<dyn std::error::Error>> {
-        match self.login_for_token(base_url, admin_username(), &admin_password()).await {
+        match self.login_for_token(base_url, admin_username(), admin_password()).await {
             Ok(_) => Ok(true),
             Err(_) => Ok(false),
         }
@@ -1056,7 +1065,12 @@ fn with_auto_test_server_state_lock<R>(
     #[cfg(unix)]
     {
         let lock_path = auto_test_server_state_lock_path();
-        let lock_file = OpenOptions::new().create(true).read(true).write(true).open(&lock_path)?;
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)?;
 
         unsafe {
             if flock(lock_file.as_raw_fd(), LOCK_EX) != 0 {
@@ -1079,8 +1093,8 @@ fn with_auto_test_server_state_lock<R>(
     }
 }
 
-fn read_auto_test_server_state_locked()
--> Result<Option<SharedAutoTestServerState>, Box<dyn std::error::Error>> {
+fn read_auto_test_server_state_locked(
+) -> Result<Option<SharedAutoTestServerState>, Box<dyn std::error::Error>> {
     let state_path = auto_test_server_state_file_path();
     if !state_path.exists() {
         return Ok(None);
@@ -1101,9 +1115,8 @@ fn write_auto_test_server_state_locked(
 
 fn pid_is_alive(pid: u32) -> bool {
     static PROCESS_SYSTEM: OnceLock<Mutex<Option<System>>> = OnceLock::new();
-    let system = PROCESS_SYSTEM.get_or_init(|| {
-        Mutex::new(System::new_with_specifics(RefreshKind::nothing()).ok())
-    });
+    let system = PROCESS_SYSTEM
+        .get_or_init(|| Mutex::new(System::new_with_specifics(RefreshKind::nothing()).ok()));
 
     let Ok(mut guard) = system.lock() else {
         return false;
@@ -1734,7 +1747,11 @@ fn parse_test_urls() -> Option<Vec<String>> {
         .map(|url| url.trim().to_string())
         .filter(|url| !url.is_empty())
         .collect();
-    if urls.is_empty() { None } else { Some(urls) }
+    if urls.is_empty() {
+        None
+    } else {
+        Some(urls)
+    }
 }
 
 fn configured_cluster_urls_from_env() -> Vec<String> {
@@ -1910,7 +1927,11 @@ fn extract_leader_url(message: &str) -> Option<String> {
         .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | '}' | ',' | '\\'))
         .unwrap_or(rest.len());
     let url = rest[..end].to_string();
-    if url.is_empty() { None } else { Some(url) }
+    if url.is_empty() {
+        None
+    } else {
+        Some(url)
+    }
 }
 
 fn detect_leader_url(urls: &[String], username: &str, password: &str) -> Option<String> {
@@ -2717,8 +2738,8 @@ pub fn parse_cli_json_output(
     output: &str,
 ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
     let trimmed = output.trim();
-    let start = trimmed.find('{').ok_or_else(|| "JSON output missing '{'")?;
-    let end = trimmed.rfind('}').ok_or_else(|| "JSON output missing '}'")?;
+    let start = trimmed.find('{').ok_or("JSON output missing '{'")?;
+    let end = trimmed.rfind('}').ok_or("JSON output missing '}'")?;
     let json_str = &trimmed[start..=end];
     let value = serde_json::from_str(json_str)
         .map_err(|e| format!("Failed to parse JSON output: {}. Raw: {}", e, output))?;
@@ -3590,12 +3611,9 @@ where
     })
 }
 
-fn take_child_output_readers(
-    child: &mut Child,
-) -> (
-    Option<std::thread::JoinHandle<std::io::Result<String>>>,
-    Option<std::thread::JoinHandle<std::io::Result<String>>>,
-) {
+type ChildOutputHandle = Option<std::thread::JoinHandle<std::io::Result<String>>>;
+
+fn take_child_output_readers(child: &mut Child) -> (ChildOutputHandle, ChildOutputHandle) {
     (
         child.stdout.take().map(spawn_child_output_reader),
         child.stderr.take().map(spawn_child_output_reader),
@@ -3751,7 +3769,7 @@ fn execute_sql_via_cli_as_with_args_and_urls(
                             break;
                         }
                         if err_msg.contains("error sending request for url") {
-                            let json_output = extra_args.iter().any(|arg| *arg == "--json");
+                            let json_output = extra_args.contains(&"--json");
                             if let Ok(output) = execute_sql_via_client_as_with_args(
                                 username,
                                 password,
@@ -5261,40 +5279,37 @@ pub fn wait_for_job_finished(
             job_id
         );
 
-        match execute_sql_as_root_via_client_json(&query) {
-            Ok(output) => {
-                let json: serde_json::Value = serde_json::from_str(&output).map_err(|e| {
-                    format!("Failed to parse JSON output: {}. Output: {}", e, output)
-                })?;
+        {
+            let output = execute_sql_as_root_via_client_json(&query)?;
+            let json: serde_json::Value = serde_json::from_str(&output)
+                .map_err(|e| format!("Failed to parse JSON output: {}. Output: {}", e, output))?;
 
-                if let Some(rows) = get_rows_as_hashmaps(&json) {
-                    if let Some(row) = rows.first() {
-                        let status_owned = json_cell_text(row, "status").unwrap_or_default();
-                        match classify_job_status(&status_owned) {
-                            JobWaitState::Pending => {},
-                            JobWaitState::Completed | JobWaitState::Skipped => {
-                                if json_cell_text(row, "finished_at").is_none() {
-                                    // Status flipped before finished_at was written; keep polling.
-                                    std::thread::sleep(poll_interval);
-                                    continue;
-                                }
-                                return Ok(status_owned.to_ascii_lowercase());
-                            },
-                            JobWaitState::Failed | JobWaitState::Cancelled => {
-                                return Ok(status_owned.to_ascii_lowercase());
-                            },
-                            JobWaitState::Unknown => {
-                                return Err(format!(
-                                    "Unknown job status for {}: {}",
-                                    job_id, status_owned
-                                )
-                                .into());
-                            },
-                        }
+            if let Some(rows) = get_rows_as_hashmaps(&json) {
+                if let Some(row) = rows.first() {
+                    let status_owned = json_cell_text(row, "status").unwrap_or_default();
+                    match classify_job_status(&status_owned) {
+                        JobWaitState::Pending => {},
+                        JobWaitState::Completed | JobWaitState::Skipped => {
+                            if json_cell_text(row, "finished_at").is_none() {
+                                // Status flipped before finished_at was written; keep polling.
+                                std::thread::sleep(poll_interval);
+                                continue;
+                            }
+                            return Ok(status_owned.to_ascii_lowercase());
+                        },
+                        JobWaitState::Failed | JobWaitState::Cancelled => {
+                            return Ok(status_owned.to_ascii_lowercase());
+                        },
+                        JobWaitState::Unknown => {
+                            return Err(format!(
+                                "Unknown job status for {}: {}",
+                                job_id, status_owned
+                            )
+                            .into());
+                        },
                     }
                 }
-            },
-            Err(e) => return Err(e),
+            }
         }
 
         std::thread::sleep(poll_interval);
@@ -6032,9 +6047,8 @@ pub fn server_target_is_local() -> bool {
 
 fn read_local_process_rss_mb(pid: u32) -> Option<u64> {
     static PROCESS_SYSTEM: OnceLock<Mutex<Option<System>>> = OnceLock::new();
-    let system = PROCESS_SYSTEM.get_or_init(|| {
-        Mutex::new(System::new_with_specifics(RefreshKind::nothing()).ok())
-    });
+    let system = PROCESS_SYSTEM
+        .get_or_init(|| Mutex::new(System::new_with_specifics(RefreshKind::nothing()).ok()));
 
     let mut guard = system.lock().ok()?;
     let guard = guard.as_mut()?;
@@ -6123,9 +6137,9 @@ pub fn manifest_exists_in_system_table(namespace: &str, table_name: &str) -> boo
 
 /// Execute SQL on all available nodes (single-node or cluster)
 /// Returns results from each node
-pub fn execute_sql_on_all_nodes(
-    sql: &str,
-) -> Vec<(String, Result<String, Box<dyn std::error::Error>>)> {
+type NodeSqlResult = (String, Result<String, Box<dyn std::error::Error>>);
+
+pub fn execute_sql_on_all_nodes(sql: &str) -> Vec<NodeSqlResult> {
     let urls = get_available_server_urls();
     urls.into_iter()
         .map(|url| {
@@ -6141,7 +6155,7 @@ pub fn execute_sql_on_node(
     sql: &str,
 ) -> Result<String, Box<dyn std::error::Error>> {
     fn boxed_error(message: String) -> Box<dyn std::error::Error> {
-        Box::new(std::io::Error::new(std::io::ErrorKind::Other, message))
+        Box::new(std::io::Error::other(message))
     }
 
     fn execute_sql_on_node_internal(
@@ -6163,8 +6177,7 @@ pub fn execute_sql_on_node(
                 .build(),
         )
         .map_err(|err| {
-            Box::new(std::io::Error::new(std::io::ErrorKind::Other, err.to_string()))
-                as Box<dyn std::error::Error>
+            Box::new(std::io::Error::other(err.to_string())) as Box<dyn std::error::Error>
         })?;
 
         let sql = sql.to_string();
@@ -6270,7 +6283,7 @@ pub fn verify_consistent_across_nodes(sql: &str, expected_contains: &[&str]) -> 
 
 #[cfg(test)]
 mod job_wait_tests {
-    use super::{JobWaitState, classify_job_status};
+    use super::{classify_job_status, JobWaitState};
 
     #[test]
     fn running_is_pending_not_completed() {

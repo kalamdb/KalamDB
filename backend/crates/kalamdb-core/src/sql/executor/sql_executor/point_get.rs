@@ -152,9 +152,7 @@ impl SqlExecutor {
                     .values
                     .remove(*source_name)
                     .or_else(|| row.values.remove(target_field.name()));
-                let Some(value) = value else {
-                    return None;
-                };
+                let value = value?;
                 projected.values.insert(target_field.name().clone(), value);
             }
             *row = projected;

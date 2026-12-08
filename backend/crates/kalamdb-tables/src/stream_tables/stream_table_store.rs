@@ -19,7 +19,9 @@ use kalamdb_commons::{
 use kalamdb_serialization::StorageSchema;
 use kalamdb_sharding::ShardRouter;
 use kalamdb_store::storage_trait::{Result, StorageError};
-use kalamdb_streams::{bucket_for_ttl, FileStreamLogStore, MemoryStreamLogStore, StreamLogConfig};
+use kalamdb_streams::{
+    bucket_for_ttl, FileStreamLogStore, MemoryStreamLogStore, StreamLogConfig, WalkOrderedParams,
+};
 
 use crate::common::partition_name;
 
@@ -40,16 +42,11 @@ impl StreamTableStoreConfig {
 }
 
 /// Backing store mode for stream tables.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub enum StreamTableStorageMode {
     Memory,
+    #[default]
     File,
-}
-
-impl Default for StreamTableStorageMode {
-    fn default() -> Self {
-        Self::File
-    }
 }
 
 #[derive(Clone)]
@@ -95,14 +92,7 @@ impl StreamLogStoreBackend {
     fn walk_ordered<F>(
         &self,
         _table_id: &TableId,
-        user_id: &UserId,
-        start_time: u64,
-        end_time: u64,
-        start_seq: Option<i64>,
-        ttl_ms: Option<u64>,
-        now_ms: u64,
-        page_rows: usize,
-        max_rows: Option<usize>,
+        params: WalkOrderedParams<'_>,
         mut on_page: F,
     ) -> Result<()>
     where
@@ -111,30 +101,10 @@ impl StreamLogStoreBackend {
         let adapt = |error: StorageError| kalamdb_streams::StreamLogError::Io(error.to_string());
         match self {
             Self::Memory(store) => store
-                .walk_ordered(
-                    user_id,
-                    start_time,
-                    end_time,
-                    start_seq,
-                    ttl_ms,
-                    now_ms,
-                    page_rows,
-                    max_rows,
-                    |page| on_page(page).map_err(adapt),
-                )
+                .walk_ordered(params, |page| on_page(page).map_err(adapt))
                 .map_err(map_stream_error),
             Self::File(store) => store
-                .walk_ordered(
-                    user_id,
-                    start_time,
-                    end_time,
-                    start_seq,
-                    ttl_ms,
-                    now_ms,
-                    page_rows,
-                    max_rows,
-                    |page| on_page(page).map_err(adapt),
-                )
+                .walk_ordered(params, |page| on_page(page).map_err(adapt))
                 .map_err(map_stream_error),
         }
     }
@@ -444,14 +414,16 @@ impl StreamTableStore {
             ttl_ms.map(|ttl| now_ms.saturating_sub(ttl).saturating_add(1)).unwrap_or(0);
         self.log_store.walk_ordered(
             &self.table_id,
-            user_id,
-            start_time,
-            u64::MAX,
-            start_seq.map(|seq| seq.as_i64()),
-            ttl_ms,
-            now_ms,
-            page_rows,
-            max_rows,
+            WalkOrderedParams {
+                user_id,
+                start_time,
+                end_time: u64::MAX,
+                start_seq: start_seq.map(|seq| seq.as_i64()),
+                ttl_ms,
+                now_ms,
+                page_rows,
+                max_rows,
+            },
             on_page,
         )
     }
@@ -610,7 +582,7 @@ mod tests {
                     VersionId::try_from_i64((user_i * 1000 + seq_i) as i64).unwrap(),
                 );
                 let row = create_test_row(
-                    &UserId::new(&format!("user{}", user_i)),
+                    &UserId::new(format!("user{}", user_i)),
                     (user_i * 1000 + seq_i) as i64,
                 );
                 store.put(&key, &row).unwrap();

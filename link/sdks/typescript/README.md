@@ -24,7 +24,7 @@ The source manifests stay on `@kalamdb/*`. The GitHub Packages publish lane stag
 
 ## Version maintenance
 
-The root Cargo workspace version in `Cargo.toml` is the shared version anchor for the publishable SDK cohort across TypeScript, Dart, and Python. After changing `[workspace.package].version`, run:
+The root Cargo workspace version in `Cargo.toml` is the server release. After changing `[workspace.package].version`, run:
 
 ```bash
 bash link/sdks/sync-versions.sh
@@ -32,10 +32,9 @@ bash link/sdks/sync-versions.sh
 
 That script:
 
-- sets all five TypeScript package `version` fields to the root Cargo workspace version,
-- updates all `link/sdks/dart/*/pubspec.yaml` package versions,
-- updates `link/sdks/python/pyproject.toml` and `link/sdks/python/Cargo.toml` to the same version,
-- updates the internal peer dependency floors to the current cohort range,
+- moves `@kalamdb/cli` to the server version, because that package downloads the matching server release,
+- leaves the TypeScript, Dart, Python, and Rust client packages unchanged when the server major version stays the same, including patch releases such as `0.9.1` to `0.9.2` and minor releases such as `0.9.1` to `0.10.0`,
+- on a new major version, such as `0.9.1` to `1.0.0`, sets those SDK package versions and their internal peer ranges to the server version,
 - regenerates `versions.json` through `python3 scripts/versions.py sync --write` (this updates in-repo `version` fields and leaves last-shipped `published` fields unchanged),
 - verifies the generated manifest with `python3 scripts/versions.py verify`.
 

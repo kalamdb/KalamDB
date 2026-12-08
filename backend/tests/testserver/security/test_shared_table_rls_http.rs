@@ -102,11 +102,11 @@ async fn test_rls_role_targets_user_service_and_public() -> anyhow::Result<()> {
     let full = format!("{ns}.{table}");
 
     let user_auth =
-        create_user_auth_header(&server, "rls_role_user", USER_PASSWORD, &Role::User).await?;
+        create_user_auth_header(server, "rls_role_user", USER_PASSWORD, &Role::User).await?;
     let service_auth =
-        create_user_auth_header(&server, "rls_role_svc", USER_PASSWORD, &Role::Service).await?;
+        create_user_auth_header(server, "rls_role_svc", USER_PASSWORD, &Role::Service).await?;
     let dba_auth =
-        create_user_auth_header(&server, "rls_role_dba", USER_PASSWORD, &Role::Dba).await?;
+        create_user_auth_header(server, "rls_role_dba", USER_PASSWORD, &Role::Dba).await?;
 
     for sql in [
         format!("CREATE SCHEMA IF NOT EXISTS {ns}"),
@@ -187,18 +187,18 @@ async fn test_rls_membership_authorization_cache_warms_on_repeat_select() -> any
     let _guard = super::test_support::http_server::acquire_test_lock().await;
     let server = super::test_support::http_server::get_global_server().await;
     let ns = unique_namespace("rls_cache");
-    let (messages, _) = seed_membership_fixture(&server, &ns).await?;
+    let (messages, _) = seed_membership_fixture(server, &ns).await?;
     let full = format!("{ns}.{messages}");
 
-    ensure_user_exists(&server, "alice", USER_PASSWORD, &Role::User).await?;
-    let alice_auth = create_user_auth_header(&server, "alice", USER_PASSWORD, &Role::User).await?;
+    ensure_user_exists(server, "alice", USER_PASSWORD, &Role::User).await?;
+    let alice_auth = create_user_auth_header(server, "alice", USER_PASSWORD, &Role::User).await?;
 
     let select_sql = format!("SELECT id FROM {full} ORDER BY id");
-    let metrics_before = authorization_cache_metrics(&server, &ns, &messages);
+    let metrics_before = authorization_cache_metrics(server, &ns, &messages);
     let first = server.execute_sql_with_auth(&select_sql, &alice_auth).await?;
     assert_query_success(&first, "first membership select");
     assert_eq!(row_count(&first), 1);
-    let metrics_after_first = authorization_cache_metrics(&server, &ns, &messages);
+    let metrics_after_first = authorization_cache_metrics(server, &ns, &messages);
     assert!(
         metrics_after_first.misses > metrics_before.misses,
         "first membership select must populate the authorization cache"
@@ -207,7 +207,7 @@ async fn test_rls_membership_authorization_cache_warms_on_repeat_select() -> any
     let second = server.execute_sql_with_auth(&select_sql, &alice_auth).await?;
     assert_query_success(&second, "second membership select");
     assert_eq!(row_count(&second), 1);
-    let metrics_after_second = authorization_cache_metrics(&server, &ns, &messages);
+    let metrics_after_second = authorization_cache_metrics(server, &ns, &messages);
     assert!(
         metrics_after_second.hits > metrics_after_first.hits,
         "second membership select must hit the authorization cache"
@@ -223,14 +223,14 @@ async fn test_rls_repeat_membership_scan_performance_stays_bounded() -> anyhow::
     let _guard = super::test_support::http_server::acquire_test_lock().await;
     let server = super::test_support::http_server::get_global_server().await;
     let ns = unique_namespace("rls_perf");
-    let (messages, _) = seed_membership_fixture(&server, &ns).await?;
+    let (messages, _) = seed_membership_fixture(server, &ns).await?;
     let full = format!("{ns}.{messages}");
 
-    ensure_user_exists(&server, "alice", USER_PASSWORD, &Role::User).await?;
-    let alice_auth = create_user_auth_header(&server, "alice", USER_PASSWORD, &Role::User).await?;
+    ensure_user_exists(server, "alice", USER_PASSWORD, &Role::User).await?;
+    let alice_auth = create_user_auth_header(server, "alice", USER_PASSWORD, &Role::User).await?;
     let select_sql = format!("SELECT id FROM {full}");
 
-    let metrics_before = authorization_cache_metrics(&server, &ns, &messages);
+    let metrics_before = authorization_cache_metrics(server, &ns, &messages);
     let cold_start = Instant::now();
     let cold = server.execute_sql_with_auth(&select_sql, &alice_auth).await?;
     let cold_elapsed = cold_start.elapsed();
@@ -252,7 +252,7 @@ async fn test_rls_repeat_membership_scan_performance_stays_bounded() -> anyhow::
          warm_avg={warm_per_query:?})"
     );
 
-    let metrics_after = authorization_cache_metrics(&server, &ns, &messages);
+    let metrics_after = authorization_cache_metrics(server, &ns, &messages);
     assert!(
         metrics_after.hits > metrics_before.hits,
         "warmed membership scans must record authorization cache hits"
@@ -268,20 +268,20 @@ async fn test_rls_membership_revoke_invalidates_authorization_cache() -> anyhow:
     let _guard = super::test_support::http_server::acquire_test_lock().await;
     let server = super::test_support::http_server::get_global_server().await;
     let ns = unique_namespace("rls_revoke");
-    let (messages, members) = seed_membership_fixture(&server, &ns).await?;
+    let (messages, members) = seed_membership_fixture(server, &ns).await?;
     let messages_full = format!("{ns}.{messages}");
     let members_full = format!("{ns}.{members}");
 
-    ensure_user_exists(&server, "alice", USER_PASSWORD, &Role::User).await?;
-    let alice_auth = create_user_auth_header(&server, "alice", USER_PASSWORD, &Role::User).await?;
+    ensure_user_exists(server, "alice", USER_PASSWORD, &Role::User).await?;
+    let alice_auth = create_user_auth_header(server, "alice", USER_PASSWORD, &Role::User).await?;
     let select_sql = format!("SELECT id FROM {messages_full}");
 
-    let metrics_before = authorization_cache_metrics(&server, &ns, &messages);
+    let metrics_before = authorization_cache_metrics(server, &ns, &messages);
     let visible = server.execute_sql_with_auth(&select_sql, &alice_auth).await?;
     assert_eq!(row_count(&visible), 1);
 
     let _ = server.execute_sql_with_auth(&select_sql, &alice_auth).await?;
-    let metrics_warmed = authorization_cache_metrics(&server, &ns, &messages);
+    let metrics_warmed = authorization_cache_metrics(server, &ns, &messages);
     assert!(metrics_warmed.hits > metrics_before.hits);
 
     let revoke = server
@@ -292,7 +292,7 @@ async fn test_rls_membership_revoke_invalidates_authorization_cache() -> anyhow:
     let hidden = server.execute_sql_with_auth(&select_sql, &alice_auth).await?;
     assert_eq!(row_count(&hidden), 0, "membership revocation must hide previously visible rows");
 
-    let metrics_after_revoke = authorization_cache_metrics(&server, &ns, &messages);
+    let metrics_after_revoke = authorization_cache_metrics(server, &ns, &messages);
     assert!(
         metrics_after_revoke.misses > metrics_warmed.misses,
         "revoked membership must rebuild authorization state"
@@ -311,7 +311,7 @@ async fn test_rls_rejects_unbounded_not_policy() -> anyhow::Result<()> {
     let table = unique_table("null_owner");
     let full = format!("{ns}.{table}");
 
-    ensure_user_exists(&server, "alice", USER_PASSWORD, &Role::User).await?;
+    ensure_user_exists(server, "alice", USER_PASSWORD, &Role::User).await?;
     for sql in [
         format!("CREATE SCHEMA IF NOT EXISTS {ns}"),
         format!("CREATE TABLE {full} (id TEXT PRIMARY KEY, owner_id TEXT) WITH (TYPE='SHARED')"),
@@ -344,11 +344,11 @@ async fn test_rls_union_and_except_cannot_bypass_membership() -> anyhow::Result<
     let _guard = super::test_support::http_server::acquire_test_lock().await;
     let server = super::test_support::http_server::get_global_server().await;
     let ns = unique_namespace("rls_union");
-    let (messages, _) = seed_membership_fixture(&server, &ns).await?;
+    let (messages, _) = seed_membership_fixture(server, &ns).await?;
     let full = format!("{ns}.{messages}");
 
-    ensure_user_exists(&server, "alice", USER_PASSWORD, &Role::User).await?;
-    let alice_auth = create_user_auth_header(&server, "alice", USER_PASSWORD, &Role::User).await?;
+    ensure_user_exists(server, "alice", USER_PASSWORD, &Role::User).await?;
+    let alice_auth = create_user_auth_header(server, "alice", USER_PASSWORD, &Role::User).await?;
 
     let union_sql =
         format!("SELECT id FROM {full} WHERE group_id = 'group-b' UNION SELECT id FROM {full}");
@@ -393,10 +393,10 @@ async fn test_rls_plan_cache_stays_isolated_across_roles_and_principals() -> any
     }
 
     for (name, role) in [("alice", Role::User), ("bob", Role::User)] {
-        ensure_user_exists(&server, name, USER_PASSWORD, &role).await?;
+        ensure_user_exists(server, name, USER_PASSWORD, &role).await?;
     }
-    let alice_auth = create_user_auth_header(&server, "alice", USER_PASSWORD, &Role::User).await?;
-    let bob_auth = create_user_auth_header(&server, "bob", USER_PASSWORD, &Role::User).await?;
+    let alice_auth = create_user_auth_header(server, "alice", USER_PASSWORD, &Role::User).await?;
+    let bob_auth = create_user_auth_header(server, "bob", USER_PASSWORD, &Role::User).await?;
     let sql = format!("SELECT id FROM {full}");
 
     let alice_first = server.execute_sql_with_auth(&sql, &alice_auth).await?;
@@ -463,7 +463,7 @@ async fn test_rls_multi_subscriber_conversation_membership_isolation() -> anyhow
     let mut users = Vec::with_capacity(SUBSCRIBER_COUNT);
     for i in 0..SUBSCRIBER_COUNT {
         let user = format!("{ns}_u{i}");
-        ensure_user_exists(&server, &user, USER_PASSWORD, &Role::User).await?;
+        ensure_user_exists(server, &user, USER_PASSWORD, &Role::User).await?;
         let conversation_id = format!("conv-{i}");
         let member_sql = format!(
             "INSERT INTO {members_full} (id, user_id, conversation_id) VALUES ('m{i}', '{user}', \
@@ -493,7 +493,7 @@ async fn test_rls_multi_subscriber_conversation_membership_isolation() -> anyhow
             .await?;
         assert_query_success(&seed, "seed conversation row");
 
-        let auth = create_user_auth_header(&server, user, USER_PASSWORD, &Role::User).await?;
+        let auth = create_user_auth_header(server, user, USER_PASSWORD, &Role::User).await?;
         let visible = server
             .execute_sql_with_auth(
                 &format!("SELECT id, conversation_id, body FROM {messages_full}"),
@@ -592,8 +592,8 @@ async fn test_rls_unrelated_membership_mutation_fails_closed_without_leak() -> a
 
     let alice = format!("{ns}_alice");
     let bob = format!("{ns}_bob");
-    ensure_user_exists(&server, &alice, USER_PASSWORD, &Role::User).await?;
-    ensure_user_exists(&server, &bob, USER_PASSWORD, &Role::User).await?;
+    ensure_user_exists(server, &alice, USER_PASSWORD, &Role::User).await?;
+    ensure_user_exists(server, &bob, USER_PASSWORD, &Role::User).await?;
 
     for sql in [
         format!(

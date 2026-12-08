@@ -16,4 +16,4 @@ mod test_storage_lifecycle;
 
 #[cfg(feature = "cloud-aws")]
 #[path = "storage/minio/mod.rs"]
-mod test_minio_storage;
+pub(crate) mod test_minio_storage;

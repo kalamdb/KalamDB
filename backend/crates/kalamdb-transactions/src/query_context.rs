@@ -3,10 +3,7 @@ use std::sync::{
     Arc,
 };
 
-use kalamdb_commons::{
-    models::{rows::Row, OperationKind, TableId, TransactionId, UserId},
-    TableType,
-};
+use kalamdb_commons::models::{TableId, TransactionId};
 
 use crate::{
     access::{TransactionAccessError, TransactionAccessValidator},
@@ -24,17 +21,7 @@ pub trait TransactionOverlayView: std::fmt::Debug + Send + Sync {
 }
 
 pub trait TransactionMutationSink: std::fmt::Debug + Send + Sync {
-    fn stage_mutation(
-        &self,
-        transaction_id: &TransactionId,
-        table_id: &TableId,
-        table_type: TableType,
-        user_id: Option<UserId>,
-        operation_kind: OperationKind,
-        primary_key: String,
-        row: Row,
-        is_deleted: bool,
-    ) -> Result<(), TransactionAccessError>;
+    fn stage_mutation(&self, mutation: StagedMutation) -> Result<(), TransactionAccessError>;
 
     fn stage_batch(
         &self,
@@ -42,35 +29,13 @@ pub trait TransactionMutationSink: std::fmt::Debug + Send + Sync {
         mutations: Vec<StagedMutation>,
     ) -> Result<(), TransactionAccessError> {
         for mutation in mutations {
-            let StagedMutation {
-                transaction_id: mutation_transaction_id,
-                table_id,
-                table_type,
-                user_id,
-                operation_kind,
-                primary_key,
-                payload,
-                tombstone,
-                ..
-            } = mutation;
-
-            if &mutation_transaction_id != transaction_id {
+            if &mutation.transaction_id != transaction_id {
                 return Err(TransactionAccessError::invalid_operation(format!(
                     "staged mutation transaction mismatch: expected '{}', got '{}'",
-                    transaction_id, mutation_transaction_id
+                    transaction_id, mutation.transaction_id
                 )));
             }
-
-            self.stage_mutation(
-                transaction_id,
-                &table_id,
-                table_type,
-                user_id,
-                operation_kind,
-                primary_key,
-                payload,
-                tombstone,
-            )?;
+            self.stage_mutation(mutation)?;
         }
 
         Ok(())

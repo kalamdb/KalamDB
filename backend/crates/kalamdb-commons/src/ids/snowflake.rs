@@ -247,10 +247,8 @@ impl SnowflakeGenerator {
     ) where
         F: FnMut(i64) -> T,
     {
-        let mut id = self.compose_id(timestamp, start_sequence);
-        for _ in 0..chunk_len {
+        for id in (self.compose_id(timestamp, start_sequence)..).take(chunk_len) {
             ids.push(map(id));
-            id += 1;
         }
     }
 }

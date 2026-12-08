@@ -378,10 +378,8 @@ fn smoke_schedule_10_disable_skips_overlap_and_blocks_drop_procedure() {
         &ns,
         "tick",
         "",
-        &format!(
-            "if (ctx.source.kind !== 'schedule' || ctx.http !== null) throw new Error('bad \
-             origin'); return ctx.sleep(1500).then(function () {{ return 'scheduled'; }});"
-        ),
+        "if (ctx.source.kind !== 'schedule' || ctx.http !== null) throw new Error('bad \
+             origin'); return ctx.sleep(1500).then(function () { return 'scheduled'; });",
     );
     exec(&format!(
         "CREATE SCHEDULE {ns}.clock INTERVAL '1 second' EXECUTE PROCEDURE {ns}.tick() WITH \

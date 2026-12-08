@@ -124,7 +124,7 @@ pub fn dart_try_parse_file_ref(file_ref_json: String) -> Option<DartFileRef> {
 ///
 /// Create one via [`dart_create_client`] and pass it to query/subscribe helpers.
 pub struct DartKalamClient {
-    inner:          kalam_client::KalamLinkClient,
+    inner: kalam_client::KalamLinkClient,
     websocket_auth: std::sync::Mutex<Option<Arc<WebSocketAuth>>>,
     /// Queue of connection lifecycle events (populated when event handlers are
     /// enabled). Dart pulls from this via [`dart_next_connection_event`].
@@ -132,12 +132,12 @@ pub struct DartKalamClient {
     /// Uses `std::sync::Mutex` (not tokio) because the event handler callbacks
     /// are synchronous closures; tokio Mutex requires `.await` or has borrow
     /// issues with `try_lock()` inside `#[frb(sync)]` functions.
-    event_queue:    Arc<std::sync::Mutex<VecDeque<DartConnectionEvent>>>,
+    event_queue: Arc<std::sync::Mutex<VecDeque<DartConnectionEvent>>>,
     /// Notifier so the pull-side can await without busy-looping.
-    event_notify:   Arc<Notify>,
+    event_notify: Arc<Notify>,
     /// Set to `true` when [`dart_signal_dispose`] is called, causing
     /// [`dart_next_connection_event`] to return `None` immediately.
-    disposed:       Arc<AtomicBool>,
+    disposed: Arc<AtomicBool>,
     /// Whether connection event collection is enabled.
     events_enabled: bool,
 }
@@ -222,8 +222,10 @@ fn create_client_inner(
         .connection_options(build_dart_connection_options(disable_compression, ws_lazy_connect));
 
     if let Some(ms) = keepalive_interval_ms {
-        let mut timeouts = kalam_client::KalamLinkTimeouts::default();
-        timeouts.keepalive_interval = std::time::Duration::from_millis(ms as u64);
+        let timeouts = kalam_client::KalamLinkTimeouts {
+            keepalive_interval: std::time::Duration::from_millis(ms as u64),
+            ..Default::default()
+        };
         builder = builder.timeouts(timeouts);
     }
 
@@ -370,7 +372,7 @@ mod tests {
             &notify,
             DartConnectionEvent::Error {
                 error: crate::models::DartConnectionError {
-                    message:     "latest".to_string(),
+                    message: "latest".to_string(),
                     recoverable: true,
                 },
             },
@@ -440,7 +442,7 @@ fn build_event_handlers(
             let event = DartConnectionEvent::Disconnect {
                 reason: DartDisconnectReason {
                     message: reason.message,
-                    code:    reason.code.map(|c| c as i32),
+                    code: reason.code.map(|c| c as i32),
                 },
             };
             push_connection_event(&q, &n, event);
@@ -454,7 +456,7 @@ fn build_event_handlers(
         handlers = handlers.on_error(move |error| {
             let event = DartConnectionEvent::Error {
                 error: DartConnectionError {
-                    message:     error.message,
+                    message: error.message,
                     recoverable: error.recoverable,
                 },
             };
@@ -688,13 +690,13 @@ pub fn dart_connection_events_enabled(client: &DartKalamClient) -> bool {
 /// On the Dart side, call [`dart_live_events_next`] in a loop to pull events.
 /// The loop ends when `None` is returned (stream closed).
 pub struct DartLiveEventsSubscription {
-    inner:  Arc<Mutex<kalam_client::SubscriptionManager>>,
+    inner: Arc<Mutex<kalam_client::SubscriptionManager>>,
     sub_id: String,
 }
 
 /// Opaque handle to an active high-level live-row subscription.
 pub struct DartLiveRowsSubscription {
-    inner:  Arc<Mutex<kalam_client::LiveRowsSubscription>>,
+    inner: Arc<Mutex<kalam_client::LiveRowsSubscription>>,
     sub_id: String,
 }
 
@@ -826,7 +828,7 @@ pub async fn dart_live_subscribe(
 ) -> anyhow::Result<DartLiveRowsSubscription> {
     let native_live_config = live_config
         .unwrap_or(DartLiveRowsConfig {
-            limit:       None,
+            limit: None,
             key_columns: None,
         })
         .into_native();

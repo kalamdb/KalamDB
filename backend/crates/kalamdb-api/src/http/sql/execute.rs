@@ -24,6 +24,7 @@
 //! - `EXECUTE AS USER` prefix detection uses a fixed-length slice comparison instead of uppercasing
 //!   the entire input string.
 
+#![expect(clippy::result_large_err)] // actix HttpResponse as Err
 use std::{future::Future, sync::Arc, time::Instant};
 
 use actix_web::{post, web, HttpRequest, HttpResponse, Responder};

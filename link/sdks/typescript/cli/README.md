@@ -1,5 +1,7 @@
 # @kalamdb/cli
 
+Requires Node.js 22 or newer.
+
 Install the KalamDB CLI with npm:
 
 ```sh

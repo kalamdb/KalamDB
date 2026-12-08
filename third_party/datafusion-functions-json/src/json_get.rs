@@ -4,14 +4,16 @@ use datafusion::arrow::array::ArrayRef;
 use datafusion::arrow::array::UnionArray;
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::Result as DataFusionResult;
-use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility};
+use datafusion::logical_expr::{
+    ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
+};
 use datafusion::scalar::ScalarValue;
 use jiter::{Jiter, NumberAny, NumberInt, Peek};
 
 use crate::common::InvokeResult;
 use crate::common::{
-    get_err, invoke, invoke_array_scalars_direct, jiter_json_find, jiter_skip_str, return_type_check, GetError,
-    JsonPath,
+    get_err, invoke, invoke_array_scalars_direct, jiter_json_find, jiter_skip_str,
+    return_type_check, GetError, JsonPath,
 };
 use crate::common_macros::make_udf_function;
 use crate::common_union::{JsonUnion, JsonUnionField, JsonUnionValue};
@@ -54,7 +56,9 @@ impl ScalarUDFImpl for JsonGet {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DataFusionResult<ColumnarValue> {
-        if let Some(result) = invoke_array_scalars_direct::<JsonUnion>(&args.args, append_json_get_union)? {
+        if let Some(result) =
+            invoke_array_scalars_direct::<JsonUnion>(&args.args, append_json_get_union)?
+        {
             return Ok(result);
         }
         invoke::<JsonUnion>(&args.args, jiter_json_get_union)
@@ -112,7 +116,10 @@ impl InvokeResult for JsonUnion {
     }
 }
 
-fn jiter_json_get_union(opt_json: Option<&str>, path: &[JsonPath]) -> Result<JsonUnionField, GetError> {
+fn jiter_json_get_union(
+    opt_json: Option<&str>,
+    path: &[JsonPath],
+) -> Result<JsonUnionField, GetError> {
     let (Some(json), Some((mut jiter, peek))) = (opt_json, jiter_json_find(opt_json, path)) else {
         return get_err!();
     };
@@ -139,7 +146,7 @@ fn build_union<'a, 'j: 'a>(
         Peek::Null => {
             jiter.known_null()?;
             Ok(JsonUnionValue::JsonNull)
-        }
+        },
         Peek::True | Peek::False => Ok(JsonUnionValue::Bool(jiter.known_bool(peek)?)),
         Peek::String => Ok(JsonUnionValue::Str(jiter.known_str()?)),
         Peek::Array => Ok(JsonUnionValue::Array(jiter_skip_str(json, jiter, peek)?)),
@@ -180,10 +187,21 @@ mod tests {
             vec![ScalarValue::Utf8(Some("b".to_owned()))],
             vec![ScalarValue::Utf8(Some("d".to_owned()))],
             vec![ScalarValue::Utf8(Some("missing".to_owned()))],
-            vec![ScalarValue::Utf8(Some("c".to_owned())), ScalarValue::Int64(Some(1))],
-            vec![ScalarValue::Utf8(Some("c".to_owned())), ScalarValue::Int64(Some(2))],
+            vec![
+                ScalarValue::Utf8(Some("c".to_owned())),
+                ScalarValue::Int64(Some(1)),
+            ],
+            vec![
+                ScalarValue::Utf8(Some("c".to_owned())),
+                ScalarValue::Int64(Some(2)),
+            ],
             vec![ScalarValue::Utf8(None)],
         ];
-        assert_direct_matches_owned::<JsonUnion>(&rows, &paths, append_json_get_union, jiter_json_get_union);
+        assert_direct_matches_owned::<JsonUnion>(
+            &rows,
+            &paths,
+            append_json_get_union,
+            jiter_json_get_union,
+        );
     }
 }

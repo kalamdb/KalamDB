@@ -21,7 +21,9 @@ use kalamdb_commons::{
     TableId, TableType,
 };
 
-use super::merge::{merge_batches_with_overlay, merge_record_batches, record_batch_to_rows};
+use super::merge::{
+    merge_batches_with_overlay, merge_record_batches, record_batch_to_rows, OverlayMergeParams,
+};
 use super::TransactionOverlayExec;
 use crate::{
     overlay::{TransactionOverlay, TransactionOverlayEntry},
@@ -291,7 +293,7 @@ fn overlay_update_keeps_base_version_and_insert_omits_invented_version() {
         Some(&ScalarValue::Int64(Some(base_version)))
     );
     assert!(
-        rows[1].values.get(SystemColumnNames::VERSION).is_none()
+        !rows[1].values.contains_key(SystemColumnNames::VERSION)
             || matches!(
                 rows[1].values.get(SystemColumnNames::VERSION),
                 Some(ScalarValue::Int64(None) | ScalarValue::Null)
@@ -355,7 +357,7 @@ fn overlay_merge_honors_user_scope_for_same_primary_key() {
         "id",
         &overlay,
         Some(&first_user),
-        &[empty_batch.clone()],
+        std::slice::from_ref(&empty_batch),
         None,
         None,
     )
@@ -581,7 +583,7 @@ fn disjoint_overlay_batch_keeps_input_columns() {
         "id",
         &overlay,
         None,
-        &[base_batch.clone()],
+        std::slice::from_ref(&base_batch),
         None,
         None,
     )
@@ -693,16 +695,18 @@ fn dirty_reads_match_for_one_hundred_and_one_thousand_rows() {
             .create_physical_expr(Expr::eq(col_name("name"), lit_utf8("keep")), &df_schema)
             .expect("predicate");
         let merged = merge_record_batches(
-            &schema,
-            &table_id,
-            "id",
-            Some(&overlay),
-            None,
+            OverlayMergeParams {
+                input_schema: &schema,
+                table_id: &table_id,
+                primary_key_column: "id",
+                overlay: Some(&overlay),
+                overlay_user_scope: None,
+                final_projection: None,
+                fetch: None,
+                residual_filter: Some(&predicate),
+                append_inserts: true,
+            },
             vec![base_batch],
-            None,
-            None,
-            Some(&predicate),
-            true,
         )
         .expect("dirty read");
         let rows = record_batch_to_rows(&merged).expect("rows");
@@ -748,16 +752,18 @@ fn fetch_is_applied_after_the_residual_filter() {
     let table_id = TableId::new(SchemaId::new("app"), TableName::new("items"));
 
     let merged = merge_record_batches(
-        &schema,
-        &table_id,
-        "id",
-        None,
-        None,
+        OverlayMergeParams {
+            input_schema: &schema,
+            table_id: &table_id,
+            primary_key_column: "id",
+            overlay: None,
+            overlay_user_scope: None,
+            final_projection: None,
+            fetch: Some(1),
+            residual_filter: Some(&predicate),
+            append_inserts: true,
+        },
         vec![base_batch],
-        None,
-        Some(1),
-        Some(&predicate),
-        true,
     )
     .expect("merged batch");
 

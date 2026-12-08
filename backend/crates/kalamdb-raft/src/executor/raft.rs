@@ -576,13 +576,8 @@ impl CommandExecutor for RaftExecutor {
             || extra_routes.is_some()
             || rpc_addr != "127.0.0.1:0";
         if needs_rpc_server {
-            crate::network::start_rpc_server(
-                self.manager.clone(),
-                rpc_addr,
-                handler,
-                extra_routes,
-            )
-            .await?;
+            crate::network::start_rpc_server(self.manager.clone(), rpc_addr, handler, extra_routes)
+                .await?;
         } else {
             log::debug!("Skipping Raft gRPC listener in pure standalone mode");
         }
@@ -607,7 +602,7 @@ impl CommandExecutor for RaftExecutor {
 
 fn raft_error_from_response_message(message: String) -> RaftError {
     match kalamdb_commons::CodedError::decode(&message) {
-        Some(error) => RaftError::Coded(error),
+        Some(error) => RaftError::Coded(Box::new(error)),
         None => RaftError::Internal(message),
     }
 }

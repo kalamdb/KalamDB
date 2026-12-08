@@ -151,7 +151,7 @@ async fn test_scalar_subquery_with_multiple_rows_errors() {
         execution.is_err(),
         "uncorrelated scalar subquery with multiple rows should fail at execution"
     );
-    let message = execution.err().expect("execution error").to_string();
+    let message = execution.expect_err("execution error").to_string();
     assert!(
         message.contains("more than one row"),
         "expected scalar subquery cardinality error, got: {message}"

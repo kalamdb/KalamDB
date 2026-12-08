@@ -15,7 +15,7 @@ use datafusion::{
 };
 use kalamdb_commons::{
     ids::VersionId,
-    models::{rows::Row, Role, UserId},
+    models::{rows::Row, OperationKind, Role, UserId},
     schemas::TableType,
     PolicyCommand,
 };
@@ -615,6 +615,8 @@ where
                         .await;
                 }
             }
+            let table_id = self.core.table_id();
+            let mut overlay = None;
             const DELETE_LOOKUP_BATCH: usize = 512;
             for chunk in direct_pks.chunks(DELETE_LOOKUP_BATCH) {
                 let targets = self
@@ -626,7 +628,13 @@ where
                         target,
                         crate::versioned::MutationTarget::Hot(_, _)
                             | crate::versioned::MutationTarget::Cold(_)
-                    ) {
+                    ) || overlay
+                        .get_or_insert_with(|| context.overlay_view.overlay())
+                        .latest_visible_entry_for_scope(table_id, scope_user, pk)
+                        .is_some_and(|entry| {
+                            entry.operation_kind == OperationKind::Insert && !entry.is_deleted()
+                        })
+                    {
                         crate::utils::datafusion_dml::stage_delete(
                             staged,
                             context.transaction_id.clone(),

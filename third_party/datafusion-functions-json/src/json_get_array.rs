@@ -3,13 +3,15 @@ use std::sync::Arc;
 use datafusion::arrow::array::{ArrayRef, ListBuilder, StringBuilder};
 use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::common::{Result as DataFusionResult, ScalarValue};
-use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility};
+use datafusion::logical_expr::{
+    ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
+};
 use jiter::Peek;
 use std::ops::Range;
 
 use crate::common::{
-    get_err, invoke, invoke_array_scalars_direct, jiter_json_find, jiter_skip_str, return_type_check, GetError,
-    InvokeResult, JsonPath,
+    get_err, invoke, invoke_array_scalars_direct, jiter_json_find, jiter_skip_str,
+    return_type_check, GetError, InvokeResult, JsonPath,
 };
 use crate::common_macros::make_udf_function;
 use crate::common_union::json_field_metadata;
@@ -50,7 +52,11 @@ impl ScalarUDFImpl for JsonGetArray {
     }
 
     fn return_type(&self, arg_types: &[DataType]) -> DataFusionResult<DataType> {
-        return_type_check::<BuildArrayList>(arg_types, self.name(), DataType::List(Arc::new(list_item_field())))
+        return_type_check::<BuildArrayList>(
+            arg_types,
+            self.name(),
+            DataType::List(Arc::new(list_item_field())),
+        )
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DataFusionResult<ColumnarValue> {
@@ -123,8 +129,12 @@ impl InvokeResult for BuildArrayList {
     }
 }
 
-fn jiter_json_get_array(opt_json: Option<&str>, path: &[JsonPath]) -> Result<Vec<String>, GetError> {
-    let (Some(json), Some((mut jiter, Peek::Array))) = (opt_json, jiter_json_find(opt_json, path)) else {
+fn jiter_json_get_array(
+    opt_json: Option<&str>,
+    path: &[JsonPath],
+) -> Result<Vec<String>, GetError> {
+    let (Some(json), Some((mut jiter, Peek::Array))) = (opt_json, jiter_json_find(opt_json, path))
+    else {
         return get_err!();
     };
     let mut array_items = Vec::new();
@@ -169,7 +179,9 @@ fn append_json_array(
     })();
     match (parsed, opt_json) {
         // jiter stops on ASCII bytes, so every range boundary is a char boundary of `json`
-        (Ok(()), Some(json)) => builder.append_value(scratch.iter().map(|range| Some(&json[range.clone()]))),
+        (Ok(()), Some(json)) => {
+            builder.append_value(scratch.iter().map(|range| Some(&json[range.clone()])))
+        },
         _ => builder.append_null(),
     }
 }
@@ -197,7 +209,10 @@ mod tests {
             vec![ScalarValue::Utf8(Some("a".to_owned()))],
             vec![ScalarValue::Utf8(Some("b".to_owned()))],
             vec![ScalarValue::Utf8(Some("missing".to_owned()))],
-            vec![ScalarValue::Utf8(Some("a".to_owned())), ScalarValue::Int64(Some(0))],
+            vec![
+                ScalarValue::Utf8(Some("a".to_owned())),
+                ScalarValue::Int64(Some(0)),
+            ],
             vec![ScalarValue::Utf8(None)],
         ];
         let mut scratch = Vec::new();

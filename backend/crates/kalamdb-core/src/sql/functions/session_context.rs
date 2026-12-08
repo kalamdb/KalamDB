@@ -8,8 +8,10 @@ use datafusion::{error::DataFusionError, logical_expr::ScalarFunctionArgs};
 use kalamdb_commons::{Role, SchemaId};
 use kalamdb_session_datafusion::SessionUserContext;
 
-use super::scalar::{arity, scalar_udf, utf8_scalar, zero_arg_stable};
+use super::scalar::{arity, scalar_udf, utf8_scalar, zero_arg_volatile};
 
+// Shared plans must read session values at execution time. DataFusion can
+// fold a Stable function into a literal while optimizing the cached plan.
 fn session_user<'a>(
     args: &'a ScalarFunctionArgs,
     function: &str,
@@ -31,7 +33,7 @@ scalar_udf! {
         "user",
         "pg_catalog.current_user",
     ];
-    signature = zero_arg_stable();
+    signature = zero_arg_volatile();
     returns utf8;
     invoke(args) {
         arity(&args, |len| len == 0, "KDB_CURRENT_USER() takes no arguments")?;
@@ -45,7 +47,7 @@ scalar_udf! {
     pub struct CurrentRoleFunction;
     name = "kdb_current_role";
     aliases = ["current_role", "pg_catalog.current_role"];
-    signature = zero_arg_stable();
+    signature = zero_arg_volatile();
     returns utf8;
     invoke(args) {
         arity(&args, |len| len == 0, "CURRENT_ROLE() takes no arguments")?;
@@ -70,7 +72,7 @@ scalar_udf! {
         "current_namespace",
         "pg_catalog.current_schema",
     ];
-    signature = zero_arg_stable();
+    signature = zero_arg_volatile();
     returns utf8;
     invoke(args) {
         arity(&args, |len| len == 0, "KDB_CURRENT_SCHEMA() takes no arguments")?;
@@ -95,7 +97,7 @@ scalar_udf! {
         "current_catalog",
         "pg_catalog.current_database",
     ];
-    signature = zero_arg_stable();
+    signature = zero_arg_volatile();
     returns utf8;
     invoke(args) {
         arity(&args, |len| len == 0, "KDB_CURRENT_DATABASE() takes no arguments")?;

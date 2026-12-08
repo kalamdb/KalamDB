@@ -421,7 +421,7 @@ fn coerce_json_for_type(data_type: &KalamDataType, value: JsonValue) -> DdlResul
 }
 
 fn hex_to_json_bytes(hex: &str) -> DdlResult<JsonValue> {
-    if hex.len() % 2 != 0 {
+    if !hex.len().is_multiple_of(2) {
         return Err(format!("invalid hex literal '{hex}'"));
     }
     let mut bytes = Vec::with_capacity(hex.len() / 2);

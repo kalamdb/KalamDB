@@ -618,3 +618,50 @@ async fn wire_extended_query_lifecycle_transactions_and_session_isolation() {
 
     let _ = listener.shutdown().await;
 }
+
+#[tokio::test]
+#[ntest::timeout(30000)]
+async fn delegated_unqualified_dml_rejects_search_path_swap_to_shared() {
+    let (url, listener, _app_ctx, _test_db) = spawn_wire_test_server().await;
+    let client = connect_settings_client(&url).await;
+
+    client
+        .batch_execute(
+            "CREATE SCHEMA path_user;
+             CREATE SCHEMA path_shared;
+             CREATE USER 'wire_delegate' WITH PASSWORD 'WireProbeUser123!' ROLE user;
+             CREATE TABLE path_user.items (id BIGINT PRIMARY KEY, body TEXT) WITH (TYPE = 'USER');
+             CREATE TABLE path_shared.items (id BIGINT PRIMARY KEY, body TEXT) WITH \
+             (TYPE = 'SHARED');",
+        )
+        .await
+        .expect("create schemas, user, and tables for search_path swap");
+
+    client
+        .batch_execute("SET search_path TO path_user")
+        .await
+        .expect("point search_path at USER table");
+
+    let delegated_delete = client
+        .prepare("EXECUTE AS 'wire_delegate' (DELETE FROM items WHERE id > $1)")
+        .await
+        .expect("prepare unqualified delegated DELETE against USER table");
+
+    client
+        .batch_execute("SET search_path TO path_shared")
+        .await
+        .expect("swap search_path to SHARED table with the same name");
+
+    let error = client
+        .execute(&delegated_delete, &[&0_i64])
+        .await
+        .expect_err("execute must reject when resolved table is SHARED");
+    assert_eq!(
+        error.code().map(|code| code.code()),
+        Some("0A000"),
+        "search_path swap after prepare must not bypass USER/STREAM rule: {error}"
+    );
+
+    drop(client);
+    listener.shutdown().await.expect("stop wire listener");
+}

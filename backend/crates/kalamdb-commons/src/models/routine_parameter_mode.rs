@@ -5,10 +5,11 @@
 use serde::{Deserialize, Serialize};
 
 /// PostgreSQL-style parameter mode (`pg_proc.proargmodes`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum RoutineParameterMode {
     /// Input parameter (`IN`, `proargmodes = 'i'`).
+    #[default]
     In,
     /// Output parameter (`OUT`, `proargmodes = 'o'`).
     Out,
@@ -16,12 +17,6 @@ pub enum RoutineParameterMode {
     InOut,
     /// Variadic array parameter (`VARIADIC`, `proargmodes = 'v'`).
     Variadic,
-}
-
-impl Default for RoutineParameterMode {
-    fn default() -> Self {
-        Self::In
-    }
 }
 
 impl RoutineParameterMode {

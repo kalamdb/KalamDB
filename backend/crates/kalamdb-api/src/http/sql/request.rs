@@ -1,3 +1,4 @@
+#![expect(clippy::result_large_err)] // actix HttpResponse as Err
 use std::time::Instant;
 
 use actix_multipart::Multipart;

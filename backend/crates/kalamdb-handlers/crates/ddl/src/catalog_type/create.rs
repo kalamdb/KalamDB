@@ -15,7 +15,7 @@ use kalamdb_core::{
     },
 };
 use kalamdb_sql::ddl::{CreateTypeBody, CreateTypeStatement, TypeReference};
-use kalamdb_system::{CatalogStores, CatalogType, CatalogTypeField};
+use kalamdb_system::{CatalogStores, CatalogType, CatalogTypeField, CatalogTypeFieldInit};
 
 use crate::helpers::{
     async_blocking::run_blocking,
@@ -146,17 +146,17 @@ fn persist_create_type(
                 .iter()
                 .enumerate()
                 .map(|(index, label)| {
-                    CatalogTypeField::new(
-                        type_id.clone(),
-                        label.clone(),
-                        (index + 1) as i32,
-                        None,
-                        None,
-                        label.clone(),
-                        false,
-                        true,
-                        false,
-                    )
+                    CatalogTypeField::new(CatalogTypeFieldInit {
+                        type_id: type_id.clone(),
+                        name: label.clone(),
+                        ordinal: (index + 1) as i32,
+                        field_type_id: None,
+                        data_type: None,
+                        type_name: label.clone(),
+                        is_array: false,
+                        not_null: true,
+                        nonempty: false,
+                    })
                     .map_err(KalamDbError::InvalidSql)
                 })
                 .collect::<Result<Vec<_>, _>>()?;
@@ -291,17 +291,17 @@ pub(super) fn catalog_field(
     type_ref: TypeReference,
     ordinal: i32,
 ) -> Result<CatalogTypeField, KalamDbError> {
-    let mut field = CatalogTypeField::new(
-        type_id.clone(),
+    let mut field = CatalogTypeField::new(CatalogTypeFieldInit {
+        type_id: type_id.clone(),
         name,
         ordinal,
-        resolve_named_type_id(stores, current_schema, &type_ref)?,
-        type_ref.builtin_data_type(),
-        type_ref.resolved_type_name(current_schema),
-        type_ref.is_array,
-        type_ref.not_null,
-        type_ref.nonempty,
-    )
+        field_type_id: resolve_named_type_id(stores, current_schema, &type_ref)?,
+        data_type: type_ref.builtin_data_type(),
+        type_name: type_ref.resolved_type_name(current_schema),
+        is_array: type_ref.is_array,
+        not_null: type_ref.not_null,
+        nonempty: type_ref.nonempty,
+    })
     .map_err(KalamDbError::InvalidSql)?;
     field.element_nullable = !type_ref.not_null || type_ref.is_array;
     Ok(field)

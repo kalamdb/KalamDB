@@ -485,6 +485,47 @@ pub use super::identifiers::{
     parse_table_ref, parse_user_id, preferred_user_label,
 };
 
+impl Default for MigrationsSection {
+    fn default() -> Self {
+        Self {
+            dir: default_migrations_dir(),
+            auto_create: true,
+        }
+    }
+}
+
+impl Default for DevSection {
+    fn default() -> Self {
+        Self {
+            auto_start_db: true,
+            apply_schema: true,
+            generate_types: true,
+            watch: true,
+            processes: HashMap::new(),
+        }
+    }
+}
+
+impl Default for LoggingSection {
+    fn default() -> Self {
+        Self {
+            file: true,
+            path: default_log_path(),
+            capture_process_output: true,
+        }
+    }
+}
+
+impl Default for FunctionsSection {
+    fn default() -> Self {
+        Self {
+            path: default_functions_path(),
+            runtime: default_functions_runtime(),
+            module: default_functions_module(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use kalamdb_commons::SchemaId;
@@ -783,46 +824,5 @@ output = "src/generated/kalam.ts"
         let (found_root, _) =
             KalamProjectConfig::discover(&nested, None).expect("discover from nested dir");
         assert_eq!(found_root, root.canonicalize().unwrap());
-    }
-}
-
-impl Default for MigrationsSection {
-    fn default() -> Self {
-        Self {
-            dir: default_migrations_dir(),
-            auto_create: true,
-        }
-    }
-}
-
-impl Default for DevSection {
-    fn default() -> Self {
-        Self {
-            auto_start_db: true,
-            apply_schema: true,
-            generate_types: true,
-            watch: true,
-            processes: HashMap::new(),
-        }
-    }
-}
-
-impl Default for LoggingSection {
-    fn default() -> Self {
-        Self {
-            file: true,
-            path: default_log_path(),
-            capture_process_output: true,
-        }
-    }
-}
-
-impl Default for FunctionsSection {
-    fn default() -> Self {
-        Self {
-            path: default_functions_path(),
-            runtime: default_functions_runtime(),
-            module: default_functions_module(),
-        }
     }
 }

@@ -9,11 +9,16 @@ use datafusion::{
         TableReference,
     },
     dataframe::DataFrame,
+    datasource::source_as_provider,
+    error::DataFusionError,
     logical_expr::LogicalPlan,
     prelude::SessionContext,
     sql::parser::Statement as DfStatement,
 };
-use kalamdb_commons::{constants::SystemColumnNames, models::SchemaId};
+use kalamdb_commons::{constants::SystemColumnNames, models::SchemaId, TableType};
+use kalamdb_session_datafusion::{missing_partition_user, PARTITION_USER_REQUIRED};
+use kalamdb_tables::provider::{as_kalam_table, ScopeMode};
+use kalamdb_vector::sql::vector_search::vector_search_table_id;
 use sqlparser::ast::{Ident, ObjectName, ObjectNamePart, Statement, TableObject};
 
 /// Which caller is retrying a plan after a missing table provider.
@@ -23,6 +28,7 @@ pub(super) enum ProviderReload {
 }
 
 use crate::{
+    app_context::AppContext,
     error::KalamDbError,
     sql::{
         executor::{
@@ -47,6 +53,7 @@ async fn hide_storage_columns_from_star(session: &SessionContext, statement: &mu
         .extensions
         .get::<kalamdb_session_datafusion::PostgresStar>()
         .is_some();
+    kalamdb_sql::parser::utils::normalize_delete_target_alias(statement);
     let inserting = matches!(statement, Statement::Insert(_));
     if postgres_star || inserting {
         expand_stars(session, statement, false).await;
@@ -142,6 +149,36 @@ fn table_ref_is_client_catalog(table: &TableReference) -> bool {
     table.schema().is_some_and(kalamdb_commons::SchemaId::is_client_catalog_name)
 }
 
+// Check the unoptimized plan so empty predicates and limits cannot elide
+// authorization. Walk nested queries and the underlying plans of views.
+fn check_partition_user_in_plan(
+    plan: &LogicalPlan,
+    app: &AppContext,
+) -> Result<(), DataFusionError> {
+    plan.apply_with_subqueries(|node| {
+        let source = match node {
+            LogicalPlan::TableScan(scan) => &scan.source,
+            LogicalPlan::Dml(dml) => &dml.target,
+            _ => return Ok(TreeNodeRecursion::Continue),
+        };
+        if let Ok(provider) = source_as_provider(source) {
+            let partitioned_table = as_kalam_table(provider.as_ref())
+                .is_some_and(|table| table.profile().scope_mode == ScopeMode::UserRequired);
+            let partitioned_vector = vector_search_table_id(provider.as_ref())
+                .and_then(|id| app.schema_registry().get(id))
+                .is_some_and(|table| table.table_entry().table_type == TableType::User);
+            if partitioned_table || partitioned_vector {
+                return Err(DataFusionError::Plan(PARTITION_USER_REQUIRED.into()));
+            }
+        }
+        if let Some(view) = source.get_logical_plan() {
+            check_partition_user_in_plan(view.as_ref(), app)?;
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(())
+}
+
 impl SqlExecutor {
     /// Parse `sql` once. Planning and retries reuse the statement.
     pub(super) fn parse_planned_statement(sql: &str) -> Result<Statement, KalamDbError> {
@@ -174,6 +211,7 @@ impl SqlExecutor {
 
     /// Plan an already-parsed statement and optimize it for execution.
     pub(super) async fn dataframe_from_statement(
+        &self,
         session: &SessionContext,
         statement: &Statement,
     ) -> Result<DataFrame, datafusion::error::DataFusionError> {
@@ -186,6 +224,9 @@ impl SqlExecutor {
             .state()
             .statement_to_plan(DfStatement::Statement(Box::new(statement)))
             .await?;
+        if missing_partition_user(&session.state()) {
+            check_partition_user_in_plan(&plan, &self.app_context)?;
+        }
         session.execute_logical_plan(plan).await
     }
 
@@ -204,7 +245,7 @@ impl SqlExecutor {
         #[cfg(feature = "traceability")]
         let plan_start = matches!(kind, ProviderReload::Dml).then(std::time::Instant::now);
 
-        match Self::dataframe_from_statement(&session, statement).await {
+        match self.dataframe_from_statement(&session, statement).await {
             Ok(dataframe) => {
                 if matches!(kind, ProviderReload::Dml) {
                     kalamdb_observability::kdb_debug!(
@@ -241,7 +282,8 @@ impl SqlExecutor {
                 let retry_session = self.create_session_with_transaction_context(exec_ctx)?;
                 #[cfg(feature = "traceability")]
                 let retry_start = std::time::Instant::now();
-                let dataframe = Self::dataframe_from_statement(&retry_session, statement)
+                let dataframe = self
+                    .dataframe_from_statement(&retry_session, statement)
                     .await
                     .map_err(|retry_error| self.log_sql_error(sql, exec_ctx, retry_error))?;
                 if matches!(kind, ProviderReload::Dml) {
@@ -384,25 +426,26 @@ impl SqlExecutor {
         let default_query_limit = self.app_context.config().limits.default_query_limit;
         let has_explicit_limit = Self::logical_plan_has_limit(df.logical_plan());
 
-        if !has_explicit_limit && default_query_limit > 0 {
-            if !Self::logical_plan_is_client_catalog_introspection(df.logical_plan()) {
-                let effective_default_limit = if max_query_limit > 0 {
-                    default_query_limit.min(max_query_limit)
-                } else {
-                    default_query_limit
-                };
+        if !has_explicit_limit
+            && default_query_limit > 0
+            && !Self::logical_plan_is_client_catalog_introspection(df.logical_plan())
+        {
+            let effective_default_limit = if max_query_limit > 0 {
+                default_query_limit.min(max_query_limit)
+            } else {
+                default_query_limit
+            };
 
-                log::debug!(
-                    target: "sql::exec",
-                    "Applying default query limit {} to unbounded SELECT | sql='{}'",
-                    effective_default_limit,
-                    sql
-                );
+            log::debug!(
+                target: "sql::exec",
+                "Applying default query limit {} to unbounded SELECT | sql='{}'",
+                effective_default_limit,
+                sql
+            );
 
-                return df
-                    .limit(0, Some(effective_default_limit))
-                    .map_err(Self::datafusion_to_execution_error);
-            }
+            return df
+                .limit(0, Some(effective_default_limit))
+                .map_err(Self::datafusion_to_execution_error);
         }
 
         if max_query_limit > 0 {

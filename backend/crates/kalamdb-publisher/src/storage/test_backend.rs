@@ -37,6 +37,7 @@ impl RecordingBackend {
         }
     }
 
+    #[allow(dead_code)]
     pub fn batch_calls(&self) -> usize {
         self.batch_calls.load(Ordering::SeqCst)
     }

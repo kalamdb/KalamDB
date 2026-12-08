@@ -95,7 +95,7 @@ fn source_provider_trait_reports_and_builds_descriptor() {
     };
     let filter = col("id").eq(lit(1i64));
     assert_eq!(src.filter_capability(&filter), FilterCapability::Exact);
-    let desc = src.scan_descriptor(Some(&vec![0]), &[filter], Some(5));
+    let desc = src.scan_descriptor(Some(&[0]), &[filter], Some(5));
     assert_eq!(desc.limit, Some(5));
     assert_eq!(desc.filters.len(), 1);
 }

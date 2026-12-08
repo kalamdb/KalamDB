@@ -21,31 +21,38 @@ impl FunctionRewrite for JsonFunctionRewriter {
         "JsonFunctionRewriter"
     }
 
-    fn rewrite(&self, expr: Expr, schema: &DFSchema, _config: &ConfigOptions) -> Result<Transformed<Expr>> {
-        let transform = match &expr {
-            Expr::Cast(cast) => {
-                optimise_json_get(cast.field.data_type(), &cast.expr, schema).map(|folded| match folded {
-                    Folded::Exact(accessor) => accessor,
-                    Folded::Narrowing(accessor) => Expr::Cast(Cast {
-                        expr: Box::new(accessor),
-                        field: cast.field.clone(),
+    fn rewrite(
+        &self,
+        expr: Expr,
+        schema: &DFSchema,
+        _config: &ConfigOptions,
+    ) -> Result<Transformed<Expr>> {
+        let transform =
+            match &expr {
+                Expr::Cast(cast) => optimise_json_get(cast.field.data_type(), &cast.expr, schema)
+                    .map(|folded| match folded {
+                        Folded::Exact(accessor) => accessor,
+                        Folded::Narrowing(accessor) => Expr::Cast(Cast {
+                            expr: Box::new(accessor),
+                            field: cast.field.clone(),
+                        }),
                     }),
-                })
-            }
-            Expr::TryCast(try_cast) => {
-                optimise_json_get(try_cast.field.data_type(), &try_cast.expr, schema).map(|folded| match folded {
-                    Folded::Exact(accessor) => accessor,
-                    Folded::Narrowing(accessor) => Expr::TryCast(TryCast {
-                        expr: Box::new(accessor),
-                        field: try_cast.field.clone(),
-                    }),
-                })
-            }
-            Expr::ScalarFunction(func) => {
-                optimise_json_get_arrow_cast(func, schema).or_else(|| unnest_json_calls(func))
-            }
-            _ => None,
-        };
+                Expr::TryCast(try_cast) => {
+                    optimise_json_get(try_cast.field.data_type(), &try_cast.expr, schema).map(
+                        |folded| match folded {
+                            Folded::Exact(accessor) => accessor,
+                            Folded::Narrowing(accessor) => Expr::TryCast(TryCast {
+                                expr: Box::new(accessor),
+                                field: try_cast.field.clone(),
+                            }),
+                        },
+                    )
+                },
+                Expr::ScalarFunction(func) => {
+                    optimise_json_get_arrow_cast(func, schema).or_else(|| unnest_json_calls(func))
+                },
+                _ => None,
+            };
         Ok(transform.map_or_else(|| Transformed::no(expr), Transformed::yes))
     }
 }
@@ -94,13 +101,16 @@ fn optimise_json_get(cast_to: &DataType, cast_expr: &Expr, schema: &DFSchema) ->
 fn typed_accessor(cast_to: &DataType) -> Option<Arc<ScalarUDF>> {
     Some(match cast_to {
         DataType::Boolean => crate::json_get_bool::json_get_bool_udf(),
-        DataType::Float64 | DataType::Float32 | DataType::Decimal128(_, _) | DataType::Decimal256(_, _) => {
-            crate::json_get_float::json_get_float_udf()
-        }
+        DataType::Float64
+        | DataType::Float32
+        | DataType::Decimal128(_, _)
+        | DataType::Decimal256(_, _) => crate::json_get_float::json_get_float_udf(),
         DataType::Int64 | DataType::Int32 => crate::json_get_int::json_get_int_udf(),
         // a string cast reads any JSON value as text, as `->>` does: a string without its quotes,
         // a number, boolean, object or array as its JSON text, and a JSON null as NULL
-        DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8 => crate::json_as_text::json_as_text_udf(),
+        DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8 => {
+            crate::json_as_text::json_as_text_udf()
+        },
         _ => return None,
     })
 }
@@ -217,7 +227,9 @@ impl From<JsonOperator> for Arc<ScalarUDF> {
             // the path operators use the same functions as their single key counterparts, with
             // the path passed as a list
             JsonOperator::Arrow | JsonOperator::HashArrow => crate::udfs::json_get_udf(),
-            JsonOperator::LongArrow | JsonOperator::HashLongArrow => crate::udfs::json_as_text_udf(),
+            JsonOperator::LongArrow | JsonOperator::HashLongArrow => {
+                crate::udfs::json_as_text_udf()
+            },
             JsonOperator::Question => crate::udfs::json_contains_udf(),
         }
     }
@@ -245,9 +257,11 @@ fn expr_to_sql_repr(expr: &Expr) -> String {
         }) => name.clone(),
         Expr::Alias(alias) => alias.name.clone(),
         Expr::Literal(scalar, _) => match scalar {
-            ScalarValue::Utf8(Some(v)) | ScalarValue::Utf8View(Some(v)) | ScalarValue::LargeUtf8(Some(v)) => {
+            ScalarValue::Utf8(Some(v))
+            | ScalarValue::Utf8View(Some(v))
+            | ScalarValue::LargeUtf8(Some(v)) => {
                 format!("'{v}'")
-            }
+            },
             ScalarValue::UInt8(Some(v)) => v.to_string(),
             ScalarValue::UInt16(Some(v)) => v.to_string(),
             ScalarValue::UInt32(Some(v)) => v.to_string(),
@@ -268,7 +282,11 @@ fn expr_to_sql_repr(expr: &Expr) -> String {
 pub struct JsonExprPlanner;
 
 impl ExprPlanner for JsonExprPlanner {
-    fn plan_binary_op(&self, expr: RawBinaryExpr, _schema: &DFSchema) -> Result<PlannerResult<RawBinaryExpr>> {
+    fn plan_binary_op(
+        &self,
+        expr: RawBinaryExpr,
+        _schema: &DFSchema,
+    ) -> Result<PlannerResult<RawBinaryExpr>> {
         let Ok(op) = JsonOperator::try_from(&expr.op) else {
             return Ok(PlannerResult::Original(expr));
         };

@@ -57,8 +57,8 @@ async fn wire_multi_statement_insert_batch_preserves_tags_and_rows() -> Result<(
         eprintln!("skipping wire batch INSERT test; set KALAMDB_PGWIRE_TEST_URL to run it");
         return Ok(());
     };
-    let namespace = std::env::var("KALAMDB_PGWIRE_TEST_NAMESPACE")
-        .unwrap_or_else(|_| "wire_e2e".to_string());
+    let namespace =
+        std::env::var("KALAMDB_PGWIRE_TEST_NAMESPACE").unwrap_or_else(|_| "wire_e2e".to_string());
     let table = format!("batch_items_{}", unique_suffix());
     let qualified_table = format!("{namespace}.{table}");
     let (client, connection) = tokio_postgres::connect(url.as_str(), NoTls).await?;
@@ -75,9 +75,7 @@ async fn wire_multi_statement_insert_batch_preserves_tags_and_rows() -> Result<(
     // 513 INSERTs cross the bounded 512-statement window without losing tags.
     let mut script = String::from("BEGIN;");
     for id in 1..=513 {
-        script.push_str(&format!(
-            "INSERT INTO {qualified_table} (id, name) VALUES ({id}, 'row');"
-        ));
+        script.push_str(&format!("INSERT INTO {qualified_table} (id, name) VALUES ({id}, 'row');"));
     }
     script.push_str("COMMIT;");
     let messages = client.simple_query(&script).await?;

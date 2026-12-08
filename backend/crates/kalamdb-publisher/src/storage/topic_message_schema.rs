@@ -67,18 +67,18 @@ mod tests {
         assert_eq!(TopicMessage::primary_key_columns(), ["topic_id", "partition_id", "offset"]);
         assert!(TopicMessage::primary_key_column().is_none());
         assert_eq!(schema.field(0).name(), "topic_id");
-        assert_eq!(schema.field(0).is_nullable(), false);
+        assert!(!schema.field(0).is_nullable());
         assert_eq!(schema.field(1).name(), "partition_id");
         assert_eq!(schema.field(2).name(), "offset");
         assert_eq!(schema.field(3).name(), "key");
-        assert_eq!(schema.field(3).is_nullable(), true);
+        assert!(schema.field(3).is_nullable());
         assert_eq!(schema.field(4).name(), "payload");
         assert_eq!(schema.field(5).name(), "timestamp_ms");
         assert_eq!(schema.field(5).data_type(), &DataType::Int64);
         assert_eq!(schema.field(6).name(), "user_id");
-        assert_eq!(schema.field(6).is_nullable(), true);
+        assert!(schema.field(6).is_nullable());
         assert_eq!(schema.field(7).name(), "op");
-        assert_eq!(schema.field(7).is_nullable(), false);
+        assert!(!schema.field(7).is_nullable());
     }
 
     #[test]

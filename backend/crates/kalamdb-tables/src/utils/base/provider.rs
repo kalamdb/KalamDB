@@ -368,9 +368,11 @@ pub(crate) trait BaseTableProvider<K: StorageKey, V>: Send + Sync {
         // The plan keeps the view, not an overlay snapshot. UPDATE and DELETE
         // stage rows while their input plan is alive, and a held snapshot would
         // make every staged row copy the whole overlay.
-        let Some(overlay_view) = extract_transaction_query_context(state)
-            .filter(|context| context.overlay_view.overlay_for_table(self.table_id()).is_some())
-            .map(|context| Arc::clone(&context.overlay_view))
+        let Some((overlay_view, overlay)) =
+            extract_transaction_query_context(state).and_then(|context| {
+                let overlay = context.overlay_view.overlay_for_table(self.table_id())?;
+                Some((Arc::clone(&context.overlay_view), overlay))
+            })
         else {
             return self.base_scan(state, projection, filters, limit).await;
         };
@@ -384,13 +386,27 @@ pub(crate) trait BaseTableProvider<K: StorageKey, V>: Send + Sync {
         // Deletes shrink the page after the child stops. A residual predicate
         // can drop still more rows, so that scan keeps the guard limit and the
         // overlay applies the SQL limit after the predicate.
-        let deleted_keys = overlay_view
-            .overlay_for_table(self.table_id())
-            .and_then(|overlay| overlay.deleted_keys.get(self.table_id()).map(|keys| keys.len()))
-            .unwrap_or(0);
+        let deleted_keys = overlay.deleted_keys.get(self.table_id()).map_or(0, HashSet::len);
         let has_residual_filter = combined_filter(filters).is_some();
         let child_limit = overlay_child_scan_limit(limit, deleted_keys, has_residual_filter);
-        let base_plan = self.base_scan(state, required.as_deref(), filters, child_limit).await?;
+        // A pre-overlay predicate cannot eliminate rows whose staged update
+        // could make the predicate true. Recheck every predicate after merging.
+        let mut base_filters = Vec::new();
+        let scan_filters = if let Some(updated) = overlay.updated_columns.get(self.table_id()) {
+            for filter in filters {
+                let mut columns = HashSet::new();
+                expr_to_columns(filter, &mut columns)?;
+                if columns.iter().all(|column| !updated.contains(&column.name)) {
+                    base_filters.push(filter.clone());
+                }
+            }
+            &base_filters[..]
+        } else {
+            filters
+        };
+        drop(overlay);
+        let base_plan =
+            self.base_scan(state, required.as_deref(), scan_filters, child_limit).await?;
         let residual_filter = overlay_residual_filter(state, &base_plan.schema(), filters)?;
         let final_projection = match projection {
             Some(indices) if required.is_some() => {
@@ -640,6 +656,15 @@ fn overlay_residual_filter(
     Ok(Some(state.create_physical_expr(filter, &df_schema)?))
 }
 
+fn kalam_error_to_datafusion(error: KalamDbError) -> DataFusionError {
+    match error {
+        KalamDbError::NotLeader { leader_addr } => {
+            DataFusionError::External(Box::new(NotLeaderError::new(leader_addr)))
+        },
+        other => crate::error::into_datafusion(other),
+    }
+}
+
 #[cfg(test)]
 mod overlay_projection_tests {
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
@@ -668,20 +693,11 @@ mod overlay_projection_tests {
             Expr::Column(datafusion::common::Column::from("name")),
             Expr::Literal(datafusion::scalar::ScalarValue::Utf8(Some("keep".into())), None),
         )];
-        let required = overlay_required_projection(&schema, Some(&vec![2]), &filters, "id")
+        let required = overlay_required_projection(&schema, Some(&[2]), &filters, "id")
             .expect("required columns");
         assert_eq!(required, Some(vec![0, 1, 2]));
         assert!(overlay_required_projection(&schema, None, &filters, "id")
             .expect("full scan")
             .is_none());
-    }
-}
-
-fn kalam_error_to_datafusion(error: KalamDbError) -> DataFusionError {
-    match error {
-        KalamDbError::NotLeader { leader_addr } => {
-            DataFusionError::External(Box::new(NotLeaderError::new(leader_addr)))
-        },
-        other => crate::error::into_datafusion(other),
     }
 }

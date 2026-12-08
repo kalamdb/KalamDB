@@ -480,7 +480,7 @@ pub struct DartSubscriptionConfig {
 impl DartSubscriptionConfig {
     pub(crate) fn into_native(self) -> kalam_client::SubscriptionConfig {
         kalam_client::SubscriptionConfig {
-            id: self.id.unwrap_or_else(|| uuid_v4()),
+            id: self.id.unwrap_or_else(uuid_v4),
             sql: self.sql,
             options: Some(kalam_client::SubscriptionOptions {
                 version_domain: None,

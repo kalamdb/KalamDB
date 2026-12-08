@@ -119,6 +119,9 @@ impl AuthConstants {
 /// Global instance of authentication constants.
 pub const AUTH: AuthConstants = AuthConstants;
 
+/// Built-in catalog namespaces that users cannot create but may reference in DDL/DML.
+pub const BUILTIN_NAMESPACE_ALIASES: &[&str] = &["default", "main"];
+
 /// Reserved namespace names that cannot be used by users.
 ///
 /// These names are reserved for system use and will be rejected during
@@ -134,9 +137,6 @@ pub const AUTH: AuthConstants = AuthConstants;
 /// - `information_schema`: SQL standard metadata schema
 /// - `pg_catalog`: PostgreSQL compatibility
 /// - `datafusion`: DataFusion internal catalog
-/// Built-in catalog namespaces that users cannot create but may reference in DDL/DML.
-pub const BUILTIN_NAMESPACE_ALIASES: &[&str] = &["default", "main"];
-
 pub const RESERVED_NAMESPACE_NAMES: &[&str] = &[
     SYSTEM_NAMESPACE,
     "sys",

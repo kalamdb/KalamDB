@@ -47,8 +47,7 @@ impl TypedStatementHandler<ConsumeStatement> for ConsumeHandler {
         let _consumer_guard = track_pubsub_consumer();
         let limit = statement.limit.unwrap_or(100) as usize;
         let partition_id = 0u32;
-        let group_id =
-            statement.group_id.as_ref().map(|group_name| ConsumerGroupId::new(group_name));
+        let group_id = statement.group_id.as_ref().map(ConsumerGroupId::new);
         let consumer_group = group_id.as_ref().map(|group| group.as_str()).unwrap_or("-");
         let consumer_key = format!(
             "sql:{}:{}:{}:{}",

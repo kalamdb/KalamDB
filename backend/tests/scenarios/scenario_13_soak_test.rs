@@ -109,7 +109,7 @@ async fn test_scenario_13_mixed_workload_soak() -> anyhow::Result<()> {
                 let op = local_id % 5;
 
                 match op {
-                    0 | 1 | 2 => {
+                    0..=2 => {
                         // Insert (60% of operations)
                         let resp = client
                             .execute_query(

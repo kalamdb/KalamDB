@@ -3,12 +3,14 @@ use std::sync::Arc;
 use datafusion::arrow::array::{ArrayRef, StringArray, StringBuilder};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::{Result as DataFusionResult, ScalarValue};
-use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility};
+use datafusion::logical_expr::{
+    ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
+};
 use jiter::{Jiter, Peek};
 
 use crate::common::{
-    get_err, invoke, invoke_array_scalars_direct, jiter_json_find, jiter_skip_str, return_type_check, GetError,
-    InvokeResult, JsonPath,
+    get_err, invoke, invoke_array_scalars_direct, jiter_json_find, jiter_skip_str,
+    return_type_check, GetError, InvokeResult, JsonPath,
 };
 use crate::common_macros::make_udf_function;
 
@@ -48,7 +50,9 @@ impl ScalarUDFImpl for JsonAsText {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DataFusionResult<ColumnarValue> {
-        if let Some(result) = invoke_array_scalars_direct::<StringArray>(&args.args, append_json_as_text)? {
+        if let Some(result) =
+            invoke_array_scalars_direct::<StringArray>(&args.args, append_json_as_text)?
+        {
             return Ok(result);
         }
         invoke::<StringArray>(&args.args, jiter_json_as_text)
@@ -118,7 +122,11 @@ fn append_json_as_text(opt_json: Option<&str>, path: &[JsonPath], builder: &mut 
 
 /// A JSON string decoded, any other value as its raw JSON text. JSON `null` is an error, so
 /// it becomes SQL null like a missing path.
-fn text_value<'a, 'j: 'a>(json: &'j str, jiter: &'a mut Jiter<'j>, peek: Peek) -> Result<&'a str, GetError> {
+fn text_value<'a, 'j: 'a>(
+    json: &'j str,
+    jiter: &'a mut Jiter<'j>,
+    peek: Peek,
+) -> Result<&'a str, GetError> {
     match peek {
         Peek::Null => get_err!(),
         Peek::String => Ok(jiter.known_str()?),
@@ -145,7 +153,10 @@ mod tests {
             vec![ScalarValue::Utf8(Some("a".to_owned()))],
             vec![ScalarValue::Utf8(Some("b".to_owned()))],
             vec![ScalarValue::Utf8(Some("missing".to_owned()))],
-            vec![ScalarValue::Utf8(Some("c".to_owned())), ScalarValue::Int64(Some(1))],
+            vec![
+                ScalarValue::Utf8(Some("c".to_owned())),
+                ScalarValue::Int64(Some(1)),
+            ],
             vec![
                 ScalarValue::Utf8(Some("c".to_owned())),
                 ScalarValue::Int64(Some(1)),
@@ -153,6 +164,11 @@ mod tests {
             ],
             vec![ScalarValue::Utf8(None)],
         ];
-        assert_direct_matches_owned::<StringArray>(&rows, &paths, append_json_as_text, jiter_json_as_text);
+        assert_direct_matches_owned::<StringArray>(
+            &rows,
+            &paths,
+            append_json_as_text,
+            jiter_json_as_text,
+        );
     }
 }

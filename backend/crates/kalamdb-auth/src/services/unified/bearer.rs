@@ -8,7 +8,9 @@ use kalamdb_commons::{
 use kalamdb_system::{providers::storages::models::StorageMode, AuthData, User};
 use tracing::Instrument;
 
-use super::bearer_session_cache::{cache_generation, lookup_cached_bearer_session, store_cached_bearer_session_at_generation};
+use super::bearer_session_cache::{
+    cache_generation, lookup_cached_bearer_session, store_cached_bearer_session_at_generation,
+};
 use crate::{
     errors::error::{AuthError, AuthResult},
     models::context::AuthenticatedUser,
@@ -828,8 +830,8 @@ mod tests {
         super::super::bearer_session_cache::clear_bearer_session_cache();
     }
 
-    #[tokio::test]
-    async fn authenticate_bearer_reuses_verified_session_without_second_user_lookup() {
+    #[test]
+    fn authenticate_bearer_reuses_verified_session_without_second_user_lookup() {
         let _guard = bearer_cache_test_lock();
         let secret = "bearer-session-cache-test-secret-32ch";
         init_bearer_cache_jwt(secret);
@@ -842,11 +844,12 @@ mod tests {
             jwt_auth::create_and_sign_token(&user_id, &Role::Dba, None, Some(1), secret)
                 .expect("sign access token");
 
-        let first = authenticate_bearer(&token, &connection_info(), &repo_dyn)
-            .await
+        let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let first = runtime
+            .block_on(authenticate_bearer(&token, &connection_info(), &repo_dyn))
             .expect("first bearer auth");
-        let second = authenticate_bearer(&token, &connection_info(), &repo_dyn)
-            .await
+        let second = runtime
+            .block_on(authenticate_bearer(&token, &connection_info(), &repo_dyn))
             .expect("cached bearer auth");
 
         assert_eq!(first.user_id, user_id);
@@ -855,8 +858,8 @@ mod tests {
         assert_eq!(repo.lookup_count(), 1);
     }
 
-    #[tokio::test]
-    async fn authenticate_bearer_revalidates_after_user_session_invalidation() {
+    #[test]
+    fn authenticate_bearer_revalidates_after_user_session_invalidation() {
         let _guard = bearer_cache_test_lock();
         let secret = "bearer-session-cache-test-secret-32ch";
         init_bearer_cache_jwt(secret);
@@ -869,12 +872,13 @@ mod tests {
             jwt_auth::create_and_sign_token(&user_id, &Role::User, None, Some(1), secret)
                 .expect("sign access token");
 
-        authenticate_bearer(&token, &connection_info(), &repo_dyn)
-            .await
+        let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+        runtime
+            .block_on(authenticate_bearer(&token, &connection_info(), &repo_dyn))
             .expect("first bearer auth");
         super::super::bearer_session_cache::invalidate_bearer_sessions(&user_id);
-        authenticate_bearer(&token, &connection_info(), &repo_dyn)
-            .await
+        runtime
+            .block_on(authenticate_bearer(&token, &connection_info(), &repo_dyn))
             .expect("bearer auth after invalidate");
 
         assert_eq!(repo.lookup_count(), 2);

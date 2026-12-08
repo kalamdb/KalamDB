@@ -24,29 +24,29 @@ use crate::common::{
     verify_job_completed, wait_for_job_finished,
 };
 
-pub(super) const MINIO_ENDPOINT: &str = "http://127.0.0.1:9120";
-pub(super) const MINIO_ACCESS_KEY: &str = "minioadmin";
-pub(super) const MINIO_SECRET_KEY: &str = "minioadmin";
-pub(super) const MINIO_BUCKET: &str = "kalamdb-test";
-pub(super) const MINIO_REGION: &str = "us-east-1";
+pub(crate) const MINIO_ENDPOINT: &str = "http://127.0.0.1:9120";
+pub(crate) const MINIO_ACCESS_KEY: &str = "minioadmin";
+pub(crate) const MINIO_SECRET_KEY: &str = "minioadmin";
+pub(crate) const MINIO_BUCKET: &str = "kalamdb-test";
+pub(crate) const MINIO_REGION: &str = "us-east-1";
 
-pub(super) fn minio_endpoint() -> String {
+pub(crate) fn minio_endpoint() -> String {
     minio_env("MINIO_ENDPOINT", MINIO_ENDPOINT)
 }
 
-pub(super) fn minio_access_key() -> String {
+pub(crate) fn minio_access_key() -> String {
     minio_env("MINIO_ACCESS_KEY", MINIO_ACCESS_KEY)
 }
 
-pub(super) fn minio_secret_key() -> String {
+pub(crate) fn minio_secret_key() -> String {
     minio_env("MINIO_SECRET_KEY", MINIO_SECRET_KEY)
 }
 
-pub(super) fn minio_bucket() -> String {
+pub(crate) fn minio_bucket() -> String {
     minio_env("MINIO_BUCKET", MINIO_BUCKET)
 }
 
-pub(super) fn minio_region() -> String {
+pub(crate) fn minio_region() -> String {
     minio_env("MINIO_REGION", MINIO_REGION)
 }
 
@@ -131,7 +131,7 @@ pub(crate) fn should_run_minio_storage_tests() -> bool {
     true
 }
 
-pub(super) fn setup_minio_storage(storage_id: &str, storage_name: &str) {
+pub(crate) fn setup_minio_storage(storage_id: &str, storage_name: &str) {
     let base_directory = format!("s3://{}/{}/", minio_bucket(), storage_id);
     let config_json = json!({
         "type": "s3",
@@ -155,7 +155,7 @@ pub(super) fn setup_minio_storage(storage_id: &str, storage_name: &str) {
         .unwrap_or_else(|err| panic!("STORAGE CHECK failed: {}", err));
 }
 
-pub(super) fn build_minio_store(base_directory: &str) -> Arc<dyn ObjectStore> {
+pub(crate) fn build_minio_store(base_directory: &str) -> Arc<dyn ObjectStore> {
     let (bucket, prefix) = parse_s3_base_directory(base_directory);
 
     let mut builder = AmazonS3Builder::new().with_bucket_name(bucket);
@@ -187,7 +187,7 @@ fn parse_s3_base_directory(base_directory: &str) -> (String, String) {
     }
 }
 
-pub(super) fn minio_bucket_reachable(
+pub(crate) fn minio_bucket_reachable(
     runtime: &Runtime,
     store: &Arc<dyn ObjectStore>,
 ) -> Result<(), String> {
@@ -203,7 +203,7 @@ pub(super) fn minio_bucket_reachable(
         .map_err(|err| err.to_string())
 }
 
-pub(super) fn wait_for_storage_check_healthy(
+pub(crate) fn wait_for_storage_check_healthy(
     storage_id: &str,
     timeout: Duration,
 ) -> Result<(), String> {
@@ -240,13 +240,13 @@ pub(super) fn wait_for_storage_check_healthy(
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct StorageMeta {
+pub(crate) struct StorageMeta {
     pub base_directory: String,
     pub shared_template: String,
     pub user_template: String,
 }
 
-pub(super) fn fetch_storage_metadata(storage_id: &str) -> StorageMeta {
+pub(crate) fn fetch_storage_metadata(storage_id: &str) -> StorageMeta {
     let sql = format!(
         "SELECT base_directory, shared_tables_template, user_tables_template FROM system.storages \
          WHERE storage_id = '{}'",
@@ -269,7 +269,7 @@ pub(super) fn fetch_storage_metadata(storage_id: &str) -> StorageMeta {
     }
 }
 
-pub(super) fn resolve_template(
+pub(crate) fn resolve_template(
     template: &str,
     namespace: &str,
     table_name: &str,
@@ -312,7 +312,7 @@ fn normalize_template(template: &str) -> Cow<'_, str> {
     )
 }
 
-pub(super) fn assert_minio_files(
+pub(crate) fn assert_minio_files(
     runtime: &Runtime,
     store: &Arc<dyn ObjectStore>,
     table_dir: &str,
@@ -365,7 +365,7 @@ pub(super) fn assert_minio_files(
     );
 }
 
-pub(super) fn assert_minio_vix_file(
+pub(crate) fn assert_minio_vix_file(
     runtime: &Runtime,
     store: &Arc<dyn ObjectStore>,
     table_dir: &str,
@@ -395,7 +395,7 @@ pub(super) fn assert_minio_vix_file(
     );
 }
 
-pub(super) fn manifest_segment_paths(namespace: &str, table_name: &str) -> Vec<String> {
+pub(crate) fn manifest_segment_paths(namespace: &str, table_name: &str) -> Vec<String> {
     let sql = format!(
         "SELECT manifest_json FROM system.manifest WHERE namespace_id = '{}' AND table_name = '{}'",
         namespace, table_name
@@ -432,11 +432,11 @@ pub(super) fn manifest_segment_paths(namespace: &str, table_name: &str) -> Vec<S
     paths
 }
 
-pub(super) fn manifest_segment_count(namespace: &str, table_name: &str) -> usize {
+pub(crate) fn manifest_segment_count(namespace: &str, table_name: &str) -> usize {
     manifest_segment_paths(namespace, table_name).len()
 }
 
-pub(super) fn assert_manifest_segment_count(
+pub(crate) fn assert_manifest_segment_count(
     namespace: &str,
     table_name: &str,
     expected_count: usize,
@@ -449,7 +449,7 @@ pub(super) fn assert_manifest_segment_count(
     );
 }
 
-pub(super) fn query_count(sql: &str) -> i64 {
+pub(crate) fn query_count(sql: &str) -> i64 {
     let output = execute_sql_as_root_via_client_json(sql).expect("count query");
     let json: JsonValue = serde_json::from_str(&output).expect("parse count json");
     let rows = get_rows_as_hashmaps(&json).unwrap_or_default();
@@ -473,7 +473,7 @@ pub(super) fn query_count(sql: &str) -> i64 {
     panic!("could not parse count from query output: {}", output);
 }
 
-pub(super) fn admin_access_token() -> String {
+pub(crate) fn admin_access_token() -> String {
     let runtime = tokio::runtime::Runtime::new().expect("admin token runtime");
     runtime
         .block_on(async {
@@ -482,7 +482,7 @@ pub(super) fn admin_access_token() -> String {
         .expect("admin access token")
 }
 
-pub(super) fn http_get_with_token(
+pub(crate) fn http_get_with_token(
     url: &str,
     token: &str,
 ) -> Result<(u16, String, Vec<u8>), Box<dyn std::error::Error>> {
@@ -508,14 +508,14 @@ pub(super) fn http_get_with_token(
     Ok(result)
 }
 
-pub(super) fn wait_for_terminal_job_status(
+pub(crate) fn wait_for_terminal_job_status(
     job_id: &str,
     timeout: Duration,
 ) -> Result<String, Box<dyn std::error::Error>> {
     wait_for_job_finished(job_id, timeout)
 }
 
-pub(super) fn start_table_export_sync(
+pub(crate) fn start_table_export_sync(
     token: &str,
     namespace: &str,
     table: &str,
@@ -560,10 +560,10 @@ pub(super) fn start_table_export_sync(
         Ok(json)
     });
 
-    Ok(value?)
+    value
 }
 
-pub(super) fn start_table_import_sync(
+pub(crate) fn start_table_import_sync(
     token: &str,
     namespace: &str,
     table: &str,
@@ -616,10 +616,10 @@ pub(super) fn start_table_import_sync(
         Ok(json)
     });
 
-    Ok(value?)
+    value
 }
 
-pub(super) fn flush_table_and_wait(full_table_name: &str) {
+pub(crate) fn flush_table_and_wait(full_table_name: &str) {
     let flush_output =
         execute_sql_as_root_via_cli(&format!("STORAGE FLUSH TABLE {}", full_table_name))
             .expect("storage flush table");
@@ -634,7 +634,7 @@ pub(super) fn flush_table_and_wait(full_table_name: &str) {
     }
 }
 
-pub(super) fn cleanup_minio_resources(
+pub(crate) fn cleanup_minio_resources(
     namespace: &str,
     user_table: &str,
     shared_table: &str,
@@ -642,7 +642,7 @@ pub(super) fn cleanup_minio_resources(
 ) {
     let mut dropped_tables = Vec::new();
     for table_name in [user_table, shared_table] {
-        if table_name.is_empty() || dropped_tables.iter().any(|dropped| *dropped == table_name) {
+        if table_name.is_empty() || dropped_tables.contains(&table_name) {
             continue;
         }
 

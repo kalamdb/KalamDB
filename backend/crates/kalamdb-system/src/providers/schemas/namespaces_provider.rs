@@ -224,7 +224,7 @@ mod tests {
         // Insert multiple namespaces
         for i in 1..=3 {
             let namespace = create_test_namespace(
-                &SchemaId::new(&format!("ns{}", i)),
+                &SchemaId::new(format!("ns{}", i)),
                 &format!("namespace{}", i),
             );
             provider.create_namespace(namespace).unwrap();

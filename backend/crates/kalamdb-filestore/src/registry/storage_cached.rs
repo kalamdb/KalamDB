@@ -804,8 +804,8 @@ fn extract_parquet_filenames(list_result: &ListResult) -> Vec<String> {
         .paths
         .iter()
         .filter_map(|path| {
-            let suffix = if path.starts_with(prefix) {
-                path[prefix.len()..].trim_start_matches('/')
+            let suffix = if let Some(stripped) = path.strip_prefix(prefix) {
+                stripped.trim_start_matches('/')
             } else {
                 path.rsplit('/').next().unwrap_or(path.as_str())
             };

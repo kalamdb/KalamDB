@@ -1,4 +1,4 @@
-use std::{future::Future, sync::Arc};
+use std::sync::Arc;
 
 use kalamdb_commons::models::{TransactionId, TransactionOrigin};
 use kalamdb_transactions::{ExecutionOwnerKey, RequestTransactionCoordinator};
@@ -40,15 +40,12 @@ impl RequestTransactionCoordinator for AppContextRequestTransactionCoordinator<'
         )
     }
 
-    fn commit_request_transaction<'a>(
-        &'a self,
-        transaction_id: &'a TransactionId,
-    ) -> impl Future<Output = Result<TransactionId, Self::Error>> + Send + 'a {
-        async move {
-            let committed =
-                self.app_context.transaction_coordinator().commit(transaction_id).await?;
-            Ok(committed.transaction_id)
-        }
+    async fn commit_request_transaction(
+        &self,
+        transaction_id: &TransactionId,
+    ) -> Result<TransactionId, Self::Error> {
+        let committed = self.app_context.transaction_coordinator().commit(transaction_id).await?;
+        Ok(committed.transaction_id)
     }
 
     fn rollback_request_transaction(

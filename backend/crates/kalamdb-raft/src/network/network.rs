@@ -2,6 +2,9 @@
 //!
 //! Provides the network transport for Raft RPCs using gRPC (tonic).
 
+// OpenRaft RPC helpers return RPCError by value; it cannot be boxed in the signature.
+#![expect(clippy::result_large_err)]
+
 use std::{
     collections::HashMap,
     sync::{
@@ -16,8 +19,8 @@ use openraft::{
     error::{NetworkError, RPCError, ReplicationClosed, StreamingError, Unreachable},
     network::{RPCOption, RaftNetworkFactory as OpenRaftNetworkFactory, RaftNetworkV2},
     raft::{
-        AppendEntriesRequest, AppendEntriesResponse, SnapshotResponse, TransferLeaderRequest,
-        TransferLeaderResponse, VoteRequest, VoteResponse,
+        AppendEntriesRequest, AppendError, SnapshotResponse, StreamAppendResult,
+        TransferLeaderRequest, TransferLeaderResponse, VoteRequest, VoteResponse,
     },
 };
 use parking_lot::RwLock;
@@ -396,6 +399,11 @@ impl RaftNetwork {
         channel: Channel,
         request: tonic::Request<crate::network::service::RaftRpcRequest>,
     ) -> Result<crate::network::service::RaftRpcResponse, RPCError<KalamTypeConfig>> {
+        // OpenRaft 0.10.2 keeps heartbeats, votes, and transfer RPCs in flight until the
+        // call returns. Cancelling a tonic/HTTP/2 request mid-flight sends RST_STREAM; after
+        // enough resets an h2 server closes the shared connection with GOAWAY, which aborts
+        // membership changes across every Raft group on that channel. soft_ttl therefore
+        // guides connection keepalives (set when the channel is built), not a per-RPC cancel.
         let mut client = crate::network::service::raft_client::RaftClient::new(channel);
         let response = match client.raft_rpc(request).await {
             Ok(response) => {
@@ -444,7 +452,6 @@ impl RaftNetworkV2<KalamTypeConfig> for RaftNetwork {
         rpc: AppendEntriesRequest<KalamTypeConfig>,
         _option: RPCOption,
     ) -> Result<openraft::raft::AppendResult<KalamTypeConfig>, RPCError<KalamTypeConfig>> {
-        let prev_log_id = rpc.prev_log_id.clone();
         let limit = crate::network::service::RAFT_RPC_MAX_MESSAGE_BYTES;
         let encoded = crate::state_machine::encode(&append_wire(&rpc, rpc.entries.len())).map_err(
             |error| {
@@ -453,9 +460,8 @@ impl RaftNetworkV2<KalamTypeConfig> for RaftNetwork {
                 ))))
             },
         )?;
-        let (payload, last_log_id) = if encoded.len() <= limit {
-            let last_log_id = rpc.last_log_id();
-            (encoded, last_log_id)
+        let payload = if encoded.len() <= limit {
+            encoded
         } else if rpc.entries.len() <= 1 {
             return Err(RPCError::Network(NetworkError::new(&ConnectionError(format!(
                 "append entry exceeds {limit} bytes"
@@ -468,22 +474,20 @@ impl RaftNetworkV2<KalamTypeConfig> for RaftNetwork {
                     "append entry exceeds {limit} bytes"
                 )))));
             }
-            let payload =
-                crate::state_machine::encode(&append_wire(&rpc, send_count)).map_err(|error| {
-                    RPCError::Network(NetworkError::new(&ConnectionError(format!(
-                        "failed to encode AppendEntries: {error}"
-                    ))))
-                })?;
-            (payload, Some(rpc.entries[send_count - 1].log_id.clone()))
+            crate::state_machine::encode(&append_wire(&rpc, send_count)).map_err(|error| {
+                RPCError::Network(NetworkError::new(&ConnectionError(format!(
+                    "failed to encode AppendEntries: {error}"
+                ))))
+            })?
         };
         let response = self
             .send_encoded_raft_rpc(crate::network::service::RaftRpcKind::AppendEntries, payload)
             .await?;
-        let decoded: AppendEntriesResponse<KalamTypeConfig> = self.decode_raft_rpc_response(
+        let decoded: StreamAppendResult<KalamTypeConfig> = self.decode_raft_rpc_response(
             crate::network::service::RaftRpcKind::AppendEntries,
             response,
         )?;
-        Ok(decoded.into_append_result(prev_log_id, last_log_id))
+        Ok(decoded.map_err(AppendError::from))
     }
 
     async fn full_snapshot(
@@ -739,7 +743,13 @@ impl RaftNetworkFactory {
         let mut endpoint = Channel::from_shared(endpoint)
             .map_err(|e| ConnectionError(format!("Invalid {} endpoint: {}", scheme, e)))?
             .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(30));
+            .timeout(Duration::from_secs(30))
+            // A dead peer should fail the shared HTTP/2 connection. OpenRaft 0.10.2
+            // keeps votes and heartbeats in flight, and resetting each one separately
+            // makes an h2 server close the connection.
+            .http2_keep_alive_interval(Duration::from_secs(5))
+            .keep_alive_timeout(Duration::from_secs(5))
+            .keep_alive_while_idle(true);
 
         if let Some(material) = tls_material {
             let server_name =
@@ -975,7 +985,7 @@ mod tests {
         let last_log_id = None;
         let data = b"hello world";
         let owned = crate::network::SnapshotChunk {
-            vote: vote.clone(),
+            vote,
             last_log_id,
             last_membership: membership.clone(),
             transfer_id: 7,

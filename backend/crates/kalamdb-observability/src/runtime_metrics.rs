@@ -464,6 +464,7 @@ pub(crate) fn current_process_physical_footprint_bytes(pid: Option<u32>) -> Opti
 }
 
 #[cfg(not(target_os = "macos"))]
+#[expect(dead_code)] // macOS-only helper; stub keeps the call sites compiling elsewhere.
 pub(crate) fn current_process_physical_footprint_bytes(_pid: Option<u32>) -> Option<u64> {
     None
 }

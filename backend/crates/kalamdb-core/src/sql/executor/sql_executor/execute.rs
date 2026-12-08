@@ -48,6 +48,19 @@ fn scalar_cache_tag(value: &ScalarValue) -> &'static str {
     }
 }
 
+struct PlanBindSelectParams<'a> {
+    session: SessionContext,
+    statement: Statement,
+    sql: &'a str,
+    params: &'a [ScalarValue],
+    exec_ctx: &'a ExecutionContext,
+    default_namespace: &'a SchemaId,
+    cache_key: PlanCacheKey,
+    had_catalog_func: bool,
+    failure: SelectExecFailure,
+    lead: Option<PlanLead>,
+}
+
 impl SqlExecutor {
     /// Plan identity for one statement: namespace, role, SQL, search_path, epochs.
     pub(super) fn logical_plan_cache_key(
@@ -56,11 +69,17 @@ impl SqlExecutor {
         sql: &str,
     ) -> PlanCacheKey {
         let search_path = exec_ctx.session_config().0.get("search_path").unwrap_or_default();
-        self.sql_cache_registry
+        let key = self
+            .sql_cache_registry
             .plan_cache()
             .current_key(exec_ctx.default_namespace(), exec_ctx.user_role(), sql)
             .search_path(search_path)
-            .postgres_star(exec_ctx.hides_storage_star())
+            .postgres_star(exec_ctx.hides_storage_star());
+        if exec_ctx.missing_partition_user() {
+            key.session_settings(&[("partition_user", "required")])
+        } else {
+            key
+        }
     }
 
     /// Placeholder form of a statement whose only differences are scalar literals.
@@ -186,11 +205,11 @@ impl SqlExecutor {
 
             // Step 2: Route based on statement type
             let result = if let Err(error) =
-                self.ensure_active_transaction_not_aborted(&classified, exec_ctx)
+                self.ensure_active_transaction_not_aborted(classified, exec_ctx)
             {
                 Err(error)
             } else if let Err(error) =
-                self.reject_ddl_in_active_request_transaction(&classified, exec_ctx)
+                self.reject_ddl_in_active_request_transaction(classified, exec_ctx)
             {
                 Err(error)
             } else {
@@ -344,7 +363,7 @@ impl SqlExecutor {
                         | SqlStatementKind::RollbackToSavepoint(_)
                 ) {
                     self.abort_active_transaction_on_statement_failure(
-                        &classified,
+                        classified,
                         metadata,
                         error,
                         exec_ctx,
@@ -385,31 +404,11 @@ impl SqlExecutor {
     /// A concrete future here overflows the compiler `Sync` check.
     fn plan_bind_and_execute_select_erased<'a>(
         &'a self,
-        session: SessionContext,
-        statement: Statement,
-        sql: &'a str,
-        params: &'a [ScalarValue],
-        exec_ctx: &'a ExecutionContext,
-        default_namespace: &'a SchemaId,
-        cache_key: PlanCacheKey,
-        had_catalog_func: bool,
-        failure: SelectExecFailure,
-        lead: Option<PlanLead>,
+        params: PlanBindSelectParams<'a>,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<DataFrame, KalamDbError>> + Send + 'a>,
     > {
-        Box::pin(self.plan_bind_and_execute_select(
-            session,
-            statement,
-            sql,
-            params,
-            exec_ctx,
-            default_namespace,
-            cache_key,
-            had_catalog_func,
-            failure,
-            lead,
-        ))
+        Box::pin(self.plan_bind_and_execute_select(params))
     }
 
     async fn plan_slot(
@@ -426,17 +425,20 @@ impl SqlExecutor {
 
     async fn plan_bind_and_execute_select(
         &self,
-        session: SessionContext,
-        mut statement: Statement,
-        sql: &str,
-        params: &[ScalarValue],
-        exec_ctx: &ExecutionContext,
-        default_namespace: &SchemaId,
-        cache_key: PlanCacheKey,
-        mut had_catalog_func: bool,
-        failure: SelectExecFailure,
-        lead: Option<PlanLead>,
+        params: PlanBindSelectParams<'_>,
     ) -> Result<DataFrame, KalamDbError> {
+        let PlanBindSelectParams {
+            session,
+            mut statement,
+            sql,
+            params,
+            exec_ctx,
+            default_namespace,
+            cache_key,
+            mut had_catalog_func,
+            failure,
+            lead,
+        } = params;
         had_catalog_func |= self
             .evaluate_catalog_functions_in_statement(&mut statement, exec_ctx, params)
             .await?;
@@ -550,18 +552,18 @@ impl SqlExecutor {
                 Err(error) => {
                     log::warn!("Failed to execute cached plan, reparsing SQL: {}", error);
                     let statement = Self::statement_for_datafusion(sql, metadata)?;
-                    self.plan_bind_and_execute_select_erased(
+                    self.plan_bind_and_execute_select_erased(PlanBindSelectParams {
                         session,
                         statement,
                         sql,
-                        &params,
+                        params: &params,
                         exec_ctx,
-                        &default_namespace,
+                        default_namespace: &default_namespace,
                         cache_key,
-                        false,
-                        SelectExecFailure::AfterReplan,
-                        None,
-                    )
+                        had_catalog_func: false,
+                        failure: SelectExecFailure::AfterReplan,
+                        lead: None,
+                    })
                     .await?
                 },
             }
@@ -589,18 +591,18 @@ impl SqlExecutor {
                     Ok(df) => df,
                     Err(error) => {
                         log::warn!("Failed to execute cached literal plan, replanning: {}", error);
-                        self.plan_bind_and_execute_select_erased(
+                        self.plan_bind_and_execute_select_erased(PlanBindSelectParams {
                             session,
                             statement,
                             sql,
-                            &bound,
+                            params: &bound,
                             exec_ctx,
-                            &default_namespace,
-                            shape_key,
-                            false,
-                            SelectExecFailure::AfterReplan,
-                            None,
-                        )
+                            default_namespace: &default_namespace,
+                            cache_key: shape_key,
+                            had_catalog_func: false,
+                            failure: SelectExecFailure::AfterReplan,
+                            lead: None,
+                        })
                         .await?
                     },
                 }
@@ -629,34 +631,34 @@ impl SqlExecutor {
                                 "Failed to execute shared literal plan, replanning: {}",
                                 error
                             );
-                            self.plan_bind_and_execute_select_erased(
+                            self.plan_bind_and_execute_select_erased(PlanBindSelectParams {
                                 session,
                                 statement,
                                 sql,
-                                &bound,
+                                params: &bound,
                                 exec_ctx,
-                                &default_namespace,
-                                shape_key,
-                                false,
-                                SelectExecFailure::AfterReplan,
-                                None,
-                            )
+                                default_namespace: &default_namespace,
+                                cache_key: shape_key,
+                                had_catalog_func: false,
+                                failure: SelectExecFailure::AfterReplan,
+                                lead: None,
+                            })
                             .await?
                         },
                     }
                 } else {
-                    self.plan_bind_and_execute_select_erased(
+                    self.plan_bind_and_execute_select_erased(PlanBindSelectParams {
                         session,
                         statement,
                         sql,
-                        &bound,
+                        params: &bound,
                         exec_ctx,
-                        &default_namespace,
-                        shape_key,
+                        default_namespace: &default_namespace,
+                        cache_key: shape_key,
                         had_catalog_func,
-                        SelectExecFailure::Initial,
+                        failure: SelectExecFailure::Initial,
                         lead,
-                    )
+                    })
                     .await?
                 }
             }
@@ -684,34 +686,34 @@ impl SqlExecutor {
                     Err(error) => {
                         log::warn!("Failed to execute shared plan, reparsing SQL: {}", error);
                         let statement = Self::statement_for_datafusion(sql, metadata)?;
-                        self.plan_bind_and_execute_select_erased(
+                        self.plan_bind_and_execute_select_erased(PlanBindSelectParams {
                             session,
                             statement,
                             sql,
-                            &params,
+                            params: &params,
                             exec_ctx,
-                            &default_namespace,
+                            default_namespace: &default_namespace,
                             cache_key,
-                            false,
-                            SelectExecFailure::AfterReplan,
-                            None,
-                        )
+                            had_catalog_func: false,
+                            failure: SelectExecFailure::AfterReplan,
+                            lead: None,
+                        })
                         .await?
                     },
                 }
             } else {
-                self.plan_bind_and_execute_select_erased(
+                self.plan_bind_and_execute_select_erased(PlanBindSelectParams {
                     session,
                     statement,
                     sql,
-                    &params,
+                    params: &params,
                     exec_ctx,
-                    &default_namespace,
+                    default_namespace: &default_namespace,
                     cache_key,
                     had_catalog_func,
-                    SelectExecFailure::Initial,
+                    failure: SelectExecFailure::Initial,
                     lead,
-                )
+                })
                 .await?
             }
         };
@@ -762,7 +764,7 @@ impl SqlExecutor {
         };
 
         let statement = Self::parse_planned_statement(&execution_sql)?;
-        let df = match Self::dataframe_from_statement(&session, &statement).await {
+        let df = match self.dataframe_from_statement(&session, &statement).await {
             Ok(df) => df,
             Err(e) => {
                 log::error!(

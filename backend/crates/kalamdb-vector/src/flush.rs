@@ -27,6 +27,8 @@ use crate::{
 
 const VECTOR_SCAN_LIMIT: usize = 100_000;
 
+type LoadedVectorState = (HashMap<String, (u64, Vec<f32>)>, u64);
+
 #[derive(Debug, Clone)]
 pub struct VectorFlushError {
     message: String,
@@ -98,7 +100,7 @@ fn load_existing_vector_state(
     column_name: &str,
     dimensions: u32,
     metric: VectorMetric,
-) -> Result<(HashMap<String, (u64, Vec<f32>)>, u64), VectorFlushError> {
+) -> Result<LoadedVectorState, VectorFlushError> {
     let mut vectors_by_pk: HashMap<String, (u64, Vec<f32>)> = HashMap::new();
     let Some(path) = snapshot_path else {
         return Ok((vectors_by_pk, 1));
@@ -172,7 +174,7 @@ fn build_snapshot_bytes(
         .map_err(|e| VectorFlushError::new(format!("Failed to build usearch index: {}", e)))?;
 
     let mut ordered: Vec<(&String, &(u64, Vec<f32>))> = vectors_by_pk.iter().collect();
-    ordered.sort_by(|(pk_a, _), (pk_b, _)| pk_a.cmp(pk_b));
+    ordered.sort_by_key(|(pk_a, _)| pk_a.as_str());
 
     let mut entries = Vec::with_capacity(ordered.len());
     for (pk, (key, vector)) in ordered {

@@ -615,30 +615,6 @@ fn update_prompt_label(
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::update_prompt_label;
-    use crate::update_check::UpdateAvailability;
-
-    #[test]
-    fn update_prompt_label_is_absent_without_update() {
-        assert_eq!(update_prompt_label(None, false), None);
-    }
-
-    #[test]
-    fn update_prompt_label_includes_latest_version() {
-        let available = UpdateAvailability {
-            current_version: "0.5.1-beta.2".to_string(),
-            latest_version: "0.5.1-beta.3".to_string(),
-        };
-
-        assert_eq!(
-            update_prompt_label(Some(&available), false).as_deref(),
-            Some("update:0.5.1-beta.3")
-        );
-    }
-}
-
 type CharIter<'a> = std::iter::Peekable<std::str::Chars<'a>>;
 
 struct SqlHighlighter {
@@ -893,3 +869,27 @@ impl Highlighter for CLIHelper {
 impl Validator for CLIHelper {}
 
 impl Helper for CLIHelper {}
+
+#[cfg(test)]
+mod tests {
+    use super::update_prompt_label;
+    use crate::update_check::UpdateAvailability;
+
+    #[test]
+    fn update_prompt_label_is_absent_without_update() {
+        assert_eq!(update_prompt_label(None, false), None);
+    }
+
+    #[test]
+    fn update_prompt_label_includes_latest_version() {
+        let available = UpdateAvailability {
+            current_version: "0.5.1-beta.2".to_string(),
+            latest_version: "0.5.1-beta.3".to_string(),
+        };
+
+        assert_eq!(
+            update_prompt_label(Some(&available), false).as_deref(),
+            Some("update:0.5.1-beta.3")
+        );
+    }
+}

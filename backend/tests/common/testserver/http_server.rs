@@ -164,6 +164,7 @@ fn acquire_global_http_test_server_lock() -> Result<Option<std::fs::File>> {
         let lock_path = std::env::temp_dir().join("kalamdb-http-test-server.lock");
         let file = std::fs::OpenOptions::new()
             .create(true)
+            .truncate(true)
             .read(true)
             .write(true)
             .open(&lock_path)

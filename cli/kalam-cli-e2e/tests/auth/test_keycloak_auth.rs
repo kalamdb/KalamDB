@@ -40,7 +40,6 @@
 
 use std::time::Duration;
 
-use reqwest::Client;
 use serde_json::json;
 
 use crate::common::*;
@@ -92,7 +91,9 @@ fn is_keycloak_reachable() -> bool {
     let result = std::thread::spawn(move || {
         let rt = tokio::runtime::Runtime::new().ok()?;
         rt.block_on(async {
-            kalam_cli::http::client_builder().build().expect("HTTP client")
+            kalam_cli::http::client_builder()
+                .build()
+                .expect("HTTP client")
                 .get(&url)
                 .timeout(Duration::from_secs(3))
                 .send()
@@ -132,7 +133,7 @@ fn should_run_keycloak_tests() -> bool {
 async fn get_keycloak_token() -> Result<serde_json::Value, Box<dyn std::error::Error>> {
     let client = kalam_cli::http::client_builder().build().expect("HTTP client");
     let response = client
-        .post(&keycloak_token_endpoint())
+        .post(keycloak_token_endpoint())
         .form(&[
             ("grant_type", "password"),
             ("client_id", &keycloak_client_id()),
@@ -163,7 +164,7 @@ async fn get_keycloak_token() -> Result<serde_json::Value, Box<dyn std::error::E
 fn decode_jwt_sub(token: &str) -> Option<String> {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 
-    let payload_b64 = token.splitn(3, '.').nth(1)?;
+    let payload_b64 = token.split('.').nth(1)?;
     let payload_bytes = URL_SAFE_NO_PAD.decode(payload_b64).ok()?;
     let payload: serde_json::Value = serde_json::from_slice(&payload_bytes).ok()?;
     payload.get("sub")?.as_str().map(|s| s.to_string())
@@ -233,7 +234,7 @@ fn test_keycloak_realm_configured() {
             // Verify Keycloak uses asymmetric algorithm (not HS256)
             if let Some(access_token) = body.get("access_token").and_then(|v| v.as_str()) {
                 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-                if let Some(header_b64) = access_token.splitn(3, '.').next() {
+                if let Some(header_b64) = access_token.split('.').next() {
                     if let Ok(hdr_bytes) = URL_SAFE_NO_PAD.decode(header_b64) {
                         if let Ok(hdr) = serde_json::from_slice::<serde_json::Value>(&hdr_bytes) {
                             let alg = hdr.get("alg").and_then(|v| v.as_str()).unwrap_or("?");

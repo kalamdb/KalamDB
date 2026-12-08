@@ -790,7 +790,7 @@ fn row_number(row_idx: usize) -> i64 {
 pub fn validate_not_null_with_set(
     non_null_columns: &std::collections::HashSet<String>,
     rows: &[Row],
-) -> Result<(), CodedError> {
+) -> Result<(), Box<CodedError>> {
     if non_null_columns.is_empty() {
         return Ok(());
     }
@@ -799,13 +799,16 @@ pub fn validate_not_null_with_set(
         for column_name in non_null_columns {
             match row.values.get(column_name) {
                 None => {
-                    return Err(CodedError::missing_column(
+                    return Err(Box::new(CodedError::missing_column(
                         column_name.clone(),
                         row_number(row_idx),
-                    ));
+                    )));
                 },
                 Some(value) if value.is_null() => {
-                    return Err(CodedError::not_null(column_name.clone(), row_number(row_idx)));
+                    return Err(Box::new(CodedError::not_null(
+                        column_name.clone(),
+                        row_number(row_idx),
+                    )));
                 },
                 Some(_) => continue,
             }

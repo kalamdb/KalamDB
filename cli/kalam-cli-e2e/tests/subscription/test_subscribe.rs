@@ -387,7 +387,7 @@ fn test_cli_binary_projected_subscription_receives_live_changes() {
     .expect("initial row should be inserted");
     wait_for_sql_output_contains(
         &format!("SELECT content FROM {} WHERE id = 1", table_name),
-        &initial_content,
+        initial_content,
         Duration::from_secs(5),
     )
     .expect("initial row should be queryable before subscribing");
@@ -400,7 +400,7 @@ fn test_cli_binary_projected_subscription_receives_live_changes() {
 
     wait_for_process_output(&rx, "SUBSCRIBED", Duration::from_secs(15), &mut output)
         .expect("CLI should acknowledge the subscription");
-    wait_for_process_output(&rx, &initial_content, Duration::from_secs(15), &mut output)
+    wait_for_process_output(&rx, initial_content, Duration::from_secs(15), &mut output)
         .expect("CLI should print the projected initial row");
 
     execute_sql_as_root_via_client(&format!(
@@ -410,7 +410,7 @@ fn test_cli_binary_projected_subscription_receives_live_changes() {
     .expect("live row should be inserted");
 
     let insert_line =
-        wait_for_process_output(&rx, &live_content, Duration::from_secs(15), &mut output)
+        wait_for_process_output(&rx, live_content, Duration::from_secs(15), &mut output)
             .expect("CLI should print the projected live row");
     assert!(
         insert_line.contains("INSERT"),

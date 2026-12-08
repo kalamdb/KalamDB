@@ -23,11 +23,14 @@ pub struct OnConflictUpdateAssignment {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct ParsedOnConflictDoUpdate {
+    pub assignments: Vec<OnConflictUpdateAssignment>,
+    pub where_clause: Option<Expr>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum ParsedOnConflictAction {
-    DoUpdate {
-        assignments: Vec<OnConflictUpdateAssignment>,
-        where_clause: Option<Expr>,
-    },
+    DoUpdate(Box<ParsedOnConflictDoUpdate>),
     DoNothing,
 }
 
@@ -70,13 +73,15 @@ pub fn parse_on_conflict_action_with_params(
     params: &[ScalarValue],
 ) -> DmlParseResult<ParsedOnConflictAction> {
     match &on_conflict.action {
-        OnConflictAction::DoUpdate(do_update) => Ok(ParsedOnConflictAction::DoUpdate {
-            assignments: build_on_conflict_update_assignments_with_params(
-                &do_update.assignments,
-                params,
-            )?,
-            where_clause: do_update.selection.clone(),
-        }),
+        OnConflictAction::DoUpdate(do_update) => {
+            Ok(ParsedOnConflictAction::DoUpdate(Box::new(ParsedOnConflictDoUpdate {
+                assignments: build_on_conflict_update_assignments_with_params(
+                    &do_update.assignments,
+                    params,
+                )?,
+                where_clause: do_update.selection.clone(),
+            })))
+        },
         OnConflictAction::DoNothing => Ok(ParsedOnConflictAction::DoNothing),
     }
 }
@@ -216,15 +221,14 @@ mod tests {
         let action = parse_on_conflict_action(&on_conflict).expect("action should parse");
         assert!(matches!(
             action,
-            ParsedOnConflictAction::DoUpdate {
-                assignments,
-                where_clause: None,
-            } if assignments.len() == 1
-                && assignments[0].column_name == "name"
-                && matches!(
-                    assignments[0].value,
-                    OnConflictUpdateValue::InsertedColumn(ref column) if column == "name"
-                )
+            ParsedOnConflictAction::DoUpdate(update)
+                if update.where_clause.is_none()
+                    && update.assignments.len() == 1
+                    && update.assignments[0].column_name == "name"
+                    && matches!(
+                        update.assignments[0].value,
+                        OnConflictUpdateValue::InsertedColumn(ref column) if column == "name"
+                    )
         ));
     }
 
@@ -246,16 +250,15 @@ mod tests {
 
         assert!(matches!(
             action,
-            ParsedOnConflictAction::DoUpdate {
-                assignments,
-                where_clause: None,
-            } if assignments.len() == 1
-                && assignments[0].column_name == "name"
-                && matches!(
-                    assignments[0].value,
-                    OnConflictUpdateValue::Literal(ScalarValue::Utf8(Some(ref value)))
-                        if value == "updated"
-                )
+            ParsedOnConflictAction::DoUpdate(update)
+                if update.where_clause.is_none()
+                    && update.assignments.len() == 1
+                    && update.assignments[0].column_name == "name"
+                    && matches!(
+                        update.assignments[0].value,
+                        OnConflictUpdateValue::Literal(ScalarValue::Utf8(Some(ref value)))
+                            if value == "updated"
+                    )
         ));
     }
 }

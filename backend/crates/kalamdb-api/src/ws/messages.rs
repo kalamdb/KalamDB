@@ -127,17 +127,17 @@ async fn handle_client_message(
             }
 
             connection_state.mark_auth_started();
-            handle_authenticate(
+            handle_authenticate(crate::ws::events::auth::HandleAuthenticateParams {
                 connection_state,
                 client_ip,
                 credentials,
                 protocol,
                 session,
-                app_context,
+                _app_context: app_context,
                 rate_limiter,
                 user_repo,
-                compression_enabled,
-            )
+                compression: compression_enabled,
+            })
             .await
         },
         ClientMessage::Subscribe { subscription } => {

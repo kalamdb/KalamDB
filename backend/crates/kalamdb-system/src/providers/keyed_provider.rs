@@ -27,7 +27,7 @@ use serde::Serialize;
 
 use super::base::{
     build_indexed_batch, deferred_system_scan, exact_filter_pushdown, extract_filter_value,
-    system_rows_to_batch,
+    system_rows_to_batch, DeferredSystemScanArgs,
 };
 use crate::error::SystemError;
 
@@ -254,20 +254,20 @@ where
             .map_err(|error| DataFusionError::Plan(error.to_string()))?;
         let provider = self.clone();
         let indexed = self.indexed;
-        deferred_system_scan(
+        deferred_system_scan(DeferredSystemScanArgs {
             state,
-            self.arrow_schema(),
+            schema: self.arrow_schema(),
             projection,
             filters,
             limit,
-            self.table_name.to_string(),
-            if indexed {
+            table_name: self.table_name.to_string(),
+            source_name: if indexed {
                 "indexed_system_scan"
             } else {
                 "simple_system_scan"
             },
-            !indexed,
-            Arc::new(move |filters, limit| {
+            apply_filter_limit: !indexed,
+            read: Arc::new(move |filters, limit| {
                 if indexed {
                     provider.indexed_batch(filters, limit)
                 } else {
@@ -279,7 +279,7 @@ where
                     })
                 }
             }),
-        )
+        })
         .await
     }
 

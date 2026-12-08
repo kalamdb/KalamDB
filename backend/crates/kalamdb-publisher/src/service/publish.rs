@@ -92,7 +92,7 @@ impl TopicPublisherService {
                 key.clone(),
                 timestamp_ms,
                 user_id.cloned(),
-                operation.clone(),
+                operation,
             );
 
             let message_bytes =
@@ -208,7 +208,7 @@ impl TopicPublisherService {
                         key,
                         timestamp_ms,
                         user_id.cloned(),
-                        operation.clone(),
+                        operation,
                     );
                     let msg_id = message.id();
 

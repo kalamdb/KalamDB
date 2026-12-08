@@ -519,7 +519,7 @@ fn data_type_to_domain(data_type: KalamDataType) -> DomainValue {
 
 fn data_type_from_domain(value: &DomainValue) -> Result<KalamDataType> {
     match value {
-        DomainValue::UInt8(tag) => KalamDataType::from_tag(*tag).map_err(|message| decode(message)),
+        DomainValue::UInt8(tag) => KalamDataType::from_tag(*tag).map_err(decode),
         DomainValue::Composite(_) => {
             let mut slots = Slots::parse(value)?;
             let tag = as_u8(slots.take(1)?)?;

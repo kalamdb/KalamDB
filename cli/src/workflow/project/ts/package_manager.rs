@@ -253,7 +253,7 @@ pub fn execute_package_install(root: &Path, manager: PackageManager) -> Result<(
 }
 
 fn execute_package_install_once(root: &Path, manager: PackageManager) -> Result<()> {
-    let args: Vec<&str> = manager.install_args().iter().copied().collect();
+    let args: Vec<&str> = manager.install_args().to_vec();
     let output = run_path_tool(manager.as_str(), &args, root).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             package_manager_missing_error(Some(manager))
@@ -332,7 +332,7 @@ mod tests {
 
     impl EnvGuard {
         fn set_path(path: &Path) -> Self {
-            let env_lock = crate::workflow::test_support::test_env_lock();
+            let env_lock = crate::workflow::test_support::env_lock::lock();
             let guard = Self {
                 _env_lock: env_lock,
                 path: env::var_os("PATH"),

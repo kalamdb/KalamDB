@@ -241,7 +241,7 @@ fn imported_name(name: &ModuleExportName<'_>) -> String {
         ModuleExportName::IdentifierReference(id) => id.name.as_str().to_string(),
         ModuleExportName::StringLiteral(literal) => {
             literal.value.as_str().unwrap_or("").to_string()
-        }
+        },
     }
 }
 

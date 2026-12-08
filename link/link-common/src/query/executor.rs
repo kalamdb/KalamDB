@@ -296,7 +296,7 @@ impl QueryExecutor {
                     sql,
                     &files,
                     params.as_ref(),
-                    namespace_id.as_deref(),
+                    namespace_id,
                     progress.clone(),
                 )
                 .await;
@@ -313,7 +313,7 @@ impl QueryExecutor {
                         sql,
                         &files,
                         params.as_ref(),
-                        namespace_id.as_deref(),
+                        namespace_id,
                         progress.clone(),
                     )
                     .await;

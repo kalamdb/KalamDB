@@ -386,21 +386,19 @@ impl RocksDBBackend {
             };
 
             let partition_name = partition.name();
-            let entry_idx = match partition_cache
-                .iter()
-                .position(|(name, _, _)| *name == partition_name)
-            {
-                Some(idx) => idx,
-                None => {
-                    let cf = self.get_cf(partition)?;
-                    partition_cache.push((
-                        partition_name,
-                        cf,
-                        partition_key_prefix(partition_name),
-                    ));
-                    partition_cache.len() - 1
-                },
-            };
+            let entry_idx =
+                match partition_cache.iter().position(|(name, _, _)| *name == partition_name) {
+                    Some(idx) => idx,
+                    None => {
+                        let cf = self.get_cf(partition)?;
+                        partition_cache.push((
+                            partition_name,
+                            cf,
+                            partition_key_prefix(partition_name),
+                        ));
+                        partition_cache.len() - 1
+                    },
+                };
             let (_, cf, prefix) = &partition_cache[entry_idx];
             physical_key.clear();
             physical_key.reserve(prefix.len() + key.len());
@@ -503,14 +501,13 @@ impl StorageBackend for RocksDBBackend {
             .into_iter()
             .map(|value| {
                 value
-                    .map(|bytes| {
+                    .inspect(|bytes| {
                         if let Some(bytes) = bytes.as_ref() {
                             kalamdb_observability::dml_stage::add_count(
                                 kalamdb_observability::dml_stage::DmlCount::FetchedBytes,
                                 bytes.len() as u64,
                             );
                         }
-                        bytes
                     })
                     .map_err(|error| StorageError::IoError(error.to_string()))
             })
@@ -1474,9 +1471,11 @@ mod tests {
     fn grouped_wal_commit_makes_concurrent_puts_readable() {
         let temp_dir = TempDir::new().unwrap();
         let db_path = temp_dir.path().join("rocksdb");
-        let mut settings = RocksDbSettings::default();
-        settings.sync_writes = true;
-        settings.disable_wal = false;
+        let settings = RocksDbSettings {
+            sync_writes: true,
+            disable_wal: false,
+            ..Default::default()
+        };
         let init = RocksDbInit::new(db_path.to_string_lossy().into_owned(), settings.clone());
         let (db, cf_names, cache, write_buffer_manager) =
             init.open_with_cf_names_and_cache().unwrap();

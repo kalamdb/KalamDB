@@ -20,7 +20,7 @@ static NATIVE_COSINE_DISTANCE: OnceLock<Arc<ScalarUDF>> = OnceLock::new();
 
 fn native_cosine_distance_udf() -> Arc<ScalarUDF> {
     NATIVE_COSINE_DISTANCE
-        .get_or_init(|| datafusion::functions_nested::cosine_distance::cosine_distance_udf())
+        .get_or_init(datafusion::functions_nested::cosine_distance::cosine_distance_udf)
         .clone()
 }
 

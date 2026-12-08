@@ -82,7 +82,7 @@ impl ProxyImpairments {
         let stall_duration_ms = self.stall_duration_ms.load(Ordering::SeqCst);
         if stall_every_n_chunks > 0
             && stall_duration_ms > 0
-            && chunk_index % stall_every_n_chunks == 0
+            && chunk_index.is_multiple_of(stall_every_n_chunks)
         {
             sleep(Duration::from_millis(stall_duration_ms)).await;
         }

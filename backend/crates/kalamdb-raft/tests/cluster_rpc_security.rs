@@ -241,10 +241,7 @@ fn authenticated_cluster_request<T>(payload: T, port: u16) -> tonic::Request<T> 
     let node_id = ((port as u64) % 1_000 + 1).to_string();
     request
         .metadata_mut()
-        .insert(
-            "x-kalamdb-cluster-id",
-            "kalamdb".parse().expect("cluster metadata"),
-        );
+        .insert("x-kalamdb-cluster-id", "kalamdb".parse().expect("cluster metadata"));
     request
         .metadata_mut()
         .insert("x-kalamdb-node-id", node_id.parse().expect("node metadata"));
@@ -632,17 +629,10 @@ async fn test_get_node_info_requires_cluster_identity() {
         .await
         .expect_err("GetNodeInfo without cluster identity must be rejected");
     assert_eq!(status.code(), tonic::Code::Unauthenticated);
-    assert_eq!(
-        cluster_calls.load(Ordering::SeqCst),
-        0,
-        "handler must not run before auth"
-    );
+    assert_eq!(cluster_calls.load(Ordering::SeqCst), 0, "handler must not run before auth");
 
     let resp = client
-        .get_node_info(authenticated_cluster_request(
-            GetNodeInfoRequest { from_node_id: 1 },
-            port,
-        ))
+        .get_node_info(authenticated_cluster_request(GetNodeInfoRequest { from_node_id: 1 }, port))
         .await
         .expect("identified loopback cluster caller should reach GetNodeInfo");
     let info = resp.into_inner();

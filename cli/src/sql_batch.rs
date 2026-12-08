@@ -137,10 +137,8 @@ pub(crate) fn batch_table_readiness_target(statement: &str) -> Option<String> {
         rest
     } else if let Some(rest) = strip_ascii_prefix(trimmed, "CREATE STREAM TABLE") {
         rest
-    } else if let Some(rest) = strip_ascii_prefix(trimmed, "CREATE TABLE") {
-        rest
     } else {
-        return None;
+        strip_ascii_prefix(trimmed, "CREATE TABLE")?
     };
 
     let remainder = remainder.trim_start();

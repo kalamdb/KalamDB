@@ -215,7 +215,7 @@ mod tests {
     fn test_all_shared_command_variants_get_watermark() {
         let table_id = TableId::new(SchemaId::from("n"), TableName::from("t"));
 
-        let commands = vec![
+        let commands = [
             SharedDataCommand::Insert {
                 required_meta_index: 10,
                 transaction_id: None,

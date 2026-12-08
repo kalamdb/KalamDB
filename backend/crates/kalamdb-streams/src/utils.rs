@@ -12,10 +12,8 @@ where
     for entry in fs::read_dir(path).map_err(|e| StreamLogError::Io(e.to_string()))? {
         let entry = entry.map_err(|e| StreamLogError::Io(e.to_string()))?;
         let path = entry.path();
-        if path.is_dir() {
-            if !visitor(path)? {
-                return Ok(false);
-            }
+        if path.is_dir() && !visitor(path)? {
+            return Ok(false);
         }
     }
     Ok(true)

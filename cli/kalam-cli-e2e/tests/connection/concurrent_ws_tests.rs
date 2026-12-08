@@ -123,33 +123,26 @@ fn test_concurrent_websocket_subscriptions() {
                     };
 
                     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-                    loop {
-                        tokio::select! {
-                            _ = tokio::time::sleep_until(deadline) => {
-                                break;
-                            }
-                            event = sub.next() => {
-                                match event {
-                                    Some(Ok(_change)) => {
-                                        notified.fetch_add(1, Ordering::Relaxed);
-                                        break;
-                                    }
-                                    Some(Err(e)) => {
-                                        let msg = e.to_string();
-                                        if msg.contains("heartbeat") || msg.contains("Heartbeat") {
-                                            eprintln!("[conn {}] heartbeat timeout: {}", i, e);
-                                            timeouts.fetch_add(1, Ordering::Relaxed);
-                                        } else {
-                                            eprintln!("[conn {}] notification error: {}", i, e);
-                                            errors.fetch_add(1, Ordering::Relaxed);
-                                        }
-                                        break;
-                                    }
-                                    None => {
-                                        eprintln!("[conn {}] stream ended", i);
+                    tokio::select! {
+                        _ = tokio::time::sleep_until(deadline) => {}
+                        event = sub.next() => {
+                            match event {
+                                Some(Ok(_change)) => {
+                                    notified.fetch_add(1, Ordering::Relaxed);
+                                }
+                                Some(Err(e)) => {
+                                    let msg = e.to_string();
+                                    if msg.contains("heartbeat") || msg.contains("Heartbeat") {
+                                        eprintln!("[conn {}] heartbeat timeout: {}", i, e);
+                                        timeouts.fetch_add(1, Ordering::Relaxed);
+                                    } else {
+                                        eprintln!("[conn {}] notification error: {}", i, e);
                                         errors.fetch_add(1, Ordering::Relaxed);
-                                        break;
                                     }
+                                }
+                                None => {
+                                    eprintln!("[conn {}] stream ended", i);
+                                    errors.fetch_add(1, Ordering::Relaxed);
                                 }
                             }
                         }

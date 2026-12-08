@@ -234,7 +234,7 @@ async fn resolve_cold_pk_files(
 
     // Fast path: manifest loaded and has no cold segments.
     // Avoid storage listing on hot-only write paths.
-    if let Some(ref manifest) = manifest {
+    if let Some(manifest) = manifest {
         if manifest.segments.is_empty() {
             return Ok(None);
         }
@@ -242,7 +242,7 @@ async fn resolve_cold_pk_files(
 
     let planner = ManifestAccessPlanner::new();
     let mut storage_cached_for_scan: Option<Arc<StorageCached>> = None;
-    let files_to_scan: Vec<String> = if let Some(ref manifest) = manifest {
+    let files_to_scan: Vec<String> = if let Some(manifest) = manifest {
         let pruned_paths = match &query {
             ColdPkQuery::Single { pk_value } => {
                 planner.plan_by_pk_value(manifest, pk_column_id, pk_value)

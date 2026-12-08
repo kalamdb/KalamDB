@@ -82,12 +82,21 @@ pub fn check_system_table_access(
     }
 }
 
+pub const PARTITION_USER_REQUIRED: &str =
+    "permission denied: USER and STREAM table access requires a selected user on PGWire";
+
+pub fn missing_partition_user(session: &dyn Session) -> bool {
+    extract_session_context(session).is_ok_and(|context| context.missing_partition_user)
+}
+
 pub fn check_user_table_access(
     session: &dyn Session,
     table_id: &TableId,
 ) -> Result<(), SessionError> {
     let role = extract_user_role(session);
-    if can_access_user_table(role) {
+    if missing_partition_user(session) {
+        Err(deny_table(table_id, role, PARTITION_USER_REQUIRED))
+    } else if can_access_user_table(role) {
         Ok(())
     } else {
         Err(deny_table(table_id, role, "User tables require user/service or admin role"))
@@ -99,7 +108,9 @@ pub fn check_user_table_write_access(
     table_id: &TableId,
 ) -> Result<(), SessionError> {
     let role = extract_user_role(session);
-    if can_write_user_table(role) {
+    if missing_partition_user(session) {
+        Err(deny_table(table_id, role, PARTITION_USER_REQUIRED))
+    } else if can_write_user_table(role) {
         Ok(())
     } else {
         Err(deny_table(

@@ -21,7 +21,9 @@ use tonic_prost::ProstCodec;
 use tower::{Service, ServiceExt};
 
 /// Current Raft RPC envelope version. A different version is rejected before payload decode.
-pub const RAFT_RPC_PROTOCOL_VERSION: u32 = 1;
+///
+/// Version 2 carries an OpenRaft 0.10 `StreamAppendResult` for append replies.
+pub const RAFT_RPC_PROTOCOL_VERSION: u32 = 2;
 
 /// Largest Raft gRPC message this node will encode or decode.
 pub const RAFT_RPC_MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
@@ -516,10 +518,8 @@ pub async fn start_rpc_server(
             (addr, advertise_addr.clone())
         },
         Err(_) => {
-            let advertised_host = advertise_addr
-                .rsplit_once(':')
-                .map(|(host, _)| host)
-                .unwrap_or_default();
+            let advertised_host =
+                advertise_addr.rsplit_once(':').map(|(host, _)| host).unwrap_or_default();
             let bind_host = if advertised_host.eq_ignore_ascii_case("localhost") {
                 "127.0.0.1"
             } else {

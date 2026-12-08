@@ -47,20 +47,7 @@ impl From<SqlIdentifierError> for NamespaceIdValidationError {
     }
 }
 
-/// Type-safe wrapper for namespace identifiers.
-///
-/// Ensures namespace IDs cannot be accidentally used where user IDs or table names
-/// are expected.
-///
-/// # Security
-///
-/// Namespace IDs are validated to prevent path traversal attacks. The following
-/// are rejected:
-/// - Empty strings
-/// - Names containing `..` (parent directory traversal)
-/// - Names containing `/` or `\` (path separators)
-/// - Names containing null bytes
-/// Statics for cheap singleton construction.
+/// Cached `Arc<str>` singletons for built-in namespaces.
 static SYSTEM_NS: OnceLock<Arc<str>> = OnceLock::new();
 static DEFAULT_NS: OnceLock<Arc<str>> = OnceLock::new();
 static PG_CATALOG_NS: OnceLock<Arc<str>> = OnceLock::new();
@@ -71,6 +58,13 @@ static DATAFUSION_NS: OnceLock<Arc<str>> = OnceLock::new();
 ///
 /// Stored as `Arc<str>` so `clone()` is a cheap atomic refcount increment
 /// rather than a heap allocation.
+///
+/// Namespace IDs are validated to prevent path traversal attacks. The following
+/// are rejected:
+/// - Empty strings
+/// - Names containing `..` (parent directory traversal)
+/// - Names containing `/` or `\` (path separators)
+/// - Names containing null bytes
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct SchemaId(Arc<str>);

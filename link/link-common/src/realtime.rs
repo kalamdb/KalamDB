@@ -126,8 +126,10 @@ mod tests {
 
     #[test]
     fn resume_uses_the_consumed_cursor_and_discards_it_for_a_fresh_snapshot() {
-        let mut options = SubscriptionOptions::default();
-        options.from = Some(VersionId::from(42));
+        let mut options = SubscriptionOptions {
+            from: Some(VersionId::from(42)),
+            ..Default::default()
+        };
         let mut consumed = Some(VersionId::from(41));
         SubscriptionRecovery::Replay.apply(&mut options, &mut consumed);
         assert_eq!(options.from, Some(VersionId::from(42)));

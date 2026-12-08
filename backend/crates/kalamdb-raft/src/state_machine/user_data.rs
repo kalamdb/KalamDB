@@ -23,7 +23,7 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    data_apply::{apply_data_entry, DataWatermark},
+    data_apply::{apply_data_entry, ApplyDataEntryParams, DataWatermark},
     decode, encode, ApplyResult, KalamStateMachine, PendingBuffer, PendingCommand,
     StateMachineSnapshot,
 };
@@ -384,12 +384,14 @@ impl KalamStateMachine for UserDataStateMachine {
 
     async fn apply(&self, index: u64, term: u64, command: &[u8]) -> Result<ApplyResult, RaftError> {
         apply_data_entry(
-            "UserDataStateMachine",
-            self.shard,
-            self.watermark(),
-            index,
-            term,
-            command,
+            ApplyDataEntryParams {
+                label: "UserDataStateMachine",
+                shard: self.shard,
+                watermark: self.watermark(),
+                index,
+                term,
+                command,
+            },
             Self::decode_apply_command,
             |cmd| cmd.required_meta_index(),
             |cmd| cmd.row_slot_count(),

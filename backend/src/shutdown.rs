@@ -15,6 +15,8 @@ use crate::http_server::HttpServerRuntime;
 pub(crate) enum ShutdownSignal {
     CtrlC,
     SigTerm,
+    /// Constructed on Windows when `kalam down` signals the process.
+    #[cfg_attr(not(windows), allow(dead_code))]
     Requested,
 }
 

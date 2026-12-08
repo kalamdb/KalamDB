@@ -107,7 +107,7 @@ fn smoke_storage_check_local_basic() {
 
     if let Some(latency) = latency_ms {
         assert!(
-            latency >= 0 && latency < 5000,
+            (0..5000).contains(&latency),
             "latency_ms should be between 0 and 5000ms, got {}",
             latency
         );
@@ -116,7 +116,7 @@ fn smoke_storage_check_local_basic() {
     }
 
     // Verify error is null
-    let error = row.get("error").and_then(|v| arrow_value_as_string(v));
+    let error = row.get("error").and_then(arrow_value_as_string);
     assert!(
         error.as_deref().is_none() || error.as_deref() == Some(""),
         "error should be null for healthy storage"

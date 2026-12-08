@@ -6,10 +6,12 @@ pub(crate) fn create_index(
     metric: VectorMetric,
     capacity: usize,
 ) -> Result<Index, String> {
-    let mut options = IndexOptions::default();
-    options.dimensions = dimensions as usize;
-    options.metric = metric_to_usearch(metric);
-    options.quantization = ScalarKind::F32;
+    let options = IndexOptions {
+        dimensions: dimensions as usize,
+        metric: metric_to_usearch(metric),
+        quantization: ScalarKind::F32,
+        ..Default::default()
+    };
 
     let index =
         Index::new(&options).map_err(|e| format!("Failed to create usearch index: {}", e))?;

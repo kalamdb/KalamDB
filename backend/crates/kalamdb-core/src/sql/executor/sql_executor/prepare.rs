@@ -18,6 +18,8 @@ fn parsed_datafusion_statement(sql: &str) -> Option<Arc<Statement>> {
     kalamdb_sql::parse_statement_for_datafusion(sql).ok().map(Arc::new)
 }
 
+type PreparedStatementsParse = (Option<TableId>, Option<Arc<Statement>>, Option<Arc<Statement>>);
+
 impl SqlExecutor {
     pub fn prepare_statement_metadata(
         &self,
@@ -108,10 +110,7 @@ impl SqlExecutor {
         sql: &str,
         kind: &SqlStatementKind,
         default_namespace: &SchemaId,
-    ) -> Result<
-        (Option<TableId>, Option<Arc<Statement>>, Option<Arc<Statement>>),
-        StatementClassificationError,
-    > {
+    ) -> Result<PreparedStatementsParse, StatementClassificationError> {
         match kind {
             SqlStatementKind::Insert(_)
             | SqlStatementKind::Update(_)

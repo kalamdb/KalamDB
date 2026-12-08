@@ -94,8 +94,7 @@ pub fn sync_scalar_indexes_with_arrow(
     };
     let added_set: HashSet<&str> = added.into_iter().collect();
 
-    let mut slot = 1usize;
-    for definition in &table_def.scalar_indexes {
+    for (slot, definition) in (1usize..).zip(table_def.scalar_indexes.iter()) {
         let Some(names) = definition.resolved_column_names(&table_def.columns) else {
             return Err(format!(
                 "scalar index {} on {table_id} references a column that does not exist",
@@ -138,7 +137,6 @@ pub fn sync_scalar_indexes_with_arrow(
                 count
             );
         }
-        slot += 1;
     }
     Ok(())
 }

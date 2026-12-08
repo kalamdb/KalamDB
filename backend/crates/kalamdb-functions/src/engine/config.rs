@@ -112,8 +112,10 @@ mod tests {
 
     #[test]
     fn memory_budget_must_cover_one_hard_heap() {
-        let mut config = EngineConfig::default();
-        config.max_memory_bytes = config.max_heap_bytes.saturating_sub(1);
+        let mut config = EngineConfig {
+            max_memory_bytes: EngineConfig::default().max_heap_bytes.saturating_sub(1),
+            ..Default::default()
+        };
         assert!(config.validate().is_err());
         config.max_memory_bytes = config.max_heap_bytes;
         assert!(config.validate().is_ok());

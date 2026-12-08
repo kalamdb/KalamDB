@@ -80,7 +80,7 @@ pub fn open_storage_backend(
 ) -> anyhow::Result<(std::sync::Arc<dyn StorageBackend>, usize)> {
     #[cfg(feature = "rocksdb")]
     {
-        return backends::rocksdb::open_storage_backend(db_path, settings);
+        backends::rocksdb::open_storage_backend(db_path, settings)
     }
 
     #[cfg(not(feature = "rocksdb"))]

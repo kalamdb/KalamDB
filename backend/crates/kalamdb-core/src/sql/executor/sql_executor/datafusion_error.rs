@@ -42,7 +42,7 @@ impl SqlExecutor {
             return not_leader;
         }
         if let Some(coded) = coded_error_from_datafusion(e) {
-            return KalamDbError::Coded(coded);
+            return coded.into();
         }
 
         let error_msg = datafusion_user_message(e);

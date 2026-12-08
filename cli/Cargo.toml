@@ -66,7 +66,7 @@ thiserror = { workspace = true }
 dirs = { workspace = true }
 
 # Terminal dimensions
-term_size = { workspace = true }
+terminal_size = { workspace = true }
 
 # Terminal control for interactive menus
 crossterm = { workspace = true }

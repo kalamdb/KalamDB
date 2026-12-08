@@ -56,7 +56,7 @@ fn test_project_workflow_environment_precedence_cli_over_env_and_config() {
             "--env",
             "prod",
             "--url",
-            &cli_url,
+            cli_url,
             "--namespace",
             "cli_ns",
         ]);
@@ -69,7 +69,7 @@ fn test_project_workflow_environment_precedence_cli_over_env_and_config() {
     );
 
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let shown_url = browser_server_url(&cli_url);
+    let shown_url = browser_server_url(cli_url);
     assert!(stderr.contains(&shown_url), "CLI url flag should win\n{stderr}");
     assert!(!stderr.contains("/env-override"), "env url should not win\n{stderr}");
     assert!(stderr.contains("cli_ns"), "CLI namespace flag should win\n{stderr}");
@@ -85,7 +85,7 @@ fn test_project_workflow_environment_precedence_env_over_config() {
     let mut status_cmd = create_cli_command_with_root_auth();
     status_cmd
         .current_dir(&project_dir)
-        .env("KALAM_URL", &env_url)
+        .env("KALAM_URL", env_url)
         .env("KALAM_NAMESPACE", "env_ns")
         .args(["status", "--env", "prod"]);
 
@@ -94,7 +94,7 @@ fn test_project_workflow_environment_precedence_env_over_config() {
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains(&browser_server_url(&env_url)),
+        stderr.contains(&browser_server_url(env_url)),
         "env var should override kalam.toml\n{stderr}"
     );
     assert!(!stderr.contains("config.example.com"), "config url should not win\n{stderr}");

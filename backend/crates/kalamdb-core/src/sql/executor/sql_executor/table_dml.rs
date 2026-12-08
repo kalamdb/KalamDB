@@ -62,6 +62,25 @@ impl SqlExecutor {
         Ok(())
     }
 
+    fn check_partition_user_for_dml(
+        &self,
+        table_id: Option<&TableId>,
+        exec_ctx: &ExecutionContext,
+    ) -> Result<(), KalamDbError> {
+        if exec_ctx.missing_partition_user()
+            && table_id.and_then(|id| self.app_context.schema_registry().get(id)).is_some_and(
+                |table| {
+                    matches!(table.table_entry().table_type, TableType::User | TableType::Stream)
+                },
+            )
+        {
+            return Err(KalamDbError::PermissionDenied(
+                kalamdb_session_datafusion::PARTITION_USER_REQUIRED.into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) async fn execute_table_dml(
         &self,
         sql: &str,
@@ -70,6 +89,7 @@ impl SqlExecutor {
         exec_ctx: &ExecutionContext,
         dml_kind: DmlKind,
     ) -> Result<ExecutionResult, KalamDbError> {
+        self.check_partition_user_for_dml(metadata.table_id.as_ref(), exec_ctx)?;
         let isolated;
         let dml_ctx = if self.should_autocommit_stream_dml(metadata, exec_ctx).await? {
             isolated = Self::isolated_stream_exec_ctx(exec_ctx);
@@ -138,6 +158,8 @@ impl SqlExecutor {
             None => return Ok(None),
         };
 
+        self.check_partition_user_for_dml(Some(table_id), exec_ctx)?;
+
         match crate::sql::executor::transaction_batch_insert::try_batch_inserts_in_transaction(
             &parsed_stmts,
             Arc::clone(&self.app_context),
@@ -179,7 +201,7 @@ impl SqlExecutor {
             return Ok(false);
         };
 
-        let table_type: TableType = cached_table.table.table_type.into();
+        let table_type: TableType = cached_table.table.table_type;
         Ok(matches!(table_type, TableType::User | TableType::Shared))
     }
 

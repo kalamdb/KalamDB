@@ -25,7 +25,7 @@ impl VectorSearchRuntime for CoreVectorSearchRuntime {
         &self,
         table_id: &TableId,
         column_name: &str,
-        session_user: &UserId,
+        session_user: Option<&UserId>,
     ) -> Result<Option<VectorSearchScope>> {
         let app_context = self.app_context.upgrade().ok_or_else(|| {
             DataFusionError::Execution(
@@ -47,7 +47,15 @@ impl VectorSearchRuntime for CoreVectorSearchRuntime {
         }
 
         let manifest_user = if matches!(table_type, TableType::User) {
-            Some(session_user.clone())
+            Some(
+                session_user
+                    .ok_or_else(|| {
+                        DataFusionError::Plan(
+                            kalamdb_session_datafusion::PARTITION_USER_REQUIRED.into(),
+                        )
+                    })?
+                    .clone(),
+            )
         } else {
             None
         };

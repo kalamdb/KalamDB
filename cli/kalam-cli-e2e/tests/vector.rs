@@ -7,8 +7,7 @@
 //   cargo test --test vector --features cloud-aws
 
 #[cfg(feature = "cloud-aws")]
-#[path = "storage/minio/common.rs"]
-pub(crate) mod minio_common;
+pub(crate) use crate::storage::test_minio_storage::common as minio_common;
 
 #[cfg(feature = "cloud-aws")]
 #[path = "vector/helpers.rs"]

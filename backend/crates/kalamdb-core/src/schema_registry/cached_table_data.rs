@@ -183,7 +183,7 @@ impl CachedTableData {
     /// Create new cached table data with required storage_id
     pub fn new(schema: Arc<TableDefinition>) -> Self {
         let schema_version = schema.schema_version;
-        let storage_id = Self::extract_storage_id(&schema).unwrap_or_else(|| StorageId::local());
+        let storage_id = Self::extract_storage_id(&schema).unwrap_or_else(StorageId::local);
         let (bloom_filter_columns, indexed_columns) = Self::compute_indexed_columns(&schema);
         Self {
             table: schema,
@@ -349,7 +349,7 @@ impl CachedTableData {
     pub fn table_entry(&self) -> TableEntry {
         TableEntry {
             storage_id: self.storage_id.clone(),
-            table_type: self.table.table_type.into(),
+            table_type: self.table.table_type,
         }
     }
 

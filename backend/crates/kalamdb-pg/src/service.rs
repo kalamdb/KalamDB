@@ -1159,7 +1159,7 @@ impl KalamPgService {
                 Status::failed_precondition(error.to_string())
             },
             BackendSessionError::SessionNotFound(_) => Status::not_found(error.to_string()),
-            BackendSessionError::TransactionEngine(_) => {
+            BackendSessionError::TransactionEngine { .. } => {
                 Status::failed_precondition(error.to_string())
             },
         }
@@ -1416,8 +1416,8 @@ impl PgService for KalamPgService {
                 .unwrap_or("")
                 .trim()
                 .to_string();
-            if !constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
-                if self
+            if !constant_time_eq(provided.as_bytes(), expected.as_bytes())
+                && self
                     .authenticate_admin_metadata(
                         &request,
                         &provided,
@@ -1425,9 +1425,8 @@ impl PgService for KalamPgService {
                     )
                     .await?
                     .is_none()
-                {
-                    return Err(Status::unauthenticated("invalid or missing pg auth token"));
-                }
+            {
+                return Err(Status::unauthenticated("invalid or missing pg auth token"));
             }
         } else if let Some(repo) = &self.bearer_user_repo {
             let provided = request

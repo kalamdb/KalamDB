@@ -10,6 +10,31 @@ use kalamdb_datafusion_sources::exec::{
 
 use crate::error::KalamDbError;
 
+pub use kalamdb_datafusion_sources::exec::{
+    count_merged_rows, count_resolved_from_metadata, merge_row_metadata, merge_versioned_rows,
+    resolve_latest_kvs_from_cold_batch, ParquetRowData,
+};
+
+fn shared_decoder_error(error: DataFusionError) -> KalamDbError {
+    KalamDbError::Other(error.to_string())
+}
+
+/// Convert Parquet RecordBatch rows into SeqId + JSON field maps
+pub fn parquet_batch_to_rows(batch: &RecordBatch) -> Result<Vec<ParquetRowData>, KalamDbError> {
+    shared_parquet_batch_to_rows(batch).map_err(shared_decoder_error)
+}
+
+/// Extract lightweight metadata (seq, deleted, pk_value) from a Parquet RecordBatch
+/// without materializing full Row objects. Used for count-only scan paths.
+pub fn parquet_batch_to_metadata(
+    batch: &RecordBatch,
+    pk_name: &str,
+) -> Result<Vec<(VersionId, RowMetadata)>, KalamDbError> {
+    shared_parquet_batch_to_metadata(batch, pk_name)
+        .map(|rows| rows.into_iter().map(|metadata| (metadata.version, metadata)).collect())
+        .map_err(shared_decoder_error)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{
@@ -296,29 +321,4 @@ mod tests {
         assert_eq!(live, 1);
         assert_eq!(live, one_shot);
     }
-}
-
-pub use kalamdb_datafusion_sources::exec::{
-    count_merged_rows, count_resolved_from_metadata, merge_row_metadata, merge_versioned_rows,
-    resolve_latest_kvs_from_cold_batch, ParquetRowData,
-};
-
-fn shared_decoder_error(error: DataFusionError) -> KalamDbError {
-    KalamDbError::Other(error.to_string())
-}
-
-/// Convert Parquet RecordBatch rows into SeqId + JSON field maps
-pub fn parquet_batch_to_rows(batch: &RecordBatch) -> Result<Vec<ParquetRowData>, KalamDbError> {
-    shared_parquet_batch_to_rows(batch).map_err(shared_decoder_error)
-}
-
-/// Extract lightweight metadata (seq, deleted, pk_value) from a Parquet RecordBatch
-/// without materializing full Row objects. Used for count-only scan paths.
-pub fn parquet_batch_to_metadata(
-    batch: &RecordBatch,
-    pk_name: &str,
-) -> Result<Vec<(VersionId, RowMetadata)>, KalamDbError> {
-    shared_parquet_batch_to_metadata(batch, pk_name)
-        .map(|rows| rows.into_iter().map(|metadata| (metadata.version, metadata)).collect())
-        .map_err(shared_decoder_error)
 }

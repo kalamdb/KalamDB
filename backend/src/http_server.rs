@@ -149,11 +149,7 @@ impl HttpServerRuntime {
         .backlog(config.performance.backlog)
         .disable_signals();
 
-        let server = if config.server.enable_http2 {
-            server.bind_auto_h2c(bind_addr)?
-        } else {
-            server.bind(bind_addr)?
-        };
+        let server = server.auto_h2c(config.server.enable_http2).bind(bind_addr)?;
         let bind_addr = server
             .addrs()
             .first()

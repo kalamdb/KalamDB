@@ -183,6 +183,21 @@ fn timestamp_domain(micros: i64, with_timezone: bool) -> DomainValue {
     }
 }
 
+fn list_scalar_to_domain(
+    list: &dyn Array,
+    values: std::sync::Arc<dyn Array>,
+) -> Result<DomainValue, String> {
+    if list.is_empty() || list.is_null(0) {
+        return Ok(DomainValue::SqlNull);
+    }
+    let mut items = Vec::with_capacity(values.len());
+    for idx in 0..values.len() {
+        let cell = ScalarValue::try_from_array(values.as_ref(), idx).map_err(|e| e.to_string())?;
+        items.push(scalar_to_domain_value(&cell)?);
+    }
+    Ok(DomainValue::Array(items))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,19 +242,4 @@ mod tests {
             DomainValue::Object(vec![("ok".into(), DomainValue::Bool(true))])
         );
     }
-}
-
-fn list_scalar_to_domain(
-    list: &dyn Array,
-    values: std::sync::Arc<dyn Array>,
-) -> Result<DomainValue, String> {
-    if list.is_empty() || list.is_null(0) {
-        return Ok(DomainValue::SqlNull);
-    }
-    let mut items = Vec::with_capacity(values.len());
-    for idx in 0..values.len() {
-        let cell = ScalarValue::try_from_array(values.as_ref(), idx).map_err(|e| e.to_string())?;
-        items.push(scalar_to_domain_value(&cell)?);
-    }
-    Ok(DomainValue::Array(items))
 }

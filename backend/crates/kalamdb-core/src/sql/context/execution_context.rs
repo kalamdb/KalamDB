@@ -30,6 +30,8 @@ pub struct ExecutionContext {
     session_config: Option<SessionConfigValues>,
     /// When true, `SELECT *` omits storage columns. PostgreSQL clients set this.
     hide_storage_star: bool,
+    /// Privileged PGWire access needs an explicit subject for partitioned tables.
+    missing_partition_user: bool,
     /// Cached per-request SessionState with user context injected
     ///
     /// This avoids repeated allocations when a single request needs multiple
@@ -88,6 +90,7 @@ impl ExecutionContext {
             base_session_context,
             session_config: Some(SessionConfigValues::new()),
             hide_storage_star: false,
+            missing_partition_user: false,
             session_context_cache: Arc::new(OnceCell::new()),
         }
     }
@@ -187,6 +190,16 @@ impl ExecutionContext {
         self
     }
 
+    pub fn with_missing_partition_user(mut self, missing: bool) -> Self {
+        self.missing_partition_user = missing;
+        self.session_context_cache = Arc::new(OnceCell::new());
+        self
+    }
+
+    pub(crate) fn missing_partition_user(&self) -> bool {
+        self.missing_partition_user
+    }
+
     pub fn with_stream_autocommit(mut self) -> Self {
         self.allow_stream_autocommit = true;
         self
@@ -220,6 +233,7 @@ impl ExecutionContext {
         ctx.transaction_id = self.transaction_id.clone();
         ctx.allow_stream_autocommit = self.allow_stream_autocommit;
         ctx.hide_storage_star = self.hide_storage_star;
+        ctx.missing_partition_user = self.missing_partition_user;
         ctx.session_config.clone_from(&self.session_config);
         ctx
     }
@@ -259,12 +273,13 @@ impl ExecutionContext {
         // Inject current user_id, role, and read_context into session config extensions
         // TableProviders will read this during scan() for per-user filtering and leader check
         // Use the read_context from this ExecutionContext (defaults to Client)
-        let session_user_context = SessionUserContext::new(
+        let mut session_user_context = SessionUserContext::new(
             self.auth_session.user_id().clone(),
             self.auth_session.role(),
             self.auth_session.read_context(),
         );
 
+        session_user_context.missing_partition_user = self.missing_partition_user;
         install_extension(&mut session_state, session_user_context);
         if self.hide_storage_star {
             install_extension(&mut session_state, PostgresStar);

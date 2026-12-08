@@ -13,7 +13,7 @@ use kalamdb_store::StorageBackend;
 use openraft::{
     async_runtime::watch::WatchReceiver,
     error::{ClientWriteError, ForwardReason, RaftError as OpenRaftError},
-    raft::{AppendEntriesRequest, AppendEntriesResponse, TransferLeaderRequest, VoteRequest},
+    raft::{AppendEntriesRequest, StreamAppendResult, TransferLeaderRequest, VoteRequest},
     Config, Raft, RaftMetrics, SnapshotPolicy,
 };
 use parking_lot::RwLock;
@@ -1206,7 +1206,8 @@ where
             .map_err(|error| {
             RaftError::Internal(format!("AppendEntries RPC failed: {:?}", error))
         })?;
-        encode(&AppendEntriesResponse::from(result))
+        let response: StreamAppendResult<KalamTypeConfig> = result.map_err(Into::into);
+        encode(&response)
     }
 
     async fn transfer_leader_rpc(&self, payload: &[u8]) -> Result<Vec<u8>, RaftError> {

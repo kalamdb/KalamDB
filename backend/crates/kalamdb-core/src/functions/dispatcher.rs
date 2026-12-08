@@ -261,7 +261,7 @@ async fn process_partition(
     let now = chrono::Utc::now().timestamp_millis();
     let owner = lease_owner();
     match delivery_action(previous.as_ref(), now, trigger.retry_backoff_ms, owner) {
-        DeliveryAction::Skip => return Ok(false),
+        DeliveryAction::Skip => Ok(false),
         // Same trigger_id+offset after DROP/CREATE TOPIC must not take this
         // path: DROP TRIGGER/TOPIC clears attempts so reincarnated offsets
         // deliver again instead of looking like a crash-after-commit ack.
@@ -269,36 +269,49 @@ async fn process_partition(
             publisher
                 .ack_offset(&trigger.topic_id, &group_id, partition_id, message.offset)
                 .map_err(|error| KalamDbError::ExecutionError(error.to_string()))?;
-            return Ok(false);
+            Ok(false)
         },
         DeliveryAction::Deliver { next_attempt } => {
-            deliver_attempt(
+            deliver_attempt(DeliverAttemptParams {
                 app,
                 trigger,
                 partition_id,
-                message.offset,
-                &message.payload,
-                &event_id,
-                next_attempt,
-                previous.as_ref().map(|row| row.created_at).unwrap_or(now),
+                offset: message.offset,
+                payload_bytes: &message.payload,
+                event_id: &event_id,
+                attempt_no: next_attempt,
+                created_at: previous.as_ref().map(|row| row.created_at).unwrap_or(now),
                 owner,
-            )
+            })
             .await
         },
     }
 }
 
-async fn deliver_attempt(
-    app: &Arc<AppContext>,
-    trigger: &kalamdb_system::CatalogTrigger,
+struct DeliverAttemptParams<'a> {
+    app: &'a Arc<AppContext>,
+    trigger: &'a kalamdb_system::CatalogTrigger,
     partition_id: u32,
     offset: u64,
-    payload_bytes: &[u8],
-    event_id: &str,
+    payload_bytes: &'a [u8],
+    event_id: &'a str,
     attempt_no: u32,
     created_at: i64,
-    owner: &str,
-) -> Result<bool, KalamDbError> {
+    owner: &'a str,
+}
+
+async fn deliver_attempt(params: DeliverAttemptParams<'_>) -> Result<bool, KalamDbError> {
+    let DeliverAttemptParams {
+        app,
+        trigger,
+        partition_id,
+        offset,
+        payload_bytes,
+        event_id,
+        attempt_no,
+        created_at,
+        owner,
+    } = params;
     if !trigger_still_enabled(app, &trigger.trigger_id)? {
         return Ok(false);
     }

@@ -17,7 +17,7 @@ use kalam_cli::{
         functions::build_functions,
         instance::{
             instance_is_live, live_instance, new_instance_record, project_layout, save_instance,
-            StartedBy, TargetKind,
+            NewInstanceParams, StartedBy, TargetKind,
         },
         lifecycle::{other_running_instance, InstanceKind, InstanceState, InstanceSummary},
         migration::{
@@ -299,17 +299,17 @@ fn stale_pid_in_instance_json_and_dev_session_json_is_not_treated_as_live() {
     let layout = project_layout(root);
     layout.ensure_dirs().unwrap();
 
-    let mut record = new_instance_record(
-        TargetKind::ProjectLocal,
-        &layout,
-        2900,
-        None,
-        Some("pg18_demo"),
-        StartedBy::Up,
-        true,
-        None,
-        Some(root.to_path_buf()),
-    );
+    let mut record = new_instance_record(NewInstanceParams {
+        kind: TargetKind::ProjectLocal,
+        layout: &layout,
+        http_port: 2900,
+        postgres_port: None,
+        namespace: Some("pg18_demo"),
+        started_by: StartedBy::Up,
+        keep_on_dev_exit: true,
+        server_version: None,
+        project_root: Some(root.to_path_buf()),
+    });
     // Use an unreachable/non-existent PID
     record.pid = Some(1_999_999_999);
     record.exe = Some(PathBuf::from("/nonexistent/kalamdb-server"));

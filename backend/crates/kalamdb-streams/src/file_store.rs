@@ -432,10 +432,9 @@ impl FileStreamLogStore {
             },
             _ => self.config.bucket.duration_ms(),
         };
-        self.config.base_dir.join(format!(
-            "{}{}-{}",
-            WINDOW_DIR_PREFIX, window_start_ms, duration
-        ))
+        self.config
+            .base_dir
+            .join(format!("{}{}-{}", WINDOW_DIR_PREFIX, window_start_ms, duration))
     }
 
     fn parse_window_dir(path: &Path) -> Option<(u64, u64)> {
@@ -738,7 +737,7 @@ impl FileStreamLogStore {
 
     fn list_log_files_for_user_latest(&self, user_id: &UserId) -> Result<Vec<LogFileEntry>> {
         let mut entries = self.list_log_files_for_user(user_id)?;
-        entries.sort_by(|a, b| b.window_start.cmp(&a.window_start));
+        entries.sort_by_key(|a| std::cmp::Reverse(a.window_start));
         Ok(entries)
     }
 
@@ -774,9 +773,7 @@ impl FileStreamLogStore {
             .into_values()
             .filter(|(_, row)| {
                 let timestamp = row._timestamp;
-                timestamp >= 0
-                    && (timestamp as u64) >= start_time
-                    && (timestamp as u64) <= end_time
+                timestamp >= 0 && (timestamp as u64) >= start_time && (timestamp as u64) <= end_time
             })
             .collect();
         // Retain the original chronological semantics, independent of
@@ -790,16 +787,19 @@ impl FileStreamLogStore {
     /// before a row is counted, and each page is handed off before the next.
     pub fn walk_ordered(
         &self,
-        user_id: &UserId,
-        start_time: u64,
-        end_time: u64,
-        start_seq: Option<i64>,
-        ttl_ms: Option<u64>,
-        now_ms: u64,
-        page_rows: usize,
-        max_rows: Option<usize>,
+        params: crate::WalkOrderedParams<'_>,
         mut on_page: impl FnMut(Vec<(StreamTableRowId, StreamTableRow)>) -> Result<bool>,
     ) -> Result<()> {
+        let crate::WalkOrderedParams {
+            user_id,
+            start_time,
+            end_time,
+            start_seq,
+            ttl_ms,
+            now_ms,
+            page_rows,
+            max_rows,
+        } = params;
         if page_rows == 0 {
             return Ok(());
         }
@@ -899,7 +899,8 @@ impl FileStreamLogStore {
             return Ok(Vec::new());
         }
 
-        let mut results: Vec<(StreamTableRowId, StreamTableRow)> = Vec::with_capacity(limit.min(1024));
+        let mut results: Vec<(StreamTableRowId, StreamTableRow)> =
+            Vec::with_capacity(limit.min(1024));
         let mut deleted: HashSet<i64> = HashSet::new();
 
         for entry in &entries {
@@ -914,9 +915,7 @@ impl FileStreamLogStore {
             let mut cursor = 0u64;
             while cursor.saturating_add(4) <= file_len {
                 let mut len_buf = [0u8; 4];
-                reader
-                    .read_exact(&mut len_buf)
-                    .map_err(|e| StreamLogError::Io(e.to_string()))?;
+                reader.read_exact(&mut len_buf).map_err(|e| StreamLogError::Io(e.to_string()))?;
                 let len = u32::from_le_bytes(len_buf) as usize;
                 if len > MAX_STREAM_FRAME_BYTES {
                     return Err(StreamLogError::Serialization(format!(
@@ -946,9 +945,7 @@ impl FileStreamLogStore {
                     .seek(SeekFrom::Start(payload_start))
                     .map_err(|e| StreamLogError::Io(e.to_string()))?;
                 let mut frame = vec![0u8; len];
-                reader
-                    .read_exact(&mut frame)
-                    .map_err(|e| StreamLogError::Io(e.to_string()))?;
+                reader.read_exact(&mut frame).map_err(|e| StreamLogError::Io(e.to_string()))?;
                 match kalamdb_serialization::decode_raw_stream_record(&frame)
                     .map_err(|e| StreamLogError::Serialization(e.to_string()))?
                 {

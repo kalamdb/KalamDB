@@ -190,7 +190,7 @@ fn null_membership_key_does_not_authorize_protected_row() {
     };
     let membership = policy("member_read", PolicyProgram::AuthorizationRelation(relation.clone()));
     let bound = BoundTablePolicies::bind(
-        &[membership.clone()],
+        std::slice::from_ref(&membership),
         UserId::new("alice"),
         Role::User,
         PolicyCommand::Select,

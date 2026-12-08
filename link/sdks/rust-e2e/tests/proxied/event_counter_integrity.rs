@@ -182,11 +182,8 @@ async fn test_event_counter_integrity_through_multiple_outages() {
             if ids.iter().any(|id| id == "counter-verify") {
                 break;
             }
-            match timeout(Duration::from_millis(2000), sub.next()).await {
-                Ok(Some(Ok(ev))) => {
-                    collect_ids_and_track_seq(&ev, &mut ids, &mut seq, None, "counter verify live");
-                },
-                _ => {},
+            if let Ok(Some(Ok(ev))) = timeout(Duration::from_millis(2000), sub.next()).await {
+                collect_ids_and_track_seq(&ev, &mut ids, &mut seq, None, "counter verify live");
             }
         }
         assert!(

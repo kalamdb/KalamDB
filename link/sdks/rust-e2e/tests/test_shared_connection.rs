@@ -1792,20 +1792,17 @@ async fn test_close_resubscribe_resumes_from_last_seq_id() {
     let mut first_ids = Vec::<String>::new();
     let mut first_max_seq: Option<VersionId> = None;
     for _ in 0..6 {
-        match timeout(Duration::from_millis(2000), sub.next()).await {
-            Ok(Some(Ok(ev))) => {
-                collect_ids_and_track_seq(
-                    &ev,
-                    &mut first_ids,
-                    &mut first_max_seq,
-                    None,
-                    "close-resub first",
-                );
-                if first_ids.iter().any(|id| id == "pre-1") {
-                    break;
-                }
-            },
-            _ => {},
+        if let Ok(Some(Ok(ev))) = timeout(Duration::from_millis(2000), sub.next()).await {
+            collect_ids_and_track_seq(
+                &ev,
+                &mut first_ids,
+                &mut first_max_seq,
+                None,
+                "close-resub first",
+            );
+            if first_ids.iter().any(|id| id == "pre-1") {
+                break;
+            }
         }
     }
     assert!(first_ids.iter().any(|id| id == "pre-1"), "should observe baseline row");
@@ -1824,20 +1821,17 @@ async fn test_close_resubscribe_resumes_from_last_seq_id() {
 
     // Drain until we see the live insert.
     for _ in 0..8 {
-        match timeout(Duration::from_millis(2000), sub.next()).await {
-            Ok(Some(Ok(ev))) => {
-                collect_ids_and_track_seq(
-                    &ev,
-                    &mut first_ids,
-                    &mut first_max_seq,
-                    None,
-                    "close-resub live",
-                );
-                if first_ids.iter().any(|id| id == "live-1") {
-                    break;
-                }
-            },
-            _ => {},
+        if let Ok(Some(Ok(ev))) = timeout(Duration::from_millis(2000), sub.next()).await {
+            collect_ids_and_track_seq(
+                &ev,
+                &mut first_ids,
+                &mut first_max_seq,
+                None,
+                "close-resub live",
+            );
+            if first_ids.iter().any(|id| id == "live-1") {
+                break;
+            }
         }
     }
     assert!(first_ids.iter().any(|id| id == "live-1"), "should observe live-1");
@@ -1996,20 +1990,17 @@ async fn test_close_resubscribe_with_explicit_from_uses_max() {
     let mut first_max_seq: Option<VersionId> = Some(from_seq);
 
     for _ in 0..10 {
-        match timeout(Duration::from_millis(2000), sub.next()).await {
-            Ok(Some(Ok(ev))) => {
-                collect_ids_and_track_seq(
-                    &ev,
-                    &mut first_ids,
-                    &mut first_max_seq,
-                    Some(from_seq),
-                    "from-max first",
-                );
-                if first_ids.iter().any(|id| id == "after-from") {
-                    break;
-                }
-            },
-            _ => {},
+        if let Ok(Some(Ok(ev))) = timeout(Duration::from_millis(2000), sub.next()).await {
+            collect_ids_and_track_seq(
+                &ev,
+                &mut first_ids,
+                &mut first_max_seq,
+                Some(from_seq),
+                "from-max first",
+            );
+            if first_ids.iter().any(|id| id == "after-from") {
+                break;
+            }
         }
     }
 
@@ -2049,20 +2040,17 @@ async fn test_close_resubscribe_with_explicit_from_uses_max() {
     let mut second_max_seq: Option<VersionId> = Some(cached_seq);
 
     for _ in 0..10 {
-        match timeout(Duration::from_millis(2000), sub2.next()).await {
-            Ok(Some(Ok(ev))) => {
-                collect_ids_and_track_seq(
-                    &ev,
-                    &mut second_ids,
-                    &mut second_max_seq,
-                    Some(cached_seq),
-                    "from-max second",
-                );
-                if second_ids.iter().any(|id| id == "gap-x") {
-                    break;
-                }
-            },
-            _ => {},
+        if let Ok(Some(Ok(ev))) = timeout(Duration::from_millis(2000), sub2.next()).await {
+            collect_ids_and_track_seq(
+                &ev,
+                &mut second_ids,
+                &mut second_max_seq,
+                Some(cached_seq),
+                "from-max second",
+            );
+            if second_ids.iter().any(|id| id == "gap-x") {
+                break;
+            }
         }
     }
 
@@ -2128,20 +2116,11 @@ async fn test_disconnect_reconnect_resubscribe_resumes_seq_id() {
     let mut max_seq: Option<VersionId> = None;
 
     for _ in 0..8 {
-        match timeout(Duration::from_millis(2000), sub.next()).await {
-            Ok(Some(Ok(ev))) => {
-                collect_ids_and_track_seq(
-                    &ev,
-                    &mut seen_ids,
-                    &mut max_seq,
-                    None,
-                    "disc-reconn first",
-                );
-                if seen_ids.iter().any(|id| id == "row-1") {
-                    break;
-                }
-            },
-            _ => {},
+        if let Ok(Some(Ok(ev))) = timeout(Duration::from_millis(2000), sub.next()).await {
+            collect_ids_and_track_seq(&ev, &mut seen_ids, &mut max_seq, None, "disc-reconn first");
+            if seen_ids.iter().any(|id| id == "row-1") {
+                break;
+            }
         }
     }
     assert!(seen_ids.iter().any(|id| id == "row-1"), "should see row-1");
@@ -2176,20 +2155,17 @@ async fn test_disconnect_reconnect_resubscribe_resumes_seq_id() {
     let mut second_max_seq: Option<VersionId> = Some(last_seq);
 
     for _ in 0..10 {
-        match timeout(Duration::from_millis(2000), sub2.next()).await {
-            Ok(Some(Ok(ev))) => {
-                collect_ids_and_track_seq(
-                    &ev,
-                    &mut second_ids,
-                    &mut second_max_seq,
-                    Some(last_seq),
-                    "disc-reconn second",
-                );
-                if second_ids.iter().any(|id| id == "row-2") {
-                    break;
-                }
-            },
-            _ => {},
+        if let Ok(Some(Ok(ev))) = timeout(Duration::from_millis(2000), sub2.next()).await {
+            collect_ids_and_track_seq(
+                &ev,
+                &mut second_ids,
+                &mut second_max_seq,
+                Some(last_seq),
+                "disc-reconn second",
+            );
+            if second_ids.iter().any(|id| id == "row-2") {
+                break;
+            }
         }
     }
 

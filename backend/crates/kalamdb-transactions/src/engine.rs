@@ -15,6 +15,11 @@ use crate::{ExecutionOwnerKey, StagedMutation, TransactionHandle};
 pub enum TransactionEngineError {
     #[error("{0}")]
     Operation(String),
+    #[error("{message}")]
+    Sql {
+        message: String,
+        sqlstate: &'static str,
+    },
 }
 
 impl TransactionEngineError {

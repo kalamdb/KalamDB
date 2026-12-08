@@ -641,7 +641,9 @@ async fn wait_for_auth_status(base_url: &str, log_path: &Path) -> Result<()> {
 }
 
 async fn fetch_login_options(server_url: &str) -> Result<serde_json::Value> {
-    let response = kalam_cli::http::client_builder().build().expect("HTTP client")
+    let response = kalam_cli::http::client_builder()
+        .build()
+        .expect("HTTP client")
         .get(format!("{server_url}/v1/api/auth/login-options"))
         .send()
         .await
@@ -702,7 +704,13 @@ where
 
 async fn local_dex_provider_if_available() -> Result<Option<DexProviderInfo>> {
     let discovery_url = format!("{DEX_ISSUER}/.well-known/openid-configuration");
-    let response = match kalam_cli::http::client_builder().build().expect("HTTP client").get(&discovery_url).send().await {
+    let response = match kalam_cli::http::client_builder()
+        .build()
+        .expect("HTTP client")
+        .get(&discovery_url)
+        .send()
+        .await
+    {
         Ok(response) => response,
         Err(_) => return Ok(None),
     };
@@ -744,7 +752,10 @@ async fn issue_dex_token(provider: &DexProviderInfo) -> Result<String> {
         form.push(("client_id", provider.client_id.as_str()));
     }
 
-    let mut request = kalam_cli::http::client_builder().build().expect("HTTP client").post(&provider.token_url);
+    let mut request = kalam_cli::http::client_builder()
+        .build()
+        .expect("HTTP client")
+        .post(&provider.token_url);
     if let Some(client_secret) = &provider.client_secret {
         request = request.basic_auth(&provider.client_id, Some(client_secret));
     }
@@ -1187,9 +1198,7 @@ fn extract_local_connector_href(html: &str) -> Option<String> {
     let mut search_start = 0;
     while let Some(relative_start) = html[search_start..].find(marker) {
         let start = search_start + relative_start + marker.len();
-        let Some(relative_end) = html[start..].find('"') else {
-            return None;
-        };
+        let relative_end = html[start..].find('"')?;
         let end = start + relative_end;
         let href = decode_html_url_value(&html[start..end]);
         if href.starts_with("/auth/local") || href.contains("/auth/local?") {
@@ -1231,7 +1240,9 @@ fn saved_credential_field(credentials_path: &Path, instance: &str, field: &str) 
 }
 
 async fn fetch_current_user(server_url: &str, token: &str) -> Result<CurrentUserResponseView> {
-    let response = kalam_cli::http::client_builder().build().expect("HTTP client")
+    let response = kalam_cli::http::client_builder()
+        .build()
+        .expect("HTTP client")
         .get(format!("{server_url}/v1/api/auth/me"))
         .bearer_auth(token)
         .send()

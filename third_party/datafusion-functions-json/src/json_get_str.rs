@@ -1,11 +1,14 @@
 use datafusion::arrow::array::{StringArray, StringBuilder};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::Result as DataFusionResult;
-use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility};
+use datafusion::logical_expr::{
+    ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
+};
 use jiter::{Jiter, Peek};
 
 use crate::common::{
-    get_err, invoke, invoke_array_scalars_direct, jiter_json_find, return_type_check, GetError, JsonPath,
+    get_err, invoke, invoke_array_scalars_direct, jiter_json_find, return_type_check, GetError,
+    JsonPath,
 };
 use crate::common_macros::make_udf_function;
 
@@ -45,7 +48,9 @@ impl ScalarUDFImpl for JsonGetStr {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DataFusionResult<ColumnarValue> {
-        if let Some(result) = invoke_array_scalars_direct::<StringArray>(&args.args, append_json_get_str)? {
+        if let Some(result) =
+            invoke_array_scalars_direct::<StringArray>(&args.args, append_json_get_str)?
+        {
             return Ok(result);
         }
         invoke::<StringArray>(&args.args, jiter_json_get_str)
@@ -116,7 +121,10 @@ mod tests {
             vec![ScalarValue::Utf8(Some("a".to_owned()))],
             vec![ScalarValue::Utf8(Some("b".to_owned()))],
             vec![ScalarValue::Utf8(Some("missing".to_owned()))],
-            vec![ScalarValue::Utf8(Some("c".to_owned())), ScalarValue::Int64(Some(0))],
+            vec![
+                ScalarValue::Utf8(Some("c".to_owned())),
+                ScalarValue::Int64(Some(0)),
+            ],
             vec![
                 ScalarValue::Utf8(Some("c".to_owned())),
                 ScalarValue::Int64(Some(1)),
@@ -124,6 +132,11 @@ mod tests {
             ],
             vec![ScalarValue::Utf8(None)],
         ];
-        assert_direct_matches_owned::<StringArray>(&rows, &paths, append_json_get_str, jiter_json_get_str);
+        assert_direct_matches_owned::<StringArray>(
+            &rows,
+            &paths,
+            append_json_get_str,
+            jiter_json_get_str,
+        );
     }
 }

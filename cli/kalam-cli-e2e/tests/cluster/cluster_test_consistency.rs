@@ -142,7 +142,7 @@ fn cluster_test_table_replication() {
     // Create tables on node 0
     for (name, sql) in &tables {
         println!("Creating table on node 0: {}", name);
-        execute_on_node(&urls[0], sql).expect(&format!("Failed to create {}", name));
+        execute_on_node(&urls[0], sql).unwrap_or_else(|_| panic!("Failed to create {}", name));
     }
 
     // Verify tables exist on all nodes

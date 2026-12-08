@@ -456,7 +456,7 @@ fn link_current_managed_server(current: &Path, versioned_binary: &Path) -> Resul
                 relative.display()
             ))
         })?;
-        return Ok(());
+        Ok(())
     }
     #[cfg(not(unix))]
     {
@@ -643,7 +643,8 @@ mod tests {
     fn write_local_server_config_includes_required_server_sections() {
         let temp = tempfile::TempDir::new().unwrap();
         let config = parse_minimal_project_config();
-        let (path, generated_password) = write_local_server_config(temp.path(), &config, 2900).unwrap();
+        let (path, generated_password) =
+            write_local_server_config(temp.path(), &config, 2900).unwrap();
         let contents = std::fs::read_to_string(&path).unwrap();
         assert!(contents.contains("[limits]"));
         assert!(contents.contains("[logging]"));

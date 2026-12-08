@@ -20,21 +20,21 @@ extern "C" {
 }
 
 pub(super) struct Timer {
-    handle:    JsValue,
+    handle: JsValue,
     repeating: bool,
 }
 
 impl Timer {
     pub(super) fn interval(callback: &Function, delay: Duration) -> Self {
         Self {
-            handle:    set_interval(callback, timer_ms(delay)),
+            handle: set_interval(callback, timer_ms(delay)),
             repeating: true,
         }
     }
 
     fn timeout(callback: &Function, delay: Duration) -> Self {
         Self {
-            handle:    set_timeout(callback, timer_ms(delay)),
+            handle: set_timeout(callback, timer_ms(delay)),
             repeating: false,
         }
     }

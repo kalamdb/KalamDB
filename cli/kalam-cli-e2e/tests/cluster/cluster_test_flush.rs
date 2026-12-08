@@ -70,7 +70,8 @@ fn cluster_test_flush_data_consistency() {
             i,
             i * 10
         );
-        execute_on_node(&urls[0], &insert_sql).expect(&format!("Failed to insert row {}", i));
+        execute_on_node(&urls[0], &insert_sql)
+            .unwrap_or_else(|_| panic!("Failed to insert row {}", i));
     }
 
     // Step 4: Execute FLUSH command
@@ -110,7 +111,7 @@ fn cluster_test_flush_data_consistency() {
 
     for (idx, url) in urls.iter().enumerate().skip(1) {
         let node_rows = fetch_normalized_rows(url, &select_sql)
-            .expect(&format!("Failed to fetch rows from node {}", idx));
+            .unwrap_or_else(|_| panic!("Failed to fetch rows from node {}", idx));
         assert_eq!(baseline_rows, node_rows, "Data mismatch between node 0 and node {}", idx);
         println!("     Node {} matches baseline ✓", idx);
     }

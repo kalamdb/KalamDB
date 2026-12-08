@@ -1,4 +1,7 @@
-use kalamdb_backend::manager::{BackendSessionError, BackendSessionManager};
+use kalamdb_backend::{
+    manager::{BackendSessionError, BackendSessionManager},
+    session::BackendSessionState,
+};
 use kalamdb_commons::models::TransactionId;
 
 /// Connection transaction commands.
@@ -31,11 +34,17 @@ pub async fn execute_transaction_control(
             Ok(WireTransactionOutcome::Began { transaction_id })
         },
         WireTransactionControl::Commit => {
+            if manager.block_state(session_id)? == BackendSessionState::InFailedTransaction {
+                manager.rollback_block(session_id).await?;
+                return Ok(WireTransactionOutcome::RolledBack);
+            }
             manager.commit_block(session_id).await?;
             Ok(WireTransactionOutcome::Committed)
         },
         WireTransactionControl::Rollback => {
-            manager.rollback_block(session_id).await?;
+            if manager.has_open_block(session_id)? {
+                manager.rollback_block(session_id).await?;
+            }
             Ok(WireTransactionOutcome::RolledBack)
         },
     }

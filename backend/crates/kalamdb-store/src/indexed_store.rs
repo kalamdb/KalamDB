@@ -268,6 +268,12 @@ pub type IndexRawTypedIterator<'a, K> = Box<dyn Iterator<Item = Result<(Vec<u8>,
 /// ## Thread Safety
 ///
 /// This struct is `Send + Sync` and can be safely shared across threads.
+/// One replace-batch entry: optional previous `(key, entity)`, then new key and entity.
+type ReplaceBatchItem<K, V> = (Option<(K, V)>, K, V);
+
+/// Latest indexed payload lookup result.
+type IndexedPayload<K> = Option<(K, Vec<u8>)>;
+
 /// The underlying `StorageBackend` handles concurrent access.
 pub struct IndexedEntityStore<K, V>
 where
@@ -712,7 +718,7 @@ where
         let mut operations = Vec::with_capacity(entries.len() * ops_per_entry);
         let partition = self.main_partition.clone();
 
-        for ((key, entity), value) in entries.iter().zip(encoded_values.into_iter()) {
+        for ((key, entity), value) in entries.iter().zip(encoded_values) {
             // 1. Main entity write (pre-encoded)
             operations.push(Operation::Put {
                 partition: partition.clone(),
@@ -943,7 +949,7 @@ where
     ///
     /// Each item is `(previous row, new key, new entity)`. `previous` is
     /// `None` when the primary key has no hot row to delete.
-    pub fn replace_batch(&self, items: &[(Option<(K, V)>, K, V)]) -> Result<()> {
+    pub fn replace_batch(&self, items: &[ReplaceBatchItem<K, V>]) -> Result<()> {
         if items.is_empty() {
             return Ok(());
         }
@@ -1354,13 +1360,12 @@ where
                 .map_err(StorageError::SerializationError)?;
             keys.push(key);
             values.push(value);
-            if keys.len() == INDEX_SUM_BATCH {
-                if self
+            if keys.len() == INDEX_SUM_BATCH
+                && self
                     .accumulate_visible_integers(&mut keys, &mut values, &mut count, &mut sum)?
                     .is_none()
-                {
-                    return Ok(None);
-                }
+            {
+                return Ok(None);
             }
         }
         if self
@@ -1454,7 +1459,7 @@ where
         &self,
         index_idx: usize,
         prefixes: &[&[u8]],
-    ) -> Result<Vec<Option<(K, Vec<u8>)>>> {
+    ) -> Result<Vec<IndexedPayload<K>>> {
         if prefixes.is_empty() {
             return Ok(Vec::new());
         }
@@ -1808,7 +1813,7 @@ where
     /// Async version of [`Self::replace_batch`].
     ///
     /// One replacement runs inline. Larger batches go to the blocking pool.
-    pub async fn replace_batch_async(&self, items: Vec<(Option<(K, V)>, K, V)>) -> Result<()> {
+    pub async fn replace_batch_async(&self, items: Vec<ReplaceBatchItem<K, V>>) -> Result<()> {
         if items.len() <= 1 {
             return self.replace_batch(&items);
         }

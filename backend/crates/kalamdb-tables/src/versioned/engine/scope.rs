@@ -71,7 +71,7 @@ pub(crate) trait TableScope: Clone + Send + Sync + 'static {
     ) -> IndexedEntityStore<Self::VectorOpId, VectorHotOp>;
     fn new_auth() -> Self::Auth;
 
-    fn storage_user<'a>(actor: Option<&'a UserId>) -> Result<Option<&'a UserId>, KalamDbError>;
+    fn storage_user(actor: Option<&UserId>) -> Result<Option<&UserId>, KalamDbError>;
     fn make_row_id(user: Option<&UserId>, version: VersionId) -> Self::RowId;
     fn make_row(user: Option<&UserId>, version: VersionId, deleted: bool, fields: Row)
         -> Self::Row;
@@ -126,7 +126,7 @@ impl TableScope for UserScope {
 
     fn new_auth() -> Self::Auth {}
 
-    fn storage_user<'a>(actor: Option<&'a UserId>) -> Result<Option<&'a UserId>, KalamDbError> {
+    fn storage_user(actor: Option<&UserId>) -> Result<Option<&UserId>, KalamDbError> {
         actor.map(Some).ok_or_else(|| {
             KalamDbError::InvalidOperation("user id is required for a user table".to_string())
         })
@@ -227,7 +227,7 @@ impl TableScope for SharedScope {
         SharedTableAuthorization::new()
     }
 
-    fn storage_user<'a>(_actor: Option<&'a UserId>) -> Result<Option<&'a UserId>, KalamDbError> {
+    fn storage_user(_actor: Option<&UserId>) -> Result<Option<&UserId>, KalamDbError> {
         Ok(None)
     }
 

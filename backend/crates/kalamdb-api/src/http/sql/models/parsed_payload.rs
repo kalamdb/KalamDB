@@ -22,6 +22,9 @@ pub struct ParsedMultipartRequest {
 }
 
 /// Result of parsing a SQL payload (JSON or multipart)
+/// Multipart upload entry: (filename, bytes, optional content type).
+pub type UploadedFileEntry = (String, Bytes, Option<String>);
+
 #[derive(Debug)]
 pub struct ParsedSqlPayload {
     /// SQL statement
@@ -31,7 +34,7 @@ pub struct ParsedSqlPayload {
     /// Optional namespace_id
     pub namespace_id: Option<SchemaId>,
     /// Optional files map (present for multipart)
-    pub files: Option<HashMap<String, (String, Bytes, Option<String>)>>,
+    pub files: Option<HashMap<String, UploadedFileEntry>>,
     /// Whether payload was multipart
     pub is_multipart: bool,
 }

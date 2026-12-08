@@ -10,6 +10,9 @@
 //! flushing the log in `append()` and folds each applied entry's table write
 //! plus log record and `last_applied` into one batch.
 
+// OpenRaft trait methods return StorageError by value; it cannot be boxed in the signature.
+#![expect(clippy::result_large_err)]
+
 use std::{
     collections::BTreeMap,
     fmt::Debug,
@@ -38,6 +41,8 @@ use openraft::{
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use tokio_stream::Stream;
+
+type StagedLogRecords = Vec<(u64, Arc<[u8]>)>;
 
 use crate::{
     error::RaftError,
@@ -301,7 +306,7 @@ fn diagnose_recovered_log(
     }
 
     if let Some(applied) = last_applied {
-        let has_record = decoded_indexes.iter().any(|index| *index == applied.index);
+        let has_record = decoded_indexes.contains(&applied.index);
         let covered_by_purge = last_purged.is_some_and(|id| id.index >= applied.index);
         let covered_by_snapshot = snapshot_log.is_some_and(|id| id.index >= applied.index);
         if applied.index > 0 && !has_record && !covered_by_purge && !covered_by_snapshot {
@@ -1390,7 +1395,7 @@ impl<SM: KalamStateMachine + Send + Sync + 'static> KalamRaftStorage<SM> {
         if self.flush_log_on_append.load(Ordering::Relaxed) {
             return store
                 .save_last_applied(Some(applied))
-                .map_err(|e| StorageError::<KalamTypeConfig>::write(error_source(&e)).into());
+                .map_err(|e| StorageError::<KalamTypeConfig>::write(error_source(&e)));
         }
 
         let log = self.log.read();
@@ -1489,7 +1494,7 @@ impl<SM: KalamStateMachine + Send + Sync + 'static> KalamRaftStorage<SM> {
     fn stage_log_entries(
         &self,
         entries: impl IntoIterator<Item = KalamEntry>,
-    ) -> Result<Vec<(u64, Arc<[u8]>)>, StorageError<KalamTypeConfig>> {
+    ) -> Result<StagedLogRecords, StorageError<KalamTypeConfig>> {
         let persist_now = self.flush_log_on_append.load(Ordering::Relaxed);
         let entries = entries.into_iter();
         let (lower, _) = entries.size_hint();
@@ -1644,7 +1649,7 @@ impl<SM: KalamStateMachine + Send + Sync + 'static> KalamRaftStorage<SM> {
                         None
                     },
                     Err(error) => {
-                        Some(StorageError::<KalamTypeConfig>::write(error_source(&error)).into())
+                        Some(StorageError::<KalamTypeConfig>::write(error_source(&error)))
                     },
                 },
                 Err(error) => Some(error),
@@ -1717,8 +1722,7 @@ impl<SM: KalamStateMachine + Send + Sync + 'static> KalamRaftStorage<SM> {
                                 self.persist_applied_prefix(entries, &results)?;
                                 return Err(StorageError::<KalamTypeConfig>::write(error_source(
                                     &std::io::Error::other(message),
-                                ))
-                                .into());
+                                )));
                             },
                         },
                         Err(e) => {
@@ -1728,8 +1732,7 @@ impl<SM: KalamStateMachine + Send + Sync + 'static> KalamRaftStorage<SM> {
                             self.persist_applied_prefix(entries, &results)?;
                             return Err(StorageError::<KalamTypeConfig>::write(error_source(
                                 &std::io::Error::other(message),
-                            ))
-                            .into());
+                            )));
                         },
                     }
                 },
@@ -1779,7 +1782,7 @@ impl<SM: KalamStateMachine + Send + Sync + 'static> KalamRaftStorage<SM> {
             StorageError::<KalamTypeConfig>::read_snapshot(Some(meta.signature()), error_source(&e))
         })?;
 
-        self.persist_durable_snapshot(&meta, &snapshot_id, build_counter, &data, true)?;
+        self.persist_durable_snapshot(meta, &snapshot_id, build_counter, &data, true)?;
 
         {
             let mut last = self.last_applied.write();

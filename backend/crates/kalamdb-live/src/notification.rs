@@ -507,21 +507,21 @@ impl NotificationService {
             table_id,
             notification,
         };
-        if let Err(e) = self.worker_txs[worker_idx].try_send(task) {
-            if let mpsc::error::TrySendError::Full(task) = e {
-                let owner_scope = match &task.user_id {
-                    Some(user_id) => format!("user:{}", user_id.as_str()),
-                    None => "shared".to_string(),
-                };
-                log::warn!(
-                    "Notification worker {} queue full for table={} owner_scope={}; lapsing \
-                     subscribers",
-                    worker_idx,
-                    task.table_id,
-                    owner_scope
-                );
-                self.lapse_scope(task.user_id.as_ref(), &task.table_id);
-            }
+        if let Err(mpsc::error::TrySendError::Full(task)) =
+            self.worker_txs[worker_idx].try_send(task)
+        {
+            let owner_scope = match &task.user_id {
+                Some(user_id) => format!("user:{}", user_id.as_str()),
+                None => "shared".to_string(),
+            };
+            log::warn!(
+                "Notification worker {} queue full for table={} owner_scope={}; lapsing \
+                 subscribers",
+                worker_idx,
+                task.table_id,
+                owner_scope
+            );
+            self.lapse_scope(task.user_id.as_ref(), &task.table_id);
         }
     }
 
@@ -1007,11 +1007,11 @@ mod tests {
         assert!(rx_skip.try_recv().is_err(), "filtered subscriber should not receive");
     }
 
+    const _: () = assert!(NOTIFICATION_CHANNEL_CAPACITY >= MAX_SUBSCRIPTIONS_PER_CONNECTION);
+
     #[tokio::test]
     #[ntest::timeout(1000)]
     async fn saturated_shared_connection_fanout_fits_notification_channel() {
-        assert!(NOTIFICATION_CHANNEL_CAPACITY >= MAX_SUBSCRIPTIONS_PER_CONNECTION);
-
         let table_id = make_table_id("shared", "scale_sub");
         let mut subscriptions = Vec::new();
         let (tx, mut rx) = mpsc::channel(NOTIFICATION_CHANNEL_CAPACITY);

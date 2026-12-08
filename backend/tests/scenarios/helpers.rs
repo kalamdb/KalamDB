@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! Scenario-specific test helpers and utilities.
 //!
 //! This module extends the consolidated helpers from `test_support::consolidated_helpers`
@@ -13,6 +14,7 @@ use std::{
 };
 
 use anyhow::Result;
+#[allow(unused_imports)]
 pub use helpers::{
     assert_error_contains, assert_manifest_exists, assert_min_row_count, assert_no_duplicates,
     assert_parquet_exists_and_nonempty, assert_query_has_results, assert_query_success,

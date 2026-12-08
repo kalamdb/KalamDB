@@ -5,21 +5,16 @@
 use serde::{Deserialize, Serialize};
 
 /// PostgreSQL-style parallel safety (`pg_proc.proparallel`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum RoutineParallelSafety {
     /// Cannot be run in parallel mode (`PARALLEL UNSAFE`).
+    #[default]
     Unsafe,
     /// Can run in parallel mode, but only in the parallel group leader (`PARALLEL RESTRICTED`).
     Restricted,
     /// Safe to run in parallel workers (`PARALLEL SAFE`).
     Safe,
-}
-
-impl Default for RoutineParallelSafety {
-    fn default() -> Self {
-        Self::Unsafe
-    }
 }
 
 impl RoutineParallelSafety {

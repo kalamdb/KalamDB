@@ -288,7 +288,7 @@ mod tests {
             false,
             ProtocolOptions {
                 serialization: SerializationType::Domain,
-                compression:   CompressionType::None,
+                compression: CompressionType::None,
             },
         )
         .expect("url");
@@ -302,7 +302,7 @@ mod tests {
             true,
             ProtocolOptions {
                 serialization: SerializationType::Domain,
-                compression:   CompressionType::Gzip,
+                compression: CompressionType::Gzip,
             },
         )
         .expect("url");

@@ -343,7 +343,7 @@ impl TableProviderCore {
         self.services
             .topic_publisher
             .as_ref()
-            .map_or(false, |tp| tp.has_topics_for_table(table_id))
+            .is_some_and(|tp| tp.has_topics_for_table(table_id))
     }
 
     /// Publish a row change to matching topics synchronously.

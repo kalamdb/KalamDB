@@ -1,3 +1,4 @@
+#![expect(clippy::result_large_err)] // actix HttpResponse as Err
 use actix_web::{http::header, HttpRequest, HttpResponse};
 use actix_ws::ProtocolError;
 use kalamdb_auth::{extract_bearer_token, AuthRequest};
@@ -23,10 +24,8 @@ pub(super) fn parse_protocol_from_query(query: &str) -> Result<ProtocolOptions, 
                         return Err("unsupported WebSocket serialization");
                     }
                 },
-                "compression" => {
-                    if value.eq_ignore_ascii_case("none") {
-                        protocol.compression = CompressionType::None;
-                    }
+                "compression" if value.eq_ignore_ascii_case("none") => {
+                    protocol.compression = CompressionType::None;
                 },
                 _ => {},
             }

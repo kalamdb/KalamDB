@@ -160,9 +160,9 @@ mod tests {
 
         let unique = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
 
-        let retained_topic_id = TopicId::new(&format!("topic.scheduler.retained.{unique}"));
-        let within_limit_topic_id = TopicId::new(&format!("topic.scheduler.within.limit.{unique}"));
-        let disabled_topic_id = TopicId::new(&format!("topic.scheduler.disabled.{unique}"));
+        let retained_topic_id = TopicId::new(format!("topic.scheduler.retained.{unique}"));
+        let within_limit_topic_id = TopicId::new(format!("topic.scheduler.within.limit.{unique}"));
+        let disabled_topic_id = TopicId::new(format!("topic.scheduler.disabled.{unique}"));
 
         let retained_table_id = create_topic_with_route(
             &app_ctx,

@@ -1,4 +1,4 @@
-use std::{collections::HashMap, fmt::Debug, sync::Arc};
+use std::{any::Any, collections::HashMap, fmt::Debug, sync::Arc};
 
 use async_trait::async_trait;
 use datafusion::{
@@ -28,12 +28,12 @@ use kalamdb_datafusion_sources::{
     provider::{combined_filter, FilterCapability},
 };
 use kalamdb_filestore::{FilestoreError, StorageCached};
-use kalamdb_session_datafusion::extract_user_id;
+use kalamdb_session_datafusion::{extract_user_id, missing_partition_user};
 use kalamdb_store::StorageBackend;
 use kalamdb_system::VectorMetric;
 
 use crate::{
-    hot_query_cache::search_hot_candidates,
+    hot_query_cache::{search_hot_candidates, SearchHotCandidatesParams},
     snapshot_codec::decode_snapshot,
     usearch_engine::{load_index, search_index},
 };
@@ -65,7 +65,7 @@ pub trait VectorSearchRuntime: Send + Sync + Debug {
         &self,
         table_id: &TableId,
         column_name: &str,
-        session_user: &UserId,
+        session_user: Option<&UserId>,
     ) -> Result<Option<VectorSearchScope>>;
 }
 
@@ -77,7 +77,7 @@ impl VectorSearchRuntime for UnavailableVectorSearchRuntime {
         &self,
         _table_id: &TableId,
         _column_name: &str,
-        _session_user: &UserId,
+        _session_user: Option<&UserId>,
     ) -> Result<Option<VectorSearchScope>> {
         Err(DataFusionError::Execution(
             "vector_search runtime is not initialized".to_string(),
@@ -120,10 +120,18 @@ struct VectorSearchTableProvider {
     output_schema: SchemaRef,
 }
 
+/// Return the underlying table of a vector-search scan for authorization.
+pub fn vector_search_table_id(provider: &dyn TableProvider) -> Option<&TableId> {
+    (provider as &dyn Any)
+        .downcast_ref::<VectorSearchTableProvider>()
+        .map(|search| &search.args.table_id)
+}
+
 struct VectorSearchScanSource {
     runtime: Arc<dyn VectorSearchRuntime>,
     args: VectorSearchArgs,
     session_user: UserId,
+    missing_partition_user: bool,
     physical_filter: Option<Arc<dyn PhysicalExpr>>,
     projection: Option<Vec<usize>>,
     limit: Option<usize>,
@@ -174,7 +182,7 @@ impl DeferredBatchSource for VectorSearchScanSource {
         let scope = match self.runtime.resolve_scope(
             &self.args.table_id,
             &self.args.column_name,
-            &self.session_user,
+            (!self.missing_partition_user).then_some(&self.session_user),
         )? {
             Some(scope) => scope,
             None => {
@@ -248,17 +256,17 @@ impl DeferredBatchSource for VectorSearchScanSource {
 
         let candidate_limit = search_limit.saturating_mul(CANDIDATE_MULTIPLIER).max(search_limit);
 
-        let hot_search = search_hot_candidates(
-            Arc::clone(&scope.backend),
-            &self.args.table_id,
-            &self.args.column_name,
-            scope.table_type,
-            &self.session_user,
-            scope.last_applied_seq,
-            scope.metric,
-            &self.args.query_vector,
+        let hot_search = search_hot_candidates(SearchHotCandidatesParams {
+            backend: Arc::clone(&scope.backend),
+            table_id: &self.args.table_id,
+            column_name: &self.args.column_name,
+            table_type: scope.table_type,
+            session_user: &self.session_user,
+            last_applied_seq: scope.last_applied_seq,
+            metric: scope.metric,
+            query_vector: &self.args.query_vector,
             candidate_limit,
-        )?;
+        })?;
 
         let cold_candidate_limit = candidate_limit
             .saturating_add(hot_search.touched_pks.len())
@@ -285,7 +293,7 @@ impl DeferredBatchSource for VectorSearchScanSource {
         }
 
         let mut best_distance_by_pk: HashMap<String, f32> = HashMap::new();
-        for (pk, distance) in base_candidates.into_iter().chain(hot_search.candidates.into_iter()) {
+        for (pk, distance) in base_candidates.into_iter().chain(hot_search.candidates) {
             match best_distance_by_pk.get_mut(&pk) {
                 Some(existing) => {
                     if distance < *existing {
@@ -585,6 +593,7 @@ impl TableProvider for VectorSearchTableProvider {
             runtime: Arc::clone(&self.runtime),
             args: self.args.clone(),
             session_user: extract_user_id(state),
+            missing_partition_user: missing_partition_user(state),
             physical_filter,
             projection: projection.map(|indices| indices.to_vec()),
             limit,

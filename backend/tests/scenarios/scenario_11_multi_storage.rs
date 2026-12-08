@@ -145,7 +145,7 @@ async fn test_scenario_11_multi_storage_basic() -> anyhow::Result<()> {
         .rows_as_maps()
         .first()
         .and_then(|r| r.get("cnt"))
-        .and_then(|v| json_to_i64(v))
+        .and_then(json_to_i64)
         .unwrap_or(0);
     assert_eq!(hot_count, 100, "hot_data should have 100 rows after flush");
 
@@ -157,7 +157,7 @@ async fn test_scenario_11_multi_storage_basic() -> anyhow::Result<()> {
         .rows_as_maps()
         .first()
         .and_then(|r| r.get("cnt"))
-        .and_then(|v| json_to_i64(v))
+        .and_then(json_to_i64)
         .unwrap_or(0);
     assert_eq!(cold_count, 100, "cold_data should have 100 rows after flush");
 
@@ -230,7 +230,7 @@ async fn test_scenario_11_storage_constraints() -> anyhow::Result<()> {
         .rows_as_maps()
         .first()
         .and_then(|r| r.get("cnt"))
-        .and_then(|v| json_to_i64(v))
+        .and_then(json_to_i64)
         .unwrap_or(0);
     assert_eq!(count, 50, "Should have 50 rows");
 
@@ -364,7 +364,7 @@ async fn test_scenario_11_table_types_storage() -> anyhow::Result<()> {
         .rows_as_maps()
         .first()
         .and_then(|r| r.get("cnt"))
-        .and_then(|v| json_to_i64(v))
+        .and_then(json_to_i64)
         .unwrap_or(0);
     assert_eq!(user1_count, 10, "User1 should see 10 rows");
 
@@ -376,7 +376,7 @@ async fn test_scenario_11_table_types_storage() -> anyhow::Result<()> {
         .rows_as_maps()
         .first()
         .and_then(|r| r.get("cnt"))
-        .and_then(|v| json_to_i64(v))
+        .and_then(json_to_i64)
         .unwrap_or(0);
     assert_eq!(user2_count, 10, "User2 should see 10 rows");
 
@@ -393,7 +393,7 @@ async fn test_scenario_11_table_types_storage() -> anyhow::Result<()> {
         .rows_as_maps()
         .first()
         .and_then(|r| r.get("cnt"))
-        .and_then(|v| json_to_i64(v))
+        .and_then(json_to_i64)
         .unwrap_or(0);
     assert_eq!(shared_count, 10, "Shared table should have 10 rows");
 

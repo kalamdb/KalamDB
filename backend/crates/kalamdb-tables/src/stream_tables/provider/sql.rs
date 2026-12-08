@@ -33,6 +33,8 @@ impl TableProvider for StreamTableEngine {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+        kalamdb_session_datafusion::check_user_table_access(state, self.core.table_id())
+            .map_err(session_error_to_datafusion)?;
         self.validate_transaction_table_access(state)?;
         self.ensure_leader_read(state).await.map_err(crate::error::into_datafusion)?;
 
@@ -108,7 +110,7 @@ impl TableProvider for StreamTableEngine {
             versions.push(version);
         }
         let inserted = self
-            .insert_batch(&user_id, rows, &versions)
+            .insert_batch(user_id, rows, &versions)
             .await
             .map_err(crate::error::into_datafusion)?;
         kalamdb_datafusion_sources::dml::rows_affected_plan(state, inserted.len() as u64).await

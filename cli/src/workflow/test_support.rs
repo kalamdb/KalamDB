@@ -225,8 +225,3 @@ pub mod env_lock {
         }
     }
 }
-
-#[cfg(test)]
-pub use env_lock::{
-    lock as test_env_lock, with_var as with_test_env_var, without_var as without_test_env_var,
-};

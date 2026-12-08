@@ -1,6 +1,6 @@
 name: kalam_sync_generator
 description: Code generation for typed kalam_sync action payloads and queues.
-version: 0.9.0
+version: 0.9.1
 homepage: https://kalamdb.org
 repository: https://github.com/kalamdb/KalamDB
 documentation: https://kalamdb.org/docs/dart-sdk/sync-actions

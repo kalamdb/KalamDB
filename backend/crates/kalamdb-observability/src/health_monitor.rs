@@ -118,7 +118,7 @@ impl HealthMonitor {
 
     #[cfg(target_os = "linux")]
     fn collect_proc_fd_breakdown() -> Option<OpenFileBreakdown> {
-        use std::{fs, os::unix::fs::FileTypeExt};
+        use std::fs;
 
         let entries = fs::read_dir("/proc/self/fd").ok()?;
         let mut breakdown = OpenFileBreakdown::default();
@@ -133,9 +133,8 @@ impl HealthMonitor {
                         breakdown.regular += 1;
                     } else if file_type.is_dir() {
                         breakdown.directories += 1;
-                    } else if file_type.is_socket() {
-                        breakdown.other += 1;
                     } else {
+                        // sockets and other fd kinds share the "other" bucket
                         breakdown.other += 1;
                     }
                 },

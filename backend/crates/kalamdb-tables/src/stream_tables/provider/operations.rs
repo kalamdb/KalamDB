@@ -176,7 +176,7 @@ impl BaseTableProvider<StreamTableRowId, StreamTableRow> for StreamTableEngine {
             Some(&user_id),
             kalamdb_commons::models::TopicOp::Insert,
             || Self::build_notification_row(&entity),
-            |table_id, row| ChangeNotification::insert(table_id, row),
+            ChangeNotification::insert,
         )
         .await;
 

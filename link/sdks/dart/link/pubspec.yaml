@@ -1,6 +1,6 @@
 name: kalam_link
 description: Flutter database client for KalamDB with realtime SQL subscriptions, typed queries, and JWT/OIDC authentication.
-version: 0.9.0
+version: 0.9.1
 homepage: https://kalamdb.org
 repository: https://github.com/kalamdb/KalamDB
 issue_tracker: https://github.com/kalamdb/KalamDB/issues

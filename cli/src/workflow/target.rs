@@ -373,7 +373,7 @@ fn resolve_project_target(
         credential_instance: credential_instance_for_selector(selector, &env_name.0),
         project_root: Some(project_root),
         project_name: Some(config.project.name),
-        layout: Some(layout).filter(|_| kind != TargetKind::Remote),
+        layout: (kind != TargetKind::Remote).then_some(layout),
         env_source: env_name.1,
         url_source,
         namespace_source: namespace.1,
@@ -624,17 +624,17 @@ mod tests {
         let root = write_project(&temp);
         let layout = instance::project_layout(&root);
         layout.ensure_dirs().unwrap();
-        let mut record = instance::new_instance_record(
-            TargetKind::ProjectLocal,
-            &layout,
-            2911,
-            None,
-            Some("app"),
-            instance::StartedBy::Up,
-            true,
-            None,
-            Some(root.clone()),
-        );
+        let mut record = instance::new_instance_record(instance::NewInstanceParams {
+            kind: TargetKind::ProjectLocal,
+            layout: &layout,
+            http_port: 2911,
+            postgres_port: None,
+            namespace: Some("app"),
+            started_by: instance::StartedBy::Up,
+            keep_on_dev_exit: true,
+            server_version: None,
+            project_root: Some(root.clone()),
+        });
         record.url = "http://127.0.0.1:2911".into();
         instance::save_instance(&layout, &record).unwrap();
 

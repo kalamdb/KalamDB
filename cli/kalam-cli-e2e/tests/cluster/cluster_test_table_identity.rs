@@ -571,7 +571,7 @@ fn cluster_test_table_identity_user_tables() {
             &urls[0],
             &format!("CREATE USER {} WITH PASSWORD '{}' ROLE 'user'", user, user_password),
         )
-        .expect(&format!("Failed to create user {}", user));
+        .unwrap_or_else(|_| panic!("Failed to create user {}", user));
     }
 
     // Insert data as root for each user

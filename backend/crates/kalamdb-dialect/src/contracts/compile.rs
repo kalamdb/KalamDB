@@ -81,21 +81,23 @@ pub fn compile_contract(
             apply_statement(
                 source.path,
                 &stmt,
-                &mut search_path,
-                &default_schema,
-                &mut schemas,
-                &mut tables,
-                &mut types,
-                &mut topics,
-                &mut routines,
-                &mut triggers,
-                &mut table_alias,
-                &mut alters,
-                &mut domain_alters,
-                &mut routine_alters,
-                &mut pending_grants,
-                &mut pending_revokes,
-                &mut pending_comments,
+                &mut ContractCompileState {
+                    search_path: &mut search_path,
+                    default_schema: &default_schema,
+                    schemas: &mut schemas,
+                    tables: &mut tables,
+                    types: &mut types,
+                    topics: &mut topics,
+                    routines: &mut routines,
+                    triggers: &mut triggers,
+                    table_alias: &mut table_alias,
+                    alters: &mut alters,
+                    domain_alters: &mut domain_alters,
+                    routine_alters: &mut routine_alters,
+                    pending_grants: &mut pending_grants,
+                    pending_revokes: &mut pending_revokes,
+                    pending_comments: &mut pending_comments,
+                },
             )?;
         }
     }
@@ -211,25 +213,44 @@ struct RawTopic {
     sources: BTreeSet<String>,
 }
 
+struct ContractCompileState<'a> {
+    search_path: &'a mut Vec<String>,
+    default_schema: &'a str,
+    schemas: &'a mut BTreeSet<String>,
+    tables: &'a mut BTreeMap<String, RawTable>,
+    types: &'a mut BTreeMap<String, RawType>,
+    topics: &'a mut BTreeMap<String, RawTopic>,
+    routines: &'a mut BTreeMap<String, ContractRoutine>,
+    triggers: &'a mut BTreeMap<String, ContractTrigger>,
+    table_alias: &'a mut HashMap<String, TypeId>,
+    alters: &'a mut Vec<AlterTypeStatement>,
+    domain_alters: &'a mut Vec<AlterDomainStatement>,
+    routine_alters: &'a mut Vec<AlterRoutineStatement>,
+    pending_grants: &'a mut Vec<GrantExecuteStatement>,
+    pending_revokes: &'a mut Vec<RevokeExecuteStatement>,
+    pending_comments: &'a mut Vec<CommentOnStatement>,
+}
+
 fn apply_statement(
     path: &str,
     sql: &str,
-    search_path: &mut Vec<String>,
-    default_schema: &str,
-    schemas: &mut BTreeSet<String>,
-    tables: &mut BTreeMap<String, RawTable>,
-    types: &mut BTreeMap<String, RawType>,
-    topics: &mut BTreeMap<String, RawTopic>,
-    routines: &mut BTreeMap<String, ContractRoutine>,
-    triggers: &mut BTreeMap<String, ContractTrigger>,
-    table_alias: &mut HashMap<String, TypeId>,
-    alters: &mut Vec<AlterTypeStatement>,
-    domain_alters: &mut Vec<AlterDomainStatement>,
-    routine_alters: &mut Vec<AlterRoutineStatement>,
-    pending_grants: &mut Vec<GrantExecuteStatement>,
-    pending_revokes: &mut Vec<RevokeExecuteStatement>,
-    pending_comments: &mut Vec<CommentOnStatement>,
+    state: &mut ContractCompileState<'_>,
 ) -> Result<(), ContractError> {
+    let search_path = &mut *state.search_path;
+    let default_schema = state.default_schema;
+    let schemas = &mut *state.schemas;
+    let tables = &mut *state.tables;
+    let types = &mut *state.types;
+    let topics = &mut *state.topics;
+    let routines = &mut *state.routines;
+    let triggers = &mut *state.triggers;
+    let table_alias = &mut *state.table_alias;
+    let alters = &mut *state.alters;
+    let domain_alters = &mut *state.domain_alters;
+    let routine_alters = &mut *state.routine_alters;
+    let pending_grants = &mut *state.pending_grants;
+    let pending_revokes = &mut *state.pending_revokes;
+    let pending_comments = &mut *state.pending_comments;
     let current = search_path.first().cloned().unwrap_or_else(|| default_schema.to_string());
     let ns = SchemaId::new(current.clone());
 
@@ -485,13 +506,12 @@ fn ingest_procedure(
         RoutineCardinality::Table
     } else if stmt.returns_setof {
         RoutineCardinality::SetOf
-    } else if stmt.kind == kalamdb_commons::models::RoutineKind::Procedure
-        && !parameters.iter().any(|p| p.param_mode.is_output())
+    } else if (stmt.kind == kalamdb_commons::models::RoutineKind::Procedure
+        && !parameters.iter().any(|p| p.param_mode.is_output()))
+        || return_type.as_ref().is_none_or(|ret| {
+            ret.type_id.is_none() && ret.type_name.eq_ignore_ascii_case("void") && !ret.is_array
+        })
     {
-        RoutineCardinality::Void
-    } else if return_type.as_ref().is_none_or(|ret| {
-        ret.type_id.is_none() && ret.type_name.eq_ignore_ascii_case("void") && !ret.is_array
-    }) {
         RoutineCardinality::Void
     } else {
         RoutineCardinality::Scalar

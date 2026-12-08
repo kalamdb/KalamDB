@@ -208,8 +208,8 @@ pub fn snapshot_line() -> Option<String> {
         let millis = nanos / 1_000_000;
         line.push_str(&format!(" {name}={millis}ms/n={hits}/units={units}"));
     }
-    for index in 0..COUNT_LEN {
-        let value = COUNTS[index].load(Ordering::Relaxed);
+    for (index, counter) in COUNTS.iter().enumerate().take(COUNT_LEN) {
+        let value = counter.load(Ordering::Relaxed);
         if value == 0 {
             continue;
         }

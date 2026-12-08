@@ -77,10 +77,10 @@ async fn post_topics_consume(
     auth_header: &str,
     body: Value,
 ) -> (StatusCode, Value) {
-    let client = ({
+    let client = {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         reqwest::Client::builder().build().expect("HTTP client")
-    });
+    };
     let response = client
         .post(format!("{}/v1/api/topics/consume", server.base_url()))
         .header("Authorization", auth_header)
@@ -99,10 +99,10 @@ async fn post_topics_ack(
     auth_header: &str,
     body: Value,
 ) -> (StatusCode, Value) {
-    let client = ({
+    let client = {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         reqwest::Client::builder().build().expect("HTTP client")
-    });
+    };
     let response = client
         .post(format!("{}/v1/api/topics/ack", server.base_url()))
         .header("Authorization", auth_header)
@@ -1018,7 +1018,7 @@ async fn test_create_topic_basic() {
     let server = TestServer::new_shared().await;
 
     let sql = "CREATE TOPIC default.user_events_topic PARTITIONS 1";
-    let result = server.execute_sql(&sql).await;
+    let result = server.execute_sql(sql).await;
 
     // Basic smoke test - verify command executes (or already exists)
     assert!(
@@ -1410,7 +1410,7 @@ async fn test_consume_schema_structure() {
         assert_eq!(batch.schema.len(), 8, "Topic message schema must have 8 fields");
 
         // Verify field names and order
-        let expected_fields = vec![
+        let expected_fields = [
             "topic_id",
             "partition_id",
             "offset",

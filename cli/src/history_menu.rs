@@ -254,7 +254,7 @@ impl HistoryMenu {
 
         if lines.len() <= 1 {
             // Single line - just truncate if needed
-            let line = lines.first().map(|s| *s).unwrap_or("");
+            let line = lines.first().copied().unwrap_or("");
             if line.len() > max_width {
                 format!("{}...", &line[..max_width.saturating_sub(3)])
             } else {
@@ -263,7 +263,7 @@ impl HistoryMenu {
         } else {
             // Multi-line - show first 2 lines
             let line1 = lines[0];
-            let line2 = lines.get(1).map(|s| *s).unwrap_or("");
+            let line2 = lines.get(1).copied().unwrap_or("");
 
             // Truncate each line if needed
             let truncate = |s: &str| -> String {

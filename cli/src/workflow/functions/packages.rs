@@ -100,7 +100,7 @@ fn dependency_names(value: &Value) -> BTreeSet<String> {
 
 fn is_forbidden_package(name: &str) -> bool {
     let name = name.trim_start_matches("node:");
-    NODE_BUILTINS.iter().any(|builtin| *builtin == name)
+    NODE_BUILTINS.contains(&name)
         || name.ends_with(".node")
         || name == "bindings"
         || name == "node-gyp"

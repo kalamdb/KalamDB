@@ -124,12 +124,10 @@ pub fn sql_type_to_type_reference(sql_type: &SQLDataType) -> Result<TypeReferenc
             tr.name = "JSONB".to_string();
             Ok(tr)
         },
-        Timestamp(_, tz)
-            if matches!(
-                tz,
-                sqlparser::ast::TimezoneInfo::WithTimeZone | sqlparser::ast::TimezoneInfo::Tz
-            ) =>
-        {
+        Timestamp(
+            _,
+            sqlparser::ast::TimezoneInfo::WithTimeZone | sqlparser::ast::TimezoneInfo::Tz,
+        ) => {
             let mut tr = builtin_type_reference(KalamDataType::Timestamp);
             tr.name = "TIMESTAMPTZ".to_string();
             Ok(tr)

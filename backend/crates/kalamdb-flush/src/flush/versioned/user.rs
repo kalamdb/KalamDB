@@ -56,7 +56,7 @@ impl UserTableFlushJob {
     ) -> Self {
         let manifest_helper = FlushManifestHelper::new(manifest_service);
 
-        log::debug!("🌸 Bloom filters enabled for columns: {:?}", &metadata.bloom_filter_columns);
+        log::debug!("🌸 Bloom filters enabled for columns: {:?}", metadata.bloom_filter_columns);
 
         Self {
             store,

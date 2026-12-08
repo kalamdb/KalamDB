@@ -43,6 +43,17 @@ fn nullable_arrow_schema(schema: &SchemaRef) -> SchemaRef {
     Arc::new(Schema::new(fields).with_metadata(schema.metadata().clone()))
 }
 
+pub(super) struct UpdateOrDeleteReturningParams<'a> {
+    stripped_sql: &'a str,
+    metadata: &'a PreparedExecutionStatement,
+    table_id: &'a TableId,
+    returning: &'a [sqlparser::ast::SelectItem],
+    selection_sql: Option<&'a str>,
+    params: &'a [ScalarValue],
+    exec_ctx: &'a ExecutionContext,
+    dml_kind: DmlKind,
+}
+
 impl SqlExecutor {
     pub(super) fn try_project_simple_returning_batch(
         table_schema: &SchemaRef,
@@ -152,7 +163,8 @@ impl SqlExecutor {
             quote_sql_identifier(table_id.table_name().as_str())
         );
         let statement = Self::parse_planned_statement(&returning_sql)?;
-        let df = Self::dataframe_from_statement(&session, &statement)
+        let df = self
+            .dataframe_from_statement(&session, &statement)
             .await
             .map_err(Self::datafusion_to_execution_error)?;
         let (batches, schema) =
@@ -229,31 +241,31 @@ impl SqlExecutor {
                 "sql-dml-returning",
                 "RETURNING DML",
                 |ctx, _tx_id| async move {
-                    self.execute_update_or_delete_returning_inner(
-                        &stripped_sql,
+                    self.execute_update_or_delete_returning_inner(UpdateOrDeleteReturningParams {
+                        stripped_sql: &stripped_sql,
                         metadata,
                         table_id,
-                        &returning,
-                        selection_sql.as_deref(),
+                        returning: &returning,
+                        selection_sql: selection_sql.as_deref(),
                         params,
-                        ctx,
+                        exec_ctx: ctx,
                         dml_kind,
-                    )
+                    })
                     .await
                 },
             )
             .await?
         } else {
-            self.execute_update_or_delete_returning_inner(
-                &stripped_sql,
+            self.execute_update_or_delete_returning_inner(UpdateOrDeleteReturningParams {
+                stripped_sql: &stripped_sql,
                 metadata,
                 table_id,
-                &returning,
-                selection_sql.as_deref(),
+                returning: &returning,
+                selection_sql: selection_sql.as_deref(),
                 params,
-                dml_exec_ctx,
+                exec_ctx: dml_exec_ctx,
                 dml_kind,
-            )
+            })
             .await?
         };
         Ok(Some(res))
@@ -261,15 +273,18 @@ impl SqlExecutor {
 
     pub(super) async fn execute_update_or_delete_returning_inner(
         &self,
-        stripped_sql: &str,
-        metadata: &PreparedExecutionStatement,
-        table_id: &TableId,
-        returning: &[sqlparser::ast::SelectItem],
-        selection_sql: Option<&str>,
-        params: &[ScalarValue],
-        exec_ctx: &ExecutionContext,
-        dml_kind: DmlKind,
+        params: UpdateOrDeleteReturningParams<'_>,
     ) -> Result<ExecutionResult, KalamDbError> {
+        let UpdateOrDeleteReturningParams {
+            stripped_sql,
+            metadata,
+            table_id,
+            returning,
+            selection_sql,
+            params,
+            exec_ctx,
+            dml_kind,
+        } = params;
         let qualified_table = format!(
             "{}.{}",
             quote_sql_identifier(table_id.namespace_id().as_str()),
@@ -382,7 +397,8 @@ impl SqlExecutor {
     ) -> Result<Vec<Row>, KalamDbError> {
         let session = self.create_session_with_transaction_context(exec_ctx)?;
         let stmt = Self::parse_planned_statement(select_sql)?;
-        let df = Self::dataframe_from_statement(&session, &stmt)
+        let df = self
+            .dataframe_from_statement(&session, &stmt)
             .await
             .map_err(Self::datafusion_to_execution_error)?;
         let df = if params.is_empty() {

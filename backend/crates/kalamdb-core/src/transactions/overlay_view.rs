@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use kalamdb_commons::{
-    models::{rows::Row, OperationKind, TableId, TransactionId, UserId},
+    models::{TableId, TransactionId, UserId},
     TableType,
 };
 use kalamdb_transactions::{
@@ -53,31 +53,10 @@ impl CoordinatorMutationSink {
 }
 
 impl TransactionMutationSink for CoordinatorMutationSink {
-    fn stage_mutation(
-        &self,
-        transaction_id: &TransactionId,
-        table_id: &TableId,
-        table_type: TableType,
-        user_id: Option<UserId>,
-        operation_kind: OperationKind,
-        primary_key: String,
-        row: Row,
-        is_deleted: bool,
-    ) -> Result<(), TransactionAccessError> {
+    fn stage_mutation(&self, mutation: StagedMutation) -> Result<(), TransactionAccessError> {
+        let transaction_id = mutation.transaction_id.clone();
         self.coordinator
-            .stage(
-                transaction_id,
-                StagedMutation::new(
-                    transaction_id.clone(),
-                    table_id.clone(),
-                    table_type,
-                    user_id,
-                    operation_kind,
-                    primary_key,
-                    row,
-                    is_deleted,
-                ),
-            )
+            .stage(&transaction_id, mutation)
             .map_err(map_transaction_access_error)
     }
 

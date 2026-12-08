@@ -4,10 +4,14 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
 };
 
+use kalamdb_commons::{TransactionId, UserId};
+
 use crate::{
     postgres_settings::{canonical_name, default_value, validate, SETTINGS},
     settings_state::{ResolvedSchema, SettingsState},
 };
+
+pub const LOCAL_USER_SETTING: &str = "kalam.user_id";
 
 /// One `pg_settings` row: the effective value and where it came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,7 +37,7 @@ impl SessionSettings {
             .get("search_path")
             .or_else(|| state.session.get("search_path"))?
             .clone();
-        Some(parsed_path(&mut state, &text)?)
+        parsed_path(&mut state, &text)
     }
 
     /// Schema selected by `search_path` for `user`.
@@ -68,6 +72,9 @@ impl SessionSettings {
     pub fn get(&self, name: &str) -> Option<String> {
         let name = canonical_name(name);
         let state = self.lock();
+        if name == LOCAL_USER_SETTING {
+            return state.local_user.as_ref().map(|(_, user)| user.to_string());
+        }
         state
             .local
             .get(&name)
@@ -85,6 +92,11 @@ impl SessionSettings {
         local: bool,
     ) -> Result<String, String> {
         let name = canonical_name(name);
+        if name == LOCAL_USER_SETTING {
+            return Err(
+                "kalam.user_id can only be changed with authorized SET LOCAL on PGWire".into()
+            );
+        }
         let value = validate(&name, value)?;
         let mut state = self.lock();
         if local && state.baseline.is_none() {
@@ -109,9 +121,17 @@ impl SessionSettings {
         }
         Ok(value)
     }
+    /// Install an identity after the SQL transport has authorized impersonation.
+    pub fn set_authorized_local_user(&self, transaction: &TransactionId, user: Option<UserId>) {
+        self.lock().local_user = user.map(|user| (transaction.clone(), user));
+    }
+    pub fn authorized_local_user(&self) -> Option<(TransactionId, UserId)> {
+        self.lock().local_user.clone()
+    }
     pub fn reset_all(&self) {
         let mut state = self.lock();
         state.local = Arc::default();
+        state.local_user = None;
         state.session = Arc::default();
     }
     pub fn entries(&self) -> Vec<(String, String)> {
@@ -165,6 +185,7 @@ impl SessionSettings {
         let mut state = self.lock();
         state.baseline = None;
         state.local = Arc::default();
+        state.local_user = None;
         state.savepoints.clear();
     }
     pub fn rollback(&self) {
@@ -173,6 +194,7 @@ impl SessionSettings {
             state.session = baseline;
         }
         state.local = Arc::default();
+        state.local_user = None;
         state.savepoints.clear();
     }
     pub fn savepoint(&self, name: &str) -> Result<(), String> {
@@ -180,21 +202,27 @@ impl SessionSettings {
         if state.savepoints.len() >= 64 {
             return Err("session setting savepoint limit exceeded".into());
         }
-        let snapshot = (name.to_string(), Arc::clone(&state.session), Arc::clone(&state.local));
+        let snapshot = (
+            name.to_string(),
+            Arc::clone(&state.session),
+            Arc::clone(&state.local),
+            state.local_user.clone(),
+        );
         state.savepoints.push(snapshot);
         Ok(())
     }
     pub fn rollback_to(&self, name: &str) {
         let mut state = self.lock();
-        if let Some(i) = state.savepoints.iter().rposition(|(n, _, _)| n == name) {
+        if let Some(i) = state.savepoints.iter().rposition(|(n, _, _, _)| n == name) {
             state.session = Arc::clone(&state.savepoints[i].1);
             state.local = Arc::clone(&state.savepoints[i].2);
+            state.local_user = state.savepoints[i].3.clone();
             state.savepoints.truncate(i + 1);
         }
     }
     pub fn release(&self, name: &str) {
         let mut state = self.lock();
-        if let Some(i) = state.savepoints.iter().rposition(|(n, _, _)| n == name) {
+        if let Some(i) = state.savepoints.iter().rposition(|(n, _, _, _)| n == name) {
             state.savepoints.truncate(i);
         }
     }

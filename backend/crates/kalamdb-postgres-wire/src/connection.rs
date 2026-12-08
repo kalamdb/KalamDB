@@ -4,7 +4,7 @@ use std::{
 };
 
 use kalamdb_backend::session::BackendAuth;
-use kalamdb_commons::models::SchemaId;
+use kalamdb_commons::models::{SchemaId, TransactionId, UserId};
 use kalamdb_core::sql::SessionConfigValues;
 use parking_lot::Mutex;
 
@@ -83,6 +83,7 @@ pub struct WireConnectionState {
     prepared_statement_total_bytes_limit: usize,
     prepared_statements: Mutex<HashMap<String, WirePreparedStatement>>,
     portals: Mutex<HashMap<String, WirePortal>>,
+    suspended_scopes: Mutex<HashMap<String, (TransactionId, UserId)>>,
     named_portal_count: AtomicUsize,
     unnamed_portal_active: AtomicBool,
 }
@@ -139,6 +140,7 @@ impl WireConnectionState {
             prepared_statement_total_bytes_limit,
             prepared_statements: Mutex::new(HashMap::new()),
             portals: Mutex::new(HashMap::new()),
+            suspended_scopes: Mutex::new(HashMap::new()),
             named_portal_count: AtomicUsize::new(0),
             unnamed_portal_active: AtomicBool::new(false),
         }
@@ -307,11 +309,13 @@ impl WireConnectionState {
                 limit: self.portal_limit,
             });
         }
+        self.set_suspended_scope("", None);
         self.unnamed_portal_active.store(true, Ordering::Relaxed);
         Ok(())
     }
 
     pub fn clear_unnamed_portal(&self) {
+        self.set_suspended_scope("", None);
         self.unnamed_portal_active.store(false, Ordering::Relaxed);
     }
 
@@ -327,9 +331,23 @@ impl WireConnectionState {
             });
         }
 
+        self.set_suspended_scope(&portal.name, None);
         portals.insert(portal.name.clone(), portal);
         self.named_portal_count.store(portals.len(), Ordering::Relaxed);
         Ok(())
+    }
+
+    pub(crate) fn suspended_scope(&self, portal: &str) -> Option<(TransactionId, UserId)> {
+        self.suspended_scopes.lock().get(portal).cloned()
+    }
+
+    pub(crate) fn set_suspended_scope(&self, portal: &str, scope: Option<(TransactionId, UserId)>) {
+        let mut scopes = self.suspended_scopes.lock();
+        if let Some(scope) = scope {
+            scopes.insert(portal.to_owned(), scope);
+        } else {
+            scopes.remove(portal);
+        }
     }
 
     pub fn remove_prepared_statement(&self, name: &str) -> Option<WirePreparedStatement> {
@@ -343,6 +361,7 @@ impl WireConnectionState {
         }
         let mut portals = self.portals.lock();
         let removed = portals.remove(name);
+        self.set_suspended_scope(name, None);
         self.named_portal_count.store(portals.len(), Ordering::Relaxed);
         removed
     }

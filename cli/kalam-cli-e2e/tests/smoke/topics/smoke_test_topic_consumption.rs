@@ -910,7 +910,7 @@ async fn test_topic_consume_offset_persistence() {
         for record in &records {
             let payload = parse_payload(&record.payload);
             let id = parse_i64_field(&payload, "id").expect("payload should include id");
-            assert!(id >= 3 && id <= 4);
+            assert!((3..=4).contains(&id));
             consumer.mark_processed(record);
         }
         consumer.commit_sync().await.expect("Second batch commit should succeed");
@@ -974,7 +974,7 @@ async fn test_topic_consume_from_earliest() {
     let mut consumer = client
         .consumer()
         .topic(&topic)
-        .group_id(&format!("test-earliest-group-{}", common::random_string(10)))
+        .group_id(format!("test-earliest-group-{}", common::random_string(10)))
         .auto_offset_reset(AutoOffsetReset::Earliest)
         .max_poll_records(20)
         .build()
@@ -1025,7 +1025,7 @@ async fn test_topic_consume_from_latest() {
     let mut consumer = client
         .consumer()
         .topic(&topic)
-        .group_id(&format!("test-latest-group-{}", common::random_string(10)))
+        .group_id(format!("test-latest-group-{}", common::random_string(10)))
         .auto_offset_reset(AutoOffsetReset::Latest)
         .build()
         .expect("Failed to build consumer");

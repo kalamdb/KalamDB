@@ -52,7 +52,7 @@ impl SharedTableFlushJob {
 
         log::debug!(
             "🌸 [SharedTableFlushJob] Bloom filter columns: {:?}, indexed columns: {} entries",
-            &metadata.bloom_filter_columns,
+            metadata.bloom_filter_columns,
             metadata.indexed_columns.len()
         );
 
@@ -152,7 +152,7 @@ impl TableFlush for SharedTableFlushJob {
             );
 
             // Update cursor for next batch
-            cursor = batch.last().map(|(key, _)| key.clone());
+            cursor = batch.last().map(|(key, _)| *key);
 
             let batch_len = batch.len();
             stats.rows_before_dedup += batch_len;

@@ -1,5 +1,5 @@
 #[path = "common.rs"]
-mod common;
+pub(crate) mod common;
 
 #[path = "basic.rs"]
 mod basic;

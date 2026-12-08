@@ -108,10 +108,6 @@ pub use crate::{
     },
 };
 
-// Simple Row type for WASM (JSON only)
-#[cfg(feature = "wasm")]
-pub type Row = serde_json::Map<String, serde_json::Value>;
-
 use std::collections::{BTreeMap, HashMap};
 
 use datafusion_common::ScalarValue;
@@ -506,6 +502,9 @@ impl Notification {
 
 // ── WireNotification: shared row data for zero-copy fan-out ──────────────────
 
+/// Cached serialized forms of shared `(rows, old_values)` payloads.
+type CachedRowBytes = (Option<Vec<u8>>, Option<Vec<u8>>);
+
 /// Row data shared across all subscribers with the same column projection.
 /// Built **once** per (DML event × projection group) and referenced via `Arc`.
 ///
@@ -520,10 +519,10 @@ pub struct SharedChangePayload {
     pub old_values: Option<Vec<RowData>>,
     /// Cached JSON bytes: `(rows_bytes, old_values_bytes)`.
     #[cfg(feature = "serde")]
-    json_cache: std::sync::OnceLock<(Option<Vec<u8>>, Option<Vec<u8>>)>,
+    json_cache: std::sync::OnceLock<CachedRowBytes>,
     /// Cached domain-value bytes for the shared row arrays. The per-subscriber frame
     /// splices these bytes instead of walking the cells again.
-    domain_row_cache: std::sync::OnceLock<(Option<Vec<u8>>, Option<Vec<u8>>)>,
+    domain_row_cache: std::sync::OnceLock<CachedRowBytes>,
 }
 
 impl SharedChangePayload {
@@ -545,15 +544,12 @@ impl SharedChangePayload {
     }
 
     /// Encode the shared row arrays once and reuse those bytes for every subscriber.
-    pub fn domain_row_bytes<E, F>(
-        &self,
-        encode: F,
-    ) -> std::result::Result<&(Option<Vec<u8>>, Option<Vec<u8>>), E>
+    pub fn domain_row_bytes<E, F>(&self, encode: F) -> std::result::Result<&CachedRowBytes, E>
     where
         F: FnOnce(
             Option<&Vec<RowData>>,
             Option<&Vec<RowData>>,
-        ) -> std::result::Result<(Option<Vec<u8>>, Option<Vec<u8>>), E>,
+        ) -> std::result::Result<CachedRowBytes, E>,
     {
         if self.domain_row_cache.get().is_none() {
             let encoded = encode(self.rows.as_ref(), self.old_values.as_ref())?;
@@ -566,7 +562,7 @@ impl SharedChangePayload {
     /// Each inner `Option<Vec<u8>>` is `None` when the field is absent.
     /// Cached after the first call — subsequent calls are a pointer load.
     #[cfg(feature = "serde")]
-    fn json_cached(&self) -> &(Option<Vec<u8>>, Option<Vec<u8>>) {
+    fn json_cached(&self) -> &CachedRowBytes {
         self.json_cache.get_or_init(|| {
             let rows = self.rows.as_ref().map(|v| serde_json::to_vec(v).unwrap_or_default());
             let old_values =
@@ -611,7 +607,7 @@ impl WireNotification {
         // need JSON escaping.
         let sid_bytes = self.subscription_id.as_bytes();
         let needs_escape =
-            sid_bytes.iter().any(|&b| b == b'\\' || b == b'"' || b < 0x20 || b >= 0x7f);
+            sid_bytes.iter().any(|&b| b == b'\\' || b == b'"' || !(0x20..0x7f).contains(&b));
         if needs_escape {
             let escaped = self.subscription_id.replace('\\', "\\\\").replace('"', "\\\"");
             buf.extend_from_slice(escaped.as_bytes());

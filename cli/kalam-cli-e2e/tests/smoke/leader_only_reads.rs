@@ -108,7 +108,7 @@ fn smoke_test_leader_read_with_filters() {
             category,
             i * 10
         ))
-        .expect(&format!("INSERT {} should succeed", i));
+        .unwrap_or_else(|_| panic!("INSERT {} should succeed", i));
     }
 
     // Query with filter
@@ -286,14 +286,14 @@ fn smoke_test_read_after_write_consistency() {
             "INSERT INTO {} (id, counter) VALUES ({}, {})",
             full_table_name, i, i
         ))
-        .expect(&format!("INSERT {} should succeed", i));
+        .unwrap_or_else(|_| panic!("INSERT {} should succeed", i));
 
         // Immediate read - should see the write (leader-only reads guarantee this)
         let result = execute_sql_as_root_via_client(&format!(
             "SELECT * FROM {} WHERE id = {}",
             full_table_name, i
         ))
-        .expect(&format!("SELECT {} should succeed", i));
+        .unwrap_or_else(|_| panic!("SELECT {} should succeed", i));
 
         // Check the result contains the expected id value
         assert!(

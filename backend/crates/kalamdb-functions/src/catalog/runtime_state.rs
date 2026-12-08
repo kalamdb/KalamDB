@@ -63,11 +63,10 @@ impl FunctionRuntimeState {
                 FunctionEngine::new(self.engine_config.clone())
                     .map(Arc::new)
                     .map_err(|e| e.to_string())
-                    .map(|engine| {
+                    .inspect(|engine| {
                         if let Some(handle) = self.lifecycle.load_full() {
                             engine.set_lifecycle_observer(Arc::clone(&handle.0));
                         }
-                        engine
                     })
             })
             .clone()

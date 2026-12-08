@@ -67,17 +67,8 @@ async fn test_subscribe_during_reconnect_eventually_delivers() {
             if a_ids.iter().any(|id| id == "a-pre") {
                 break;
             }
-            match timeout(Duration::from_millis(1200), sub_a.next()).await {
-                Ok(Some(Ok(ev))) => {
-                    collect_ids_and_track_seq(
-                        &ev,
-                        &mut a_ids,
-                        &mut a_seq,
-                        None,
-                        "sub-reconn A pre",
-                    );
-                },
-                _ => {},
+            if let Ok(Some(Ok(ev))) = timeout(Duration::from_millis(1200), sub_a.next()).await {
+                collect_ids_and_track_seq(&ev, &mut a_ids, &mut a_seq, None, "sub-reconn A pre");
             }
         }
         assert!(a_ids.iter().any(|id| id == "a-pre"), "a-pre should be observed");
@@ -157,17 +148,14 @@ async fn test_subscribe_during_reconnect_eventually_delivers() {
             if a_post_ids.iter().any(|id| id == "a-post") {
                 break;
             }
-            match timeout(Duration::from_millis(2000), sub_a.next()).await {
-                Ok(Some(Ok(ev))) => {
-                    collect_ids_and_track_seq(
-                        &ev,
-                        &mut a_post_ids,
-                        &mut a_post_seq,
-                        None,
-                        "sub-reconn A post",
-                    );
-                },
-                _ => {},
+            if let Ok(Some(Ok(ev))) = timeout(Duration::from_millis(2000), sub_a.next()).await {
+                collect_ids_and_track_seq(
+                    &ev,
+                    &mut a_post_ids,
+                    &mut a_post_seq,
+                    None,
+                    "sub-reconn A post",
+                );
             }
         }
         assert!(
@@ -182,11 +170,8 @@ async fn test_subscribe_during_reconnect_eventually_delivers() {
             if b_ids.iter().any(|id| id == "b-seed") && b_ids.iter().any(|id| id == "b-post") {
                 break;
             }
-            match timeout(Duration::from_millis(2000), sub_b.next()).await {
-                Ok(Some(Ok(ev))) => {
-                    collect_ids_and_track_seq(&ev, &mut b_ids, &mut b_seq, None, "sub-reconn B");
-                },
-                _ => {},
+            if let Ok(Some(Ok(ev))) = timeout(Duration::from_millis(2000), sub_b.next()).await {
+                collect_ids_and_track_seq(&ev, &mut b_ids, &mut b_seq, None, "sub-reconn B");
             }
         }
         assert!(

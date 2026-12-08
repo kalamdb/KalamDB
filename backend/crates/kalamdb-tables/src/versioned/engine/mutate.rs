@@ -163,16 +163,16 @@ where
             let row_key = S::make_row_id(scope, version);
             let stored_fields = S::row_fields(&entity).clone();
             let failed = format!("Failed to insert {} table row", S::LABEL);
-            self.persist_replaced(
+            self.persist_replaced(PersistReplacedParams {
                 actor,
                 scope,
                 planned_ops,
-                hot_predecessor,
-                row_key.clone(),
-                entity.clone(),
-                &failed,
-                PersistEffect::Upsert,
-            )
+                previous: hot_predecessor,
+                row_key: row_key.clone(),
+                entity: entity.clone(),
+                error_context: &failed,
+                effect: PersistEffect::Upsert,
+            })
             .await?;
             let notification = crate::versioned::insert_notification_when_watched(
                 crate::versioned::table_watch(&self.core, scope).any(),
@@ -266,16 +266,16 @@ where
             let entity = S::make_row(scope, version, false, new_fields);
             let row_key = S::make_row_id(scope, version);
             let failed = format!("Failed to update {} table row", S::LABEL);
-            self.persist_replaced(
+            self.persist_replaced(PersistReplacedParams {
                 actor,
                 scope,
                 planned_ops,
                 previous,
-                row_key.clone(),
-                entity.clone(),
-                &failed,
-                PersistEffect::Upsert,
-            )
+                row_key: row_key.clone(),
+                entity: entity.clone(),
+                error_context: &failed,
+                effect: PersistEffect::Upsert,
+            })
             .await?;
             let notification = old_notification.map(|old_row| {
                 crate::versioned::update_notification(
@@ -375,16 +375,16 @@ where
             let entity = S::make_row(scope, version, true, S::row_fields(&latest_row).clone());
             let row_key = S::make_row_id(scope, version);
             let failed = format!("Failed to delete {} table row", S::LABEL);
-            self.persist_replaced(
+            self.persist_replaced(PersistReplacedParams {
                 actor,
                 scope,
                 planned_ops,
                 previous,
-                row_key.clone(),
-                entity.clone(),
-                &failed,
-                PersistEffect::Delete { pk: pk_value },
-            )
+                row_key: row_key.clone(),
+                entity: entity.clone(),
+                error_context: &failed,
+                effect: PersistEffect::Delete { pk: pk_value },
+            })
             .await?;
             let notification = if crate::versioned::table_watch(&self.core, scope).any() {
                 Some(self.delete_notification(
@@ -528,15 +528,18 @@ where
 
     async fn persist_replaced(
         &self,
-        actor: Option<&UserId>,
-        scope: Option<&UserId>,
-        planned_ops: Option<&mut Vec<kalamdb_store::Operation>>,
-        previous: Option<(S::RowId, S::Row)>,
-        row_key: S::RowId,
-        entity: S::Row,
-        error_context: &str,
-        effect: PersistEffect<'_>,
+        params: PersistReplacedParams<'_, S::RowId, S::Row>,
     ) -> Result<(), KalamDbError> {
+        let PersistReplacedParams {
+            actor,
+            scope,
+            planned_ops,
+            previous,
+            row_key,
+            entity,
+            error_context,
+            effect,
+        } = params;
         if let Some(operations) = planned_ops {
             crate::versioned::append_replaced_row_ops(
                 &self.store,
@@ -566,6 +569,17 @@ enum DirectNotice<R> {
 enum PersistEffect<'a> {
     Upsert,
     Delete { pk: &'a str },
+}
+
+struct PersistReplacedParams<'a, Rid, Row> {
+    actor: Option<&'a UserId>,
+    scope: Option<&'a UserId>,
+    planned_ops: Option<&'a mut Vec<kalamdb_store::Operation>>,
+    previous: Option<(Rid, Row)>,
+    row_key: Rid,
+    entity: Row,
+    error_context: &'a str,
+    effect: PersistEffect<'a>,
 }
 
 impl<S: TableScope> VersionedTable<S>
@@ -653,7 +667,7 @@ where
                 Some(actor),
                 kalamdb_commons::models::TopicOp::Insert,
                 || Self::notification_row(&entity),
-                |table_id, row| ChangeNotification::insert(table_id, row),
+                ChangeNotification::insert,
             )
             .await;
             Ok(row_key)
@@ -703,7 +717,7 @@ where
             if S::VALIDATE_DIRECT_NOT_NULL {
                 crate::utils::datafusion_dml::validate_not_null_with_set(
                     self.core.non_null_columns(),
-                    &[new_fields.clone()],
+                    std::slice::from_ref(&new_fields),
                 )?;
             }
             let entity = S::make_row(scope, version, false, new_fields);
@@ -890,7 +904,7 @@ where
         let mut effects = Vec::new();
         let mut notices = Vec::new();
         let mut claimed = HashSet::new();
-        let mut reused: HashMap<String, Option<(S::RowId, S::Row)>> = HashMap::new();
+        let mut reused = HashMap::new();
         let mut prepared = Vec::with_capacity(direct_moves.len());
         for ((old_pk, inserted_row), target) in direct_moves.into_iter().zip(move_targets) {
             let new_pk = match crate::versioned::insert_pk_parts(
@@ -1070,20 +1084,5 @@ where
             }
         }
         Ok(updated)
-    }
-
-    pub(super) async fn committed_primary_key_is_live(
-        &self,
-        actor: Option<&UserId>,
-        primary_key: &str,
-    ) -> Result<bool, datafusion::error::DataFusionError> {
-        let target = self
-            .load_mutation_target(actor, primary_key)
-            .await
-            .map_err(|error| datafusion::error::DataFusionError::Execution(error.to_string()))?;
-        Ok(matches!(
-            target,
-            crate::versioned::MutationTarget::Hot(_, _) | crate::versioned::MutationTarget::Cold(_)
-        ))
     }
 }

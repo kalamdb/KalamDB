@@ -1,12 +1,23 @@
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
+import java.math.BigDecimal;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Properties;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import org.postgresql.PGStatement;
 
 /**
  * PostgreSQL JDBC + HikariCP smoke against KalamDB pgwire.
@@ -137,6 +148,8 @@ public final class JdbcPgwireSmoke {
                 }
             }
             System.out.println("dml_roundtrip_ok");
+            hibernateStatementShapes(conn, qualified);
+            System.out.println("hibernate_statement_shapes_ok");
 
             DatabaseMetaData meta = conn.getMetaData();
             String product = meta.getDatabaseProductName();
@@ -487,7 +500,7 @@ public final class JdbcPgwireSmoke {
                 st.execute(
                         "CREATE TABLE IF NOT EXISTS "
                                 + uuidQualified
-                                + " (id UUID PRIMARY KEY, name TEXT)");
+                                + " (id UUID PRIMARY KEY, name TEXT, amount DECIMAL(18,4))");
             }
             boolean foundUuidId = false;
             boolean foundUuidName = false;
@@ -506,7 +519,544 @@ public final class JdbcPgwireSmoke {
                         "getColumns missing id/name for " + uuidQualified);
             }
             System.out.println("get_uuid_columns_ok");
+            validateHibernateMetadataAndUuid(conn, uuidQualified);
+            System.out.println("hibernate_metadata_and_uuid_ok");
+            try (Connection admin = ds.getConnection()) {
+                delegatedUserWrites(jdbcUrl, admin, namespace, table);
+            }
+            System.out.println("delegated_user_writes_ok");
         }
+    }
+
+    private static void hibernateStatementShapes(Connection conn, String table)
+            throws Exception {
+        conn.setAutoCommit(false);
+        try (PreparedStatement insert = conn.prepareStatement(
+                    "INSERT INTO " + table + " (id, name) VALUES (?, ?)");
+                PreparedStatement update = conn.prepareStatement(
+                    "UPDATE " + table + " SET name = ? WHERE id = ?");
+                PreparedStatement delete = conn.prepareStatement(
+                    "DELETE FROM " + table + " WHERE id = ?");
+                PreparedStatement page = conn.prepareStatement(
+                    "SELECT id FROM " + table + " ORDER BY id OFFSET ? ROWS FETCH NEXT ? ROWS ONLY")) {
+            for (int id : new int[] {2, 3}) {
+                insert.setInt(1, id);
+                insert.setString(2, "hibernate");
+                insert.addBatch();
+            }
+            int[] counts = insert.executeBatch();
+            if (counts.length != 2 || counts[0] != 1 || counts[1] != 1) {
+                throw new IllegalStateException("unexpected INSERT batch counts: "
+                        + Arrays.toString(counts));
+            }
+
+            page.setInt(1, 1);
+            page.setInt(2, 1);
+            try (ResultSet rs = page.executeQuery()) {
+                if (!rs.next() || rs.getInt(1) != 2 || rs.next()) {
+                    throw new IllegalStateException("OFFSET/FETCH did not return exactly id 2");
+                }
+            }
+
+            update.setString(1, "edited");
+            update.setInt(2, 2);
+            requireRowCount("UPDATE", 1, update.executeUpdate());
+            update.setInt(2, 999);
+            requireRowCount("UPDATE missing row", 0, update.executeUpdate());
+
+            var savepoint = conn.setSavepoint("before_update");
+            update.setString(1, "updated");
+            update.setInt(2, 1);
+            requireRowCount("UPDATE before savepoint rollback", 1, update.executeUpdate());
+            conn.rollback(savepoint);
+            conn.releaseSavepoint(savepoint);
+            try (Statement sql = conn.createStatement();
+                    ResultSet rows = sql.executeQuery("SELECT name FROM " + table + " WHERE id = 1")) {
+                if (!rows.next() || !"jdbc".equals(rows.getString(1))) {
+                    throw new IllegalStateException("savepoint did not roll back UPDATE");
+                }
+            }
+            requireRowCount("UPDATE after savepoint rollback", 1, update.executeUpdate());
+            try (PreparedStatement byNewName = conn.prepareStatement(
+                    "DELETE FROM " + table + " WHERE name = ?")) {
+                byNewName.setString(1, "updated");
+                requireRowCount("DELETE using a staged column", 1, byNewName.executeUpdate());
+            }
+            delete.setInt(1, 3);
+            requireRowCount("DELETE", 1, delete.executeUpdate());
+            requireRowCount("repeated DELETE", 0, delete.executeUpdate());
+            requireRowCount("DELETE missing row", 0, delete.executeUpdate());
+            conn.rollback();
+        } finally {
+            conn.rollback();
+            conn.setAutoCommit(true);
+        }
+
+        try (Statement st = conn.createStatement();
+                ResultSet rs = st.executeQuery("SELECT id, name FROM " + table + " ORDER BY id")) {
+            if (!rs.next() || rs.getInt(1) != 1 || !"jdbc".equals(rs.getString(2)) || rs.next()) {
+                throw new IllegalStateException("rollback did not restore the original rows");
+            }
+        }
+    }
+
+    private static void requireRowCount(String operation, int expected, int actual) {
+        if (actual != expected) {
+            throw new IllegalStateException(operation + " affected " + actual
+                    + " rows, expected " + expected);
+        }
+    }
+
+    private static void validateHibernateMetadataAndUuid(Connection conn, String table)
+            throws Exception {
+        UUID id = UUID.randomUUID();
+        BigDecimal amount = new BigDecimal("-123.4567");
+        try (PreparedStatement insert = conn.prepareStatement(
+                    "INSERT INTO " + table + " (id, name, amount) VALUES (?, ?, ?)");
+                PreparedStatement find = conn.prepareStatement(
+                    "SELECT id, amount FROM " + table + " WHERE id = ?");
+                PreparedStatement delete = conn.prepareStatement(
+                    "DELETE FROM " + table + " AS e WHERE e.id = ?")) {
+            insert.unwrap(PGStatement.class).setPrepareThreshold(1);
+            insert.setObject(1, id);
+            insert.setString(2, "binary UUID");
+            insert.setBigDecimal(3, amount);
+            if (insert.getMetaData() != null) {
+                throw new IllegalStateException("plain INSERT was described as returning rows");
+            }
+            insert.addBatch();
+            int[] counts = insert.executeBatch();
+            if (counts.length != 1 || counts[0] != 1) {
+                throw new IllegalStateException("unexpected prepared UUID INSERT counts: "
+                        + java.util.Arrays.toString(counts));
+            }
+
+            // Use a named preparation immediately so pgJDBC can read binary UUID results.
+            find.unwrap(PGStatement.class).setPrepareThreshold(1);
+            find.setObject(1, id);
+            for (int i = 0; i < 2; i++) {
+                try (ResultSet rows = find.executeQuery()) {
+                    if (!rows.next() || !id.equals(rows.getObject(1, UUID.class))
+                            || !amount.equals(rows.getBigDecimal(2)) || rows.next()) {
+                        throw new IllegalStateException("UUID and NUMERIC did not round trip");
+                    }
+                }
+            }
+
+            delete.setObject(1, id);
+            requireRowCount("aliased UUID DELETE", 1, delete.executeUpdate());
+        }
+        try (Statement sql = conn.createStatement();
+                ResultSet sequences = sql.executeQuery(
+                    "SELECT sequence_name FROM information_schema.sequences")) {
+            if (sequences.next()) {
+                throw new IllegalStateException("no standalone sequences have been created");
+            }
+        }
+        try (Statement sql = conn.createStatement()) {
+            try {
+                sql.executeQuery("SELECT id FROM " + table + " FOR UPDATE");
+                throw new IllegalStateException("FOR UPDATE returned without acquiring a lock");
+            } catch (SQLException error) {
+                if (!"0A000".equals(error.getSQLState())) {
+                    throw error;
+                }
+            }
+        }
+    }
+
+    private static void delegatedUserWrites(
+            String jdbcUrl, Connection admin, String namespace, String suffix) throws Exception {
+        String alice = suffix + "_alice";
+        String bob = suffix + "_bob";
+        String writer = suffix + "_writer";
+        String promoted = suffix + "_promoted";
+        String password = "JdbcProbe_" + UUID.randomUUID().toString().replace("-", "") + "!aA1";
+        String table = namespace + "." + suffix + "_private";
+        String shared = namespace + "." + suffix + "_shared";
+        try (Statement sql = admin.createStatement()) {
+            sql.execute("CREATE USER '" + alice + "' WITH PASSWORD '" + password + "' ROLE user");
+            sql.execute("CREATE USER '" + bob + "' WITH PASSWORD '" + password + "' ROLE user");
+            sql.execute("CREATE USER '" + writer + "' WITH PASSWORD '" + password + "' ROLE service");
+            sql.execute("CREATE USER '" + promoted + "' WITH PASSWORD '" + password + "' ROLE user");
+            sql.execute("CREATE TABLE " + table
+                    + " (id TEXT PRIMARY KEY, body TEXT NOT NULL) WITH (TYPE = 'USER')");
+            sql.execute("CREATE TABLE " + shared + " (id TEXT PRIMARY KEY, body TEXT NOT NULL)");
+        }
+        HikariConfig config = new HikariConfig();
+        config.setJdbcUrl(jdbcUrl);
+        config.setUsername(writer);
+        config.setPassword(password);
+        config.setMaximumPoolSize(2);
+        config.setConnectionTimeout(5_000);
+        config.addDataSourceProperty("prepareThreshold", "1");
+        try {
+        try (HikariDataSource pool = new HikariDataSource(config);
+                Connection aliceConn = DriverManager.getConnection(jdbcUrl, alice, password);
+                Connection bobConn = DriverManager.getConnection(jdbcUrl, bob, password)) {
+            try (Connection conn = pool.getConnection()) {
+                assertCurrentUser(conn, writer);
+                requireRowCount("delegated Alice INSERT", 1,
+                        insertAs(conn, table, alice, "shared-key", "alice"));
+                requireRowCount("delegated Bob INSERT", 1,
+                        insertAs(conn, table, bob, "shared-key", "bob"));
+                try (PreparedStatement update = conn.prepareStatement("EXECUTE AS '" + alice
+                            + "' (UPDATE " + table + " SET body = ? WHERE id = ?)");
+                        PreparedStatement delete = conn.prepareStatement("EXECUTE AS '" + bob
+                            + "' (DELETE FROM " + table + " WHERE id = ?)")) {
+                    update.setString(1, "alice updated");
+                    update.setString(2, "shared-key");
+                    requireRowCount("delegated UPDATE", 1, update.executeUpdate());
+                    delete.setString(1, "shared-key");
+                    requireRowCount("delegated DELETE", 1, delete.executeUpdate());
+                }
+                assertCurrentUser(conn, writer);
+                requireSqlState("42501", () -> assertPrivateRow(conn, table, "shared-key", null));
+                conn.setAutoCommit(false);
+                requireRowCount("transactional delegated INSERT", 1,
+                        insertAs(conn, table, alice, "rolled-back", "rollback"));
+                conn.rollback();
+                conn.setAutoCommit(true);
+                assertCurrentUser(conn, writer);
+            }
+            try (Connection writerConn = DriverManager.getConnection(jdbcUrl, writer, password)) {
+                requireSqlState("42501", () ->
+                        insertAs(writerConn, table, "root", "blocked", "blocked"));
+                requireSqlState("0A000", () ->
+                        insertAs(writerConn, shared, alice, "blocked", "blocked"));
+            }
+            try (Connection conn = pool.getConnection();
+                    PreparedStatement prepared = conn.prepareStatement("EXECUTE AS '" + promoted
+                            + "' (INSERT INTO " + table + " (id, body) VALUES (?, ?))");
+                    Statement roles = admin.createStatement()) {
+                prepared.setString(1, "before-promotion");
+                prepared.setString(2, "ordinary user");
+                requireRowCount("delegated INSERT before role change", 1, prepared.executeUpdate());
+                roles.execute("ALTER USER '" + promoted + "' SET ROLE dba");
+                prepared.setString(1, "after-promotion");
+                requireSqlState("42501", prepared::executeUpdate);
+                assertCurrentUser(conn, writer);
+            }
+
+            try (Connection conn = pool.getConnection()) {
+                transactionLocalUser(conn, table, alice, bob, writer);
+            }
+            verifyPartitionAccessGuard(jdbcUrl, admin, table, alice, writer, password);
+            try (Statement statement = aliceConn.createStatement()) {
+                aliceConn.setAutoCommit(false);
+                requireSqlState("42501", () -> statement.execute("SET LOCAL kalam.user_id = '" + bob + "'"));
+                requireSqlState("25P02", () -> assertCurrentUser(aliceConn, alice));
+                aliceConn.rollback();
+                aliceConn.setAutoCommit(true);
+            }
+            System.out.println("transaction_local_user_ok");
+
+            var simpleProperties = new Properties();
+            simpleProperties.setProperty("user", writer);
+            simpleProperties.setProperty("password", password);
+            simpleProperties.setProperty("preferQueryMode", "simple");
+            try (Connection simpleConn = DriverManager.getConnection(jdbcUrl, simpleProperties)) {
+                requireRowCount("simple-protocol delegated INSERT", 1,
+                        insertAs(simpleConn, table, bob, "simple-key", "bob"));
+                assertCurrentUser(simpleConn, writer);
+            }
+            assertPrivateRow(aliceConn, table, "simple-key", null);
+            assertPrivateRow(bobConn, table, "simple-key", "bob");
+            assertPrivateRow(aliceConn, table, "shared-key", "alice updated");
+            assertPrivateRow(bobConn, table, "shared-key", null);
+            assertPrivateRow(aliceConn, table, "rolled-back", null);
+            aliceConn.setAutoCommit(false);
+            requireSqlState("42501", () -> insertAs(aliceConn, table, bob, "blocked", "blocked"));
+            requireSqlState("25P02", () -> assertCurrentUser(aliceConn, alice));
+            aliceConn.rollback();
+            aliceConn.setAutoCommit(true);
+            assertCurrentUser(aliceConn, alice);
+            assertCurrentUser(bobConn, bob);
+            assertCurrentUser(aliceConn, alice);
+            assertPrivateRow(bobConn, table, "blocked", null);
+
+            var start = new CountDownLatch(1);
+            var workers = Executors.newFixedThreadPool(6);
+            try {
+                var results = new ArrayList<Future<?>>();
+                for (int pair = 0; pair < 3; pair++) {
+                    for (String target : new String[] {alice, bob}) {
+                        String id = "parallel-" + pair;
+                        results.add(workers.submit(() -> {
+                            start.await();
+                            try (Connection conn = pool.getConnection()) {
+                                conn.setAutoCommit(false);
+                                for (int index = 0; index < 4; index++) {
+                                    requireRowCount("parallel delegated INSERT", 1,
+                                            insertAs(conn, table, target, id + "-" + index, target));
+                                }
+                                assertCurrentUser(conn, writer);
+                                conn.commit();
+                            }
+                            return null;
+                        }));
+                    }
+                }
+                start.countDown();
+                for (Future<?> result : results) {
+                    result.get(20, TimeUnit.SECONDS);
+                }
+            } finally {
+                workers.shutdownNow();
+            }
+            requireOneConcurrentCommit(pool, table, alice);
+            assertPrivateRow(aliceConn, table, "contested", "concurrent");
+            assertPrivateRow(bobConn, table, "contested", null);
+            assertPrivateRow(aliceConn, table, "after-conflict", "recovered");
+            assertPrivateRow(bobConn, table, "after-conflict", null);
+            for (int pair = 0; pair < 3; pair++) {
+                for (int index = 0; index < 4; index++) {
+                    String key = "parallel-" + pair + "-" + index;
+                    assertPrivateRow(aliceConn, table, key, alice);
+                    assertPrivateRow(bobConn, table, key, bob);
+                }
+            }
+        }
+        } finally {
+            try (Statement sql = admin.createStatement()) {
+                for (String user : new String[] {alice, bob, writer, promoted}) {
+                    sql.execute("DROP USER IF EXISTS '" + user + "'");
+                }
+            }
+        }
+    }
+
+    private static void requireOneConcurrentCommit(HikariDataSource pool, String table, String user)
+            throws Exception {
+        var connected = new CountDownLatch(2);
+        ExecutorService workers = Executors.newFixedThreadPool(2);
+        try {
+            var results = new ArrayList<Future<Boolean>>();
+            for (int worker = 0; worker < 2; worker++) {
+                results.add(workers.submit(() -> {
+                    try (Connection conn = pool.getConnection()) {
+                        conn.setAutoCommit(false);
+                        assertCurrentUser(conn, conn.getMetaData().getUserName());
+                        connected.countDown();
+                        if (!connected.await(10, TimeUnit.SECONDS)) {
+                            throw new IllegalStateException("both competing transactions need a connection");
+                        }
+                        try {
+                            requireRowCount("contested INSERT", 1,
+                                    insertAs(conn, table, user, "contested", "concurrent"));
+                            conn.commit();
+                            return true;
+                        } catch (SQLException error) {
+                            try {
+                                conn.rollback();
+                            } catch (SQLException rollbackError) {
+                                error.addSuppressed(rollbackError);
+                                throw error;
+                            }
+                            if (!"23505".equals(error.getSQLState()) && !"40001".equals(error.getSQLState())) {
+                                throw error;
+                            }
+                            conn.setAutoCommit(true);
+                            assertCurrentUser(conn, conn.getMetaData().getUserName());
+                            requireRowCount("delegated INSERT after conflict", 1,
+                                    insertAs(conn, table, user, "after-conflict", "recovered"));
+                            return false;
+                        }
+                    }
+                }));
+            }
+            if (results.get(0).get(20, TimeUnit.SECONDS)
+                    .equals(results.get(1).get(20, TimeUnit.SECONDS))) {
+                throw new IllegalStateException("exactly one duplicate USER insert must commit");
+            }
+        } finally {
+            workers.shutdownNow();
+        }
+    }
+
+    private static void verifyPartitionAccessGuard(
+            String jdbcUrl, Connection admin, String table, String alice, String writer, String password)
+            throws SQLException {
+        String stream = table + "_stream";
+        String view = table + "_view";
+        try (Statement sql = admin.createStatement()) {
+            sql.execute("CREATE TABLE " + stream
+                    + " (id TEXT PRIMARY KEY, body TEXT NOT NULL) WITH (TYPE = 'STREAM', TTL_SECONDS = 3600)");
+            sql.execute("CREATE VIEW " + view + " AS SELECT id FROM " + table);
+            String sharedCopy = table + "_copy";
+            sql.execute("CREATE TABLE " + sharedCopy + " (id TEXT PRIMARY KEY, body TEXT NOT NULL)");
+            requireSqlState("42501", () -> sql.executeQuery("SELECT * FROM " + table + " LIMIT 0"));
+            requireSqlState("42501", () -> sql.executeUpdate(
+                    "INSERT INTO " + sharedCopy + " SELECT id, body FROM " + table));
+            requireSqlState("42501", () -> sql.executeQuery(
+                    "SELECT * FROM vector_search('" + table + "', 'body', '[1]') LIMIT 0"));
+        }
+        var props = new Properties();
+        props.setProperty("user", writer);
+        props.setProperty("password", password);
+        props.setProperty("preferQueryMode", "simple");
+        try (Connection conn = DriverManager.getConnection(jdbcUrl, props);
+             Statement sql = conn.createStatement()) {
+            requireSqlState("42501", () -> sql.executeQuery("SELECT EXISTS (SELECT 1 FROM " + table + ")"));
+            requireSqlState("42501", () -> sql.executeQuery("SELECT * FROM " + view + " WHERE false"));
+            requireSqlState("42501", () -> sql.executeQuery("SELECT * FROM " + stream));
+            requireSqlState("42501", () -> sql.executeUpdate("INSERT INTO " + stream + " VALUES ('blocked', 'no user')"));
+            requireSqlState("42501", () -> sql.executeUpdate("UPDATE " + table + " SET body = 'blocked' WHERE false"));
+            requireSqlState("42501", () -> sql.executeUpdate("DELETE FROM " + table + " WHERE false"));
+            requireSqlState("42501", () -> sql.execute(
+                    "INSERT INTO " + table + " VALUES ('no-batch-1', 'blocked'); "
+                    + "INSERT INTO " + table + " VALUES ('no-batch-2', 'blocked')"));
+
+            requireRowCount("delegated STREAM insert", 1, insertAs(conn, stream, alice, "event", "Alice"));
+            try (Connection ordinary = DriverManager.getConnection(jdbcUrl, alice, password)) {
+                assertPrivateRow(ordinary, stream, "event", "Alice");
+            }
+            conn.setAutoCommit(false);
+            sql.execute("SET LOCAL kalam.user_id = '" + alice + "'");
+            assertPrivateRow(conn, table, "transaction-local", "alice");
+            try (ResultSet rows = sql.executeQuery("SELECT id FROM " + view + " WHERE id = 'transaction-local'")) {
+                if (!rows.next() || !"transaction-local".equals(rows.getString(1)) || rows.next()) {
+                    throw new IllegalStateException("selected user cannot read its row through the view");
+                }
+            }
+            sql.execute("SET LOCAL kalam.user_id TO DEFAULT");
+            requireSqlState("42501", () -> sql.executeQuery("SELECT * FROM " + table));
+            conn.rollback();
+        }
+    }
+
+    private static void transactionLocalUser(
+            Connection conn, String table, String alice, String bob, String writer) throws SQLException {
+        try (Statement settings = conn.createStatement();
+                PreparedStatement read = conn.prepareStatement("SELECT body FROM " + table + " WHERE id = ?");
+                PreparedStatement insert = conn.prepareStatement("INSERT INTO " + table + " (id, body) VALUES (?, ?)")) {
+            requireSqlState("25000", () -> settings.execute("SET LOCAL kalam.user_id = '" + alice + "'"));
+            conn.setAutoCommit(false);
+            settings.execute("SET LOCAL kalam.user_id = '" + alice + "'");
+            assertCurrentUser(conn, alice);
+            insert.setString(1, "transaction-local");
+            insert.setString(2, "alice");
+            requireRowCount("local Alice INSERT", 1, insert.executeUpdate());
+
+            var savepoint = conn.setSavepoint();
+            settings.execute("SET LOCAL kalam.user_id = '" + bob + "'");
+            assertCurrentUser(conn, bob);
+            read.setString(1, "transaction-local");
+            try (ResultSet rows = read.executeQuery()) {
+                if (rows.next()) {
+                    throw new IllegalStateException("Bob saw Alice's uncommitted row");
+                }
+            }
+            insert.setString(2, "bob");
+            requireRowCount("local Bob INSERT", 1, insert.executeUpdate());
+            conn.rollback(savepoint);
+            assertCurrentUser(conn, alice);
+            try (ResultSet rows = read.executeQuery()) {
+                if (!rows.next() || !"alice".equals(rows.getString(1)) || rows.next()) {
+                    throw new IllegalStateException("prepared read did not return Alice's row after rollback to savepoint");
+                }
+            }
+            conn.commit();
+            conn.setAutoCommit(true);
+            assertCurrentUser(conn, writer);
+            requireSqlState("42501", read::executeQuery);
+            requireSqlState("42501", insert::executeUpdate);
+            conn.setAutoCommit(false);
+            requireSqlState("42501", read::executeQuery);
+            conn.rollback();
+            conn.setAutoCommit(true);
+
+            conn.setAutoCommit(false);
+            settings.execute("SET LOCAL kalam.user_id = '" + bob + "'");
+            assertPrivateRow(conn, table, "transaction-local", null);
+            conn.rollback();
+            conn.setAutoCommit(true);
+            assertCurrentUser(conn, writer);
+            requireSqlState("42501", read::executeQuery);
+
+            conn.setAutoCommit(false);
+            settings.execute("SET LOCAL kalam.user_id = '" + alice + "'");
+            insert.setString(1, "failed-commit");
+            insert.setString(2, "alice");
+            requireRowCount("INSERT before denied user switch", 1, insert.executeUpdate());
+            requireSqlState("42501", () -> settings.execute("SET LOCAL kalam.user_id = 'root'"));
+            conn.commit();
+            conn.setAutoCommit(true);
+            assertCurrentUser(conn, writer);
+
+            conn.setAutoCommit(false);
+            settings.execute("SET LOCAL kalam.user_id = '" + alice + "'");
+            assertPrivateRow(conn, table, "failed-commit", null);
+            conn.rollback();
+            conn.setAutoCommit(true);
+            conn.setAutoCommit(false);
+            settings.execute("SET LOCAL kalam.user_id = '" + alice + "'");
+            insert.setString(1, "transaction-local-cursor");
+            insert.setString(2, "alice");
+            requireRowCount("cursor fixture INSERT", 1, insert.executeUpdate());
+            try (PreparedStatement cursor = conn.prepareStatement("SELECT body FROM " + table + " ORDER BY id")) {
+                cursor.setFetchSize(1);
+                try (ResultSet rows = cursor.executeQuery()) {
+                    if (!rows.next()) {
+                        throw new IllegalStateException("expected initial cursor row");
+                    }
+                    settings.execute("SET LOCAL kalam.user_id = '" + bob + "'");
+                    requireSqlState("34000", rows::next);
+                }
+            }
+            conn.rollback();
+            conn.setAutoCommit(true);
+            requireSqlState("0A000", () -> settings.execute("SET kalam.user_id = '" + alice + "'"));
+        }
+    }
+
+    private static int insertAs(
+            Connection conn, String table, String user, String id, String body) throws SQLException {
+        try (PreparedStatement sql = conn.prepareStatement(
+                "EXECUTE AS '" + user + "' (INSERT INTO " + table + " (id, body) VALUES (?, ?))")) {
+            sql.setString(1, id);
+            sql.setString(2, body);
+            return sql.executeUpdate();
+        }
+    }
+
+    private static void assertPrivateRow(Connection conn, String table, String id, String body)
+            throws SQLException {
+        try (PreparedStatement sql = conn.prepareStatement(
+                "SELECT body FROM " + table + " WHERE id = ?")) {
+            sql.setString(1, id);
+            try (ResultSet rows = sql.executeQuery()) {
+                if (body == null ? rows.next() : !rows.next() || !body.equals(rows.getString(1)) || rows.next()) {
+                    throw new IllegalStateException("unexpected USER row for " + conn.getMetaData().getUserName());
+                }
+            }
+        }
+    }
+
+    private static void assertCurrentUser(Connection conn, String expected) throws SQLException {
+        try (Statement sql = conn.createStatement();
+                ResultSet rows = sql.executeQuery("SELECT current_user")) {
+            if (!rows.next() || !expected.equals(rows.getString(1))) {
+                throw new IllegalStateException("expected connection identity " + expected);
+            }
+        }
+    }
+
+    private static void requireSqlState(String expected, SqlOperation operation) throws SQLException {
+        try {
+            operation.run();
+        } catch (SQLException error) {
+            if (expected.equals(error.getSQLState())) {
+                return;
+            }
+            throw error;
+        }
+        throw new IllegalStateException("expected SQLSTATE " + expected);
+    }
+
+    @FunctionalInterface
+    private interface SqlOperation {
+        void run() throws SQLException;
     }
 
     private static void assertIsolation(Connection conn) throws Exception {

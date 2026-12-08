@@ -188,7 +188,7 @@ fn payload_string(payload: &Value, key: &str) -> String {
     panic!("payload field {} should be string-compatible: {}", key, value);
 }
 
-fn records_with_op<'a>(records: &'a [ConsumerRecord], op: TopicOp) -> Vec<&'a ConsumerRecord> {
+fn records_with_op(records: &[ConsumerRecord], op: TopicOp) -> Vec<&ConsumerRecord> {
     records.iter().filter(|record| record.op == op).collect()
 }
 
@@ -363,7 +363,7 @@ async fn test_tokio_netem_topic_bandwidth_collapse_poll_recovers_without_losing_
                     .as_ref()
                     .ok()
                     .and_then(|result| result.as_ref().ok())
-                    .map_or(true, Vec::is_empty),
+                    .is_none_or(Vec::is_empty),
             "severe bandwidth collapse should not successfully drain topic records immediately"
         );
 

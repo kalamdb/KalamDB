@@ -422,8 +422,10 @@ async fn stale_idle_pg_sessions_drop_out_of_sessions_view() {
 #[tokio::test]
 #[ntest::timeout(12000)]
 async fn pg_passive_timeout_hides_stale_transaction_fields_from_sessions_view() {
-    let mut config = ServerConfig::default();
-    config.transaction_timeout_secs = 1;
+    let config = ServerConfig {
+        transaction_timeout_secs: 1,
+        ..Default::default()
+    };
 
     let (app_ctx, _test_db) = create_cluster_app_context_with_config(config).await;
     let executor = create_executor(Arc::clone(&app_ctx));
@@ -495,8 +497,10 @@ async fn pg_passive_timeout_hides_stale_transaction_fields_from_sessions_view() 
 #[tokio::test]
 #[ntest::timeout(12000)]
 async fn pg_timeout_after_write_clears_sessions_and_transactions_views() {
-    let mut config = ServerConfig::default();
-    config.transaction_timeout_secs = 1;
+    let config = ServerConfig {
+        transaction_timeout_secs: 1,
+        ..Default::default()
+    };
 
     let (app_ctx, _test_db) = create_cluster_app_context_with_config(config).await;
     let table_id =
@@ -617,8 +621,10 @@ async fn pg_timeout_after_write_clears_sessions_and_transactions_views() {
 #[tokio::test]
 #[ntest::timeout(12000)]
 async fn pg_timeout_after_read_clears_sessions_and_transactions_views() {
-    let mut config = ServerConfig::default();
-    config.transaction_timeout_secs = 1;
+    let config = ServerConfig {
+        transaction_timeout_secs: 1,
+        ..Default::default()
+    };
 
     let (app_ctx, _test_db) = create_cluster_app_context_with_config(config).await;
     let table_id =

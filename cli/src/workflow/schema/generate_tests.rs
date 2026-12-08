@@ -246,7 +246,7 @@ fn scaffold_writes_once_and_does_not_recreate_moved_handlers() {
     assert!(schema.contains("export type ChatCreateMessageResult"));
 
     fs::write(
-        &root.join("functions/src/chat/handlers.ts"),
+        root.join("functions/src/chat/handlers.ts"),
         "import { procedure } from \"../generated/contracts\";\nexport const createMessage = \
          procedure.chat.createMessage(async (ctx, input) => input);\n",
     )
@@ -258,7 +258,7 @@ fn scaffold_writes_once_and_does_not_recreate_moved_handlers() {
     assert!(registry.contains("from \"../chat/handlers\""));
     assert!(registry.contains("\"chat.create_message\""));
 
-    fs::write(&root.join("functions/src/chat/orphan.ts"), "export const broken = 1;\n").unwrap();
+    fs::write(root.join("functions/src/chat/orphan.ts"), "export const broken = 1;\n").unwrap();
     generate_languages(root, &config, &[LanguageTarget::TypeScript], None).unwrap();
     assert_eq!(
         fs::read_to_string(root.join("functions/src/chat/orphan.ts")).unwrap(),

@@ -882,9 +882,7 @@ async fn run_v8(
     let instance = kalamdb_observability::kdb_await_in_info_span!(
         async {
             loop {
-                if let Err(error) = work.invocation.scope.check() {
-                    return Err(error);
-                }
+                work.invocation.scope.check()?;
                 let now = Instant::now();
                 // Bind `take` in its own statement so the `RefMut` drops before the resize loop.
                 // Edition 2021 `if let` keeps scrutinee temporaries alive for the whole body, which
@@ -1098,10 +1096,12 @@ mod tests {
     #[tokio::test]
     #[ntest::timeout(15000)]
     async fn nested_call_does_not_take_root_or_active_slot() {
-        let mut config = EngineConfig::default();
-        config.workers = 1;
-        config.max_active = 1;
-        config.nested_reserve = 0;
+        let config = EngineConfig {
+            workers: 1,
+            max_active: 1,
+            nested_reserve: 0,
+            ..Default::default()
+        };
         let engine = FunctionEngine::new(config).unwrap();
         let value = engine.invoke(echo_invocation(1, 3), Arc::new(NoopHost)).await.unwrap();
         assert_eq!(value.value, ScalarValue::Int32(Some(3)));
@@ -1110,9 +1110,11 @@ mod tests {
     #[tokio::test]
     #[ntest::timeout(15000)]
     async fn oversized_input_is_rejected_before_enqueue() {
-        let mut config = EngineConfig::default();
-        config.workers = 1;
-        config.max_value_bytes = 4;
+        let config = EngineConfig {
+            workers: 1,
+            max_value_bytes: 4,
+            ..Default::default()
+        };
         let engine = FunctionEngine::new(config).unwrap();
         let invocation = Invocation {
             routine_id: RoutineId::new("echo"),
@@ -1132,9 +1134,11 @@ mod tests {
     #[tokio::test]
     #[ntest::timeout(20000)]
     async fn timeout_then_reuse_does_not_leak_isolate() {
-        let mut config = EngineConfig::default();
-        config.workers = 1;
-        config.max_active = 1;
+        let config = EngineConfig {
+            workers: 1,
+            max_active: 1,
+            ..Default::default()
+        };
         let engine = FunctionEngine::new(config).unwrap();
         let hang = Invocation {
             routine_id: RoutineId::new("hang"),
@@ -1156,10 +1160,12 @@ mod tests {
     #[tokio::test]
     #[ntest::timeout(15000)]
     async fn zero_idle_capacity_releases_v8_memory_after_each_call() {
-        let mut config = EngineConfig::default();
-        config.workers = 1;
-        config.max_active = 1;
-        config.max_idle_per_lane = 0;
+        let config = EngineConfig {
+            workers: 1,
+            max_active: 1,
+            max_idle_per_lane: 0,
+            ..Default::default()
+        };
         let engine = FunctionEngine::new(config).unwrap();
 
         let value = engine
@@ -1178,11 +1184,13 @@ mod tests {
     #[tokio::test]
     #[ntest::timeout(15000)]
     async fn idle_ttl_reclaims_resident_session_memory_without_more_requests() {
-        let mut config = EngineConfig::default();
-        config.workers = 1;
-        config.max_active = 1;
-        config.max_idle_per_lane = 1;
-        config.idle_ttl = Duration::from_millis(40);
+        let config = EngineConfig {
+            workers: 1,
+            max_active: 1,
+            max_idle_per_lane: 1,
+            idle_ttl: Duration::from_millis(40),
+            ..Default::default()
+        };
         let engine = FunctionEngine::new(config).unwrap();
 
         engine
@@ -1207,11 +1215,13 @@ mod tests {
     #[tokio::test]
     #[ntest::timeout(20000)]
     async fn idle_pool_keeps_multiple_revisions_when_capacity_allows() {
-        let mut config = EngineConfig::default();
-        config.workers = 1;
-        config.max_active = 1;
-        config.max_idle_per_lane = 2;
-        config.idle_ttl = Duration::from_secs(30);
+        let mut config = EngineConfig {
+            workers: 1,
+            max_active: 1,
+            max_idle_per_lane: 2,
+            idle_ttl: Duration::from_secs(30),
+            ..Default::default()
+        };
         config.max_memory_bytes = config.max_heap_bytes * 3;
         let first = revision("first");
         let second = revision("second");
@@ -1238,11 +1248,13 @@ mod tests {
     #[tokio::test]
     #[ntest::timeout(20000)]
     async fn revision_affinity_avoids_warming_same_function_on_every_worker() {
-        let mut config = EngineConfig::default();
-        config.workers = 4;
-        config.max_active = 4;
-        config.max_idle_per_lane = 1;
-        config.idle_ttl = Duration::from_secs(30);
+        let mut config = EngineConfig {
+            workers: 4,
+            max_active: 4,
+            max_idle_per_lane: 1,
+            idle_ttl: Duration::from_secs(30),
+            ..Default::default()
+        };
         config.max_memory_bytes = config.max_heap_bytes * 2;
         let rev = revision("sticky");
         let expected = config.heap_soft_bytes + rev.byte_len();
@@ -1266,11 +1278,13 @@ mod tests {
     #[tokio::test]
     #[ntest::timeout(20000)]
     async fn memory_pressure_evicts_local_warm_lru_before_rejecting_cold_function() {
-        let mut config = EngineConfig::default();
-        config.workers = 1;
-        config.max_active = 1;
-        config.max_idle_per_lane = 2;
-        config.idle_ttl = Duration::from_secs(30);
+        let mut config = EngineConfig {
+            workers: 1,
+            max_active: 1,
+            max_idle_per_lane: 2,
+            idle_ttl: Duration::from_secs(30),
+            ..Default::default()
+        };
         // Two idle isolates plus one running isolate; a third cold CALL must evict LRU.
         let artifact = revision("a").byte_len();
         config.max_memory_bytes =
@@ -1291,11 +1305,13 @@ mod tests {
     #[tokio::test]
     #[ntest::timeout(20000)]
     async fn warm_reuse_under_memory_pressure_evicts_other_idle_without_panic() {
-        let mut config = EngineConfig::default();
-        config.workers = 2;
-        config.max_active = 2;
-        config.max_idle_per_lane = 2;
-        config.idle_ttl = Duration::from_secs(30);
+        let mut config = EngineConfig {
+            workers: 2,
+            max_active: 2,
+            max_idle_per_lane: 2,
+            idle_ttl: Duration::from_secs(30),
+            ..Default::default()
+        };
         let mut idle_revs = revisions_for_worker(0, 2, 2);
         let warm = idle_revs.pop().expect("two worker-0 revisions");
         let victim = idle_revs.pop().expect("two worker-0 revisions");
@@ -1398,11 +1414,13 @@ mod tests {
     #[tokio::test]
     #[ntest::timeout(20000)]
     async fn memory_pressure_evicts_remote_warm_lru_before_rejecting_cold_function() {
-        let mut config = EngineConfig::default();
-        config.workers = 2;
-        config.max_active = 2;
-        config.max_idle_per_lane = 1;
-        config.idle_ttl = Duration::from_secs(30);
+        let mut config = EngineConfig {
+            workers: 2,
+            max_active: 2,
+            max_idle_per_lane: 1,
+            idle_ttl: Duration::from_secs(30),
+            ..Default::default()
+        };
         // Enough for one isolate; the second CALL must steal the other worker's idle LRU.
         config.max_memory_bytes = config.max_heap_bytes + 4096;
         let limit = config.max_memory_bytes;
@@ -1433,11 +1451,13 @@ mod tests {
     #[tokio::test]
     #[ntest::timeout(20000)]
     async fn instance_census_tracks_idle_isolate_after_success() {
-        let mut config = EngineConfig::default();
-        config.workers = 1;
-        config.max_active = 1;
-        config.max_idle_per_lane = 1;
-        config.idle_ttl = Duration::from_secs(30);
+        let config = EngineConfig {
+            workers: 1,
+            max_active: 1,
+            max_idle_per_lane: 1,
+            idle_ttl: Duration::from_secs(30),
+            ..Default::default()
+        };
         let engine = FunctionEngine::new(config).unwrap();
         engine
             .invoke(invocation(revision("census"), 0, 9), Arc::new(NoopHost))
@@ -1460,12 +1480,14 @@ mod tests {
     #[tokio::test]
     #[ntest::timeout(20000)]
     async fn invocation_limit_rotates_old_isolate_instead_of_retaining_it_forever() {
-        let mut config = EngineConfig::default();
-        config.workers = 1;
-        config.max_active = 1;
-        config.max_idle_per_lane = 1;
-        config.max_invocations_per_instance = 2;
-        config.idle_ttl = Duration::from_secs(30);
+        let config = EngineConfig {
+            workers: 1,
+            max_active: 1,
+            max_idle_per_lane: 1,
+            max_invocations_per_instance: 2,
+            idle_ttl: Duration::from_secs(30),
+            ..Default::default()
+        };
         let engine = FunctionEngine::new(config).unwrap();
         let rev = revision("rotation");
 

@@ -175,15 +175,6 @@ impl ReplayLog {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn begin(&self, user_id: Option<&UserId>, table_id: &TableId) {
-        let mut inner = self.inner.lock();
-        inner.begin(ScopeKey {
-            user_id: user_id.cloned(),
-            table_id: table_id.clone(),
-        });
-    }
-
     /// A recreated or moved table must never inherit an earlier replay buffer.
     pub(crate) fn bind_domain(
         &self,

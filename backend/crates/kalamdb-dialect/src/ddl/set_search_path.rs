@@ -25,14 +25,14 @@ impl SetSearchPathStatement {
             return Err("Expected SET search_path statement".to_string());
         }
         let rest = rest["SEARCH_PATH".len()..].trim_start();
-        let rest = if rest.to_ascii_uppercase().starts_with("TO ") {
+        let rest = if rest.len() >= 3 && rest[..3].eq_ignore_ascii_case("TO ") {
             rest[3..].trim_start()
-        } else if rest.starts_with('=') {
-            rest[1..].trim_start()
+        } else if let Some(rest) = rest.strip_prefix('=') {
+            rest.trim_start()
         } else {
             return Err("Expected TO or = after SET search_path".to_string());
         };
-        if rest.to_ascii_uppercase() == "DEFAULT" {
+        if rest.eq_ignore_ascii_case("DEFAULT") {
             return Ok(Self {
                 schemas: vec![SchemaId::new("default")],
             });

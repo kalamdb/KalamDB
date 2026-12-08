@@ -18,7 +18,7 @@ use kalamdb_store::StorageBackend;
 use super::{new_schemas_store, schemas_arrow_schema, SchemasStore};
 use crate::{
     error::{SystemError, SystemResultExt},
-    providers::base::{deferred_system_scan, extract_filter_value},
+    providers::base::{deferred_system_scan, extract_filter_value, DeferredSystemScanArgs},
 };
 
 /// System.tables table provider using consolidated store with versioning
@@ -402,23 +402,23 @@ impl datafusion::datasource::TableProvider for SchemasTableProvider {
         kalamdb_session_datafusion::check_system_table_access(state, &table_id)
             .map_err(|error| datafusion::error::DataFusionError::Plan(error.to_string()))?;
         let provider = self.clone();
-        deferred_system_scan(
+        deferred_system_scan(DeferredSystemScanArgs {
             state,
-            schemas_arrow_schema(),
+            schema: schemas_arrow_schema(),
             projection,
             filters,
             limit,
-            kalamdb_commons::SystemTable::Schemas.table_name().to_string(),
-            "simple_system_scan",
-            true,
-            Arc::new(move |filters, limit| {
+            table_name: kalamdb_commons::SystemTable::Schemas.table_name().to_string(),
+            source_name: "simple_system_scan",
+            apply_filter_limit: true,
+            read: Arc::new(move |filters, limit| {
                 provider.scan_to_batch_filtered(filters, limit).map_err(|error| {
                     datafusion::error::DataFusionError::Execution(format!(
                         "Failed to build schemas batch: {error}"
                     ))
                 })
             }),
-        )
+        })
         .await
     }
 }

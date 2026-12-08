@@ -151,19 +151,32 @@ pub struct CatalogTypeField {
 
 impl kalamdb_commons::KSerializable for CatalogTypeField {}
 
+/// Constructor inputs for [`CatalogTypeField::new`].
+pub struct CatalogTypeFieldInit {
+    pub type_id: TypeId,
+    pub name: String,
+    pub ordinal: i32,
+    pub field_type_id: Option<TypeId>,
+    pub data_type: Option<KalamDataType>,
+    pub type_name: String,
+    pub is_array: bool,
+    pub not_null: bool,
+    pub nonempty: bool,
+}
+
 impl CatalogTypeField {
-    pub fn new(
-        type_id: TypeId,
-        name: impl Into<String>,
-        ordinal: i32,
-        field_type_id: Option<TypeId>,
-        data_type: Option<KalamDataType>,
-        type_name: impl Into<String>,
-        is_array: bool,
-        not_null: bool,
-        nonempty: bool,
-    ) -> Result<Self, String> {
-        let name = name.into();
+    pub fn new(init: CatalogTypeFieldInit) -> Result<Self, String> {
+        let CatalogTypeFieldInit {
+            type_id,
+            name,
+            ordinal,
+            field_type_id,
+            data_type,
+            type_name,
+            is_array,
+            not_null,
+            nonempty,
+        } = init;
         let slot = if ordinal > 0 { ordinal } else { 1 };
         let type_field_id = TypeFieldId::from_slot(&type_id, slot)
             .or_else(|_| TypeFieldId::new(&type_id, &name))?;
@@ -173,7 +186,7 @@ impl CatalogTypeField {
             name,
             ordinal,
             field_type_id,
-            type_name: type_name.into(),
+            type_name,
             is_array,
             not_null,
             nonempty,
@@ -263,21 +276,21 @@ impl CatalogTypeField {
         column: &kalamdb_commons::schemas::ColumnDefinition,
     ) -> Result<Self, String> {
         let ordinal = i32::try_from(column.ordinal_position).unwrap_or(i32::MAX);
-        let mut field = Self::new(
-            type_id.clone(),
-            column.column_name.clone(),
+        let mut field = Self::new(CatalogTypeFieldInit {
+            type_id: type_id.clone(),
+            name: column.column_name.clone(),
             ordinal,
-            column.named_type_id().cloned(),
-            if column.named_type_id().is_some() {
+            field_type_id: column.named_type_id().cloned(),
+            data_type: if column.named_type_id().is_some() {
                 None
             } else {
                 Some(column.data_type())
             },
-            column.logical_type.peel_list().sql_name(),
-            column.is_array(),
-            !column.is_nullable,
-            false,
-        )?;
+            type_name: column.logical_type.peel_list().sql_name().to_string(),
+            is_array: column.is_array(),
+            not_null: !column.is_nullable,
+            nonempty: false,
+        })?;
         field.element_nullable = column.element_nullable();
         Ok(field)
     }

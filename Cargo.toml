@@ -68,7 +68,7 @@ members = [
 exclude = ["benchv2"]
 
 [workspace.package]
-version = "0.9.0"
+version = "0.9.1"
 edition = "2021"
 rust-version = "1.99.1"
 authors = ["KalamDB Team"]
@@ -79,7 +79,7 @@ repository = "https://github.com/kalamdb/KalamDB"
 [workspace.dependencies]
 # Serialization
 serde = { version = "1.0.229", features = ["derive", "rc"] }
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 handlebars = "6.4.4"
 
 # Error handling
@@ -94,10 +94,12 @@ tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "
 tokio-netem = "0.1.1"
 tokio-stream = { version = "0.1.19", features = ["net"] }
 
-# HTTP client (with HTTP/2 support). 0.12 matches object_store 0.13 / openidconnect 4.
+# HTTP client (with HTTP/2 support). Stay on 0.12: openidconnect 4 and oauth2 5
+# expose reqwest 0.12 in their public client. object_store 0.14 and testcontainers
+# 0.27 already require reqwest 0.13, so the lock contains both. Moving this pin
+# to 0.13 does not drop the 0.12 copy.
 # rustls-tls-native-roots-no-provider uses the process rustls CryptoProvider (aws-lc-rs)
-# instead of compiling ring as the default provider. Matches object_store's native-roots
-# path so we do not also compile webpki-roots 1.x.
+# instead of compiling ring as the default provider.
 # Note: native-tls requires OpenSSL which is difficult to cross-compile for aarch64
 reqwest = { version = "0.12.28", default-features = false, features = ["json", "rustls-tls-native-roots-no-provider", "http2", "multipart", "stream"] }
 hyper = { version = "1.11.1", default-features = false, features = ["client", "http1"] }
@@ -117,7 +119,7 @@ rustls-webpki = { version = "0.103.17", default-features = false }
 ctor = "1.0.14"
 
 # Time handling
-croner = "5.0.0"
+croner = "5.0.1"
 chrono-tz = "0.10"
 chrono = { version = "0.4.45", features = ["serde"] }
 
@@ -143,7 +145,7 @@ datafusion-common = { version = "56.0.0", default-features = false }
 datafusion-expr = { version = "56.0.0" }
 datafusion-functions-json = { path = "third_party/datafusion-functions-json" }
 jiter = "0.17.0"
-paste = "1.0.15"
+pastey = "0.1.1"
 sqlparser = { version = ">=0.63.0, <0.64.0" }
 parquet = { version = ">=60.1.0", default-features = false, features = ["snap", "zstd", "arrow", "async"] }
 
@@ -151,14 +153,14 @@ parquet = { version = ">=60.1.0", default-features = false, features = ["snap", 
 # Cookies, routing macros, HTTP/2, and WebSocket stay on. The three default
 # content-encoding crates are not used; responses are not wrapped in
 # actix_web::middleware::Compress. actix-ws still enables the `ws` feature.
-actix-web = { version = "4.20.0", default-features = false, features = ["macros", "cookies", "http2", "unicode", "compat", "ws"] }
+actix-web = { version = "4.21.0", default-features = false, features = ["macros", "cookies", "http2", "unicode", "compat", "ws"] }
 actix-ws = "0.4.1"
 actix-cors = "0.7.2"
 # actix-web / actix-server depend on actix-rt with default-features = false.
 # Pin net+signal here and depend on this crate from kalamdb-api so unification
 # enables TcpStream and Unix signal handlers.
 actix-rt = { version = "2.16.0", features = ["macros", "net", "signal"] }
-actix-files = "0.7.5"
+actix-files = "0.7.6"
 actix-multipart = "0.8.9"
 
 # UUID generation. v4/v7 require randomness; browser wasm has no getrandom,
@@ -178,11 +180,11 @@ openidconnect = { version = "4.1.0", default-features = false, features = ["reqw
 
 # Configuration
 toml = "1.1.2"
-dotenv = "0.15"
+dotenvy = "0.15"
 
 # CLI tools
-clap = { version = "4.6.9", features = ["derive", "color"] }
-console = { version = "0.16.6", default-features = false, features = ["unicode-width"] }
+clap = { version = "4.6.10", features = ["derive", "color"] }
+console = { version = "0.16.7", default-features = false, features = ["unicode-width"] }
 humantime = "2.4.0"
 # 19.0.0 uses cfg_select!, which is stable on the 1.99.1 MSRV.
 rustyline = { version = "19.0.0" }
@@ -190,7 +192,7 @@ shlex = "2.0.1"
 
 # System
 num_cpus = "1.16"
-sysinfo = { version = "0.40.4", default-features = false, features = ["system", "disk"] }
+sysinfo = { version = "0.40.5", default-features = false, features = ["system", "disk"] }
 hostname = "0.4"
 
 # Testing
@@ -203,11 +205,14 @@ testcontainers-modules = { version = "0.15.0", default-features = false, feature
 criterion = { version = "0.8.2", features = ["html_reports"] }
 
 # Raft consensus
-openraft = { version = "0.10.1", default-features = false, features = ["serde", "tokio-rt"] }
+openraft = { version = "0.10.2", default-features = false, features = ["serde", "tokio-rt"] }
 rmp = "0.8"
 rmp-serde = "1.3"
 
 # gRPC for Raft network layer
+axum = { version = "0.8.9", default-features = false }
+http = "1.6.0"
+tower = { version = "0.5.3", features = ["util"] }
 tonic = { version = "0.14.9" }
 tonic-prost = "0.14.9"
 tonic-build = "0.14.9"
@@ -217,7 +222,7 @@ prost-types = "0.14.6"
 # Additional dependencies
 bcrypt = "0.19.3"
 rand = "0.10.4"
-rcgen = "0.14.10"
+rcgen = "0.14.11"
 x509-parser = "0.18.1"
 kalamdb-commons = { path = "backend/crates/kalamdb-commons", default-features = false }
 kalamdb-serialization = { path = "backend/crates/kalamdb-serialization"}
@@ -243,7 +248,7 @@ fern = "0.7"
 indicatif = "0.18.6"
 rpassword = "7.5.5"
 dirs = "7.0.0"
-term_size = "0.3"
+terminal_size = "0.4"
 crossterm = "0.29.0"
 assert_cmd = "2.2.2"
 predicates = "3.1.4"
@@ -257,11 +262,11 @@ regex = "1.13.2"
 dashmap = "6.2.1"
 arc-swap = "1.9.5"
 smallvec = "1.16.6"
-pgwire = { version = "0.42.3", default-features = false, features = ["server-api-aws-lc-rs", "pg-type-chrono"] }
+pgwire = { version = "0.43.0", default-features = false, features = ["server-api-aws-lc-rs", "pg-type-chrono"] }
 bytes = "1.12.2"
 http-body = "1.1.0"
 http-body-util = "0.1.5"
-cc = "1.11.3"
+cc = "1.13.0"
 proc-macro2 = "1.0.107"
 quote = "1.0.47"
 syn = { version = "3.0.10", features = ["full", "extra-traits"] }
@@ -276,7 +281,7 @@ parking_lot = "0.13"
 tokio-util = "0.7.20"
 hex = "0.4"
 hmac = "0.13.0"
-sha2 = "0.11.1"
+sha2 = "0.11.3"
 oxc_allocator = "=0.159.0"
 oxc_ast = "=0.159.0"
 oxc_parser = "=0.159.0"
@@ -284,18 +289,20 @@ oxc_span = "=0.159.0"
 storekey = "0.11"
 moka = { version = "0.12.16", features = ["future", "sync"] }
 ntest = "0.10.0"
-ipnet = "2.12.2"
+ipnet = "2.12.3"
 wasm-bindgen = { version = "0.2.130" }
+wasm-bindgen-test = "0.3.50"
 wasm-bindgen-futures = { version = "0.4.80" }
 js-sys = { version = "0.3.105" }
 libc = "0.2.191"
 libmimalloc-sys = { version = "0.1.49", features = ["extended"] }
+mimalloc = { version = "0.1.52", default-features = false, features = ["no_thp"] }
 web-sys = { version = "0.3.106" }
 tsify = { version = "0.5.6", default-features = false, features = ["js"] }
 serde-wasm-bindgen = "0.6.5"
 flate2 = "1.1.11"
 tar = "0.4.46"
-zip = { version = "9.8.2", default-features = false, features = ["deflate"] }
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 miniz_oxide = "0.9.1"
 flutter_rust_bridge = "=2.13.0"
 rust-embed = { version = "8.14.0", features = ["compression", "include-exclude"] }
@@ -307,11 +314,11 @@ kalamdb-server = { path = "backend", default-features = false }
 pgrx = "=0.18.1"
 pgrx-bench = "=0.18.1"
 pgrx-tests = "=0.18.1"
-tokio-postgres = "0.7.18"
+tokio-postgres = "0.7.19"
 
 # Tracing / observability
 tracing = "0.1"
-v8 = "152.2.0"
+v8 = "158.0.0"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json", "fmt"] }
 tracing-actix-web = "0.7.26"
 tracing-log = "0.2"

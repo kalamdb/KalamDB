@@ -26,7 +26,7 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    data_apply::{apply_data_entry, DataWatermark},
+    data_apply::{apply_data_entry, ApplyDataEntryParams, DataWatermark},
     decode, encode, ApplyResult, KalamStateMachine, PendingBuffer, PendingCommand,
     StateMachineSnapshot,
 };
@@ -463,12 +463,14 @@ impl KalamStateMachine for SharedDataStateMachine {
 
     async fn apply(&self, index: u64, term: u64, command: &[u8]) -> Result<ApplyResult, RaftError> {
         apply_data_entry(
-            "SharedDataStateMachine",
-            self.shard,
-            self.watermark(),
-            index,
-            term,
-            command,
+            ApplyDataEntryParams {
+                label: "SharedDataStateMachine",
+                shard: self.shard,
+                watermark: self.watermark(),
+                index,
+                term,
+                command,
+            },
             Self::decode_apply_command,
             |cmd| cmd.required_meta_index(),
             |cmd| cmd.row_slot_count(),
@@ -570,12 +572,14 @@ mod tests {
 
     struct TransactionBatchSharedApplier;
 
+    type ActorRecords = Arc<Mutex<Vec<(OperationKind, Option<UserId>)>>>;
+
     struct RecordingSharedDataApplier {
-        actor_records: Arc<Mutex<Vec<(OperationKind, Option<UserId>)>>>,
+        actor_records: ActorRecords,
     }
 
     impl RecordingSharedDataApplier {
-        fn new(actor_records: Arc<Mutex<Vec<(OperationKind, Option<UserId>)>>>) -> Self {
+        fn new(actor_records: ActorRecords) -> Self {
             Self { actor_records }
         }
     }

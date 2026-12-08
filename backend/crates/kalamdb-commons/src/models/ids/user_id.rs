@@ -229,6 +229,10 @@ impl StorageKey for UserId {
     }
 }
 
+// KSerializable implementation for EntityStore support
+#[cfg(feature = "serialization")]
+impl crate::serialization::KSerializable for UserId {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -325,7 +329,3 @@ mod tests {
         assert!(result.is_err());
     }
 }
-
-// KSerializable implementation for EntityStore support
-#[cfg(feature = "serialization")]
-impl crate::serialization::KSerializable for UserId {}

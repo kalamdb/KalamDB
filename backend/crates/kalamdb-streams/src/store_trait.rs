@@ -7,6 +7,19 @@ use kalamdb_commons::{
 
 use crate::error::Result;
 
+/// Cursor, TTL, and paging controls for ordered stream log walks.
+#[derive(Debug, Clone, Copy)]
+pub struct WalkOrderedParams<'a> {
+    pub user_id: &'a UserId,
+    pub start_time: u64,
+    pub end_time: u64,
+    pub start_seq: Option<i64>,
+    pub ttl_ms: Option<u64>,
+    pub now_ms: u64,
+    pub page_rows: usize,
+    pub max_rows: Option<usize>,
+}
+
 /// Stream log storage trait.
 pub trait StreamLogStore: Send + Sync {
     fn append_rows(

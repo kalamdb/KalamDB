@@ -46,7 +46,7 @@ web-sys = { workspace = true, features = [
 [dev-dependencies]
 js-sys = { workspace = true }
 wasm-bindgen = { workspace = true }
-wasm-bindgen-test = "0.3.50"
+wasm-bindgen-test = { workspace = true }
 
 [[test]]
 name = "wasm_integration"

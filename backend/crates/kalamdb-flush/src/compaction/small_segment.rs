@@ -253,13 +253,13 @@ pub async fn compact_small_segments(
     let storage_cached = &context.storage_cached;
     let schema_context = context.schema_context();
     let older_segments = load_older_segments_for_selection(
-        &manifest_service,
+        manifest_service,
         table_id,
         user_id,
         selection.older_segment_count,
     )?;
     let latest_versions = collect_latest_versions(
-        &storage_cached,
+        storage_cached,
         table_type,
         table_id,
         user_id,
@@ -269,7 +269,7 @@ pub async fn compact_small_segments(
     .await?;
 
     let preserve_deleted_keys = find_deleted_keys_that_mask_older_cold_rows(
-        &storage_cached,
+        storage_cached,
         table_type,
         table_id,
         user_id,
@@ -280,7 +280,7 @@ pub async fn compact_small_segments(
     .await?;
 
     let write_result = write_compacted_winners(
-        &storage_cached,
+        storage_cached,
         table_type,
         table_id,
         user_id,

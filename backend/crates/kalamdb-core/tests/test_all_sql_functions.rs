@@ -254,7 +254,7 @@ async fn test_current_role_in_where_clause() {
     let batches = result.collect().await.unwrap();
 
     // Should return 1 row (condition is true)
-    assert!(batches.len() > 0 && batches[0].num_rows() > 0);
+    assert!(!batches.is_empty() && batches[0].num_rows() > 0);
 }
 
 #[tokio::test]
@@ -269,7 +269,7 @@ async fn test_multiple_functions_in_where() {
     let batches = result.collect().await.unwrap();
 
     // Both conditions are true
-    assert!(batches.len() > 0 && batches[0].num_rows() > 0);
+    assert!(!batches.is_empty() && batches[0].num_rows() > 0);
 }
 
 // ============================================================================
@@ -494,7 +494,7 @@ async fn test_context_function_in_subquery() {
         .unwrap();
     let batches = result.collect().await.unwrap();
 
-    assert!(batches.len() > 0);
+    assert!(!batches.is_empty());
 }
 
 #[tokio::test]
@@ -508,7 +508,7 @@ async fn test_id_function_in_subquery() {
         .unwrap();
     let batches = result.collect().await.unwrap();
 
-    assert!(batches.len() > 0);
+    assert!(!batches.is_empty());
     assert!(batches[0].num_rows() > 0);
 }
 
@@ -566,6 +566,6 @@ async fn test_example_mixed_functions() {
         .unwrap();
     let batches = result.collect().await.unwrap();
 
-    assert!(batches.len() > 0);
+    assert!(!batches.is_empty());
     assert!(batches[0].num_rows() > 0);
 }
