@@ -11,13 +11,26 @@ use std::sync::{
 };
 
 use dashmap::DashMap;
-use kalamdb_commons::{models::schemas::TableDefinition, schemas::serial_sequence_name, TableId};
+use kalamdb_commons::{
+    models::schemas::{TableDefinition, TableType},
+    schemas::serial_sequence_name,
+    Role, TableId,
+};
+use kalamdb_session::{
+    can_write_shared_table, can_write_stream_table, can_write_user_table, is_admin_role,
+};
 
 use crate::error::KalamDbError;
 
 struct SerialColumn {
     table_id: TableId,
     sequence_name: String,
+}
+
+#[derive(Clone)]
+struct SerialSequenceTarget {
+    table_id: TableId,
+    table_type: TableType,
 }
 
 fn counters() -> &'static DashMap<TableId, AtomicI32> {
@@ -30,8 +43,8 @@ fn by_column() -> &'static DashMap<String, SerialColumn> {
     BY_COLUMN.get_or_init(DashMap::new)
 }
 
-fn by_sequence() -> &'static DashMap<String, TableId> {
-    static BY_SEQUENCE: OnceLock<DashMap<String, TableId>> = OnceLock::new();
+fn by_sequence() -> &'static DashMap<String, SerialSequenceTarget> {
+    static BY_SEQUENCE: OnceLock<DashMap<String, SerialSequenceTarget>> = OnceLock::new();
     BY_SEQUENCE.get_or_init(DashMap::new)
 }
 
@@ -74,7 +87,13 @@ pub(crate) fn remember_serial_columns(table: &TableDefinition) {
                 sequence_name: sequence_name.clone(),
             },
         );
-        by_sequence().insert(sequence_name, table_id.clone());
+        by_sequence().insert(
+            sequence_name,
+            SerialSequenceTarget {
+                table_id: table_id.clone(),
+                table_type: table.table_type,
+            },
+        );
     }
 }
 
@@ -144,15 +163,37 @@ pub(crate) fn serial_sequence_for_regclass(
 ///
 /// `is_called` means the next generated id is `value + 1`. Directus uses that two-argument form.
 pub(crate) fn set_serial_sequence(
+    role: Role,
     sequence_name: &str,
     last_value: i64,
     is_called: bool,
 ) -> Result<(), KalamDbError> {
-    let Some(table_id) = by_sequence().get(sequence_name).map(|entry| entry.clone()) else {
+    // Sequence counters are process-wide rather than scoped to one user's rows. Reject ordinary
+    // sessions before resolving the supplied name so they cannot mutate or enumerate counters.
+    if !is_admin_role(role) {
+        return Err(KalamDbError::PermissionDenied(
+            "setval requires dba or system role".to_string(),
+        ));
+    }
+
+    let Some(target) = by_sequence().get(sequence_name).map(|entry| entry.clone()) else {
         return Err(KalamDbError::InvalidOperation(format!(
             "serial sequence {sequence_name} does not exist"
         )));
     };
+    let can_write_target = match target.table_type {
+        TableType::User => can_write_user_table(role),
+        TableType::Shared => can_write_shared_table(role),
+        TableType::Stream => can_write_stream_table(role),
+        // System tables are read-only through SQL, including for administrative sessions.
+        TableType::System => false,
+    };
+    if !can_write_target {
+        return Err(KalamDbError::PermissionDenied(format!(
+            "setval is not allowed for table {}",
+            target.table_id
+        )));
+    }
     let next = if is_called {
         last_value.checked_add(1)
     } else {
@@ -171,7 +212,7 @@ pub(crate) fn set_serial_sequence(
     if next <= 0 {
         return Err(KalamDbError::InvalidOperation("serial value must be positive".to_string()));
     }
-    counters().insert(table_id, AtomicI32::new(next));
+    counters().insert(target.table_id, AtomicI32::new(next));
     Ok(())
 }
 
@@ -283,10 +324,19 @@ mod tests {
         let sequence = serial_sequence_for_regclass(Some("directus"), "\"articles\"", "id")
             .expect("quoted table name");
         assert_eq!(sequence, "directus.articles_id_seq");
-        set_serial_sequence(&sequence, 101_111, true).expect("setval");
+        set_serial_sequence(Role::Dba, &sequence, 101_111, true).expect("setval");
         assert_eq!(next_serial_id(&table.table_id()).expect("next"), 101_112);
         forget_serial_columns(&table.table_id());
         assert!(serial_sequence_for(Some("directus"), "articles", "id").is_none());
+    }
+
+    #[test]
+    fn setval_rejects_non_admin_sessions_before_sequence_lookup() {
+        for role in [Role::Anonymous, Role::User, Role::Service] {
+            let error = set_serial_sequence(role, "directus.articles_id_seq", 101_111, true)
+                .expect_err("non-admin setval must be denied");
+            assert!(matches!(error, KalamDbError::PermissionDenied(_)));
+        }
     }
 
     #[test]

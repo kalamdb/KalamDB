@@ -2,7 +2,8 @@
 //!
 //! Directus resets an explicit integer primary key with
 //! `SELECT SETVAL(pg_get_serial_sequence(...), MAX(id))`. The two-argument form sets the last
-//! value and the next generated id is one past it.
+//! value and the next generated id is one past it. Resetting a process-wide counter is an
+//! administrative operation, so the caller must have a DBA or System session.
 
 use datafusion::{
     arrow::array::{Array, Int32Array, Int64Array},
@@ -10,9 +11,15 @@ use datafusion::{
     logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature},
     scalar::ScalarValue,
 };
-use kalamdb_commons::arrow_utils::{arrow_utf8, ArrowDataType};
+use kalamdb_commons::{
+    arrow_utils::{arrow_utf8, ArrowDataType},
+    Role,
+};
 
-use super::scalar::{bool_at, cached_aliases, cached_signature, text_at, user_defined_volatile};
+use super::{
+    scalar::{bool_at, cached_aliases, cached_signature, text_at, user_defined_volatile},
+    session_context::session_user,
+};
 use crate::sql::serial_sequence::set_serial_sequence;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
@@ -52,20 +59,25 @@ impl ScalarUDFImpl for SetvalFunction {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DataFusionResult<ColumnarValue> {
+        let role = session_user(&args, "SETVAL()")?.role;
         let scalar_inputs = args.args.iter().all(|arg| matches!(arg, ColumnarValue::Scalar(_)));
         if scalar_inputs {
-            let value = apply_setval(&args, 0)?;
+            let value = apply_setval(&args, 0, role)?;
             return Ok(ColumnarValue::Scalar(ScalarValue::Int64(value)));
         }
         let mut values = Vec::with_capacity(args.number_rows);
         for row in 0..args.number_rows {
-            values.push(apply_setval(&args, row)?);
+            values.push(apply_setval(&args, row, role)?);
         }
         Ok(ColumnarValue::Array(std::sync::Arc::new(Int64Array::from(values))))
     }
 }
 
-fn apply_setval(args: &ScalarFunctionArgs, row: usize) -> DataFusionResult<Option<i64>> {
+fn apply_setval(
+    args: &ScalarFunctionArgs,
+    row: usize,
+    role: Role,
+) -> DataFusionResult<Option<i64>> {
     let name = text_at(&args.args[0], row)?;
     let value = i64_at(&args.args[1], row)?;
     let (Some(name), Some(value)) = (name, value) else {
@@ -76,7 +88,7 @@ fn apply_setval(args: &ScalarFunctionArgs, row: usize) -> DataFusionResult<Optio
     } else {
         true
     };
-    set_serial_sequence(name, value, is_called)
+    set_serial_sequence(role, name, value, is_called)
         .map_err(|error| DataFusionError::Execution(error.to_string()))?;
     Ok(Some(value))
 }

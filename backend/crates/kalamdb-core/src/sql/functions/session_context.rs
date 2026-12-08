@@ -10,7 +10,7 @@ use kalamdb_session_datafusion::SessionUserContext;
 
 use super::scalar::{arity, scalar_udf, utf8_scalar, zero_arg_stable};
 
-fn session_user<'a>(
+pub(super) fn session_user<'a>(
     args: &'a ScalarFunctionArgs,
     function: &str,
 ) -> Result<&'a SessionUserContext, DataFusionError> {
