@@ -247,39 +247,45 @@ fn tail_has_separator_or_eof(mut tail: &str) -> bool {
 }
 
 /// sqlparser statement spans can start at the table name and omit `CREATE TABLE`.
-/// Pull the slice back to the previous statement boundary when that prefix is real SQL.
-fn include_statement_prefix(sql: &str, span_start: usize) -> usize {
-    let prefix = sql[..span_start].trim_end();
-    let boundary = prefix.rfind(';').map(|index| index + 1).unwrap_or(0);
-    let missing = sql[boundary..span_start].trim();
-    if missing.is_empty() || is_comment_only(missing) {
+/// Pull the slice back to the end of the previous statement when that prefix is real SQL.
+///
+/// `prev_end` is the byte offset where the previous statement's span ended (0 for the
+/// first statement). Separators and comments between the two statements are skipped,
+/// so a `;` inside a comment is never mistaken for a statement boundary.
+fn include_statement_prefix(sql: &str, prev_end: usize, span_start: usize) -> usize {
+    if prev_end >= span_start {
         return span_start;
     }
-    let after_boundary = &sql[boundary..];
-    let trimmed = after_boundary.trim_start();
-    boundary + (after_boundary.len() - trimmed.len())
+    let gap = &sql[prev_end..span_start];
+    let missing = skip_separators_and_comments(gap);
+    if missing.trim().is_empty() {
+        return span_start;
+    }
+    prev_end + (gap.len() - missing.len())
 }
 
-fn is_comment_only(text: &str) -> bool {
-    let mut rest = text.trim_start();
-    while !rest.is_empty() {
-        if let Some(after) = rest.strip_prefix("--") {
-            rest = match after.find('\n') {
-                Some(index) => after[index + 1..].trim_start(),
+/// Skip leading whitespace, `;` separators, and complete comments.
+fn skip_separators_and_comments(mut text: &str) -> &str {
+    loop {
+        text = text.trim_start_matches(|ch: char| ch.is_whitespace() || ch == ';');
+        if let Some(rest) = text.strip_prefix("--") {
+            text = match rest.find('\n') {
+                Some(index) => &rest[index + 1..],
                 None => "",
             };
             continue;
         }
-        if let Some(after) = rest.strip_prefix("/*") {
-            let Some(index) = after.find("*/") else {
-                return false;
-            };
-            rest = after[index + 2..].trim_start();
-            continue;
+        if let Some(rest) = text.strip_prefix("/*") {
+            match rest.find("*/") {
+                Some(index) => {
+                    text = &rest[index + 2..];
+                    continue;
+                },
+                None => return text,
+            }
         }
-        return false;
+        return text;
     }
-    true
 }
 
 fn parse_batch_with_sqlparser(sql: &str) -> Result<Vec<ParsedExecutionStatement>, BatchParseError> {
@@ -292,11 +298,13 @@ fn parse_batch_with_sqlparser(sql: &str) -> Result<Vec<ParsedExecutionStatement>
 
     let line_starts = line_start_offsets(sql);
     let mut parsed = Vec::with_capacity(statements.len());
+    let mut prev_end = 0usize;
 
     for statement in statements {
         let (span_start, end) = byte_range_for_span(sql, &line_starts, statement.span())
             .ok_or_else(|| BatchParseError::new("Failed to resolve sqlparser statement span"))?;
-        let start = include_statement_prefix(sql, span_start);
+        let start = include_statement_prefix(sql, prev_end, span_start);
+        prev_end = end;
         let raw_slice = sql[start..end].trim();
         if !raw_slice.ends_with(';') && !tail_has_separator_or_eof(&sql[end..]) {
             return Err(BatchParseError::new(
@@ -582,6 +590,16 @@ mod tests {
         assert_eq!(statements[0], "SELECT 1");
         assert_eq!(statements[1], "INSERT INTO demo VALUES (1, 'x')");
         assert_eq!(statements[2], "SELECT 3");
+    }
+
+    #[test]
+    fn parse_batch_statements_ignores_semicolons_in_comments_before_prefix() {
+        let sql = "SELECT 1; -- note; keep going\nCREATE VIEW v AS SELECT 1;\n/* a; b */ TRUNCATE t;";
+        let statements = parse_batch_statements(sql).unwrap();
+        assert_eq!(statements.len(), 3);
+        assert_eq!(statements[0], "SELECT 1");
+        assert_eq!(statements[1], "CREATE VIEW v AS SELECT 1");
+        assert_eq!(statements[2], "TRUNCATE t");
     }
 
     #[test]
