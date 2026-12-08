@@ -1,5 +1,5 @@
 #![expect(clippy::result_large_err)] // actix HttpResponse as Err
-use std::time::Instant;
+use std::{borrow::Cow, time::Instant};
 
 use actix_web::HttpResponse;
 use kalamdb_commons::models::UserId;
@@ -17,6 +17,8 @@ use super::{
     models::{ErrorCode, SqlResponse},
     request::took_ms,
 };
+
+pub(super) const MAX_SQL_BATCH_STATEMENTS: usize = 100;
 
 #[derive(Debug)]
 pub(super) struct ParsedExecutionStatement {
@@ -164,50 +166,25 @@ fn prepare_api_statement(
     })
 }
 
-pub(super) fn split_and_prepare_statements(
-    sql: &str,
+pub(super) fn split_sql_statements<'a>(
+    sql: &'a str,
     exec_ctx: &ExecutionContext,
-    sql_executor: &SqlExecutor,
     start_time: Instant,
-) -> Result<Vec<PreparedApiExecutionStatement>, HttpResponse> {
-    split_and_prepare_statements_with_depth(sql, exec_ctx, sql_executor, start_time, false)
-}
-
-pub(super) fn split_and_prepare_statements_light(
-    sql: &str,
-    exec_ctx: &ExecutionContext,
-    sql_executor: &SqlExecutor,
-    start_time: Instant,
-) -> Result<Vec<PreparedApiExecutionStatement>, HttpResponse> {
-    split_and_prepare_statements_with_depth(sql, exec_ctx, sql_executor, start_time, true)
-}
-
-fn split_and_prepare_statements_with_depth(
-    sql: &str,
-    exec_ctx: &ExecutionContext,
-    sql_executor: &SqlExecutor,
-    start_time: Instant,
-    light: bool,
-) -> Result<Vec<PreparedApiExecutionStatement>, HttpResponse> {
+) -> Result<Vec<Cow<'a, str>>, HttpResponse> {
     if let Some(single_statement) = fast_single_statement_sql(sql) {
-        return Ok(vec![prepare_api_statement(
-            single_statement,
-            exec_ctx,
-            sql_executor,
-            start_time,
-            light,
-        )?]);
+        return Ok(vec![Cow::Borrowed(single_statement)]);
     }
 
-    let raw_statements = kalamdb_sql::split_statements(sql).map_err(|err| {
-        let message = err.to_string();
-        HttpResponse::BadRequest().json(SqlResponse::error_for_privilege(
-            ErrorCode::BatchParseError,
-            &message,
-            took_ms(start_time),
-            exec_ctx.is_admin(),
-        ))
-    })?;
+    let raw_statements = kalamdb_sql::split_statements_with_limit(sql, MAX_SQL_BATCH_STATEMENTS)
+        .map_err(|err| {
+            let message = err.to_string();
+            HttpResponse::BadRequest().json(SqlResponse::error_for_privilege(
+                ErrorCode::BatchParseError,
+                &message,
+                took_ms(start_time),
+                exec_ctx.is_admin(),
+            ))
+        })?;
 
     if raw_statements.is_empty() {
         return Err(HttpResponse::BadRequest().json(SqlResponse::error_for_privilege(
@@ -218,10 +195,20 @@ fn split_and_prepare_statements_with_depth(
         )));
     }
 
+    Ok(raw_statements.into_iter().map(Cow::Owned).collect())
+}
+
+pub(super) fn prepare_statements(
+    raw_statements: &[Cow<'_, str>],
+    exec_ctx: &ExecutionContext,
+    sql_executor: &SqlExecutor,
+    start_time: Instant,
+    light: bool,
+) -> Result<Vec<PreparedApiExecutionStatement>, HttpResponse> {
     let mut prepared = Vec::with_capacity(raw_statements.len());
     let mut prepare_ctx = exec_ctx.clone();
 
-    for raw_statement in &raw_statements {
+    for raw_statement in raw_statements {
         let prepared_stmt =
             prepare_api_statement(raw_statement, &prepare_ctx, sql_executor, start_time, light)?;
 

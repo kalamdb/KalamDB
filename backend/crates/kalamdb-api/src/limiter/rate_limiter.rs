@@ -93,15 +93,24 @@ impl RateLimiter {
     /// this function returns, so the next call observes it without waiting.
     #[inline]
     pub fn check_query_rate(&self, user_id: &UserId) -> bool {
+        self.check_query_rate_cost(user_id, 1)
+    }
+
+    /// Check if a user can execute work costing `query_count` queries.
+    ///
+    /// The complete cost is acquired atomically, so rejected batches do not
+    /// consume a partial set of query tokens.
+    #[inline]
+    pub fn check_query_rate_cost(&self, user_id: &UserId, query_count: u32) -> bool {
         if let Some(window) = self.user_query_buckets.get(user_id) {
-            return window.try_acquire();
+            return window.try_acquire_many(query_count);
         }
 
         let max_queries = self.max_queries_per_sec;
         let window = self
             .user_query_buckets
             .get_with(user_id.clone(), || Arc::new(AtomicRateWindow::per_second(max_queries)));
-        window.try_acquire()
+        window.try_acquire_many(query_count)
     }
 
     /// Check if a user can create a new subscription
