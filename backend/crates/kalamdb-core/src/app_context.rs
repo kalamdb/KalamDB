@@ -422,12 +422,17 @@ impl AppContext {
             let heartbeat_interval =
                 Duration::from_secs(config.websocket.heartbeat_interval_secs.unwrap_or(5));
             let ws_max_connections = config.performance.max_connections;
-            let connection_registry = ConnectionsManager::with_max_connections(
+            let ws_max_connections_per_ip = config
+                .rate_limit
+                .enable_connection_protection
+                .then_some(config.rate_limit.max_connections_per_ip as usize);
+            let connection_registry = ConnectionsManager::with_connection_limits(
                 *node_id,
                 client_timeout,
                 auth_timeout,
                 heartbeat_interval,
                 ws_max_connections,
+                ws_max_connections_per_ip,
             );
 
             // Create slow query logger (Phase 11)
