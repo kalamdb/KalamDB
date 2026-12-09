@@ -14,11 +14,13 @@ export function getDb() {
 }
 
 export function sqlWithInlineParams(sql: string, params: unknown[]): string {
-  let compiled = sql;
-  for (let index = params.length; index >= 1; index -= 1) {
-    compiled = compiled.split(`$${index}`).join(sqlLiteral(params[index - 1]));
-  }
-  return compiled;
+  return sql.replace(/\$(\d+)/g, (placeholder, digits: string) => {
+    const index = Number(digits);
+    if (index < 1 || index > params.length) {
+      return placeholder;
+    }
+    return sqlLiteral(params[index - 1]);
+  });
 }
 
 function sqlLiteral(value: unknown): string {
