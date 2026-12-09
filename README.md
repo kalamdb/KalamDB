@@ -134,11 +134,8 @@ Java and Go SDKs are planned. Existing PostgreSQL drivers, including JDBC, can c
 
 - [Advanced realtime SQL](ROADMAP.md#advanced-realtime-sql) — live JOINs, GROUP BY and aggregates.
 - [Database branching and merging](ROADMAP.md#database-branching-and-merging) — isolated data and schema branches, review, rebase and merge back.
-- [Distributed database](ROADMAP.md#distributed-database) — configurable sharding, colocation and cross-group transactions.
 - [SDK ecosystem and local-first apps](ROADMAP.md#sdk-ecosystem-and-local-first-apps) — Java and Go SDKs, stronger offline sync and wider platform support.
 - [Search and AI](ROADMAP.md#search-and-ai) — full-text search, enhanced vector search and exploratory hybrid/graph queries.
-- [Serverless and cloud](ROADMAP.md#serverless-and-cloud) — fast startup and resource-efficient isolated instances.
-- [Security and operational maturity](ROADMAP.md#security-and-operational-maturity) — fine-grained policies, runtime limits and compatibility.
 - [Storage and query performance](ROADMAP.md#storage-and-query-performance) — streaming results and continued engine optimization.
 
 **[Explore the complete roadmap →](ROADMAP.md)** for feature details, architecture diagrams and tracking issues. These are development directions, not fixed release promises.
