@@ -1012,7 +1012,9 @@ mod tests {
     };
 
     use datafusion_common::ScalarValue;
-    use kalamdb_commons::{ArtifactId, FunctionModuleId, FunctionRevisionId, RoutineId};
+    use kalamdb_commons::{
+        ArtifactId, FunctionModuleId, FunctionRevisionId, Role, RoutineId, SchemaId, UserId,
+    };
     use tokio::sync::Notify;
     use tokio_util::sync::CancellationToken;
 
@@ -1584,5 +1586,152 @@ mod tests {
         assert_eq!(count(FunctionLifecycleKind::Created), 1, "{events:?}");
         assert_eq!(count(FunctionLifecycleKind::Idle), 1, "{events:?}");
         assert_eq!(count(FunctionLifecycleKind::Reused), 1, "{events:?}");
+    }
+
+    struct PrincipalHost {
+        actor: &'static str,
+        principal: &'static str,
+        role: Role,
+    }
+
+    impl FunctionHost for PrincipalHost {
+        fn sql(&self, _sql: &str, _params: &[RoutineValue]) -> crate::Result<RoutineValue> {
+            Ok(RoutineValue::new(ScalarValue::Null))
+        }
+        fn call(&self, _procedure: &str, _args: &[RoutineValue]) -> crate::Result<RoutineValue> {
+            Err(FunctionsError::Invalid("nested".into()))
+        }
+        fn publish(&self, _topic: &str, _payload: &RoutineValue) -> crate::Result<()> {
+            Ok(())
+        }
+        fn http_request_header(&self, _name: &str) -> crate::Result<Option<String>> {
+            Ok(None)
+        }
+        fn http_set_status(&self, _status: i32) -> crate::Result<()> {
+            Ok(())
+        }
+        fn http_set_header(&self, _name: &str, _value: &str) -> crate::Result<()> {
+            Ok(())
+        }
+        fn is_http_root(&self) -> bool {
+            false
+        }
+        fn metadata(&self) -> Option<crate::InvocationMetadata> {
+            Some(crate::InvocationMetadata {
+                actor: crate::ActorMeta {
+                    id: UserId::new(self.actor),
+                    role: Role::User,
+                },
+                principal: crate::ActorMeta {
+                    id: UserId::new(self.principal),
+                    role: self.role,
+                },
+                namespace: SchemaId::new("app"),
+                request_id: "principal-isolation".into(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    #[ntest::timeout(20000)]
+    async fn warm_reuse_does_not_share_realm_across_principals() {
+        // `Array.secret` changes no global own-property count, which is the reuse
+        // shortcut this test keeps from coming back. The definer call is a different
+        // principal on that same warm isolate.
+        let source = r#"
+function kalamInvoke(name, args) {
+  const principal = globalThis.__kalamCtx.principal.id;
+  if (name === "stash") {
+    Array.secret = args[0];
+    return principal;
+  }
+  return Array.secret === undefined ? principal : "leaked";
+}
+"#;
+        let config = EngineConfig {
+            workers: 1,
+            max_active: 1,
+            max_idle_per_lane: 1,
+            idle_ttl: Duration::from_secs(30),
+            ..Default::default()
+        };
+        let engine = FunctionEngine::new(config).unwrap();
+        let revision = Arc::new(ModuleRevision::typescript_fixture(source));
+        let call = |name: &str, secret: Option<&str>| Invocation {
+            routine_id: RoutineId::new(name),
+            revision: Arc::clone(&revision),
+            args: secret
+                .map(|value| {
+                    vec![RoutineValue::new(ScalarValue::Utf8(Some(
+                        value.to_string(),
+                    )))]
+                })
+                .unwrap_or_default(),
+            scope: InvocationScope {
+                deadline: Instant::now() + Duration::from_secs(5),
+                cancel: CancellationToken::new(),
+                depth: 0,
+            },
+            return_template: None,
+        };
+        let text = |value: RoutineValue| match value.value {
+            ScalarValue::Utf8(Some(text)) => text,
+            other => panic!("expected text, got {other:?}"),
+        };
+
+        let alice = engine
+            .invoke(
+                call("stash", Some("alice-secret")),
+                Arc::new(PrincipalHost {
+                    actor: "alice",
+                    principal: "alice",
+                    role: Role::User,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(text(alice), "alice");
+        engine.settle().await;
+        let parked = engine.instance_snapshot();
+        assert_eq!(parked.len(), 1, "{parked:?}");
+        assert_eq!(parked[0].state, "idle");
+        assert_eq!(parked[0].invocations, 1);
+        let instance_id = parked[0].instance_id;
+
+        let owner = engine
+            .invoke(
+                call("read", None),
+                Arc::new(PrincipalHost {
+                    actor: "bob",
+                    principal: "owner",
+                    role: Role::Service,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(text(owner), "owner");
+        engine.settle().await;
+        let parked = engine.instance_snapshot();
+        assert_eq!(parked.len(), 1, "{parked:?}");
+        assert_eq!(parked[0].instance_id, instance_id, "definer call must reuse the warm isolate");
+        assert_eq!(parked[0].invocations, 2);
+
+        let bob = engine
+            .invoke(
+                call("read", None),
+                Arc::new(PrincipalHost {
+                    actor: "bob",
+                    principal: "bob",
+                    role: Role::User,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(text(bob), "bob");
+        engine.settle().await;
+        let parked = engine.instance_snapshot();
+        assert_eq!(parked.len(), 1, "{parked:?}");
+        assert_eq!(parked[0].instance_id, instance_id);
+        assert_eq!(parked[0].invocations, 3);
     }
 }

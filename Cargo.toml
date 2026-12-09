@@ -78,7 +78,7 @@ repository = "https://github.com/kalamdb/KalamDB"
 # Shared dependencies for all crates
 [workspace.dependencies]
 # Serialization
-serde = { version = "1.0.229", features = ["derive", "rc"] }
+serde = { version = "1.0.230", features = ["derive", "rc"] }
 serde_json = "1.0.157"
 handlebars = "6.4.4"
 
@@ -153,7 +153,7 @@ parquet = { version = ">=60.1.0", default-features = false, features = ["snap", 
 # Cookies, routing macros, HTTP/2, and WebSocket stay on. The three default
 # content-encoding crates are not used; responses are not wrapped in
 # actix_web::middleware::Compress. actix-ws still enables the `ws` feature.
-actix-web = { version = "4.21.0", default-features = false, features = ["macros", "cookies", "http2", "unicode", "compat", "ws"] }
+actix-web = { version = "4.22.0", default-features = false, features = ["macros", "cookies", "http2", "unicode", "compat", "ws"] }
 actix-ws = "0.4.1"
 actix-cors = "0.7.2"
 # actix-web / actix-server depend on actix-rt with default-features = false.
@@ -161,7 +161,7 @@ actix-cors = "0.7.2"
 # enables TcpStream and Unix signal handlers.
 actix-rt = { version = "2.16.0", features = ["macros", "net", "signal"] }
 actix-files = "0.7.6"
-actix-multipart = "0.8.9"
+actix-multipart = "0.8.11"
 
 # UUID generation. v4/v7 require randomness; browser wasm has no getrandom,
 # so `js` selects WebCrypto when the crate is built for wasm32-unknown-unknown.
@@ -179,12 +179,12 @@ jsonwebtoken = { version = "12.0.0", default-features = false, features = ["aws_
 openidconnect = { version = "4.1.0", default-features = false, features = ["reqwest"] }
 
 # Configuration
-toml = "1.1.2"
+toml = "1.2.3+spec-1.1.0"
 dotenvy = "0.15"
 
 # CLI tools
 clap = { version = "4.6.10", features = ["derive", "color"] }
-console = { version = "0.16.7", default-features = false, features = ["unicode-width"] }
+console = { version = "0.16.8", default-features = false, features = ["unicode-width"] }
 humantime = "2.4.0"
 # 19.0.0 uses cfg_select!, which is stable on the 1.99.1 MSRV.
 rustyline = { version = "19.0.0" }
@@ -221,8 +221,8 @@ prost-types = "0.14.6"
 
 # Additional dependencies
 bcrypt = "0.19.3"
-rand = "0.10.4"
-rcgen = "0.14.11"
+rand = "0.10.5"
+rcgen = "0.14.12"
 x509-parser = "0.18.1"
 kalamdb-commons = { path = "backend/crates/kalamdb-commons", default-features = false }
 kalamdb-serialization = { path = "backend/crates/kalamdb-serialization"}
@@ -318,7 +318,7 @@ tokio-postgres = "0.7.19"
 
 # Tracing / observability
 tracing = "0.1"
-v8 = "158.0.0"
+v8 = "158.1.0"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json", "fmt"] }
 tracing-actix-web = "0.7.26"
 tracing-log = "0.2"
