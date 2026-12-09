@@ -109,7 +109,7 @@ impl AlterSchemaStatement {
             .ok_or_else(|| "Invalid SET DESCRIPTION syntax".to_string())?
             .trim();
 
-        if !(desc_part.starts_with('\'') && desc_part.ends_with('\'')) {
+        if !(desc_part.len() >= 2 && desc_part.starts_with('\'') && desc_part.ends_with('\'')) {
             return Err("SET DESCRIPTION value must be single-quoted".to_string());
         }
 
@@ -155,8 +155,11 @@ impl AlterSchemaStatement {
             let key = key.unwrap().to_string();
             let value_str = value_str.unwrap();
 
+            let is_quoted =
+                value_str.len() >= 2 && value_str.starts_with('\'') && value_str.ends_with('\'');
+
             // Parse value as JSON
-            let value = if value_str.starts_with('\'') && value_str.ends_with('\'') {
+            let value = if is_quoted {
                 // String value
                 JsonValue::String(value_str[1..value_str.len() - 1].to_string())
             } else if value_str == "true" || value_str == "false" {
