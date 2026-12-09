@@ -11,20 +11,26 @@ Use it as a **Postgres alternative** behind your existing backend, or connect yo
 ![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)
 ![Docker Pulls](https://img.shields.io/docker/pulls/kalamdb/kalamdb)
 
-[Get started](#get-started) · [Connect with Postgres tools](#connect-with-postgres-tools) · [Live queries](#query-once-stay-up-to-date) · [Documentation](https://kalamdb.org/docs) · [Releases](https://github.com/kalamdb/KalamDB/releases)
+[Get started](#get-started) · [Connect with Postgres tools](#connect-with-postgres-tools) · [Live queries](#query-once-stay-up-to-date) · [Documentation](https://kalamdb.org/docs) · [Roadmap](ROADMAP.md) · [Releases](https://github.com/kalamdb/KalamDB/releases)
 
 ## Your backend, built in
 
 | Capability | What you can do |
 | --- | --- |
 | **PostgreSQL syntax + PGWire** | Use familiar SQL, `psql`, DBeaver, and PostgreSQL drivers, including prepared queries and transactions. |
-| **Live queries** | Subscribe to SQL results over WebSocket and keep your UI current as matching rows change. |
-| **Server functions** | Run JavaScript and compiled TypeScript inside the embedded V8 runtime. Invoke backend logic through SQL, HTTP, or generated clients and inside a DB Trasaction with commit and rollback |
+| **Live queries** | Subscribe to supported single-table SQL results over WebSocket and keep your UI current as matching rows change. |
+| **Atomic transactions** | Commit or roll back supported multi-table writes atomically within a single Raft group. |
+| **Server functions** | Run JavaScript and compiled TypeScript inside the embedded V8 runtime. Invoke backend logic through SQL, HTTP, or generated clients, with transactional execution and rollback. |
 | **Durable pub/sub** | Turn table changes into events for workers, integrations, and agents, with consumer groups, acknowledgements, and retries. |
 | **Auth + access control** | Use authentication and row-level policies for shared data. Manage your backend through the included admin UI. |
 | **Tables partitioned by user** | Create `USER` tables so each person's rows live in their own partition. Use `SHARED` tables for data everyone reads, and `STREAM` tables for events that expire. |
 | **Tiered storage** | Keep recent rows in RocksDB. Flush older user and shared data to compressed Parquet on disk or object storage, and query both tiers as one table. |
-| **Typed app APIs** | Generate TypeScript and Dart/Flutter table and function contracts from your SQL schema. |
+| **Typed app APIs** | Generate TypeScript, Dart/Flutter and Python table and function contracts from your SQL schema. |
+| **Offline-first Flutter** | Use local SQLite/Drift persistence, optimistic writes and a durable outbox with [kalam_sync](link/sdks/dart/sync/). |
+| **Search and indexes** | Use scalar secondary indexes and vector similarity search for application and AI workloads. |
+| **Event-driven functions** | Run server logic through durable topic triggers and scheduled invocations. |
+| **File storage and recovery** | Integrate file storage with database operations and use SQL backup/restore commands. |
+| **Developer tooling** | Scaffold projects, manage migrations, generate contracts and deploy with the Kalam CLI; administer data in the included UI. |
 | **Raft clustering** | Run multiple nodes with replicated data, leader election, and live subscriptions served by each node. |
 
 Build chat, collaborative apps, live dashboards, and event-driven backends with the same database and runtime.
@@ -113,9 +119,32 @@ Start with one binary and local disk. Add nodes with **Multi-Raft replication** 
 
 [Download a binary](https://github.com/kalamdb/KalamDB/releases) · [Run with Docker](docker/run/single/docker-compose.yml) · [Try a three-node cluster](docker/run/cluster/docker-compose.yml) · [Cluster architecture](docs/architecture/raft-replication.md) · [Storage architecture](docs/architecture/hot-cold-storage-unification.md)
 
+## SDKs
+
+| Language / ecosystem | Packages and integrations |
+| --- | --- |
+| TypeScript / JavaScript | [Client](link/sdks/typescript/client/) · [React](link/sdks/typescript/react/) · [ORM](link/sdks/typescript/orm/) |
+| Dart / Flutter | [Kalam Link](link/sdks/dart/link/) · [Offline-first Sync](link/sdks/dart/sync/) |
+| Python | [Python SDK](link/sdks/python/) |
+| Rust | [Rust SDK](link/sdks/rust/) |
+
+Java and Go SDKs are planned. Existing PostgreSQL drivers, including JDBC, can connect through PGWire today.
+
+## Roadmap
+
+- [Advanced realtime SQL](ROADMAP.md#advanced-realtime-sql) — live JOINs, GROUP BY and aggregates.
+- [Database branching and merging](ROADMAP.md#database-branching-and-merging) — isolated data and schema branches, review, rebase and merge back.
+- [Distributed database](ROADMAP.md#distributed-database) — configurable sharding, colocation and cross-group transactions.
+- [SDK ecosystem and local-first apps](ROADMAP.md#sdk-ecosystem-and-local-first-apps) — Java and Go SDKs, stronger offline sync and wider platform support.
+- [Search and AI](ROADMAP.md#search-and-ai) — full-text search, enhanced vector search and exploratory hybrid/graph queries.
+- [Serverless and cloud](ROADMAP.md#serverless-and-cloud) — fast startup and resource-efficient isolated instances.
+- [Security and operational maturity](ROADMAP.md#security-and-operational-maturity) — fine-grained policies, runtime limits and compatibility.
+- [Storage and query performance](ROADMAP.md#storage-and-query-performance) — streaming results and continued engine optimization.
+
+**[Explore the complete roadmap →](ROADMAP.md)** for feature details, architecture diagrams and tracking issues. These are development directions, not fixed release promises.
+
 ## Explore and contribute
 
-- **SDKs:** [TypeScript / JavaScript](link/sdks/typescript/client/) · [React](link/sdks/typescript/react/) · [ORM](link/sdks/typescript/orm/) · [Dart / Flutter](link/sdks/dart/link/) · [Rust](link/sdks/rust/).
 - **Examples:** [Realtime chat](examples/chat-with-ai/README.md) · [AI assistant](examples/react-ai-chat/README.md) · [Background worker](examples/summarizer-agent/README.md).
 - **Get involved:** [Build from source](docs/development/development-setup.md) · [Report a bug or suggest a feature](https://github.com/kalamdb/KalamDB/issues).
 
