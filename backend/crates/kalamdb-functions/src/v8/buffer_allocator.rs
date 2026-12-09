@@ -79,4 +79,6 @@ static VTABLE: v8::RustAllocatorVtable<BufferAllocator> = v8::RustAllocatorVtabl
     allocate_uninitialized,
     free,
     drop: destroy,
+    // None keeps V8's default ArrayBuffer byte limit.
+    max_allocation_size: None,
 };

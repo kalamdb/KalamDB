@@ -594,7 +594,8 @@ mod tests {
 
     #[test]
     fn parse_batch_statements_ignores_semicolons_in_comments_before_prefix() {
-        let sql = "SELECT 1; -- note; keep going\nCREATE VIEW v AS SELECT 1;\n/* a; b */ TRUNCATE t;";
+        let sql =
+            "SELECT 1; -- note; keep going\nCREATE VIEW v AS SELECT 1;\n/* a; b */ TRUNCATE t;";
         let statements = parse_batch_statements(sql).unwrap();
         assert_eq!(statements.len(), 3);
         assert_eq!(statements[0], "SELECT 1");

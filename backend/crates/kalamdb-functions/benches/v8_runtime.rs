@@ -50,6 +50,25 @@ fn warm_invoke(c: &mut Criterion) {
     });
 }
 
+fn fresh_realm_cached_script_warm_isolate(c: &mut Criterion) {
+    let mut session =
+        V8Session::load(ModuleRevision::typescript_fixture(SOURCE), RuntimeLimits::default())
+            .expect("load V8 session");
+    let id = RoutineId::new("echo");
+    let cancel = CancellationToken::new();
+    let arg = RoutineValue::new(ScalarValue::Int32(Some(42)));
+
+    // `invoke` rebuilds the realm and re-runs the cached unbound script on the same isolate.
+    c.bench_function("v8/fresh_realm_cached_script_warm_isolate", |b| {
+        b.iter(|| {
+            let value = session
+                .invoke(black_box(&id), black_box(std::slice::from_ref(&arg)), &cancel)
+                .expect("invoke");
+            black_box(value);
+        });
+    });
+}
+
 fn warm_cpu_function(c: &mut Criterion) {
     let mut session =
         V8Session::load(ModuleRevision::typescript_fixture(SOURCE), RuntimeLimits::default())
@@ -218,6 +237,7 @@ fn read_view_vs_materialize(c: &mut Criterion) {
 criterion_group!(
     benches,
     warm_invoke,
+    fresh_realm_cached_script_warm_isolate,
     warm_cpu_function,
     cold_session,
     serialized_code_cache,
