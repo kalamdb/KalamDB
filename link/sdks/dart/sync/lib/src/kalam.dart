@@ -134,6 +134,9 @@ final class Kalam {
     KalamTransportFactory? transportFactory,
     GeneratedDatabase? database,
   }) async {
+    if (rowLimit <= 0) throw ArgumentError.value(rowLimit, 'rowLimit');
+    if (timeout <= Duration.zero) throw ArgumentError.value(timeout, 'timeout');
+    final deadline = DateTime.now().add(timeout);
     if (transport == null && transportFactory == null) {
       await ensureInitialized();
     }
@@ -169,12 +172,12 @@ final class Kalam {
       var hasMore = false;
       var timedOut = false;
       final appliedByConsumer = <String, int>{};
-      final deadline = DateTime.now().add(timeout);
       final context = KalamConsumeContext(actions: actions);
 
       for (final consumer in consumers) {
-        if (DateTime.now().isAfter(deadline)) {
+        if (!DateTime.now().isBefore(deadline)) {
           timedOut = true;
+          hasMore = true;
           break;
         }
         final result = await _catchUpConsumer(
@@ -193,7 +196,7 @@ final class Kalam {
         if (result.timedOut) timedOut = true;
       }
 
-      if (flushOutbox) {
+      if (flushOutbox && !timedOut && DateTime.now().isBefore(deadline)) {
         await actions.flush();
       }
 
@@ -384,15 +387,16 @@ Future<_CatchUpConsumerResult> _catchUpConsumer({
     subscriptionId: consumer.id,
   );
   final remaining = deadline.difference(DateTime.now());
-  if (remaining.isNegative) {
+  if (remaining <= Duration.zero) {
     return const _CatchUpConsumerResult(
       applied: 0,
-      hasMore: false,
+      hasMore: true,
       timedOut: true,
     );
   }
 
   final batchSize = min(consumer.batchSize ?? rowLimit, rowLimit);
+  if (batchSize <= 0) throw ArgumentError.value(batchSize, 'batchSize');
   var applied = 0;
   var hasMore = false;
   var timedOut = false;
@@ -419,12 +423,16 @@ Future<_CatchUpConsumerResult> _catchUpConsumer({
           final work = Completer<void>();
           inFlight = work;
           try {
-            final committed = await store.readCheckpoint(
-              accountKey: accountKey,
-              subscriptionId: consumer.id,
-            );
-            final changes = batch.changes.toList(growable: false)
-              ..sort((first, second) => first.seq.compareTo(second.seq));
+            // KalamLinkTransport already delivers sorted changes. Custom
+            // transports may not; copy/sort only when order is actually wrong.
+            var changes = batch.changes;
+            for (var i = 1; i < changes.length; i++) {
+              if (changes[i - 1].seq > changes[i].seq) {
+                changes = changes.toList(growable: false)
+                  ..sort((first, second) => first.seq.compareTo(second.seq));
+                break;
+              }
+            }
             final checkpointSeq = batch.checkpoint;
             if (checkpointSeq != null) {
               var count = 0;
@@ -433,6 +441,12 @@ Future<_CatchUpConsumerResult> _catchUpConsumer({
                 subscriptionId: consumer.id,
                 seq: checkpointSeq,
                 apply: () async {
+                  // Re-read inside the write transaction: another isolate may
+                  // have advanced the durable cursor while we were receiving.
+                  final committed = await store.readCheckpoint(
+                    accountKey: accountKey,
+                    subscriptionId: consumer.id,
+                  );
                   var appliedThrough = committed?.seq;
                   for (final change in changes) {
                     if (appliedThrough != null &&
@@ -454,6 +468,9 @@ Future<_CatchUpConsumerResult> _catchUpConsumer({
                 return;
               }
             } else {
+              if (changes.isNotEmpty) {
+                throw StateError('Sync batch has changes but no checkpoint');
+              }
               await batch.acknowledge();
             }
             if (mode == KalamCatchUpMode.snapshot && batch.snapshotComplete) {
@@ -473,7 +490,10 @@ Future<_CatchUpConsumerResult> _catchUpConsumer({
           if (!done.isCompleted) done.completeError(error, stackTrace);
         },
         onDone: () {
-          if (!done.isCompleted) done.complete();
+          if (!done.isCompleted) {
+            hasMore = true;
+            done.complete();
+          }
         },
         cancelOnError: true,
       );
@@ -482,8 +502,10 @@ Future<_CatchUpConsumerResult> _catchUpConsumer({
     await done.future.timeout(remaining);
   } on TimeoutException {
     timedOut = true;
+    hasMore = true;
     await subscription.cancel();
   } finally {
+    await subscription.cancel();
     await inFlight?.future;
   }
 

@@ -168,7 +168,8 @@ impl KalamLinkClient {
             // backpressure, so awaiting it while locked would serialize or
             // stall unrelated connection operations.
             let (event_rx, result_rx) =
-                conn.subscribe_send(config.id.clone(), config.sql, config.options).await?;
+                conn.subscribe_send(config.id.clone(), config.sql, config.options, config.ack_mode)
+                    .await?;
             let shared_control = conn.subscription_control();
 
             // Wait for the server ack without the lock held. Initial snapshot

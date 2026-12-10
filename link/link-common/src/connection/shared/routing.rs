@@ -3,13 +3,14 @@ use std::collections::HashMap;
 use super::registry::{
     cache_entry_seq, clear_startup_deadline, effective_entry_seq, forget_resume_cursor, now_ms,
     refresh_startup_deadline, reset_startup_deadline, resolve_subscription_key,
-    should_send_subscription_options, ResumeCache, SubEntry,
+    should_send_subscription_options, PendingNextBatch, ResumeCache, SubEntry,
 };
 use crate::{
     connection::{send_client_message, send_next_batch_request_with_format, WebSocketStream},
     error::{KalamLinkError, Result},
     models::{
-        ChangeEvent, ClientMessage, SerializationType, SubscriptionOptions, SubscriptionRequest,
+        ChangeEvent, ClientMessage, SerializationType, SubscriptionAckMode, SubscriptionOptions,
+        SubscriptionRequest,
     },
     realtime::{resume_acknowledged, SubscriptionRecovery},
     subscription::{
@@ -46,6 +47,7 @@ async fn recover_lapsed_subscription(
         }
     }
     entry.batch_seq_id = None;
+    entry.pending_next_batch = None;
     entry.is_loading = true;
     reset_startup_deadline(entry, timeouts, awaiting_resume);
     let sql = entry.sql.clone();
@@ -117,6 +119,10 @@ pub(super) async fn route_event(
             .unwrap_or(true);
     let mut next_batch_last_seq = None;
     let mut should_request_next_batch = false;
+    let page_ack_seq = match &event {
+        ChangeEvent::InitialDataBatch { rows, .. } => crate::seq_tracking::extract_max_seq(rows),
+        _ => None,
+    };
 
     if let Some(batch) = batch_envelope(&event) {
         if let Some(key) = matched_key.as_ref() {
@@ -138,11 +144,25 @@ pub(super) async fn route_event(
             }
         }
         if auto_request_next_batch && batch.has_more {
-            next_batch_last_seq = matched_key
+            if let Some(entry) = matched_key
                 .as_ref()
-                .and_then(|key| subs.get(key.as_str(&incoming_sub_id)))
-                .and_then(|entry| entry.batch_seq_id.or(entry.last_seq_id));
-            should_request_next_batch = true;
+                .and_then(|key| subs.get_mut(key.as_str(&incoming_sub_id)))
+            {
+                next_batch_last_seq = entry.batch_seq_id.or(entry.last_seq_id);
+                if let (SubscriptionAckMode::Explicit, Some(seq)) =
+                    (entry.ack_mode, page_ack_seq)
+                {
+                    // Explicit-ack consumers commit before requesting another page.
+                    // Empty/fully filtered pages have no row acknowledgement.
+                    entry.pending_next_batch = Some(PendingNextBatch {
+                        wire_id: incoming_sub_id.clone(),
+                        acknowledge_seq: seq,
+                        last_seq: next_batch_last_seq,
+                    });
+                } else {
+                    should_request_next_batch = true;
+                }
+            }
         }
     }
 

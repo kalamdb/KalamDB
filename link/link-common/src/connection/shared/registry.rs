@@ -11,7 +11,7 @@ use tokio::{
 use crate::{
     connection::FAR_FUTURE,
     error::Result,
-    models::{SubscriptionInfo, SubscriptionOptions},
+    models::{SubscriptionAckMode, SubscriptionInfo, SubscriptionOptions},
     realtime::resume_timeout,
     seq_tracking,
     subscription::{final_resume_seq, SubscriptionDelivery},
@@ -247,6 +247,7 @@ pub(super) fn register_subscription_entry(
     sql: String,
     mut options: SubscriptionOptions,
     request_initial_data: bool,
+    ack_mode: SubscriptionAckMode,
     event_tx: mpsc::Sender<SubscriptionDelivery>,
     result_tx: SubscriptionReadySender,
 ) -> (u64, Option<crate::VersionId>) {
@@ -265,6 +266,8 @@ pub(super) fn register_subscription_entry(
             last_seq_id: effective_from,
             consumed_seq_id: effective_from,
             batch_seq_id: None,
+            ack_mode,
+            pending_next_batch: None,
             is_loading: true,
             generation,
             snapshot_epoch: 0,
@@ -316,6 +319,31 @@ pub(super) fn advance_entry_progress(
         seq_tracking::advance_seq(&mut entry.last_seq_id, seq_id);
     }
     entry.last_event_time_ms = Some(now_ms());
+}
+
+/// A snapshot page that cannot be fetched until the preceding page commits.
+pub(super) struct PendingNextBatch {
+    pub(super) wire_id: String,
+    pub(super) acknowledge_seq: crate::VersionId,
+    pub(super) last_seq: Option<crate::VersionId>,
+}
+
+pub(super) fn take_acknowledged_next_batch(
+    entry: &mut SubEntry,
+    generation: u64,
+    snapshot_epoch: u64,
+    seq_id: crate::VersionId,
+) -> Option<PendingNextBatch> {
+    if entry.generation != generation || entry.snapshot_epoch != snapshot_epoch {
+        return None;
+    }
+    if entry.pending_next_batch.as_ref().is_some_and(|pending| {
+        pending.acknowledge_seq == seq_id
+    }) {
+        entry.pending_next_batch.take()
+    } else {
+        None
+    }
 }
 
 pub(super) fn startup_deadline(timeouts: &KalamLinkTimeouts) -> Option<TokioInstant> {
@@ -399,6 +427,7 @@ pub(super) enum ConnCmd {
         sql: String,
         options: SubscriptionOptions,
         request_initial_data: bool,
+        ack_mode: SubscriptionAckMode,
         event_tx: mpsc::Sender<SubscriptionDelivery>,
         result_tx: SubscriptionReadySender,
     },
@@ -429,6 +458,8 @@ pub(super) struct SubEntry {
     pub(super) last_seq_id: Option<crate::VersionId>,
     pub(super) consumed_seq_id: Option<crate::VersionId>,
     pub(super) batch_seq_id: Option<crate::VersionId>,
+    pub(super) ack_mode: SubscriptionAckMode,
+    pub(super) pending_next_batch: Option<PendingNextBatch>,
     pub(super) is_loading: bool,
     pub(super) generation: u64,
     pub(super) snapshot_epoch: u64,

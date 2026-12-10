@@ -234,8 +234,13 @@ server can deliver replay after the initial snapshot marker; it is bounded by
 the deadline or row limit, and may return `timedOut`. Consumers run in order.
 The owned transport is closed after the pass;
 an explicitly supplied database or transport remains owned by its caller.
-Check `timedOut`, `hasMore`, and `appliedByConsumer`: a timeout or row limit
-means the pass may be incomplete and another catch-up is needed. A row limit
+Check `timedOut`, `hasMore`, and `appliedByConsumer`: a timeout, early stream
+closure, or row limit means the pass may be incomplete and another catch-up is
+needed. Schedule a retry even if no subsequent push arrives. The shared native
+Rust client requests the next non-empty snapshot page only after explicit
+consumer acknowledgement (after SQLite commit for `kalam_sync`); empty pages
+continue automatically. The existing resumed replay stream is not a paginated
+snapshot and does not yet expose a definitive end-of-replay marker. A row limit
 is applied per consumer, not across the entire pass. `flushOutbox: false`
 leaves queued actions for a later foreground session.
 At the deadline, an in-flight consumer finishes its database transaction before
