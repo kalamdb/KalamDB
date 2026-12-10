@@ -21,8 +21,9 @@ use kalamdb_core::{
     sql::context::ExecutionContext,
 };
 use kalamdb_serialization::{
-    decode_domain_frame_for_surface, encode_domain_frame, DomainDecodeBudget, DomainMessageKind,
-    EndpointSurface, SerializationError, DOMAIN_EPOCH,
+    decode_bounded_json, decode_domain_frame_for_surface, encode_domain_frame, DomainDecodeBudget,
+    DomainMessageKind, EndpointSurface, SerializationError, DEFAULT_MAX_FRAME_WIRE_BYTES,
+    DOMAIN_EPOCH,
 };
 use kalamdb_session::AuthSession;
 use parking_lot::Mutex;
@@ -54,6 +55,17 @@ pub async fn invoke_function_v1(
 
     if let Some(err_resp) = super::error::check_epoch_header(&http_req) {
         return err_resp;
+    }
+
+    // The route's Bytes extractor also limits the accumulated request body.
+    // Keep this check at the trust boundary, before hashing for idempotency or
+    // decoding either wire format, even when this handler is mounted elsewhere.
+    if body.len() > DEFAULT_MAX_FRAME_WIRE_BYTES {
+        return error_response(
+            actix_web::http::StatusCode::PAYLOAD_TOO_LARGE,
+            "PAYLOAD_TOO_LARGE",
+            "function request exceeds the maximum wire size",
+        );
     }
 
     let content_type = http_req
@@ -166,7 +178,9 @@ pub async fn invoke_function_v1(
             },
         }
     } else {
-        let json_body: Value = match serde_json::from_slice(&body) {
+        // Procedures accept arbitrary JSON values. Enforce a resource budget
+        // before constructing the owned tree, without imposing a fixed schema.
+        let json_body = match decode_bounded_json(&body, DomainDecodeBudget::default()) {
             Ok(val) => val,
             Err(err) => {
                 return error_response(
