@@ -34,8 +34,11 @@ use crate::common::{
 /// at 10.9s, so those two sit above four times the Mac sample. A full scan
 /// per indexed SELECT put test 7 above 840s; copying the overlay per staged
 /// row put tests 9 and 10 above 200s.
+///
+/// After the HTTP SQL batch statement cap (100), the 25k-row phases split into
+/// many round-trips, so those ceilings sit well above the single-request times.
 const CEILING_SECS: [f64; 16] = [
-    2.0, 18.0, 16.0, 34.0, 45.0, 3.0, 52.0, 25.0, 60.0, 60.0, 12.0, 6.0, 17.0, 6.0, 14.0, 4.0,
+    2.0, 180.0, 180.0, 34.0, 45.0, 3.0, 52.0, 25.0, 180.0, 180.0, 12.0, 6.0, 17.0, 6.0, 14.0, 4.0,
 ];
 
 struct Timed {

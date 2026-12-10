@@ -234,12 +234,16 @@ pub fn insert_statements(table: &str, rows: &[Row]) -> Vec<String> {
     rows.iter().map(|row| insert_statement(table, row)).collect()
 }
 
-/// Split statements only when one request would exceed the server SQL limit.
+/// Server HTTP SQL batches stop at 100 statements. Leave room for the suite's
+/// `USE SCHEMA` prefix and, when transactional, `BEGIN` / `COMMIT`.
+const MAX_STATEMENTS_PER_REQUEST: usize = 90;
+
+/// Split statements when one request would exceed the server SQL byte budget
+/// or the statement-count limit.
 ///
-/// Transactional scripts wrap each chunk in `BEGIN` / `COMMIT`. A published
-/// phase fits in one request, so it stays one transaction.
+/// Transactional scripts wrap each chunk in `BEGIN` / `COMMIT`.
 pub fn chunk_statements(transactional: bool, statements: &[String]) -> Vec<String> {
-    chunk_statements_capped(transactional, statements, usize::MAX)
+    chunk_statements_capped(transactional, statements, MAX_STATEMENTS_PER_REQUEST)
 }
 
 /// Like [`chunk_statements`], but also closes a chunk after `max_statements`.
@@ -351,18 +355,23 @@ mod tests {
     }
 
     #[test]
-    fn one_transaction_holds_every_insert() {
+    fn inserts_chunk_under_the_server_statement_limit() {
         let rows = gen_rows(2, 25_000);
         let statements = insert_statements("t2", &rows);
         let chunks = chunk_statements(true, &statements);
-        assert_eq!(chunks.len(), 1, "25000 inserts must stay one transaction");
-        let chunk = &chunks[0];
-        assert_eq!(chunk.matches("INSERT INTO t2 VALUES(").count(), 25_000);
-        assert!(chunk.starts_with("BEGIN;\n"));
-        assert!(chunk.ends_with("COMMIT;\n"));
-        assert!(
-            !chunk.contains("row_id") && !chunk.contains("TYPE"),
-            "benchmark SQL must not add a surrogate key or a table type"
-        );
+        assert!(chunks.len() > 1, "25000 inserts must split under the server batch limit");
+        let total_inserts: usize =
+            chunks.iter().map(|chunk| chunk.matches("INSERT INTO t2 VALUES(").count()).sum();
+        assert_eq!(total_inserts, 25_000);
+        for chunk in &chunks {
+            let inserts = chunk.matches("INSERT INTO t2 VALUES(").count();
+            assert!(inserts <= MAX_STATEMENTS_PER_REQUEST);
+            assert!(chunk.starts_with("BEGIN;\n"));
+            assert!(chunk.ends_with("COMMIT;\n"));
+            assert!(
+                !chunk.contains("row_id") && !chunk.contains("TYPE"),
+                "benchmark SQL must not add a surrogate key or a table type"
+            );
+        }
     }
 }
