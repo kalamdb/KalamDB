@@ -1074,8 +1074,8 @@ mod tests {
         let table = make_table_id("app", "messages");
         let connection_a = ConnectionId::new("foreground");
         let connection_b = ConnectionId::new("background");
-        let live_a = LiveQueryId::new(user.clone(), connection_a.clone(), "messages".into());
-        let live_b = LiveQueryId::new(user.clone(), connection_b.clone(), "messages".into());
+        let live_a = LiveQueryId::new(user.clone(), connection_a.clone(), "messages");
+        let live_b = LiveQueryId::new(user.clone(), connection_b.clone(), "messages");
         let (tx_a, _rx_a) = mpsc::channel(8);
         let (tx_b, _rx_b) = mpsc::channel(8);
         let mut handle_a = create_test_handle(tx_a.clone());
@@ -1095,7 +1095,7 @@ mod tests {
             .unwrap()
             .notification_tx
             .same_channel(&tx_b));
-        let other = LiveQueryId::new(user.clone(), ConnectionId::new("absent"), "messages".into());
+        let other = LiveQueryId::new(user.clone(), ConnectionId::new("absent"), "messages");
         assert!(registry.user_subscription_handle(&user, &table, &other).is_none());
     }
 

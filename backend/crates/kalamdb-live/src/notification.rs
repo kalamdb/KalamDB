@@ -1285,7 +1285,7 @@ mod tests {
         let old_values = json["old_values"].as_array().unwrap();
         assert_eq!(old_values.len(), 1);
         assert!(old_values[0].get("id").is_some());
-        assert_eq!(old_values[0][SystemColumnNames::VERSION], 11);
+        assert_eq!(old_values[0][SystemColumnNames::VERSION], "11");
         assert!(old_values[0].get("body").is_none());
     }
 
@@ -1306,7 +1306,7 @@ mod tests {
         let old_json = serde_json::to_value(old_values).unwrap();
         assert!(new_json.get("body").is_some());
         assert!(new_json["body"].is_null());
-        assert_eq!(new_json[SystemColumnNames::VERSION], 11);
+        assert_eq!(new_json[SystemColumnNames::VERSION], "11");
         assert_eq!(old_json["body"], "previous");
     }
 
@@ -1379,8 +1379,8 @@ mod tests {
         let notification = rx.try_recv().unwrap();
         let json: serde_json::Value = serde_json::from_slice(&notification.to_json()).unwrap();
         assert_eq!(json["change_type"], "delete");
-        assert_eq!(json["old_values"][0]["id"], 7);
-        assert_eq!(json["old_values"][0][SystemColumnNames::VERSION], 11);
+        assert_eq!(json["old_values"][0]["id"], "7");
+        assert_eq!(json["old_values"][0][SystemColumnNames::VERSION], "11");
         assert!(json["old_values"][0].get("body").is_none());
     }
 

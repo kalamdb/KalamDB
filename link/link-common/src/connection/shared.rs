@@ -757,8 +757,10 @@ mod tests {
             while resumed.next().await.is_some() {}
         });
 
-        let mut timeouts = KalamLinkTimeouts::default();
-        timeouts.keepalive_interval = Duration::ZERO;
+        let timeouts = KalamLinkTimeouts {
+            keepalive_interval: Duration::ZERO,
+            ..KalamLinkTimeouts::default()
+        };
         let client = KalamLinkClient::builder()
             .base_url(url)
             .jwt_token("fixture")

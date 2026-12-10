@@ -49,9 +49,19 @@ final class KalamSyncCoordinator {
   int _lastConsumerDeliveryGeneration = -1;
 
   KalamSyncState get state => _state;
-  Stream<KalamSyncState> get states async* {
-    yield _state;
-    yield* _states.stream;
+  Stream<KalamSyncState> get states {
+    // Forward updates before listen returns. Yielding the current state from
+    // an async* generator suspends first, and the broadcast controller drops
+    // any error emitted in that gap.
+    return Stream<KalamSyncState>.multi((listener) {
+      final updates = _states.stream.listen(
+        listener.add,
+        onError: listener.addError,
+        onDone: listener.close,
+      );
+      listener.onCancel = updates.cancel;
+      listener.add(_state);
+    });
   }
 
   Future<KalamSyncSubscription> subscribe(KalamEventConsumer consumer) async {

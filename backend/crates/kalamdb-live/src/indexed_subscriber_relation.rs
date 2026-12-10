@@ -337,7 +337,7 @@ mod tests {
         let alice_background = LiveQueryId::new(
             UserId::new("alice"),
             ConnectionId::new("alice-background"),
-            "messages".into(),
+            "messages",
         );
         let mut expected = Vec::new();
         for id in [&alice, &bob, &alice_background] {
