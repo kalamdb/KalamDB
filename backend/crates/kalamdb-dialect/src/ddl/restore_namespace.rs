@@ -48,8 +48,9 @@ impl RestoreDatabaseStatement {
         let path_part = remaining["FROM".len()..].trim();
 
         // Extract path from quotes (single or double)
-        let backup_path = if (path_part.starts_with('\'') && path_part.ends_with('\''))
-            || (path_part.starts_with('"') && path_part.ends_with('"'))
+        let backup_path = if path_part.len() >= 2
+            && ((path_part.starts_with('\'') && path_part.ends_with('\''))
+                || (path_part.starts_with('"') && path_part.ends_with('"')))
         {
             path_part[1..path_part.len() - 1].to_string()
         } else {
