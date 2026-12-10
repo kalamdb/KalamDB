@@ -23,8 +23,7 @@ use kalamdb_commons::{
 use kalamdb_row_filter::{parse_where_clause, RowFilter};
 use kalamdb_sql::parser::query_parser::QueryParser;
 use kalamdb_system::{
-    classify_live_history, live_history_gap_message, LiveHistoryDecision,
-    LiveQuery as SystemLiveQuery, LiveReadContract,
+    classify_live_history, live_history_gap_message, LiveQuery as SystemLiveQuery, LiveReadContract,
 };
 use tokio::sync::OnceCell;
 
@@ -340,38 +339,16 @@ impl LiveQueryManager {
         let initial_data = if let Some(mut fetch_options) = initial_data_options {
             let fetch_result: Result<InitialDataResult, LiveError> = async {
                 if let Some(from) = fetch_options.since_seq {
-                    let cursor = self.registry.replay().classify_cursor(
-                        scope_user.as_ref(),
+                    // `from` requests complete event replay. A partial snapshot
+                    // cursor is not permission to substitute a current-state
+                    // scan, which could omit deletes and visibility removals.
+                    return self.resume_from_replay(
+                        connection_state,
+                        &live_id,
                         &table_id,
+                        scope_user.as_ref(),
                         from,
                     );
-                    let (contract, expired) = match cursor {
-                        crate::replay_log::ResumeCursor::Replay => {
-                            (LiveReadContract::CompleteEvents, false)
-                        },
-                        crate::replay_log::ResumeCursor::Snapshot => {
-                            (LiveReadContract::LatestStateSinceCursor, false)
-                        },
-                        crate::replay_log::ResumeCursor::Expired => {
-                            (LiveReadContract::CompleteEvents, true)
-                        },
-                    };
-                    let decision = classify_live_history(contract, expired);
-                    if let Some(reason) = live_history_gap_message(&decision) {
-                        return Err(LiveError::InvalidOperation(reason.to_string()));
-                    }
-                    if matches!(
-                        decision,
-                        LiveHistoryDecision::Ready(LiveReadContract::CompleteEvents)
-                    ) {
-                        return self.resume_from_replay(
-                            connection_state,
-                            request,
-                            &table_id,
-                            scope_user.as_ref(),
-                            from,
-                        );
-                    }
                 }
 
                 // Compute snapshot boundary (MAX(_version)) before initial load unless a
@@ -465,36 +442,39 @@ impl LiveQueryManager {
     fn resume_from_replay(
         &self,
         connection_state: &SharedConnectionState,
-        request: &SubscriptionRequest,
+        live_id: &LiveQueryId,
         table_id: &TableId,
         scope_user: Option<&UserId>,
         from: VersionId,
     ) -> Result<InitialDataResult, LiveError> {
-        if !self.registry.replay().covers(scope_user, table_id, from) {
-            let decision = classify_live_history(LiveReadContract::CompleteEvents, true);
-            let reason = live_history_gap_message(&decision)
-                .unwrap_or("complete-event history expired; resynchronize");
-            return Err(LiveError::InvalidOperation(reason.to_string()));
-        }
+        // Coverage validation and capture must share one replay-log lock. A
+        // separate `covers` check can race eviction and turn a missing prefix
+        // into an apparently successful empty replay.
+        let events =
+            self.registry
+                .replay()
+                .changes_after(scope_user, table_id, from)
+                .ok_or_else(|| {
+                    let decision = classify_live_history(LiveReadContract::CompleteEvents, true);
+                    let reason = live_history_gap_message(&decision)
+                        .unwrap_or("complete-event history expired; resynchronize");
+                    LiveError::InvalidOperation(format!("stale resume cursor: {reason}"))
+                })?;
 
         self.subscription_service.update_snapshot_boundaries(
             connection_state,
-            &request.id,
+            live_id.subscription_id(),
             Some(from),
             None,
         );
-        let events = self
-            .registry
-            .replay()
-            .changes_after(scope_user, table_id, from)
-            .unwrap_or_default();
         let handle = match scope_user {
-            Some(user_id) => self.registry.user_subscription_handle(user_id, table_id, &request.id),
-            None => self.registry.shared_subscription_handle(table_id, &request.id),
-        };
-        if let Some(handle) = handle {
-            crate::notification::deliver_resume_events(handle, &events);
+            Some(user_id) => self.registry.user_subscription_handle(user_id, table_id, live_id),
+            None => self.registry.shared_subscription_handle(table_id, live_id),
         }
+        .ok_or_else(|| {
+            LiveError::NotFound(format!("Subscription not found during replay: {}", live_id))
+        })?;
+        crate::notification::deliver_resume_events(handle, &events)?;
 
         Ok(InitialDataResult {
             rows: Vec::new(),

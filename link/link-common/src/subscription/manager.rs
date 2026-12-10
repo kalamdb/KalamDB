@@ -9,13 +9,17 @@ use tokio::sync::mpsc;
 
 use crate::{
     connection::SharedSubscriptionControl,
-    error::Result,
+    error::{KalamLinkError, Result},
     models::ChangeEvent,
     seq_tracking,
     subscription::{buffer_event, event_progress, SubscriptionAckMode, SubscriptionDelivery},
     timeouts::KalamLinkTimeouts,
     VersionId,
 };
+
+/// Changes arriving while a snapshot is loading must not grow a second,
+/// unbounded queue behind the already bounded socket delivery channel.
+const MAX_BUFFERED_SNAPSHOT_EVENTS: usize = 256;
 
 /// Manages WebSocket subscriptions for real-time change notifications.
 ///
@@ -124,7 +128,7 @@ impl SubscriptionManager {
 
     /// Buffer incoming events: hold live changes while initial data is loading,
     /// then flush them in order once the snapshot is complete.
-    fn apply_buffering(&mut self, event: ChangeEvent) {
+    fn apply_buffering(&mut self, event: ChangeEvent) -> Result<()> {
         buffer_event(
             &mut self.event_queue,
             &mut self.buffered_changes,
@@ -132,6 +136,13 @@ impl SubscriptionManager {
             self.resume_from,
             event,
         );
+        if self.buffered_changes.len() > MAX_BUFFERED_SNAPSHOT_EVENTS {
+            return Err(KalamLinkError::WebSocketError(
+                "Live changes exceeded the snapshot buffer limit; resume from committed progress"
+                    .into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Receive the next change event from the subscription.
@@ -156,7 +167,10 @@ impl SubscriptionManager {
             // 3. Read next parsed event from the shared connection task
             match self.event_rx.recv().await {
                 Some(SubscriptionDelivery::Event(Ok(event))) => {
-                    self.apply_buffering(event);
+                    if let Err(error) = self.apply_buffering(event) {
+                        let _ = self.close().await;
+                        return Some(Err(error));
+                    }
                     // Loop back to drain event_queue
                 },
                 Some(SubscriptionDelivery::Event(Err(error))) => return Some(Err(error)),
@@ -170,6 +184,12 @@ impl SubscriptionManager {
                 },
                 None => {
                     self.closed = true;
+                    if !self.buffered_changes.is_empty() {
+                        self.buffered_changes.clear();
+                        return Some(Err(KalamLinkError::WebSocketError(
+                            "Subscription ended before the snapshot completed; resume from committed progress".into(),
+                        )));
+                    }
                     return None;
                 },
             }
@@ -178,6 +198,9 @@ impl SubscriptionManager {
 
     /// Advance explicit subscription progress after durable consumer work commits.
     pub async fn acknowledge(&mut self, seq_id: VersionId) -> Result<()> {
+        if self.closed {
+            return Err(KalamLinkError::Cancelled);
+        }
         if self.ack_mode != SubscriptionAckMode::Explicit {
             return Err(crate::error::KalamLinkError::ConfigurationError(
                 "explicit acknowledgement is not enabled for this subscription".to_string(),
@@ -226,6 +249,10 @@ impl SubscriptionManager {
             return Ok(());
         }
         self.closed = true;
+        self.event_rx.close();
+        while self.event_rx.try_recv().is_ok() {}
+        self.event_queue.clear();
+        self.buffered_changes.clear();
 
         if let Some(shared_control) = self.shared_control.take() {
             shared_control.unsubscribe(self.subscription_id.clone(), self.generation).await;
@@ -348,7 +375,8 @@ mod tests {
                 row.insert("_version".to_string(), crate::models::KalamCellValue::text("10"));
                 row
             }],
-        });
+        })
+        .expect("buffering stale event");
 
         assert!(sub.event_queue.is_empty());
         assert!(sub.buffered_changes.is_empty());
@@ -395,5 +423,68 @@ mod tests {
         let sub = make_test_sub();
         drop(sub);
         tokio::task::yield_now().await;
+    }
+    fn live_insert(seq: i64) -> ChangeEvent {
+        ChangeEvent::Insert {
+            subscription_id: "unit-test-id".to_string(),
+            rows: vec![std::collections::HashMap::from([(
+                "_version".to_string(),
+                crate::models::KalamCellValue::text(seq.to_string()),
+            )])],
+        }
+    }
+
+    #[tokio::test]
+    async fn snapshot_live_buffer_is_bounded_and_overflow_never_advances_progress() {
+        let (event_tx, event_rx) = mpsc::channel(MAX_BUFFERED_SNAPSHOT_EVENTS + 1);
+        let mut sub = make_test_sub();
+        sub.event_rx = event_rx;
+        sub.is_loading = true;
+        sub.ack_mode = SubscriptionAckMode::Explicit;
+        for seq in 1..=MAX_BUFFERED_SNAPSHOT_EVENTS + 1 {
+            assert!(event_tx
+                .send(SubscriptionDelivery::Event(Ok(live_insert(seq as i64))))
+                .await
+                .is_ok());
+        }
+        let error = sub
+            .next()
+            .await
+            .expect("visible overflow")
+            .expect_err("snapshot cannot keep buffering");
+        assert!(error.to_string().contains("buffer limit"));
+        assert!(sub.closed);
+        assert!(sub.buffered_changes.is_empty());
+        assert!(sub.event_queue.is_empty());
+        assert_eq!(sub.resume_from, None, "overflow never acknowledges unseen changes");
+    }
+
+    #[tokio::test]
+    async fn close_discards_buffers_and_prevents_late_acknowledgements() {
+        let mut sub = make_test_sub();
+        sub.ack_mode = SubscriptionAckMode::Explicit;
+        sub.delivered_seq_id = Some(VersionId::from(10));
+        sub.event_queue.push_back(live_insert(10));
+        sub.buffered_changes.push(live_insert(11));
+        sub.close().await.unwrap();
+        assert!(sub.event_queue.is_empty());
+        assert!(sub.buffered_changes.is_empty());
+        assert!(sub.next().await.is_none());
+        assert!(sub.acknowledge(VersionId::from(10)).await.is_err());
+        assert_eq!(sub.resume_from, None);
+    }
+
+    #[tokio::test]
+    async fn stream_end_with_buffered_snapshot_changes_is_not_success() {
+        let mut sub = make_test_sub();
+        sub.is_loading = true;
+        sub.buffered_changes.push(live_insert(10));
+        let error = sub
+            .next()
+            .await
+            .expect("incomplete snapshot error")
+            .expect_err("snapshot was interrupted");
+        assert!(error.to_string().contains("before the snapshot completed"));
+        assert_eq!(sub.resume_from, None);
     }
 }

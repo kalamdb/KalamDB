@@ -218,22 +218,30 @@ final result = await Kalam.catchUp(
   authProvider: loadAuth,
   database: database,
   consumers: consumers,
-  mode: KalamCatchUpMode.snapshot,
+  mode: KalamCatchUpMode.replay,
   rowLimit: 100,
   timeout: const Duration(seconds: 30),
   flushOutbox: false,
 );
 ```
 
-Snapshot mode reads the current table snapshot and applies only rows newer
-than the durable checkpoint. It stops after the server's final initial batch,
-including an empty batch. It can scan older rows and does not reconstruct
-hard-deleted rows or intermediate changes, so use it only for projections that
-can recover from current state. Replay mode preserves event history but the
-server can deliver replay after the initial snapshot marker; it is bounded by
-the deadline or row limit, and may return `timedOut`. Consumers run in order.
-The owned transport is closed after the pass;
-an explicitly supplied database or transport remains owned by its caller.
+Use replay mode for consumers that need inserts, updates, and deletes. A
+`from` cursor now requires complete retained event history; the server returns
+`CURSOR_EXPIRED` if that history is unavailable instead of substituting a
+current-state scan. Both live sync and catch-up preserve the durable checkpoint
+and surface this error. They do not silently discard the cursor and resnapshot.
+
+Snapshot mode is an explicitly selected current-state scan. It filters rows
+against the local checkpoint and stops after the final initial batch, including
+an empty batch. It may scan older rows, cannot recover deletions or intermediate
+events, and is not an automatic repair for a gap in replay history.
+
+The server can still deliver replay after the initial snapshot marker. Replay
+mode therefore remains bounded by the deadline or row limit and may return
+`timedOut`; silence and the snapshot marker do not prove replay completion.
+Consumers run in order. A transport created internally or by `transportFactory`
+is disposed after the pass. An explicitly supplied transport or database remains
+owned by its caller. Setup failures also release internally owned resources.
 Check `timedOut`, `hasMore`, and `appliedByConsumer`: a timeout, early stream
 closure, or row limit means the pass may be incomplete and another catch-up is
 needed. Schedule a retry even if no subsequent push arrives. The shared native
@@ -248,3 +256,56 @@ the pass returns, so cleanup can take longer than the configured timeout.
 
 Avoid wrapping the pass in another timeout with the same deadline: Dart's
 `Future.timeout` does not cancel the underlying sync and can race cleanup.
+
+### One durable apply path
+
+Live subscriptions and background passes use the same internal batch applier:
+
+1. Validate the delivered row versions and checkpoint.
+2. Read the saved checkpoint inside the database transaction.
+3. Apply only uncommitted changes and save the new checkpoint in that transaction.
+4. Acknowledge the committed delivery while the subscription remains active.
+
+Projectors must write through the same Drift database connection as the sync
+store. Writes through a separate database, network requests, and displayed
+notifications cannot be rolled back with that transaction. Use the durable
+outbox for external effects and make the eventual effect idempotent.
+
+If a projector throws halfway through a batch, rows and checkpoint roll back
+together. If the socket disconnects after commit but before acknowledgment,
+replayed rows are skipped using the saved checkpoint. Catch-up closes a completed
+or budget-limited pass without acknowledging another page merely to fetch and
+discard it. Empty snapshot markers cannot advance the durable replay cursor.
+
+### Scheduling and recovery boundaries
+
+While a native WebSocket session is active, the shared Rust client owns
+reconnection and resumes from acknowledged progress. When a bounded pass ends
+or Android stops the process, the application must schedule another invocation
+(for example, with WorkManager). Coalesce notification bursts into one job per
+account, retain a pending-work indication, and retry incomplete passes even if
+no later push arrives. A push is a wake-up hint, not the durable change log.
+
+`CURSOR_EXPIRED` needs reconciliation rather than unlimited retries of the same
+cursor. Automatic reconciliation is not implemented by this change. A partial
+initial snapshot can also require recovery: a scalar row version does not carry
+the original snapshot boundary needed to recover every intervening deletion.
+Rebuilding a state projection must preserve unsent actions and publish the new
+projection only after its snapshot and subsequent changes are consistent.
+Event consumers cannot reconstruct discarded historical events from a snapshot.
+
+Other limits that must be resolved before claiming uninterrupted recovery:
+
+- The server replay log is process-local and bounded; server restart, scope
+  eviction, or replay overflow can require reconciliation.
+- Resumed replay still needs server pagination and a definitive completion
+  barrier. Snapshot `batchSize` does not paginate retained replay events.
+- Durable checkpoints currently omit the version domain and query fingerprint.
+  Do not reuse a consumer ID for a different query, table, or parameter set.
+- Native client queues are bounded by event count and wire frames have size
+  limits. These are not a measured mobile memory budget; total decoded bytes
+  and multiple subscriptions still need explicit budgeting and device tests.
+- The WASM connection actor is separate from the native Rust path changed here.
+
+See [the interruption review](SYNC_RELIABILITY_REVIEW.md) for the failure matrix,
+required recovery protocol, and verification limits.

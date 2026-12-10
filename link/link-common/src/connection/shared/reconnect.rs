@@ -19,7 +19,7 @@ use super::{
         remove_subscription_entry, reset_startup_deadline, should_send_subscription_options,
         snapshot_subscriptions, take_acknowledged_next_batch, ConnCmd, ResumeCache, SubEntry,
     },
-    routing::{route_event, send_subscribe, send_unsubscribe},
+    routing::{deliver_snapshot_reset, route_event, send_subscribe, send_unsubscribe},
 };
 use crate::{
     auth::{exchange_login_credentials, AuthProvider, ResolvedAuth},
@@ -31,11 +31,62 @@ use crate::{
     },
     error::{KalamLinkError, Result},
     event_handlers::{ConnectionError, DisconnectReason, EventHandlers},
-    models::{CompressionType, ConnectionOptions, SerializationType},
+    models::{ChangeEvent, CompressionType, ConnectionOptions, SerializationType},
     realtime::{resume_from, RetryBackoff},
     subscription::SubscriptionDelivery,
     timeouts::KalamLinkTimeouts,
 };
+
+/// Decode both wire formats under the same size/error policy. A rejected frame
+/// is a delivery gap and must trigger reconnect, never a log-and-skip.
+fn decode_subscription_frame(
+    frame: &Message,
+    serialization: SerializationType,
+    handlers: &EventHandlers,
+) -> Result<Option<ChangeEvent>> {
+    match frame {
+        Message::Text(text) => {
+            if text.len() > crate::connection::MAX_WS_TEXT_MESSAGE_BYTES {
+                return Err(KalamLinkError::WebSocketError(
+                    "Subscription text frame exceeds size limit".into(),
+                ));
+            }
+            handlers.emit_receive(text);
+            parse_message(text)
+        },
+        Message::Binary(data) => {
+            if data.len() > crate::connection::MAX_WS_BINARY_MESSAGE_BYTES {
+                return Err(KalamLinkError::WebSocketError(
+                    "Subscription binary frame exceeds size limit".into(),
+                ));
+            }
+            match serialization {
+                SerializationType::Domain => {
+                    let raw = if data.starts_with(&[0x1f, 0x8b]) {
+                        Cow::Owned(
+                            crate::compression::decompress_gzip_with_limit(
+                                data,
+                                crate::connection::MAX_WS_DECOMPRESSED_MESSAGE_BYTES,
+                            )
+                            .map_err(|error| {
+                                KalamLinkError::SerializationError(error.to_string())
+                            })?,
+                        )
+                    } else {
+                        Cow::Borrowed(data.as_ref())
+                    };
+                    parse_message_domain(raw.as_ref())
+                },
+                SerializationType::Json => {
+                    let text = decode_ws_payload(data)?;
+                    handlers.emit_receive(&text);
+                    parse_message(&text)
+                },
+            }
+        },
+        _ => Ok(None),
+    }
+}
 
 fn connection_hint(detail: &str, recoverable: bool, auth_user: Option<&str>) -> &'static str {
     let normalized = detail.to_lowercase();
@@ -267,6 +318,9 @@ async fn resubscribe_all(
         subs.len()
     );
     for (id, entry) in subs.iter_mut() {
+        if !deliver_snapshot_reset(entry)? {
+            continue;
+        }
         entry.batch_seq_id = None;
         entry.pending_next_batch = None;
         entry.is_loading = true;
@@ -563,7 +617,14 @@ pub(super) async fn connection_task(
                                             pending.last_seq,
                                             negotiated_ser,
                                         ).await {
-                                            log::warn!("Failed to request committed next batch for {id}: {error}");
+                                            event_handlers.emit_error(ConnectionError::new(error.to_string(), true));
+                                            mark_disconnected(
+                                                &connected,
+                                                &event_handlers,
+                                                DisconnectReason::new(format!("Failed to request committed next batch for {id}: {error}")),
+                                            );
+                                            ws_stream = None;
+                                            continue;
                                         }
                                     }
                                 }
@@ -612,89 +673,30 @@ pub(super) async fn connection_task(
                     }
 
                     match frame {
-                        Some(Ok(Message::Text(text))) => {
-                            if text.len() > crate::connection::MAX_WS_TEXT_MESSAGE_BYTES {
-                                log::warn!("Text message too large ({} bytes)", text.len());
+                        Some(Ok(frame @ (Message::Text(_) | Message::Binary(_)))) => {
+                            let delivery = match decode_subscription_frame(&frame, negotiated_ser, &event_handlers) {
+                                Ok(Some(event)) => route_event(
+                                    event,
+                                    ws,
+                                    &mut subs,
+                                    &resume_cache,
+                                    &timeouts,
+                                    negotiated_ser,
+                                ).await,
+                                Ok(None) => Ok(()),
+                                Err(error) => Err(error),
+                            };
+                            if let Err(error) = delivery {
+                                // Continuing past an unreadable or undelivered frame
+                                // would let a later ACK skip a change permanently.
+                                event_handlers.emit_error(ConnectionError::new(error.to_string(), true));
+                                mark_disconnected(
+                                    &connected,
+                                    &event_handlers,
+                                    DisconnectReason::new(format!("Subscription delivery interrupted: {error}")),
+                                );
+                                ws_stream = None;
                                 continue;
-                            }
-                            event_handlers.emit_receive(&text);
-                            match parse_message(&text) {
-                                Ok(Some(event)) => {
-                                    route_event(
-                                        event,
-                                        ws,
-                                        &mut subs,
-                                        &resume_cache,
-                                        &timeouts,
-                                        negotiated_ser,
-                                    )
-                                    .await;
-                                },
-                                Ok(None) => {},
-                                Err(error) => log::warn!("Failed to parse WS message: {}", error),
-                            }
-                        },
-                        Some(Ok(Message::Binary(data))) => {
-                            match negotiated_ser {
-                                SerializationType::Domain => {
-                                    let raw = if data.len() >= 2 && data[0] == 0x1f && data[1] == 0x8b {
-                                        match crate::compression::decompress_gzip_with_limit(
-                                            &data,
-                                            crate::connection::MAX_WS_DECOMPRESSED_MESSAGE_BYTES,
-                                        ) {
-                                            Ok(decoded) => Cow::Owned(decoded),
-                                            Err(error) => {
-                                                log::warn!("Failed to decompress domain frame: {}", error);
-                                                continue;
-                                            },
-                                        }
-                                    } else {
-                                        Cow::Borrowed(data.as_ref())
-                                    };
-                                    match parse_message_domain(raw.as_ref()) {
-                                        Ok(Some(event)) => {
-                                            route_event(
-                                                event,
-                                                ws,
-                                                &mut subs,
-                                                &resume_cache,
-                                                &timeouts,
-                                                negotiated_ser,
-                                            )
-                                            .await;
-                                        },
-                                        Ok(None) => {},
-                                        Err(error) => log::warn!("Failed to parse domain frame: {}", error),
-                                    }
-                                },
-                                SerializationType::Json => {
-                                    match decode_ws_payload(&data) {
-                                        Ok(text) => {
-                                            event_handlers.emit_receive(&text);
-                                            match parse_message(&text) {
-                                                Ok(Some(event)) => {
-                                                    route_event(
-                                                        event,
-                                                        ws,
-                                                        &mut subs,
-                                                        &resume_cache,
-                                                        &timeouts,
-                                                        negotiated_ser,
-                                                    )
-                                                    .await;
-                                                },
-                                                Ok(None) => {},
-                                                Err(error) => log::warn!(
-                                                    "Failed to parse decompressed WS message: {}",
-                                                    error,
-                                                ),
-                                            }
-                                        },
-                                        Err(error) => {
-                                            event_handlers.emit_error(ConnectionError::new(error.to_string(), false));
-                                        },
-                                    }
-                                },
                             }
                         },
                         Some(Ok(Message::Close(frame))) => {
@@ -896,5 +898,43 @@ pub(super) async fn connection_task(
                 },
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unreadable_subscription_frames_fail_instead_of_skipping_changes() {
+        let handlers = EventHandlers::default();
+        assert!(decode_subscription_frame(
+            &Message::Text("{bad json".into()),
+            SerializationType::Json,
+            &handlers
+        )
+        .is_err());
+        assert!(decode_subscription_frame(
+            &Message::Binary(Bytes::from_static(&[0x1f, 0x8b])),
+            SerializationType::Domain,
+            &handlers
+        )
+        .is_err());
+        assert!(decode_subscription_frame(
+            &Message::Binary(Bytes::from_static(b"invalid domain")),
+            SerializationType::Domain,
+            &handlers
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn binary_frame_limit_is_enforced_before_domain_decode() {
+        let frame =
+            Message::Binary(vec![0; crate::connection::MAX_WS_BINARY_MESSAGE_BYTES + 1].into());
+        let error =
+            decode_subscription_frame(&frame, SerializationType::Domain, &EventHandlers::default())
+                .expect_err("oversize frame");
+        assert!(error.to_string().contains("size limit"));
     }
 }

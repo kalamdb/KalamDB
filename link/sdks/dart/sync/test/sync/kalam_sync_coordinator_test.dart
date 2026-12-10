@@ -147,6 +147,59 @@ void main() {
     expect(transport.calls.single.from, const VersionId(41));
   });
 
+  test(
+    'an unexpected live stream end is not reported as synchronized',
+    () async {
+      await coordinator.subscribe(
+        KalamEventConsumer(
+          id: 'messages',
+          sql: 'SELECT * FROM app.messages',
+          apply: (_) {},
+        ),
+      );
+      final failed = coordinator.states.firstWhere(
+        (state) => state.phase == KalamSyncPhase.error,
+      );
+      await transport.streams['messages']!.close();
+      expect((await failed).errorCode, 'STREAM_CLOSED');
+    },
+  );
+
+  test(
+    'live batches without a valid checkpoint are never acknowledged',
+    () async {
+      var applies = 0;
+      var acknowledgements = 0;
+      await coordinator.subscribe(
+        KalamEventConsumer(
+          id: 'messages',
+          sql: 'SELECT * FROM app.messages',
+          apply: (_) => applies++,
+        ),
+      );
+      final failed = coordinator.states.firstWhere(
+        (state) => state.phase == KalamSyncPhase.error,
+      );
+      transport.streams['messages']!.add(
+        KalamRemoteBatch(
+          changes: [_change(1)],
+          checkpoint: null,
+          acknowledge: () async => acknowledgements++,
+        ),
+      );
+      await failed;
+      expect(applies, 0);
+      expect(acknowledgements, 0);
+      expect(
+        await store.readCheckpoint(
+          accountKey: 'server/user-a',
+          subscriptionId: 'messages',
+        ),
+        isNull,
+      );
+    },
+  );
+
   test('commits an ordered batch before acknowledging its sequence', () async {
     final applied = <int>[];
     final acknowledged = Completer<void>();
@@ -199,7 +252,8 @@ void main() {
         id: 'messages',
         sql: 'SELECT * FROM app.messages',
         apply: (change) {
-          if (change.seq == const VersionId(1)) throw StateError('decode failed');
+          if (change.seq == const VersionId(1))
+            throw StateError('decode failed');
         },
       ),
     );
@@ -310,6 +364,61 @@ void main() {
     );
   });
 
+  test(
+    'another consumer and outbox flush cannot hide a failed stream',
+    () async {
+      transport.connections.add(KalamTransportConnection.connected);
+      await coordinator.states.firstWhere(
+        (state) => state.phase == KalamSyncPhase.live,
+      );
+      for (final id in ['messages', 'conversations']) {
+        await coordinator.subscribe(
+          KalamEventConsumer(
+            id: id,
+            sql: 'SELECT * FROM app.$id',
+            apply: (_) {},
+          ),
+        );
+      }
+      final failed = coordinator.states.firstWhere(
+        (state) => state.errorCode == 'CURSOR_EXPIRED',
+      );
+      transport.streams['messages']!.addError(
+        const KalamSubscriptionException(
+          'CURSOR_EXPIRED',
+          'history unavailable',
+        ),
+      );
+      await failed;
+      final lastSuccessfulSync = coordinator.state.lastSuccessfulSync;
+
+      final healthyAcknowledged = Completer<void>();
+      transport.streams['conversations']!.add(
+        _batch([9], acknowledge: () async => healthyAcknowledged.complete()),
+      );
+      await healthyAcknowledged.future;
+      await Future<void>.delayed(Duration.zero);
+      expect(coordinator.state.phase, KalamSyncPhase.error);
+      expect(coordinator.state.errorCode, 'CURSOR_EXPIRED');
+      expect(coordinator.state.lastSuccessfulSync, lastSuccessfulSync);
+
+      // Reconnecting reopens the failed stream and flushes the outbox. Neither
+      // operation is evidence that the failed consumer has caught up.
+      transport.connections.add(KalamTransportConnection.connected);
+      await _eventually(() => transport.calls.length == 3);
+      await Future<void>.delayed(Duration.zero);
+      expect(coordinator.state.phase, KalamSyncPhase.error);
+      expect(coordinator.state.errorCode, 'CURSOR_EXPIRED');
+
+      final recovered = coordinator.states.firstWhere(
+        (state) => state.phase == KalamSyncPhase.live && state.error == null,
+      );
+      transport.streams['messages']!.add(_batch([10]));
+      await recovered;
+      expect(coordinator.state.errorCode, isNull);
+    },
+  );
+
   test('applies a multi-row table batch in one SQLite transaction', () async {
     final acknowledged = Completer<void>();
     final binding = KalamTableBinding<Map<String, Object?>>(
@@ -415,11 +524,11 @@ void main() {
       releaseApply.complete();
       await offline;
 
-    expect(
-      acknowledgementCount,
-      0,
-      reason: 'the disconnected transport cannot be acknowledged',
-    );
+      expect(
+        acknowledgementCount,
+        0,
+        reason: 'the disconnected transport cannot be acknowledged',
+      );
       expect(
         (await store.readCheckpoint(
           accountKey: 'server/user-a',
@@ -616,35 +725,42 @@ void main() {
     expect(fetchCalls, ['c1']);
   });
 
-  test('an expired cursor rebases from a fresh snapshot', () async {
-    await store.applyAndCheckpoint(
-      accountKey: 'server/user-a',
-      subscriptionId: 'messages',
-      seq: const VersionId(41),
-      apply: () => null,
-    );
-    await coordinator.subscribe(
-      KalamEventConsumer(
-        id: 'messages',
-        sql: 'SELECT * FROM public.messages',
-        apply: (_) {},
-      ),
-    );
-    expect(transport.calls.single.from, const VersionId(41));
-
-    transport.streams['messages']!.addError(
-      const KalamSubscriptionException('CURSOR_EXPIRED', 'stale from'),
-    );
-    await _eventually(() => transport.calls.length == 2);
-    expect(transport.calls.last.from, isNull);
-    expect(
-      await store.readCheckpoint(
+  test(
+    'an expired cursor preserves progress and requires reconciliation',
+    () async {
+      await store.applyAndCheckpoint(
         accountKey: 'server/user-a',
         subscriptionId: 'messages',
-      ),
-      isNull,
-    );
-  });
+        seq: const VersionId(41),
+        apply: () => null,
+      );
+      await coordinator.subscribe(
+        KalamEventConsumer(
+          id: 'messages',
+          sql: 'SELECT * FROM public.messages',
+          apply: (_) {},
+        ),
+      );
+      expect(transport.calls.single.from, const VersionId(41));
+
+      final failed = coordinator.states.firstWhere(
+        (state) => state.phase == KalamSyncPhase.error,
+      );
+      transport.streams['messages']!.addError(
+        const KalamSubscriptionException('CURSOR_EXPIRED', 'stale from'),
+      );
+      final state = await failed;
+      expect(state.errorCode, 'CURSOR_EXPIRED');
+      expect(transport.calls, hasLength(1));
+      expect(
+        (await store.readCheckpoint(
+          accountKey: 'server/user-a',
+          subscriptionId: 'messages',
+        ))?.seq,
+        const VersionId(41),
+      );
+    },
+  );
 
   test('resume opens each consumer once', () async {
     await coordinator.subscribe(
@@ -733,58 +849,55 @@ void main() {
     expect(coordinator.state.phase, isNot(KalamSyncPhase.error));
   });
 
-  test(
-    'resume keeps live after a consumer delivery during catch-up',
-    () async {
-      await coordinator.dispose();
-      coordinator = KalamSyncCoordinator(
+  test('resume keeps live after a consumer delivery during catch-up', () async {
+    await coordinator.dispose();
+    coordinator = KalamSyncCoordinator(
+      accountKey: 'server/user-a',
+      store: store,
+      transport: transport,
+      actions: KalamActionRunner(
         accountKey: 'server/user-a',
         store: store,
-        transport: transport,
-        actions: KalamActionRunner(
-          accountKey: 'server/user-a',
-          store: store,
-          registry: KalamActionRegistry([
-            KalamActionDefinition<Map<String, Object?>>(
-              key: 'messages.markRead',
-              codec: KalamActionCodec(
-                encode: (payload) => payload,
-                decode: (json) => json,
-              ),
-              execute: (_, _) async {
-                await Future<void>.delayed(const Duration(milliseconds: 30));
-              },
+        registry: KalamActionRegistry([
+          KalamActionDefinition<Map<String, Object?>>(
+            key: 'messages.markRead',
+            codec: KalamActionCodec(
+              encode: (payload) => payload,
+              decode: (json) => json,
             ),
-          ]),
-          clock: () => now,
-        ),
-      );
+            execute: (_, _) async {
+              await Future<void>.delayed(const Duration(milliseconds: 30));
+            },
+          ),
+        ]),
+        clock: () => now,
+      ),
+    );
 
-      await coordinator.subscribe(
-        KalamEventConsumer(
-          id: 'messages',
-          sql: 'SELECT * FROM public.messages',
-          apply: (_) {},
-        ),
-      );
-      transport.connections.add(KalamTransportConnection.connected);
-      await coordinator.states.firstWhere(
-        (state) => state.phase == KalamSyncPhase.live,
-      );
-      await coordinator.pause();
-      await coordinator.actions.enqueue(
-        actionKey: 'messages.markRead',
-        actionId: 'action-resume-1',
-        payload: <String, Object?>{'messageId': 'm1'},
-      );
-      transport.emitOnSubscribe = _batch([4]);
+    await coordinator.subscribe(
+      KalamEventConsumer(
+        id: 'messages',
+        sql: 'SELECT * FROM public.messages',
+        apply: (_) {},
+      ),
+    );
+    transport.connections.add(KalamTransportConnection.connected);
+    await coordinator.states.firstWhere(
+      (state) => state.phase == KalamSyncPhase.live,
+    );
+    await coordinator.pause();
+    await coordinator.actions.enqueue(
+      actionKey: 'messages.markRead',
+      actionId: 'action-resume-1',
+      payload: <String, Object?>{'messageId': 'm1'},
+    );
+    transport.emitOnSubscribe = _batch([4]);
 
-      await coordinator.resume();
+    await coordinator.resume();
 
-      expect(coordinator.state.phase, KalamSyncPhase.live);
-      expect(coordinator.state.error, isNull);
-    },
-  );
+    expect(coordinator.state.phase, KalamSyncPhase.live);
+    expect(coordinator.state.error, isNull);
+  });
 
   test('resume cancels an in-flight pause before disconnect', () async {
     final applyStarted = Completer<void>();

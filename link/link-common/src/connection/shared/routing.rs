@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 
+use tokio::sync::mpsc::{error::TrySendError, Sender};
+
 use super::registry::{
     cache_entry_seq, clear_startup_deadline, effective_entry_seq, forget_resume_cursor, now_ms,
     refresh_startup_deadline, reset_startup_deadline, resolve_subscription_key,
@@ -19,6 +21,41 @@ use crate::{
     timeouts::KalamLinkTimeouts,
 };
 
+/// Never wait for a consumer inside the socket actor: the consumer may itself
+/// be waiting to enqueue an ACK or unsubscribe command. Overflow forces replay
+/// from committed progress rather than dropping an event and reading past it.
+fn try_deliver(
+    sender: &Sender<SubscriptionDelivery>,
+    delivery: SubscriptionDelivery,
+) -> Result<bool> {
+    match sender.try_send(delivery) {
+        Ok(()) => Ok(true),
+        Err(TrySendError::Closed(_)) => Ok(false),
+        Err(TrySendError::Full(_)) => Err(KalamLinkError::WebSocketError(
+            "Subscription delivery buffer is full; reconnect from committed progress".into(),
+        )),
+    }
+}
+
+/// A reset must remain ordered behind old deliveries even when the channel is
+/// full. Keep it pending across reconnect instead of opening a new snapshot
+/// that the consumer would still filter with its old cursor.
+pub(super) fn deliver_snapshot_reset(entry: &mut SubEntry) -> Result<bool> {
+    if !entry.snapshot_reset_pending {
+        return Ok(true);
+    }
+    let delivered = try_deliver(
+        &entry.event_tx,
+        SubscriptionDelivery::ResetSnapshot {
+            epoch: entry.snapshot_epoch,
+        },
+    )?;
+    if delivered {
+        entry.snapshot_reset_pending = false;
+    }
+    Ok(delivered)
+}
+
 async fn recover_lapsed_subscription(
     ws: &mut WebSocketStream,
     subs: &mut HashMap<String, SubEntry>,
@@ -27,23 +64,19 @@ async fn recover_lapsed_subscription(
     serialization: SerializationType,
     recovery: SubscriptionRecovery,
     awaiting_resume: bool,
-) {
-    if let Err(error) = send_unsubscribe(ws, id, serialization).await {
-        log::warn!("Failed to drop lapsed subscription {id}: {error}");
-    }
+) -> Result<()> {
+    send_unsubscribe(ws, id, serialization).await?;
     let Some(entry) = subs.get_mut(id) else {
-        return;
+        return Ok(());
     };
     let mut consumed = effective_entry_seq(entry);
     recovery.apply(&mut entry.options, &mut consumed);
     if recovery == SubscriptionRecovery::Snapshot {
         entry.snapshot_epoch = entry.snapshot_epoch.wrapping_add(1);
-        let message = SubscriptionDelivery::ResetSnapshot {
-            epoch: entry.snapshot_epoch,
-        };
-        if entry.event_tx.send(message).await.is_err() {
+        entry.snapshot_reset_pending = true;
+        if !deliver_snapshot_reset(entry)? {
             subs.remove(id);
-            return;
+            return Ok(());
         }
     }
     entry.batch_seq_id = None;
@@ -56,9 +89,7 @@ async fn recover_lapsed_subscription(
     let send_options =
         should_send_subscription_options(request_initial_data, &options).then_some(options);
     log::info!("[kalam-sdk] Resubscribing '{id}' after a live delivery gap");
-    if let Err(error) = send_subscribe(ws, id, &sql, send_options, serialization).await {
-        log::warn!("Failed to resubscribe {id} after a delivery gap: {error}");
-    }
+    send_subscribe(ws, id, &sql, send_options, serialization).await
 }
 
 pub(super) async fn send_subscribe(
@@ -96,10 +127,10 @@ pub(super) async fn route_event(
     resume_cache: &ResumeCache,
     timeouts: &KalamLinkTimeouts,
     serialization: SerializationType,
-) {
+) -> Result<()> {
     let incoming_sub_id = match event.subscription_id() {
         Some(id) => id.to_string(),
-        None => return,
+        None => return Ok(()),
     };
     let matched_key = resolve_subscription_key(&incoming_sub_id, subs);
     let resume_from = matched_key
@@ -107,7 +138,7 @@ pub(super) async fn route_event(
         .and_then(|key| subs.get(key.as_str(&incoming_sub_id)))
         .and_then(effective_entry_seq);
     let Some(event) = filter_replayed_event(event, resume_from) else {
-        return;
+        return Ok(());
     };
     let event_time_ms = now_ms();
 
@@ -144,14 +175,11 @@ pub(super) async fn route_event(
             }
         }
         if auto_request_next_batch && batch.has_more {
-            if let Some(entry) = matched_key
-                .as_ref()
-                .and_then(|key| subs.get_mut(key.as_str(&incoming_sub_id)))
+            if let Some(entry) =
+                matched_key.as_ref().and_then(|key| subs.get_mut(key.as_str(&incoming_sub_id)))
             {
                 next_batch_last_seq = entry.batch_seq_id.or(entry.last_seq_id);
-                if let (SubscriptionAckMode::Explicit, Some(seq)) =
-                    (entry.ack_mode, page_ack_seq)
-                {
+                if let (SubscriptionAckMode::Explicit, Some(seq)) = (entry.ack_mode, page_ack_seq) {
                     // Explicit-ack consumers commit before requesting another page.
                     // Empty/fully filtered pages have no row acknowledgement.
                     entry.pending_next_batch = Some(PendingNextBatch {
@@ -201,7 +229,9 @@ pub(super) async fn route_event(
                 },
                 ChangeEvent::Error { code, message, .. } => {
                     let action = SubscriptionRecovery::from_error(code, message);
-                    if action == Some(SubscriptionRecovery::Snapshot) {
+                    if action == Some(SubscriptionRecovery::Snapshot)
+                        && entry.ack_mode == SubscriptionAckMode::Automatic
+                    {
                         forget_resume_cursor(entry, resume_cache, key_str);
                     }
                     awaiting_resume = entry.reconnect_resubscribe_pending;
@@ -213,8 +243,19 @@ pub(super) async fn route_event(
                         ))));
                         remove_after_send = true;
                     } else {
-                        recovery = action;
-                        failed_resume = awaiting_resume && recovery.is_none();
+                        // Durable consumers cannot reconstruct deletes or
+                        // intermediate changes from a fresh snapshot. Surface
+                        // history expiry and let the store reconcile explicitly.
+                        let requires_reconciliation = entry.ack_mode
+                            == SubscriptionAckMode::Explicit
+                            && action == Some(SubscriptionRecovery::Snapshot);
+                        recovery = if requires_reconciliation {
+                            None
+                        } else {
+                            action
+                        };
+                        failed_resume =
+                            requires_reconciliation || (awaiting_resume && recovery.is_none());
                     }
                 },
                 _ => {},
@@ -229,8 +270,9 @@ pub(super) async fn route_event(
             }
 
             if !remove_after_send && recovery.is_none() {
-                if entry.event_tx.send(SubscriptionDelivery::Event(Ok(event))).await.is_err() {
+                if !try_deliver(&entry.event_tx, SubscriptionDelivery::Event(Ok(event)))? {
                     log::debug!("Subscription {} receiver dropped", incoming_sub_id);
+                    remove_after_send = true;
                 } else {
                     delivered_event = true;
                 }
@@ -240,6 +282,7 @@ pub(super) async fn route_event(
         if remove_after_send || failed_resume {
             if let Some(entry) = subs.remove(key_str) {
                 cache_entry_seq(resume_cache, key_str, &entry);
+                send_unsubscribe(ws, key_str, serialization).await?;
             }
         }
 
@@ -253,22 +296,20 @@ pub(super) async fn route_event(
                 recovery,
                 awaiting_resume,
             )
-            .await;
+            .await?;
         }
 
         if delivered_event && should_request_next_batch {
-            if let Err(error) = send_next_batch_request_with_format(
+            send_next_batch_request_with_format(
                 ws,
                 &incoming_sub_id,
                 next_batch_last_seq,
                 serialization,
             )
-            .await
-            {
-                log::warn!("Failed to send NextBatch for {}: {}", incoming_sub_id, error);
-            }
+            .await?;
         }
     } else {
         log::debug!("No subscription found for id: {}", incoming_sub_id);
     }
+    Ok(())
 }

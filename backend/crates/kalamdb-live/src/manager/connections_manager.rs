@@ -437,20 +437,21 @@ impl ConnectionsManager {
         &self,
         user_id: &UserId,
         table_id: &TableId,
-        subscription_id: &str,
+        live_id: &LiveQueryId,
     ) -> Option<SubscriptionHandle> {
-        self.get_subscriptions_for_table(user_id, table_id).iter().find_map(|entry| {
-            let handle = entry.value();
-            (handle.subscription_id.as_ref() == subscription_id).then(|| handle.clone())
-        })
+        // Client subscription ids are reused across devices and connections.
+        // The full live id keeps replay on the socket that requested it.
+        self.get_subscriptions_for_table(user_id, table_id)
+            .get(live_id)
+            .map(|entry| entry.value().clone())
     }
 
     pub fn shared_subscription_handle(
         &self,
         table_id: &TableId,
-        subscription_id: &str,
+        live_id: &LiveQueryId,
     ) -> Option<SubscriptionHandle> {
-        self.shared_subscribers.handle_for_subscription(table_id, subscription_id)
+        self.shared_subscribers.handle_for_subscription(table_id, live_id)
     }
 
     pub fn shared_handles_for_table(&self, table_id: &TableId) -> Vec<SubscriptionHandle> {
@@ -1064,6 +1065,38 @@ mod tests {
                 None,
             )),
         }
+    }
+
+    #[tokio::test]
+    async fn replay_handle_lookup_is_scoped_to_the_requesting_connection() {
+        let registry = create_test_registry();
+        let user = UserId::new("same-user");
+        let table = make_table_id("app", "messages");
+        let connection_a = ConnectionId::new("foreground");
+        let connection_b = ConnectionId::new("background");
+        let live_a = LiveQueryId::new(user.clone(), connection_a.clone(), "messages".into());
+        let live_b = LiveQueryId::new(user.clone(), connection_b.clone(), "messages".into());
+        let (tx_a, _rx_a) = mpsc::channel(8);
+        let (tx_b, _rx_b) = mpsc::channel(8);
+        let mut handle_a = create_test_handle(tx_a.clone());
+        let mut handle_b = create_test_handle(tx_b.clone());
+        handle_a.subscription_id = Arc::from("messages");
+        handle_b.subscription_id = Arc::from("messages");
+        registry.index_subscription(&user, &connection_a, live_a.clone(), table.clone(), handle_a);
+        registry.index_subscription(&user, &connection_b, live_b.clone(), table.clone(), handle_b);
+
+        assert!(registry
+            .user_subscription_handle(&user, &table, &live_a)
+            .unwrap()
+            .notification_tx
+            .same_channel(&tx_a));
+        assert!(registry
+            .user_subscription_handle(&user, &table, &live_b)
+            .unwrap()
+            .notification_tx
+            .same_channel(&tx_b));
+        let other = LiveQueryId::new(user.clone(), ConnectionId::new("absent"), "messages".into());
+        assert!(registry.user_subscription_handle(&user, &table, &other).is_none());
     }
 
     #[tokio::test]

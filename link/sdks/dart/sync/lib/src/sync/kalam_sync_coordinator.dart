@@ -8,6 +8,7 @@ import '../store/kalam_sync_store.dart';
 import '../transport/kalam_link_transport.dart';
 import '../transport/kalam_remote_batch.dart';
 import '../transport/kalam_sync_transport.dart';
+import 'kalam_batch_applier.dart';
 import 'kalam_consume_context.dart';
 import 'kalam_event_consumer.dart';
 import 'kalam_sync_subscription.dart';
@@ -55,6 +56,9 @@ final class KalamSyncCoordinator {
 
   Future<KalamSyncSubscription> subscribe(KalamEventConsumer consumer) async {
     _ensureOpen();
+    if (consumer.batchSize != null && consumer.batchSize! <= 0) {
+      throw ArgumentError.value(consumer.batchSize, 'batchSize');
+    }
     if (_consumers.containsKey(consumer.id)) {
       throw StateError('Consumer "${consumer.id}" is already subscribed.');
     }
@@ -117,10 +121,7 @@ final class KalamSyncCoordinator {
     if (_lastConsumerDeliveryGeneration != generation &&
         _state.phase != KalamSyncPhase.live) {
       _emit(
-        _state.copyWith(
-          phase: KalamSyncPhase.catchingUp,
-          clearError: true,
-        ),
+        _state.copyWith(phase: KalamSyncPhase.catchingUp, clearError: true),
       );
     }
   }
@@ -205,9 +206,16 @@ final class KalamSyncCoordinator {
           batchSize: active.consumer.batchSize,
           params: active.consumer.params,
         )
-        .asyncMap((batch) => _applyBatch(active.consumer, batch))
+        .asyncMap((batch) => _applyBatch(active, generation, batch))
         .listen(
           (_) {
+            if (active.generation != generation ||
+                active.isCancelled ||
+                _disposed ||
+                _paused) {
+              return;
+            }
+            active.failure = null;
             active.cancelRecoveries = 0;
             if (_connected && !_paused) {
               _lastConsumerDeliveryGeneration = _lifecycleGeneration;
@@ -226,7 +234,17 @@ final class KalamSyncCoordinator {
             unawaited(_handleSubscribeError(active, error, stackTrace));
           },
           onDone: () {
-            if (active.generation == generation) active.subscription = null;
+            if (active.generation != generation) return;
+            active.subscription = null;
+            if (!_disposed && !_paused && !active.isCancelled) {
+              const error = KalamSubscriptionException(
+                'STREAM_CLOSED',
+                'The live subscription ended before cancellation; reconnect '
+                    'from its durable checkpoint.',
+              );
+              active.failure = error;
+              _onError(error);
+            }
           },
           cancelOnError: true,
         );
@@ -241,6 +259,7 @@ final class KalamSyncCoordinator {
     if (_isCancellation(error)) {
       if (_paused || !_connected) return;
       if (active.cancelRecoveries >= 1) {
+        active.failure = error;
         _onError(error, stackTrace);
         return;
       }
@@ -248,56 +267,37 @@ final class KalamSyncCoordinator {
       await _open(active);
       return;
     }
-    if (_isExpiredCursor(error) &&
-        !active.rebootstrapAttempted &&
-        !_paused) {
-      active.rebootstrapAttempted = true;
-      await store.deleteCheckpoint(
-        accountKey: accountKey,
-        subscriptionId: active.consumer.id,
-      );
-      await _open(active);
-      return;
-    }
+    // Lost replay history needs an explicit reconciliation policy. Deleting
+    // the cursor and taking a snapshot silently loses deletes and events.
+    active.failure = error;
     _onError(error, stackTrace);
   }
 
   Future<void> _applyBatch(
-    KalamEventConsumer consumer,
+    _ActiveConsumer active,
+    int generation,
     KalamRemoteBatch batch,
   ) async {
+    if (_disposed ||
+        _paused ||
+        active.isCancelled ||
+        active.generation != generation) {
+      return;
+    }
     _inFlightApplies++;
     try {
-      final checkpoint = batch.checkpoint;
-      if (checkpoint == null) {
-        await batch.acknowledge();
-        return;
-      }
-
-      final committed = await store.readCheckpoint(
+      await applyKalamBatch(
         accountKey: accountKey,
-        subscriptionId: consumer.id,
+        store: store,
+        consumer: active.consumer,
+        context: KalamConsumeContext(actions: actions),
+        batch: batch,
+        shouldAcknowledge: (_) =>
+            !_disposed &&
+            !_paused &&
+            !active.isCancelled &&
+            active.generation == generation,
       );
-      final changes = batch.changes.toList(growable: false)
-        ..sort((first, second) => first.seq.compareTo(second.seq));
-      final context = KalamConsumeContext(actions: actions);
-      await store.applyAndCheckpoint(
-        accountKey: accountKey,
-        subscriptionId: consumer.id,
-        seq: checkpoint,
-        apply: () async {
-          var appliedThrough = committed?.seq;
-          for (final change in changes) {
-            if (appliedThrough != null && change.seq <= appliedThrough) {
-              continue;
-            }
-            await consumer.handle(change, context);
-            appliedThrough = change.seq;
-          }
-          return null;
-        },
-      );
-      await batch.acknowledge();
     } finally {
       _inFlightApplies--;
     }
@@ -308,8 +308,11 @@ final class KalamSyncCoordinator {
     if (_paused) return;
     if (!_connected) {
       for (final active in _consumers.values) {
-        await active.subscription?.cancel();
+        // Invalidate delivery callbacks before awaiting asynchronous cancel.
+        active.generation++;
+        final subscription = active.subscription;
         active.subscription = null;
+        await subscription?.cancel();
       }
       _emit(_state.copyWith(phase: KalamSyncPhase.offline));
       if (_consumers.isNotEmpty) {
@@ -418,13 +421,6 @@ final class KalamSyncCoordinator {
         text.contains('operation canceled');
   }
 
-  bool _isExpiredCursor(Object error) {
-    if (error is KalamSubscriptionException) return error.isExpiredCursor;
-    final text = error.toString().toLowerCase();
-    return text.contains('cursor_expired') ||
-        text.contains('stale resume cursor');
-  }
-
   String? _errorCode(Object error) {
     if (error is KalamSubscriptionException) return error.code;
     final text = error.toString();
@@ -434,7 +430,28 @@ final class KalamSyncCoordinator {
   }
 
   void _emit(KalamSyncState next) {
-    if (_disposed || next == _state) return;
+    if (_disposed) return;
+    // One healthy table or an outbox flush cannot certify another consumer
+    // that has stopped on an error. Keep that error until its own retry
+    // delivers successfully or the consumer is explicitly removed.
+    for (final active in _consumers.values) {
+      final failure = active.failure;
+      if (failure == null) continue;
+      next = KalamSyncState(
+        phase:
+            next.phase == KalamSyncPhase.offline ||
+                next.phase == KalamSyncPhase.paused
+            ? next.phase
+            : KalamSyncPhase.error,
+        pendingActions: next.pendingActions,
+        failedActions: next.failedActions,
+        lastSuccessfulSync: _state.lastSuccessfulSync,
+        error: failure.toString(),
+        errorCode: _errorCode(failure),
+      );
+      break;
+    }
+    if (next == _state) return;
     _state = next;
     _states.add(next);
   }
@@ -453,7 +470,7 @@ final class _ActiveConsumer {
   int generation = 0;
   int cancelRecoveries = 0;
   bool cancelled = false;
-  bool rebootstrapAttempted = false;
+  Object? failure;
 
   bool get isCancelled => cancelled;
 }
