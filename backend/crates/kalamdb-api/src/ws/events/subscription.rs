@@ -36,15 +36,29 @@ pub async fn handle_subscribe(
     let user_id = connection_state.user_id().cloned().ok_or("Not authenticated")?;
 
     // Validate subscription ID
-    if subscription.id.trim().is_empty() {
+    if !crate::http::input_limits::valid_external_id(
+        &subscription.id,
+        crate::http::input_limits::MAX_EXTERNAL_ID_BYTES,
+    ) {
         let _ = send_error(
             session,
             "invalid_subscription",
             WsErrorCode::InvalidSubscriptionId,
-            "Subscription ID cannot be empty",
+            "Subscription ID is empty, too long, or contains control characters",
             compression_enabled,
         )
         .await;
+        return Ok(());
+    }
+
+    if subscription.sql.len() > kalamdb_commons::constants::MAX_SQL_QUERY_LENGTH {
+        let _ = send_error(
+            session,
+            &subscription.id,
+            WsErrorCode::Unsupported,
+            "Subscription SQL exceeds maximum length",
+            compression_enabled,
+        ).await;
         return Ok(());
     }
 

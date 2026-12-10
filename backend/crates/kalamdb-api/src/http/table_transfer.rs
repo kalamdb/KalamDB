@@ -250,16 +250,21 @@ fn job_parameter(job: &Job, key: &str) -> Option<String> {
 async fn parse_import_multipart(mut payload: Multipart) -> Result<ParsedImportMultipart, String> {
     let mut parsed = ParsedImportMultipart::default();
     let mut total_file_bytes = 0usize;
+    let mut fields = crate::http::input_limits::MultipartFields::default();
 
     while let Some(field_result) = payload.next().await {
         let mut field =
             field_result.map_err(|error| format!("Multipart parse error: {}", error))?;
         let Some(content_disposition) = field.content_disposition() else {
-            continue;
+            return Err("Missing multipart disposition".to_string());
         };
         let field_name = content_disposition.get_name().unwrap_or("").to_string();
+        fields.accept(&field_name).map_err(str::to_owned)?;
 
         if matches!(field_name.as_str(), "file" | "zip") {
+            if parsed.file.is_some() {
+                return Err("Duplicate import ZIP".to_string());
+            }
             let mut data = BytesMut::new();
             while let Some(chunk) = field.next().await {
                 let bytes =
@@ -282,8 +287,10 @@ async fn parse_import_multipart(mut payload: Multipart) -> Result<ParsedImportMu
                 "namespace_id" => parsed.namespace_id = Some(value),
                 "table_name" => parsed.table_name = Some(value),
                 "user_id" => parsed.user_id = Some(value),
-                _ => {},
+                _ => unreachable!("recognized text field"),
             }
+        } else {
+            return Err("Unknown import multipart field".to_string());
         }
     }
 
@@ -311,7 +318,9 @@ async fn read_limited_text_field(
         data.extend_from_slice(&bytes);
     }
 
-    Ok(String::from_utf8_lossy(&data).trim().to_string())
+    let text = std::str::from_utf8(&data)
+        .map_err(|_| format!("Invalid UTF-8 in field '{field_name}'"))?;
+    Ok(text.trim().to_string())
 }
 
 fn parse_transfer_request(

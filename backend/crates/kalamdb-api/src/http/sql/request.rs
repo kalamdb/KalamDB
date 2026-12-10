@@ -2,8 +2,10 @@
 use std::time::Instant;
 
 use actix_multipart::Multipart;
-use actix_web::{web, Either, FromRequest, HttpRequest, HttpResponse};
+use actix_web::{web, Either, HttpMessage, HttpRequest, HttpResponse};
 use kalamdb_core::app_context::AppContext;
+
+use crate::http::{input_limits::read_bounded_json, HTTP_JSON_BODY_LIMIT};
 
 use super::{
     file_utils::parse_sql_payload,
@@ -39,25 +41,33 @@ pub(super) async fn parse_incoming_payload(
         .unwrap_or("");
     let is_multipart = is_multipart_content_type(content_type);
 
-    let mut payload = payload.into_inner();
-
     if is_multipart {
-        let multipart = Multipart::new(http_req.headers(), payload);
+        let multipart = Multipart::new(http_req.headers(), payload.into_inner());
         parse_sql_payload(Either::Right(multipart), &app_context.config().files)
             .await
             .map_err(|err| payload_error_response(err, start_time))
     } else {
-        let json =
-            web::Json::<QueryRequest>::from_request(http_req, &mut payload)
-                .await
-                .map_err(|e| {
-                    HttpResponse::BadRequest().json(SqlResponse::error(
-                        ErrorCode::InvalidInput,
-                        &format!("Invalid JSON payload: {}", e),
-                        took_ms(start_time),
-                    ))
-                })?;
-        parse_sql_payload(Either::Left(json), &app_context.config().files)
+        let is_json = http_req.mime_type().ok().flatten().is_some_and(|mime| {
+            mime.subtype().as_str() == "json"
+                || mime.suffix().is_some_and(|suffix| suffix.as_str() == "json")
+        });
+        if !is_json {
+            return Err(HttpResponse::BadRequest().json(SqlResponse::error(
+                ErrorCode::InvalidInput,
+                "Expected a JSON request body",
+                took_ms(start_time),
+            )));
+        }
+        let json: QueryRequest = read_bounded_json(payload, HTTP_JSON_BODY_LIMIT)
+            .await
+            .map_err(|error| {
+                HttpResponse::BadRequest().json(SqlResponse::error(
+                    ErrorCode::InvalidInput,
+                    &format!("Invalid JSON payload: {error}"),
+                    took_ms(start_time),
+                ))
+            })?;
+        parse_sql_payload(Either::Left(web::Json(json)), &app_context.config().files)
             .await
             .map_err(|err| payload_error_response(err, start_time))
     }

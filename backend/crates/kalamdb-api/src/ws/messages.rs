@@ -34,8 +34,11 @@ pub(super) async fn handle_text_message(
     user_repo: &Arc<dyn UserRepository>,
     compression_enabled: bool,
 ) -> Result<(), String> {
-    let msg: ClientMessage =
-        serde_json::from_str(text).map_err(|e| format!("Invalid message: {}", e))?;
+    let msg: ClientMessage = kalamdb_serialization::decode_bounded_json_as(
+        text.as_bytes(),
+        kalamdb_serialization::DomainDecodeBudget::default(),
+    )
+    .map_err(|error| format!("Invalid message: {error}"))?;
 
     handle_client_message(
         msg,

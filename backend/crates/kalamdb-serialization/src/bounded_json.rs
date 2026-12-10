@@ -1,5 +1,6 @@
 //! Resource-bounded decoding of untrusted JSON request bodies.
 
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::{DomainDecodeBudget, Result, SerializationError};
@@ -15,11 +16,20 @@ const ESTIMATED_BYTES_PER_TOKEN: usize = 256;
 /// inside strings, including escaped quotes. Serde remains responsible for
 /// full grammar, UTF-8, numbers and escape validation.
 pub fn decode_bounded_json(bytes: &[u8], budget: DomainDecodeBudget) -> Result<Value> {
+    decode_bounded_json_as(bytes, budget)
+}
+
+/// Decode directly into a typed request without allocating an intermediate
+/// JSON Value tree. All public JSON surfaces use the same preflight.
+pub fn decode_bounded_json_as<T: DeserializeOwned>(
+    bytes: &[u8],
+    budget: DomainDecodeBudget,
+) -> Result<T> {
     validate_json_budget(bytes, budget)?;
     serde_json::from_slice(bytes).map_err(|error| SerializationError::Decode(error.to_string()))
 }
 
-fn validate_json_budget(bytes: &[u8], budget: DomainDecodeBudget) -> Result<()> {
+pub fn validate_json_budget(bytes: &[u8], budget: DomainDecodeBudget) -> Result<()> {
     if bytes.len() > budget.max_wire_bytes {
         return Err(SerializationError::Decode("JSON wire size limit exceeded".into()));
     }
@@ -117,6 +127,31 @@ mod tests {
                 serde_json::from_slice::<Value>(bytes).unwrap()
             );
         }
+    }
+
+    #[test]
+    fn typed_decoder_enforces_the_same_budget_without_a_value_tree() {
+        #[derive(Debug, PartialEq, serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Request {
+            values: Vec<u32>,
+        }
+        let bytes = br#"{"values":[1,2]}"#;
+        let budget = DomainDecodeBudget::default();
+        assert_eq!(
+            decode_bounded_json_as::<Request>(bytes, budget).unwrap(),
+            Request { values: vec![1, 2] }
+        );
+        assert!(decode_bounded_json_as::<Request>(
+            bytes,
+            DomainDecodeBudget { max_depth: 1, ..budget },
+        )
+        .is_err());
+        assert!(decode_bounded_json_as::<Request>(
+            br#"{"values":[],"extra":true}"#,
+            budget,
+        )
+        .is_err());
     }
 
     #[test]

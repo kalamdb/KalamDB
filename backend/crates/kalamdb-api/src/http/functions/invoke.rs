@@ -30,6 +30,11 @@ use parking_lot::Mutex;
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::{
+    http::input_limits::{valid_external_id, MAX_IDEMPOTENCY_KEY_BYTES},
+    limiter::RateLimiter,
+};
+
 const REJECTED_CONTEXT_KEYS: &[&str] = &["context", "ctx", "source", "actor", "tx"];
 pub const CONTENT_TYPE_KALAM_DOMAIN: &str = "application/x-kalam-domain";
 
@@ -47,8 +52,16 @@ pub async fn invoke_function_v1(
     path: web::Path<(String, String)>,
     body: Bytes,
     app_context: web::Data<Arc<AppContext>>,
+    rate_limiter: Option<web::Data<Arc<RateLimiter>>>,
 ) -> impl Responder {
     let session: AuthSession = extractor.into();
+    if rate_limiter.as_ref().is_some_and(|limiter| !limiter.check_query_rate(session.user_id())) {
+        return error_response(
+            actix_web::http::StatusCode::TOO_MANY_REQUESTS,
+            "RATE_LIMIT_EXCEEDED",
+            "Too many queries or function calls",
+        );
+    }
     let (namespace, procedure) = path.into_inner();
     let namespace_id = SchemaId::new(namespace);
     let routine_id = RoutineId::from_parts(Some(&namespace_id), &procedure);
@@ -76,11 +89,19 @@ pub async fn invoke_function_v1(
     let request_binary = content_type_is_domain(content_type);
     let response_binary = accept_prefers_domain(&http_req).unwrap_or(request_binary);
 
-    let idempotency_key = http_req
-        .headers()
-        .get("idempotency-key")
-        .and_then(|value| value.to_str().ok())
-        .filter(|value| !value.is_empty());
+    let idempotency_key = match http_req.headers().get("idempotency-key") {
+        None => None,
+        Some(value) => match value.to_str() {
+            Ok(key) if valid_external_id(key, MAX_IDEMPOTENCY_KEY_BYTES) => Some(key),
+            _ => {
+                return error_response(
+                    actix_web::http::StatusCode::BAD_REQUEST,
+                    "INVALID_IDEMPOTENCY_KEY",
+                    "Idempotency key is empty, invalid, or exceeds the maximum length",
+                );
+            },
+        },
+    };
     if let Some(key) = idempotency_key {
         match super::idempotency::lookup(
             session.user_id().as_str(),
@@ -548,17 +569,23 @@ fn bind_json_args(
 ) -> Result<Vec<RoutineValue>, String> {
     match body {
         Value::Null => Ok(Vec::new()),
-        Value::Array(items) => items
-            .iter()
-            .enumerate()
-            .map(|(index, item)| bind_json_value(item, parameters.get(index)))
-            .collect(),
+        Value::Array(items) => {
+            if items.len() > parameters.len() {
+                return Err("Too many positional procedure arguments".to_string());
+            }
+            items.iter().enumerate()
+                .map(|(index, item)| bind_json_value(item, parameters.get(index)))
+                .collect()
+        },
         Value::Object(map) => {
-            if parameters.is_empty() {
+            if parameters.is_empty() && map.is_empty() {
                 return Ok(Vec::new());
             }
             if is_whole_body_json(&map, parameters) {
                 return Ok(vec![bind_json_value(&Value::Object(map), Some(&parameters[0]))?]);
+            }
+            if map.keys().any(|key| !parameters.iter().any(|parameter| parameter.name.as_str() == key.as_str())) {
+                return Err("Unknown named procedure argument".to_string());
             }
             let mut args = Vec::with_capacity(parameters.len());
             for parameter in parameters {
@@ -694,6 +721,15 @@ mod tests {
         let args = bind_json_args(payload, &parameters).expect("named JSON bind");
         let decoded = routine_value_as_json(&args[0]).expect("named json body");
         assert_eq!(decoded["conversationId"], "c1");
+    }
+
+    #[test]
+    fn rest_rejects_unknown_and_excess_positional_arguments() {
+        let parameters = vec![json_parameter("body")];
+        assert!(bind_json_args(json!({"body": {}, "unexpected": 1}), &parameters).is_err());
+        assert!(bind_json_args(json!([{}, {}]), &parameters).is_err());
+        assert!(bind_json_args(json!({"unexpected": 1}), &[]).is_err());
+        assert!(bind_json_args(json!({}), &[]).is_ok());
     }
 
     #[test]
