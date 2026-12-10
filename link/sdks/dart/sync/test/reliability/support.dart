@@ -4,7 +4,10 @@ import 'package:drift/native.dart';
 import 'package:kalam_sync/drift.dart' hide isNotNull, isNull;
 import 'package:kalam_sync/kalam_sync.dart';
 
-/// Shared fake transport for WebSocket interruption / resume reliability tests.
+/// Fake transport for Dart adapter glue only.
+///
+/// Do not use this to stand in for shared WS resume/replay protocol cases —
+/// those live in `link-common` `reliability_tests.rs`.
 final class ReliabilityTransport implements KalamSyncTransport {
   final connections = StreamController<KalamTransportConnection>.broadcast();
   final streams = <String, StreamController<KalamRemoteBatch>>{};

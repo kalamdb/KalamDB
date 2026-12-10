@@ -1,0 +1,437 @@
+//! Shared WebSocket resume/replay reliability cases.
+//!
+//! Protocol behavior belongs here (and in sibling `shared` / `reconnect` tests),
+//! not in SDK FakeTransport suites. Dart/other SDKs stay thin adapters over this
+//! native path.
+//!
+//! Explicit live ACKs advance the native resume cursor locally; they do not emit a
+//! wire `progress` frame. These fixtures therefore coordinate durability with
+//! oneshots / delays, then assert the `from` cursor on the next subscribe.
+
+use std::{collections::HashMap, sync::Arc, time::Duration};
+
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use tokio::{
+    net::TcpListener,
+    sync::{oneshot, Notify},
+    time::{sleep, timeout},
+};
+use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+use crate::{
+    models::{ChangeEvent, ConnectionOptions, SubscriptionConfig},
+    timeouts::KalamLinkTimeouts,
+    KalamLinkClient, VersionId,
+};
+
+const DEADLINE: Duration = Duration::from_secs(5);
+
+fn auth_message() -> Value {
+    json!({
+        "type": "auth_success",
+        "user": "fixture",
+        "role": "user",
+        "protocol": {"serialization": "json", "compression": "none"}
+    })
+}
+
+fn subscription_ack(id: &str, ready: bool, has_more: bool) -> Value {
+    json!({
+        "type": "subscription_ack",
+        "subscription_id": id,
+        "total_rows": 0,
+        "schema": [],
+        "batch_control": {
+            "status": if ready { "ready" } else { "loading" },
+            "batch_num": 0,
+            "has_more": has_more
+        }
+    })
+}
+
+fn change_rows(id: &str, versions: &[(i64, &str)]) -> Value {
+    let rows: Vec<Value> = versions
+        .iter()
+        .map(|(version, row_id)| {
+            json!({
+                "id": row_id,
+                "_version": version.to_string()
+            })
+        })
+        .collect();
+    json!({
+        "type": "change",
+        "change_type": "insert",
+        "subscription_id": id,
+        "rows": rows
+    })
+}
+
+fn subscribe_from(message: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(message).ok()?;
+    value["subscription"]["options"]["from"].as_str().map(str::to_string)
+}
+
+async fn build_client(url: String) -> KalamLinkClient {
+    let timeouts = KalamLinkTimeouts {
+        keepalive_interval: Duration::ZERO,
+        ..KalamLinkTimeouts::default()
+    };
+    KalamLinkClient::builder()
+        .base_url(url)
+        .jwt_token("fixture")
+        .timeouts(timeouts)
+        .connection_options(ConnectionOptions::default().with_reconnect_delay_ms(10))
+        .build()
+        .unwrap()
+}
+
+async fn open_explicit(
+    client: &KalamLinkClient,
+    id: &str,
+    from: Option<VersionId>,
+) -> crate::subscription::SubscriptionManager {
+    let mut config = SubscriptionConfig::new(id, format!("SELECT * FROM {id}")).with_explicit_ack();
+    if let Some(from) = from {
+        config.options.as_mut().unwrap().from = Some(from);
+    }
+    timeout(DEADLINE, client.live_events_with_config(config)).await.unwrap().unwrap()
+}
+
+async fn next_event(
+    subscription: &mut crate::subscription::SubscriptionManager,
+) -> ChangeEvent {
+    timeout(DEADLINE, subscription.next())
+        .await
+        .expect("event deadline")
+        .expect("stream open")
+        .expect("event ok")
+}
+
+#[tokio::test]
+async fn repeated_reconnect_cycles_resume_only_committed_cursors() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let commit_gates = Arc::new([
+        Arc::new(Notify::new()),
+        Arc::new(Notify::new()),
+        Arc::new(Notify::new()),
+    ]);
+    let server_gates = Arc::clone(&commit_gates);
+    let (done_tx, done_rx) = oneshot::channel::<Vec<Option<String>>>();
+    let server = tokio::spawn(async move {
+        let mut observed_from = Vec::new();
+        for cycle in 0..3 {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = accept_async(socket).await.unwrap();
+            socket.send(Message::Text(auth_message().to_string().into())).await.unwrap();
+            let subscribe = socket.next().await.unwrap().unwrap().into_text().unwrap();
+            observed_from.push(subscribe_from(&subscribe));
+            let committed = ((cycle + 1) * 10) as i64;
+            socket
+                .send(Message::Text(subscription_ack("messages", true, false).to_string().into()))
+                .await
+                .unwrap();
+            socket
+                .send(Message::Text(
+                    change_rows("messages", &[(committed, "row")]).to_string().into(),
+                ))
+                .await
+                .unwrap();
+            timeout(DEADLINE, server_gates[cycle].notified()).await.unwrap();
+            socket.close(None).await.unwrap();
+        }
+        let _ = done_tx.send(observed_from);
+    });
+
+    let client = build_client(url).await;
+    let mut subscription = open_explicit(&client, "messages", Some(VersionId::from(1))).await;
+    assert!(matches!(next_event(&mut subscription).await, ChangeEvent::Ack { .. }));
+
+    for cycle in 0..3 {
+        let event = next_event(&mut subscription).await;
+        let ChangeEvent::Insert { rows, .. } = event else {
+            panic!("expected insert on cycle {cycle}");
+        };
+        let seq = crate::seq_tracking::extract_max_seq(&rows).unwrap();
+        subscription.acknowledge(seq).await.unwrap();
+        commit_gates[cycle].notify_one();
+        if cycle + 1 < 3 {
+            assert!(matches!(next_event(&mut subscription).await, ChangeEvent::Ack { .. }));
+        }
+    }
+
+    let observed = timeout(DEADLINE, done_rx).await.unwrap().unwrap();
+    assert_eq!(
+        observed,
+        vec![Some("1".into()), Some("10".into()), Some("20".into())],
+        "each reconnect must carry only the last committed cursor"
+    );
+    subscription.close().await.unwrap();
+    client.disconnect().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn disconnect_before_first_delivery_resubscribes_without_a_cursor() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (first_sub_tx, first_sub_rx) = oneshot::channel::<Option<String>>();
+    let (second_sub_tx, second_sub_rx) = oneshot::channel::<Option<String>>();
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut socket = accept_async(socket).await.unwrap();
+        socket.send(Message::Text(auth_message().to_string().into())).await.unwrap();
+        let subscribe = socket.next().await.unwrap().unwrap().into_text().unwrap();
+        first_sub_tx.send(subscribe_from(&subscribe)).unwrap();
+        socket
+            .send(Message::Text(subscription_ack("messages", true, false).to_string().into()))
+            .await
+            .unwrap();
+        // Slow first page: drop before any rows so there is nothing durable.
+        sleep(Duration::from_millis(30)).await;
+        socket.close(None).await.unwrap();
+
+        let (resumed, _) = listener.accept().await.unwrap();
+        let mut resumed = accept_async(resumed).await.unwrap();
+        resumed.send(Message::Text(auth_message().to_string().into())).await.unwrap();
+        let subscribe = resumed.next().await.unwrap().unwrap().into_text().unwrap();
+        second_sub_tx.send(subscribe_from(&subscribe)).unwrap();
+        resumed
+            .send(Message::Text(subscription_ack("messages", true, false).to_string().into()))
+            .await
+            .unwrap();
+        while resumed.next().await.is_some() {}
+    });
+
+    let client = build_client(url).await;
+    let mut subscription = open_explicit(&client, "messages", None).await;
+    assert!(matches!(next_event(&mut subscription).await, ChangeEvent::Ack { .. }));
+    assert_eq!(timeout(DEADLINE, first_sub_rx).await.unwrap().unwrap(), None);
+    assert!(matches!(next_event(&mut subscription).await, ChangeEvent::Ack { .. }));
+    assert_eq!(
+        timeout(DEADLINE, second_sub_rx).await.unwrap().unwrap(),
+        None,
+        "no page was committed, so reconnect must not invent a resume cursor"
+    );
+    subscription.close().await.unwrap();
+    client.disconnect().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn delayed_reconnect_replays_gap_from_committed_cursor() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let committed = Arc::new(Notify::new());
+    let server_committed = Arc::clone(&committed);
+    let (gap_tx, gap_rx) = oneshot::channel::<Option<String>>();
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut socket = accept_async(socket).await.unwrap();
+        socket.send(Message::Text(auth_message().to_string().into())).await.unwrap();
+        let _ = socket.next().await;
+        socket
+            .send(Message::Text(subscription_ack("messages", true, false).to_string().into()))
+            .await
+            .unwrap();
+        socket
+            .send(Message::Text(
+                change_rows("messages", &[(5, "five")]).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        timeout(DEADLINE, server_committed.notified()).await.unwrap();
+        socket.close(None).await.unwrap();
+
+        // Model "internet still down" before accepting the next connection.
+        sleep(Duration::from_millis(50)).await;
+        let (resumed, _) = listener.accept().await.unwrap();
+        let mut resumed = accept_async(resumed).await.unwrap();
+        resumed.send(Message::Text(auth_message().to_string().into())).await.unwrap();
+        let subscribe = resumed.next().await.unwrap().unwrap().into_text().unwrap();
+        gap_tx.send(subscribe_from(&subscribe)).unwrap();
+        resumed
+            .send(Message::Text(subscription_ack("messages", true, false).to_string().into()))
+            .await
+            .unwrap();
+        resumed
+            .send(Message::Text(
+                change_rows("messages", &[(6, "six"), (7, "seven")]).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        while resumed.next().await.is_some() {}
+    });
+
+    let client = build_client(url).await;
+    let mut subscription = open_explicit(&client, "messages", Some(VersionId::from(1))).await;
+    assert!(matches!(next_event(&mut subscription).await, ChangeEvent::Ack { .. }));
+    let first = next_event(&mut subscription).await;
+    let ChangeEvent::Insert { rows, .. } = first else {
+        panic!("expected committed insert");
+    };
+    subscription.acknowledge(crate::seq_tracking::extract_max_seq(&rows).unwrap()).await.unwrap();
+    committed.notify_one();
+    assert!(matches!(next_event(&mut subscription).await, ChangeEvent::Ack { .. }));
+    assert_eq!(timeout(DEADLINE, gap_rx).await.unwrap().unwrap(), Some("5".into()));
+    let gap = next_event(&mut subscription).await;
+    let ChangeEvent::Insert { rows, .. } = gap else {
+        panic!("gap must replay");
+    };
+    assert_eq!(crate::seq_tracking::extract_max_seq(&rows), Some(VersionId::from(7)));
+    subscription.close().await.unwrap();
+    client.disconnect().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn independent_subscriptions_reconnect_with_their_own_cursors() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let both_committed = Arc::new(Notify::new());
+    let server_committed = Arc::clone(&both_committed);
+    let (resume_tx, resume_rx) = oneshot::channel::<HashMap<String, Option<String>>>();
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut socket = accept_async(socket).await.unwrap();
+        socket.send(Message::Text(auth_message().to_string().into())).await.unwrap();
+
+        let mut subscribed = HashMap::new();
+        while subscribed.len() < 2 {
+            let text = socket.next().await.unwrap().unwrap().into_text().unwrap();
+            let value: Value = serde_json::from_str(&text).unwrap();
+            if value["type"] != "subscribe" {
+                continue;
+            }
+            let id = value["subscription"]["id"].as_str().unwrap().to_string();
+            socket
+                .send(Message::Text(subscription_ack(&id, true, false).to_string().into()))
+                .await
+                .unwrap();
+            let version = if id == "messages" { 7 } else { 70 };
+            socket
+                .send(Message::Text(
+                    change_rows(&id, &[(version, "row")]).to_string().into(),
+                ))
+                .await
+                .unwrap();
+            subscribed.insert(id, true);
+        }
+        timeout(DEADLINE, server_committed.notified()).await.unwrap();
+        socket.close(None).await.unwrap();
+
+        let (resumed, _) = listener.accept().await.unwrap();
+        let mut resumed = accept_async(resumed).await.unwrap();
+        resumed.send(Message::Text(auth_message().to_string().into())).await.unwrap();
+        let mut resumes = HashMap::new();
+        while resumes.len() < 2 {
+            let text = resumed.next().await.unwrap().unwrap().into_text().unwrap();
+            let value: Value = serde_json::from_str(&text).unwrap();
+            if value["type"] != "subscribe" {
+                continue;
+            }
+            let id = value["subscription"]["id"].as_str().unwrap().to_string();
+            resumes.insert(
+                id.clone(),
+                value["subscription"]["options"]["from"].as_str().map(str::to_string),
+            );
+            resumed
+                .send(Message::Text(subscription_ack(&id, true, false).to_string().into()))
+                .await
+                .unwrap();
+        }
+        resume_tx.send(resumes).unwrap();
+        while resumed.next().await.is_some() {}
+    });
+
+    let client = build_client(url).await;
+    let mut messages = open_explicit(&client, "messages", None).await;
+    let mut conversations = open_explicit(&client, "conversations", None).await;
+    assert!(matches!(next_event(&mut messages).await, ChangeEvent::Ack { .. }));
+    assert!(matches!(next_event(&mut conversations).await, ChangeEvent::Ack { .. }));
+
+    for subscription in [&mut messages, &mut conversations] {
+        let event = next_event(subscription).await;
+        let ChangeEvent::Insert { rows, .. } = event else {
+            panic!("expected insert");
+        };
+        subscription.acknowledge(crate::seq_tracking::extract_max_seq(&rows).unwrap()).await.unwrap();
+    }
+    both_committed.notify_one();
+
+    assert!(matches!(next_event(&mut messages).await, ChangeEvent::Ack { .. }));
+    assert!(matches!(next_event(&mut conversations).await, ChangeEvent::Ack { .. }));
+    let resumes = timeout(DEADLINE, resume_rx).await.unwrap().unwrap();
+    assert_eq!(resumes.get("messages").and_then(Clone::clone).as_deref(), Some("7"));
+    assert_eq!(resumes.get("conversations").and_then(Clone::clone).as_deref(), Some("70"));
+    messages.close().await.unwrap();
+    conversations.close().await.unwrap();
+    client.disconnect().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn unacknowledged_live_change_is_redelivered_after_reconnect() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (resume_tx, resume_rx) = oneshot::channel::<Option<String>>();
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut socket = accept_async(socket).await.unwrap();
+        socket.send(Message::Text(auth_message().to_string().into())).await.unwrap();
+        let _ = socket.next().await;
+        socket
+            .send(Message::Text(subscription_ack("messages", true, false).to_string().into()))
+            .await
+            .unwrap();
+        socket
+            .send(Message::Text(
+                change_rows("messages", &[(9, "nine")]).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        // Drop before the client can ACK — received but not durable.
+        sleep(Duration::from_millis(20)).await;
+        socket.close(None).await.unwrap();
+
+        let (resumed, _) = listener.accept().await.unwrap();
+        let mut resumed = accept_async(resumed).await.unwrap();
+        resumed.send(Message::Text(auth_message().to_string().into())).await.unwrap();
+        let subscribe = resumed.next().await.unwrap().unwrap().into_text().unwrap();
+        resume_tx.send(subscribe_from(&subscribe)).unwrap();
+        resumed
+            .send(Message::Text(subscription_ack("messages", true, false).to_string().into()))
+            .await
+            .unwrap();
+        resumed
+            .send(Message::Text(
+                change_rows("messages", &[(9, "nine")]).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        while resumed.next().await.is_some() {}
+    });
+
+    let client = build_client(url).await;
+    let mut subscription = open_explicit(&client, "messages", Some(VersionId::from(1))).await;
+    assert!(matches!(next_event(&mut subscription).await, ChangeEvent::Ack { .. }));
+    let first = next_event(&mut subscription).await;
+    assert!(matches!(first, ChangeEvent::Insert { .. }));
+    // Intentionally no acknowledge before the socket drops.
+    assert!(matches!(next_event(&mut subscription).await, ChangeEvent::Ack { .. }));
+    assert_eq!(
+        timeout(DEADLINE, resume_rx).await.unwrap().unwrap(),
+        Some("1".into()),
+        "unacked delivery must not advance the native resume cursor"
+    );
+    let replayed = next_event(&mut subscription).await;
+    let ChangeEvent::Insert { rows, .. } = replayed else {
+        panic!("unacked row must be redelivered");
+    };
+    assert_eq!(crate::seq_tracking::extract_max_seq(&rows), Some(VersionId::from(9)));
+    subscription.close().await.unwrap();
+    client.disconnect().await;
+    server.abort();
+}

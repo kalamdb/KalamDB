@@ -37,8 +37,30 @@ concurrency:
 
 env:
   FLUTTER_SUPPRESS_ANALYTICS: 'true'
+  RUST_VERSION: '1.99.1'
 
 jobs:
+  rust-protocol:
+    name: Rust shared WS resume/replay
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Install nextest
+        uses: taiki-e/install-action@nextest
+      - name: Shared protocol reliability (link-common)
+        run: |
+          cargo nextest run -p link-common --features tokio-runtime -- \
+            reliability \
+            socket_pagination \
+            explicit_cursor_expiry \
+            full_delivery_buffer \
+            full_queue_expiry
+
   dart:
     name: Dart sync interruption regressions
     runs-on: ubuntu-latest
