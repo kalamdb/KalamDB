@@ -309,6 +309,8 @@ mod tests {
             last_seq_id: None,
             consumed_seq_id: None,
             batch_seq_id: None,
+            replaying: false,
+            replay_page_last_seq: None,
             ack_mode: SubscriptionAckMode::Automatic,
             pending_next_batch: None,
             is_loading: true,
@@ -377,6 +379,8 @@ mod tests {
             last_seq_id: None,
             consumed_seq_id: None,
             batch_seq_id: None,
+            replaying: false,
+            replay_page_last_seq: None,
             ack_mode: SubscriptionAckMode::Automatic,
             pending_next_batch: None,
             is_loading: true,
@@ -555,6 +559,81 @@ mod tests {
                 .await,
             server,
         )
+    }
+
+    #[tokio::test]
+    async fn replay_page_waits_for_last_visible_commit_not_raw_scan_cursor() {
+        use crate::models::{BatchControl, BatchStatus};
+
+        let (mut ws, _peer) = test_socket().await;
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let mut entry = make_test_entry("SELECT * FROM messages");
+        entry.event_tx = event_tx;
+        entry.pending_result_tx = None;
+        entry.ack_mode = SubscriptionAckMode::Explicit;
+        entry.last_seq_id = Some(crate::VersionId::from(5));
+        entry.consumed_seq_id = entry.last_seq_id;
+        let generation = entry.generation;
+        let mut subs = HashMap::from([("sub".to_string(), entry)]);
+        let cache = ResumeCache::default();
+        let timeouts = KalamLinkTimeouts::default();
+        let mut marker = BatchControl::new(0, true, Some(crate::VersionId::from(10)));
+        marker.status = BatchStatus::ReplayLoading;
+
+        for event in [
+            ChangeEvent::Ack {
+                subscription_id: "sub".into(),
+                total_rows: 0,
+                batch_control: marker.clone(),
+                schema: vec![],
+            },
+            ChangeEvent::Insert {
+                subscription_id: "sub".into(),
+                rows: vec![HashMap::from([(
+                    "_version".to_string(),
+                    crate::models::KalamCellValue::text("7"),
+                )])],
+            },
+            ChangeEvent::InitialDataBatch {
+                subscription_id: "sub".into(),
+                rows: Vec::new(),
+                batch_control: marker,
+            },
+        ] {
+            routing::route_event(
+                event,
+                &mut ws,
+                &mut subs,
+                &cache,
+                &timeouts,
+                SerializationType::Json,
+            )
+            .await
+            .unwrap();
+        }
+
+        let entry = subs.get_mut("sub").unwrap();
+        assert_eq!(
+            registry::effective_entry_seq(entry),
+            Some(crate::VersionId::from(5))
+        );
+        let pending = entry.pending_next_batch.as_ref().expect("must wait for commit");
+        assert_eq!(pending.acknowledge_seq, crate::VersionId::from(7));
+        assert_eq!(pending.last_seq, Some(crate::VersionId::from(10)));
+        assert!(registry::take_acknowledged_next_batch(
+            entry,
+            generation,
+            0,
+            crate::VersionId::from(5),
+        )
+        .is_none());
+        assert!(registry::take_acknowledged_next_batch(
+            entry,
+            generation,
+            0,
+            crate::VersionId::from(7),
+        )
+        .is_some());
     }
 
     #[tokio::test]

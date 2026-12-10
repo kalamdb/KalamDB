@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use actix_ws::Session;
 use kalamdb_commons::{
-    websocket::{BatchControl, SubscriptionOptions, SubscriptionRequest, MAX_ROWS_PER_BATCH},
+    websocket::{
+        BatchControl, BatchStatus, SubscriptionOptions, SubscriptionRequest, MAX_ROWS_PER_BATCH,
+    },
     WebSocketMessage,
 };
 use kalamdb_core::providers::arrow_json_conversion::row_into_json_map;
@@ -14,7 +16,7 @@ use kalamdb_live::{InitialDataOptions, LiveQueryManager, SharedConnectionState};
 use kalamdb_observability::record_subscription_delivery;
 use log::{debug, error, warn};
 
-use super::{estimate_rows_payload_bytes, send_error, send_message};
+use super::{estimate_rows_payload_bytes, send_error, send_message, send_replay_page};
 use crate::{limiter::RateLimiter, ws::models::WsErrorCode};
 
 /// Handle subscription request
@@ -118,6 +120,13 @@ pub async fn handle_subscribe(
             };
 
             batch_control.version_domain = result.version_domain.clone();
+            if result
+                .initial_data
+                .as_ref()
+                .is_some_and(|initial| initial.replay_notifications.is_some())
+            {
+                batch_control.status = BatchStatus::ReplayLoading;
+            }
             let ack = WebSocketMessage::subscription_ack(
                 subscription_id.clone(),
                 0,
@@ -125,9 +134,26 @@ pub async fn handle_subscribe(
                 result.schema.clone(),
             );
             let ser = connection_state.serialization_type();
-            let _ = send_message(session, &ack, ser, compression_enabled).await;
+            send_message(session, &ack, ser, compression_enabled)
+                .await
+                .map_err(|_| "Failed to send subscription acknowledgement".to_string())?;
 
             if let Some(initial) = result.initial_data {
+                if let Some(notifications) = initial.replay_notifications {
+                    send_replay_page(
+                        session,
+                        &subscription_id,
+                        &notifications,
+                        batch_control,
+                        ser,
+                        compression_enabled,
+                    )
+                    .await?;
+                    if !initial.has_more {
+                        connection_state.complete_initial_load(&subscription_id);
+                    }
+                    return Ok(());
+                }
                 // Convert Row objects to HashMap (always using simple JSON format)
                 let mut rows_json = Vec::with_capacity(initial.rows.len());
                 for row in initial.rows {
@@ -285,6 +311,7 @@ mod tests {
             last_rows: Some(50),
             from: None,
             auto_fetch_batches: None,
+            replay_pages: None,
         };
 
         let batch_size = subscription_batch_size(Some(&options));
@@ -301,6 +328,7 @@ mod tests {
             last_rows: Some(51),
             from: None,
             auto_fetch_batches: None,
+            replay_pages: None,
         };
 
         let batch_size = subscription_batch_size(Some(&options));
@@ -318,6 +346,7 @@ mod tests {
             last_rows: Some(MAX_ROWS_PER_BATCH as u32 + 1),
             from: None,
             auto_fetch_batches: None,
+            replay_pages: None,
         };
 
         let batch_size = subscription_batch_size(Some(&options));
@@ -334,6 +363,7 @@ mod tests {
             last_rows: None,
             from: None,
             auto_fetch_batches: None,
+            replay_pages: None,
         };
 
         assert_eq!(subscription_batch_size(Some(&options)), MAX_ROWS_PER_BATCH);

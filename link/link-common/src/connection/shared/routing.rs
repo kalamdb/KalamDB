@@ -16,7 +16,8 @@ use crate::{
     },
     realtime::{resume_acknowledged, SubscriptionRecovery},
     subscription::{
-        batch_envelope, filter_replayed_event, subscription_start_ready, SubscriptionDelivery,
+        batch_envelope, event_progress, filter_replayed_event, subscription_start_ready,
+        SubscriptionDelivery,
     },
     timeouts::KalamLinkTimeouts,
 };
@@ -80,6 +81,8 @@ async fn recover_lapsed_subscription(
         }
     }
     entry.batch_seq_id = None;
+    entry.replaying = false;
+    entry.replay_page_last_seq = None;
     entry.pending_next_batch = None;
     entry.is_loading = true;
     reset_startup_deadline(entry, timeouts, awaiting_resume);
@@ -150,11 +153,26 @@ pub(super) async fn route_event(
             .unwrap_or(true);
     let mut next_batch_last_seq = None;
     let mut should_request_next_batch = false;
-    let page_ack_seq = match &event {
+    let mut page_ack_seq = match &event {
         ChangeEvent::InitialDataBatch { rows, .. } => crate::seq_tracking::extract_max_seq(rows),
         _ => None,
     };
 
+    if batch_envelope(&event).is_none() {
+        if let Some(entry) = matched_key
+            .as_ref()
+            .and_then(|key| subs.get_mut(key.as_str(&incoming_sub_id)))
+        {
+            if entry.replaying {
+                if let Some(progress) = event_progress(&event) {
+                    crate::seq_tracking::advance_seq(
+                        &mut entry.replay_page_last_seq,
+                        progress.seq_id,
+                    );
+                }
+            }
+        }
+    }
     if let Some(batch) = batch_envelope(&event) {
         if let Some(key) = matched_key.as_ref() {
             if let Some(entry) = subs.get_mut(key.as_str(&incoming_sub_id)) {
@@ -167,7 +185,18 @@ pub(super) async fn route_event(
                 if let Some(seq_id) = batch.last_seq_id {
                     entry.batch_seq_id = Some(seq_id);
                 }
-                entry.is_loading = batch.status != crate::models::BatchStatus::Ready;
+                if batch.status.is_replay() {
+                    if matches!(event, ChangeEvent::InitialDataBatch { .. }) {
+                        page_ack_seq = entry.replay_page_last_seq.take().filter(|seq| {
+                            entry.consumed_seq_id.is_none_or(|committed| committed < *seq)
+                        });
+                    }
+                    entry.replaying = !batch.status.is_ready();
+                } else {
+                    entry.replaying = false;
+                    entry.replay_page_last_seq = None;
+                }
+                entry.is_loading = !batch.status.is_ready();
                 entry.last_event_time_ms = Some(event_time_ms);
                 if entry.is_loading {
                     refresh_startup_deadline(entry, timeouts);
@@ -182,6 +211,8 @@ pub(super) async fn route_event(
                 if let (SubscriptionAckMode::Explicit, Some(seq)) = (entry.ack_mode, page_ack_seq) {
                     // Explicit-ack consumers commit before requesting another page.
                     // Empty/fully filtered pages have no row acknowledgement.
+                    // Replay markers are gated by the final visible change of
+                    // their page, not by the server's raw scan cursor.
                     entry.pending_next_batch = Some(PendingNextBatch {
                         wire_id: incoming_sub_id.clone(),
                         acknowledge_seq: seq,

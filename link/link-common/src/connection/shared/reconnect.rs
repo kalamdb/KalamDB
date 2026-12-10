@@ -322,6 +322,8 @@ async fn resubscribe_all(
             continue;
         }
         entry.batch_seq_id = None;
+        entry.replaying = false;
+        entry.replay_page_last_seq = None;
         entry.pending_next_batch = None;
         entry.is_loading = true;
         reset_startup_deadline(entry, timeouts, true);

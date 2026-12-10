@@ -15,7 +15,7 @@ use kalamdb_commons::{
     constants::SystemColumnNames,
     ids::VersionId,
     models::{rows::Row, ReadContext, TableId},
-    quote_sql_identifier, Role, TableType,
+    quote_sql_identifier, websocket::WireNotification, Role, TableType,
 };
 use once_cell::sync::OnceCell;
 
@@ -140,6 +140,9 @@ impl InitialDataOptions {
 /// Result of an initial data fetch
 #[derive(Debug)]
 pub struct InitialDataResult {
+    /// Event replay pages preserve INSERT/UPDATE/DELETE rather than encoding
+    /// them as snapshot rows.
+    pub replay_notifications: Option<Vec<Arc<WireNotification>>>,
     /// The fetched rows (as Row objects)
     pub rows: Vec<Row>,
 
@@ -230,6 +233,7 @@ impl InitialDataFetcher {
         let limit = options.limit;
         if limit == 0 {
             return Ok(InitialDataResult {
+                replay_notifications: None,
                 rows: Vec::new(),
                 last_seq: None,
                 last_commit_seq: None,
@@ -314,6 +318,7 @@ impl InitialDataFetcher {
         let rows: Vec<Row> = rows_with_seq.into_iter().map(|(_, _, row)| row).collect();
 
         Ok(InitialDataResult {
+            replay_notifications: None,
             rows,
             last_seq,
             last_commit_seq,

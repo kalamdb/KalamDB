@@ -36,7 +36,7 @@ pub(crate) fn batch_envelope(event: &ChangeEvent) -> Option<BatchEnvelope> {
 
 #[cfg(any(feature = "client-core", test))]
 pub(crate) fn subscription_start_ready(event: &ChangeEvent) -> bool {
-    batch_envelope(event).is_some_and(|batch| batch.status == BatchStatus::Ready)
+    batch_envelope(event).is_some_and(|batch| batch.status.is_ready())
 }
 
 #[cfg(any(feature = "client-core", test))]
@@ -44,6 +44,11 @@ pub(crate) fn event_progress(event: &ChangeEvent) -> Option<EventProgress> {
     match event {
         ChangeEvent::InitialDataBatch { rows, .. } => {
             let batch = batch_envelope(event);
+            if batch.is_some_and(|batch| batch.status.is_replay()) {
+                // A scan cursor may cover filtered-out rows. It is not a
+                // delivered row and must not advance the durable cursor.
+                return None;
+            }
             let seq_id = seq_tracking::extract_max_seq(rows)
                 .or_else(|| batch.and_then(|batch| batch.last_seq_id))?;
             Some(EventProgress {
@@ -196,7 +201,7 @@ pub(crate) fn buffer_event(
     };
 
     if let Some(batch) = batch_envelope(&event) {
-        *is_loading = batch.status != BatchStatus::Ready;
+        *is_loading = batch.status.is_snapshot_loading();
         event_queue.push_back(event);
         if !*is_loading {
             for buffered in buffered_changes.drain(..) {

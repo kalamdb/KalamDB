@@ -159,7 +159,12 @@ final class KalamLinkTransport implements KalamSyncTransport {
         checkpoint: delivery.checkpoint?.lastVersionId,
         acknowledge: delivery.acknowledge,
         snapshotComplete: switch (delivery.event) {
+          InitialDataBatch(hasMore: false, status: 'replay_ready') => false,
           InitialDataBatch(hasMore: false) => true,
+          _ => false,
+        },
+        replayComplete: switch (delivery.event) {
+          InitialDataBatch(hasMore: false, status: 'replay_ready') => true,
           _ => false,
         },
       );

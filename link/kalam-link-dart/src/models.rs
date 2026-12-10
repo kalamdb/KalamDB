@@ -356,6 +356,8 @@ fn batch_status_str(bs: &BatchStatus) -> String {
         BatchStatus::Loading => "loading".to_owned(),
         BatchStatus::LoadingBatch => "loading_batch".to_owned(),
         BatchStatus::Ready => "ready".to_owned(),
+        BatchStatus::ReplayLoading => "replay_loading".to_owned(),
+        BatchStatus::ReplayReady => "replay_ready".to_owned(),
     }
 }
 
@@ -488,6 +490,7 @@ impl DartSubscriptionConfig {
                 last_rows: self.last_rows.map(|v| v as u32),
                 from: self.from.and_then(|value| kalam_client::VersionId::try_from_i64(value).ok()),
                 auto_fetch_batches: None,
+                replay_pages: self.explicit_ack.then_some(true),
             }),
             ws_url: None,
             ack_mode: if self.explicit_ack {
