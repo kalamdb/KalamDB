@@ -67,9 +67,16 @@ jobs:
         working-directory: link/sdks/dart/sync
         run: |
           flutter test \
+            test/reliability \
             test/sync/kalam_batch_applier_test.dart \
             test/sync/kalam_catch_up_test.dart \
             test/sync/kalam_sync_coordinator_test.dart \
             test/transport/kalam_link_transport_test.dart \
             test/store/durability_regression_test.dart \
             test/store/kalam_sync_store_test.dart
+      - name: Test native bridge pause and reconnect helpers
+        working-directory: link/sdks/dart/link
+        run: |
+          flutter test \
+            test/subscription_stream_test.dart \
+            test/reconnect_transport_test.dart
