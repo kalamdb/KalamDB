@@ -174,7 +174,8 @@ pub fn routine_value_as_json(arg: &RoutineValue) -> Option<JsonValue> {
                 kalamdb_serialization::decode_bounded_json(
                     text.as_bytes(),
                     kalamdb_serialization::DomainDecodeBudget::default(),
-                ).ok()
+                )
+                .ok()
             },
             ScalarValue::Utf8(None) | ScalarValue::LargeUtf8(None) | ScalarValue::Null => {
                 Some(JsonValue::Null)

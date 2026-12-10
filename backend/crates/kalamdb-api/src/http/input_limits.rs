@@ -16,9 +16,7 @@ pub(crate) const MAX_MULTIPART_FIELD_NAME_BYTES: usize = 256;
 pub(crate) const MAX_IDEMPOTENCY_KEY_BYTES: usize = 256;
 
 pub(crate) fn valid_external_id(value: &str, max_bytes: usize) -> bool {
-    !value.trim().is_empty()
-        && value.len() <= max_bytes
-        && !value.chars().any(char::is_control)
+    !value.trim().is_empty() && value.len() <= max_bytes && !value.chars().any(char::is_control)
 }
 
 /// Reject duplicates, invalid names, and excessive parts before reading

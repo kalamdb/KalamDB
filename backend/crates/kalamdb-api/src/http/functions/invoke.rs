@@ -55,7 +55,10 @@ pub async fn invoke_function_v1(
     rate_limiter: Option<web::Data<Arc<RateLimiter>>>,
 ) -> impl Responder {
     let session: AuthSession = extractor.into();
-    if rate_limiter.as_ref().is_some_and(|limiter| !limiter.check_query_rate(session.user_id())) {
+    if rate_limiter
+        .as_ref()
+        .is_some_and(|limiter| !limiter.check_query_rate(session.user_id()))
+    {
         return error_response(
             actix_web::http::StatusCode::TOO_MANY_REQUESTS,
             "RATE_LIMIT_EXCEEDED",
@@ -573,7 +576,9 @@ fn bind_json_args(
             if items.len() > parameters.len() {
                 return Err("Too many positional procedure arguments".to_string());
             }
-            items.iter().enumerate()
+            items
+                .iter()
+                .enumerate()
                 .map(|(index, item)| bind_json_value(item, parameters.get(index)))
                 .collect()
         },
@@ -584,7 +589,9 @@ fn bind_json_args(
             if is_whole_body_json(&map, parameters) {
                 return Ok(vec![bind_json_value(&Value::Object(map), Some(&parameters[0]))?]);
             }
-            if map.keys().any(|key| !parameters.iter().any(|parameter| parameter.name.as_str() == key.as_str())) {
+            if map.keys().any(|key| {
+                !parameters.iter().any(|parameter| parameter.name.as_str() == key.as_str())
+            }) {
                 return Err("Unknown named procedure argument".to_string());
             }
             let mut args = Vec::with_capacity(parameters.len());

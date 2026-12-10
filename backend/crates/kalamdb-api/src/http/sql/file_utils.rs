@@ -133,7 +133,10 @@ pub async fn parse_multipart_request(
         let content_disposition = match field.content_disposition() {
             Some(cd) => cd,
             None => {
-                return Err(FileError::new(ErrorCode::InvalidInput, "Missing multipart disposition"));
+                return Err(FileError::new(
+                    ErrorCode::InvalidInput,
+                    "Missing multipart disposition",
+                ));
             },
         };
         let field_name = content_disposition.get_name().unwrap_or("").to_string();
@@ -281,9 +284,9 @@ pub async fn parse_multipart_request(
 }
 
 fn strict_text_field(data: &[u8], name: &str) -> Result<String, FileError> {
-    std::str::from_utf8(data).map(str::to_owned).map_err(|_| {
-        FileError::new(ErrorCode::InvalidInput, format!("Invalid UTF-8 in {name}"))
-    })
+    std::str::from_utf8(data)
+        .map(str::to_owned)
+        .map_err(|_| FileError::new(ErrorCode::InvalidInput, format!("Invalid UTF-8 in {name}")))
 }
 
 /// Parse JSON or multipart SQL payload
@@ -305,20 +308,21 @@ pub async fn parse_sql_payload(
         Either::Right(multipart) => {
             let parsed = parse_multipart_request(multipart, config).await?;
             let params = match parsed.params_json {
-                Some(json_str) => {
-                    Some(decode_bounded_json_as::<Vec<serde_json::Value>>(
+                Some(json_str) => Some(
+                    decode_bounded_json_as::<Vec<serde_json::Value>>(
                         json_str.as_bytes(),
                         DomainDecodeBudget {
                             max_wire_bytes: MAX_MULTIPART_TEXT_FIELD_SIZE,
                             ..DomainDecodeBudget::default()
                         },
-                    ).map_err(|error| {
+                    )
+                    .map_err(|error| {
                         FileError::new(
                             ErrorCode::InvalidParameter,
                             format!("Invalid params JSON array: {error}"),
                         )
-                    })?)
-                },
+                    })?,
+                ),
                 None => None,
             };
 

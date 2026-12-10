@@ -318,8 +318,8 @@ async fn read_limited_text_field(
         data.extend_from_slice(&bytes);
     }
 
-    let text = std::str::from_utf8(&data)
-        .map_err(|_| format!("Invalid UTF-8 in field '{field_name}'"))?;
+    let text =
+        std::str::from_utf8(&data).map_err(|_| format!("Invalid UTF-8 in field '{field_name}'"))?;
     Ok(text.trim().to_string())
 }
 

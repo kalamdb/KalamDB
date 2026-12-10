@@ -144,14 +144,15 @@ mod tests {
         );
         assert!(decode_bounded_json_as::<Request>(
             bytes,
-            DomainDecodeBudget { max_depth: 1, ..budget },
+            DomainDecodeBudget {
+                max_depth: 1,
+                ..budget
+            },
         )
         .is_err());
-        assert!(decode_bounded_json_as::<Request>(
-            br#"{"values":[],"extra":true}"#,
-            budget,
-        )
-        .is_err());
+        assert!(
+            decode_bounded_json_as::<Request>(br#"{"values":[],"extra":true}"#, budget,).is_err()
+        );
     }
 
     #[test]

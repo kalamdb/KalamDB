@@ -58,9 +58,8 @@ pub(super) async fn parse_incoming_payload(
                 took_ms(start_time),
             )));
         }
-        let json: QueryRequest = read_bounded_json(payload, HTTP_JSON_BODY_LIMIT)
-            .await
-            .map_err(|error| {
+        let json: QueryRequest =
+            read_bounded_json(payload, HTTP_JSON_BODY_LIMIT).await.map_err(|error| {
                 HttpResponse::BadRequest().json(SqlResponse::error(
                     ErrorCode::InvalidInput,
                     &format!("Invalid JSON payload: {error}"),

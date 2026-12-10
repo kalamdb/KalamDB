@@ -58,7 +58,8 @@ pub async fn handle_subscribe(
             WsErrorCode::Unsupported,
             "Subscription SQL exceeds maximum length",
             compression_enabled,
-        ).await;
+        )
+        .await;
         return Ok(());
     }
 
