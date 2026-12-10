@@ -79,6 +79,7 @@ fn restore_open_segfault_trace(previous: libc::sigaction) {
     }
 }
 
+#[cfg(all(target_os = "linux", debug_assertions))]
 type RocksDbOpenJoinHandle =
     std::thread::JoinHandle<Result<(Arc<DB>, Vec<String>, Cache, WriteBufferManager)>>;
 
