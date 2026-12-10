@@ -44,11 +44,12 @@ pub async fn login_with_direct_device(
             CLIError::ConfigurationError(format!("OIDC device authorization failed: {error}"))
         })?;
 
-    terminal_ui::print_oidc_device_prompt(
+    terminal_ui::print_oidc_device_prompt_with_expiry(
         &options.display_name,
         details.verification_uri().url().as_str(),
         details.verification_uri_complete().map(|url| url.secret().as_str()),
         details.user_code().secret(),
+        Some(details.expires_in().as_secs()),
         color,
     );
 
@@ -109,11 +110,12 @@ pub async fn login_with_brokered_device(
 
     let start =
         start_broker_device_flow(api_client, server_url, start_endpoint, &options.scopes).await?;
-    terminal_ui::print_oidc_device_prompt(
+    terminal_ui::print_oidc_device_prompt_with_expiry(
         &options.display_name,
         &start.verification_uri,
         start.verification_uri_complete.as_deref(),
         &start.user_code,
+        Some(start.expires_in_seconds),
         color,
     );
 

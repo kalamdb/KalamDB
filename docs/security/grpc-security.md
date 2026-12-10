@@ -76,7 +76,7 @@ For production, treat these as mandatory:
 - Enable cluster `rpc_tls`
 - Restrict Raft RPC port to cluster network only (security groups/firewall)
 - Enforce TLS for client API plane (edge proxy)
-- Use strong JWT secret + issuer restrictions
+- Use one shared JWT signing secret for the cluster, plus issuer restrictions
 - Keep rate limits and request limits enabled
 
 Without mTLS + network segmentation, cluster RPC endpoints are easier to probe and should not be considered production-grade secure.

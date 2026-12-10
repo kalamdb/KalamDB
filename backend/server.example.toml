@@ -470,9 +470,10 @@ heartbeat_interval_secs = 5
 # root_password = "change-me"
 
 # JWT configuration (session tokens for local login, OIDC exchange, and API bearer auth)
-# Secret key for JWT signature validation (minimum 32 characters recommended)
-# IMPORTANT: Change this in production! Use a strong, random secret.
-jwt_secret = "your-secret-key-at-least-32-chars-change-me-in-production"
+# auto generates secrets/jwt.key under storage.data_path on first start and reuses it.
+# KALAMDB_JWT_SECRET or any other explicit value must be at least 32 characters.
+# Cluster nodes need the same explicit secret; they do not generate one.
+jwt_secret = "auto"
 
 # JWT expiry in hours (default: 24)
 jwt_expiry_hours = 24

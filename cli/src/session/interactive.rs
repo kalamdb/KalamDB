@@ -1,6 +1,7 @@
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
+    io::{self, IsTerminal},
     time::Duration,
 };
 
@@ -18,6 +19,7 @@ use crate::{
     history::CommandHistory,
     history_menu::{HistoryMenu, HistoryMenuResult},
     parser::Command,
+    terminal_ui,
     workflow::project::prompt_host_identity,
     CLI_VERSION,
 };
@@ -134,29 +136,37 @@ impl CLISession {
     /// Run interactive readline loop with autocomplete.
     pub async fn run_interactive(&mut self) -> Result<()> {
         let mut completer = AutoCompleter::new();
-        println!("{}", "Connecting and authenticating...".dimmed());
+        let connecting = if self.animations && io::stderr().is_terminal() {
+            Some(Self::create_spinner("Connecting"))
+        } else {
+            println!("{}", terminal_ui::style_muted("Connecting...", self.color));
+            None
+        };
 
         if let Err(e) = self.refresh_tables(&mut completer).await {
-            eprintln!();
-            eprintln!("{} {}", "Connection failed:".red().bold(), e);
-            eprintln!();
-            eprintln!("{}", "Possible issues:".yellow().bold());
-            eprintln!("  • Server is not running on {}", self.server_url);
-            eprintln!("  • Authentication failed (check credentials)");
-            eprintln!("  • Network connectivity issue");
-            eprintln!();
-            eprintln!("{}", "Try:".cyan().bold());
-            eprintln!(
-                "  • Check if server is running: curl {}/v1/api/healthcheck",
-                self.server_url
-            );
-            eprintln!("  • Verify credentials with: kalam --user <user> --password <pass>");
-            eprintln!("  • Use \\show-credentials to see stored credentials");
-            eprintln!();
+            if let Some(spinner) = connecting {
+                spinner.finish_and_clear();
+            }
+            let detail = e.to_string();
+            let target = format!("Target  {}", self.server_url);
+            for line in terminal_ui::error_lines(
+                "Could not connect",
+                &[target.as_str(), detail.as_str()],
+                &[
+                    "Check that the server is running.",
+                    "Verify credentials with: kalam login",
+                ],
+                self.color,
+            ) {
+                eprintln!("{line}");
+            }
             std::process::exit(1);
         }
 
-        println!("{}", "✓ Connected".green());
+        if let Some(spinner) = connecting {
+            spinner.finish_and_clear();
+        }
+        println!("{}", terminal_ui::style_success("✓ Connected", self.color));
 
         if let Some(cluster_info) = self.fetch_cluster_info().await {
             self.adopt_cluster_metadata(&cluster_info);
@@ -351,47 +361,34 @@ impl CLISession {
 
     fn print_banner(&self) {
         println!();
-        crate::terminal_ui::print_banner(
-            "KalamDB interactive shell",
-            Some("Run SQL, inspect metadata, and manage live subscriptions."),
-            self.color,
-        );
+        for line in terminal_ui::command_header_lines("SQL", None, self.color) {
+            println!("{line}");
+        }
         println!();
-        println!(
-            "{} {}",
-            crate::terminal_ui::prompt_label("Server:", self.color),
-            crate::terminal_ui::style_value(&self.server_url, self.color)
-        );
-        println!(
-            "{} {}",
-            crate::terminal_ui::prompt_label("User:", self.color),
-            crate::terminal_ui::style_value(&self.username, self.color)
-        );
-
-        if let Some(ref version) = self.server_version {
+        println!("{}", terminal_ui::field_line("Server", &self.server_url, self.color));
+        println!("{}", terminal_ui::field_line("User", &self.username, self.color));
+        if let Some(namespace) = self.current_namespace.as_ref() {
             println!(
-                "{} {}",
-                crate::terminal_ui::prompt_label("Server version:", self.color),
-                crate::terminal_ui::style_muted(version, self.color)
+                "{}",
+                terminal_ui::field_line("Namespace", &namespace.to_string(), self.color)
             );
         }
-
+        if let Some(ref version) = self.server_version {
+            println!("{}", terminal_ui::field_line("Server version", version, self.color));
+        }
         println!(
-            "{} {}",
-            crate::terminal_ui::prompt_label("CLI version:", self.color),
-            crate::terminal_ui::style_muted(
-                &format!("{} (built: {})", CLI_VERSION, env!("BUILD_DATE")),
+            "{}",
+            terminal_ui::field_line(
+                "CLI version",
+                &format!("{} ({})", CLI_VERSION, env!("BUILD_DATE")),
                 self.color
             )
         );
-
-        println!(
-            "{} Type {} for help, {} for session info, {} to exit",
-            crate::terminal_ui::style_muted("Tip:", self.color),
-            crate::terminal_ui::style_value("\\help", self.color),
-            crate::terminal_ui::style_value("\\info", self.color),
-            crate::terminal_ui::style_value("\\quit", self.color)
-        );
+        if !is_local_sql_target(&self.server_url) {
+            println!("{}", terminal_ui::warning_line("Remote server", self.color));
+        }
+        println!();
+        println!("{}", terminal_ui::style_muted("  Type \\help for commands.", self.color));
         println!();
     }
 
@@ -587,6 +584,11 @@ impl CLISession {
         }
         Ok(())
     }
+}
+
+fn is_local_sql_target(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.contains("localhost") || lower.contains("127.0.0.1") || lower.contains("[::1]")
 }
 
 fn render_continuation_prompt(use_colors: bool, use_unicode: bool) -> String {

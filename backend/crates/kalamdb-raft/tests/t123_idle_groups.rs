@@ -272,6 +272,7 @@ async fn t123_default_group_idle() {
 }
 
 #[tokio::test]
+#[ignore = "Same idle report as t123_default_group_idle, at 100 groups. Group startup dominates the suite. Run with --run-ignored."]
 #[ntest::timeout(600_000)]
 async fn t123_hundred_group_idle() {
     let rpc_base = std::env::var("T123_RPC_PORT")

@@ -26,7 +26,8 @@ services:
     environment:
       KALAMDB_SERVER_HOST: "0.0.0.0"
       RUST_LOG: "${RUST_LOG:-info}"
-      KALAMDB_JWT_SECRET: "${KALAMDB_JWT_SECRET:-kalamdb-docker-dev-secret-please-change-32chars}"
+      # Optional. When unset, the server writes /data/secrets/jwt.key on first start.
+      KALAMDB_JWT_SECRET: "${KALAMDB_JWT_SECRET:-}"
       KALAMDB_ALLOW_REMOTE_SETUP: "true"
       KALAMDB_SECURITY_TRUSTED_PROXY_RANGES: "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
       # Enable cluster mode so the gRPC/PG service starts on 2910.

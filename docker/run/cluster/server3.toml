@@ -1,4 +1,5 @@
 # Minimal KalamDB Server Configuration - Node 3 (Docker Cluster)
+# Set the same KALAMDB_JWT_SECRET on every node. Cluster nodes do not generate one.
 
 [server]
 host = "0.0.0.0"

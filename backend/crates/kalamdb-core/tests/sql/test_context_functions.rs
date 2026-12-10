@@ -17,242 +17,42 @@ fn create_test_session() -> Arc<SessionContext> {
 }
 
 #[tokio::test]
-async fn test_current_user_returns_user_id() {
-    let user_id = UserId::new("u_alice");
-    let role = Role::User;
-
-    let auth_session = AuthSession::with_auth_details(
-        user_id.clone(),
-        role,
-        kalamdb_commons::models::ConnectionInfo::new(None),
-        kalamdb_session::AuthMethod::Bearer,
-    );
-
-    let exec_ctx = ExecutionContext::from_session(auth_session, create_test_session());
-    let session = exec_ctx.create_session_with_user();
-
-    // KDB_CURRENT_USER() now returns user_id
-    let result = session.sql("SELECT KDB_CURRENT_USER() AS current_user").await;
-    assert!(result.is_ok(), "Query failed: {:?}", result.err());
-
-    let df = result.unwrap();
-    let batches = df.collect().await.unwrap();
-
-    assert_eq!(batches.len(), 1);
-    let batch = &batches[0];
-    assert_eq!(batch.num_rows(), 1);
-    assert_eq!(batch.num_columns(), 1);
-
-    let column = batch.column(0);
-    let string_array =
-        column.as_any().downcast_ref::<datafusion::arrow::array::StringArray>().unwrap();
-    assert_eq!(string_array.value(0), "u_alice");
-}
-
-#[tokio::test]
-async fn test_current_user_id_with_dba_role() {
-    let user_id = UserId::new("u_admin");
-    let role = Role::Dba;
-
-    let auth_session = AuthSession::with_auth_details(
-        user_id.clone(),
-        role,
-        kalamdb_commons::models::ConnectionInfo::new(None),
-        kalamdb_session::AuthMethod::Bearer,
-    );
-
-    let exec_ctx = ExecutionContext::from_session(auth_session, create_test_session());
-    let session = exec_ctx.create_session_with_user();
-
-    let result = session.sql("SELECT KDB_CURRENT_USER() AS user_id").await;
-    assert!(result.is_ok(), "Query failed: {:?}", result.err());
-
-    let df = result.unwrap();
-    let batches = df.collect().await.unwrap();
-
-    assert_eq!(batches.len(), 1);
-    let batch = &batches[0];
-    assert_eq!(batch.num_rows(), 1);
-
-    let column = batch.column(0);
-    let string_array =
-        column.as_any().downcast_ref::<datafusion::arrow::array::StringArray>().unwrap();
-    assert_eq!(string_array.value(0), "u_admin");
-}
-
-#[tokio::test]
-async fn test_current_user_id_with_system_role() {
-    let user_id = UserId::system();
-    let role = Role::System;
-
-    let exec_ctx = ExecutionContext::new(user_id.clone(), role, create_test_session());
-    let session = exec_ctx.create_session_with_user();
-
-    let result = session.sql("SELECT KDB_CURRENT_USER() AS user_id").await;
-    assert!(result.is_ok(), "Query failed: {:?}", result.err());
-
-    let df = result.unwrap();
-    let batches = df.collect().await.unwrap();
-
-    assert_eq!(batches.len(), 1);
-    let column = batches[0].column(0);
-    let string_array =
-        column.as_any().downcast_ref::<datafusion::arrow::array::StringArray>().unwrap();
-    assert_eq!(string_array.value(0), "system");
-}
-
-#[tokio::test]
-async fn test_current_user_id_with_service_role() {
-    let user_id = UserId::new("u_service");
-    let role = Role::Service;
-
-    let exec_ctx = ExecutionContext::new(user_id.clone(), role, create_test_session());
-    let session = exec_ctx.create_session_with_user();
-
-    let result = session.sql("SELECT KDB_CURRENT_USER() AS user_id").await;
-    assert!(result.is_ok(), "Query failed: {:?}", result.err());
-
-    let df = result.unwrap();
-    let batches = df.collect().await.unwrap();
-
-    assert_eq!(batches.len(), 1);
-    let column = batches[0].column(0);
-    let string_array =
-        column.as_any().downcast_ref::<datafusion::arrow::array::StringArray>().unwrap();
-    assert_eq!(string_array.value(0), "u_service");
-}
-
-#[tokio::test]
-async fn test_current_role_user() {
-    let user_id = UserId::new("u_regular");
-    let role = Role::User;
-
-    let auth_session = AuthSession::with_auth_details(
-        user_id,
-        role,
-        kalamdb_commons::models::ConnectionInfo::new(None),
-        kalamdb_session::AuthMethod::Bearer,
-    );
-
-    let exec_ctx = ExecutionContext::from_session(auth_session, create_test_session());
-    let session = exec_ctx.create_session_with_user();
-
-    let result = session.sql("SELECT KDB_CURRENT_ROLE() AS role").await;
-    assert!(result.is_ok(), "Query failed: {:?}", result.err());
-
-    let df = result.unwrap();
-    let batches = df.collect().await.unwrap();
-
-    assert_eq!(batches.len(), 1);
-    let column = batches[0].column(0);
-    let string_array =
-        column.as_any().downcast_ref::<datafusion::arrow::array::StringArray>().unwrap();
-    assert_eq!(string_array.value(0), "user");
-}
-
-#[tokio::test]
-async fn test_current_role_dba() {
-    let user_id = UserId::new("u_admin");
-    let role = Role::Dba;
-
-    let exec_ctx = ExecutionContext::new(user_id, role, create_test_session());
-    let session = exec_ctx.create_session_with_user();
-
-    let result = session.sql("SELECT KDB_CURRENT_ROLE() AS role").await.unwrap();
-    let batches = result.collect().await.unwrap();
-
-    let column = batches[0].column(0);
-    let string_array =
-        column.as_any().downcast_ref::<datafusion::arrow::array::StringArray>().unwrap();
-    assert_eq!(string_array.value(0), "dba");
-}
-
-#[tokio::test]
-async fn test_current_role_system() {
-    let user_id = UserId::system();
-    let role = Role::System;
-
-    let exec_ctx = ExecutionContext::new(user_id, role, create_test_session());
-    let session = exec_ctx.create_session_with_user();
-
-    let result = session.sql("SELECT KDB_CURRENT_ROLE() AS role").await.unwrap();
-    let batches = result.collect().await.unwrap();
-
-    let column = batches[0].column(0);
-    let string_array =
-        column.as_any().downcast_ref::<datafusion::arrow::array::StringArray>().unwrap();
-    assert_eq!(string_array.value(0), "system");
-}
-
-#[tokio::test]
-async fn test_current_role_service() {
-    let user_id = UserId::new("u_service");
-    let role = Role::Service;
-
-    let exec_ctx = ExecutionContext::new(user_id, role, create_test_session());
-    let session = exec_ctx.create_session_with_user();
-
-    let result = session.sql("SELECT KDB_CURRENT_ROLE() AS role").await.unwrap();
-    let batches = result.collect().await.unwrap();
-
-    let column = batches[0].column(0);
-    let string_array =
-        column.as_any().downcast_ref::<datafusion::arrow::array::StringArray>().unwrap();
-    assert_eq!(string_array.value(0), "service");
-}
-
-#[tokio::test]
-async fn test_all_three_functions_together() {
-    let user_id = UserId::new("u_testuser");
-    let role = Role::Dba;
-
-    let auth_session = AuthSession::with_auth_details(
-        user_id,
-        role,
-        kalamdb_commons::models::ConnectionInfo::new(None),
-        kalamdb_session::AuthMethod::Bearer,
-    );
-
-    let exec_ctx = ExecutionContext::from_session(auth_session, create_test_session());
-    let session = exec_ctx.create_session_with_user();
-
-    let result = session
-        .sql(
-            "SELECT KDB_CURRENT_USER() AS current_user, KDB_CURRENT_USER() AS user_id, \
-             KDB_CURRENT_ROLE() AS role",
-        )
-        .await;
-    assert!(result.is_ok(), "Query failed: {:?}", result.err());
-
-    let df = result.unwrap();
-    let batches = df.collect().await.unwrap();
-
-    assert_eq!(batches.len(), 1);
-    let batch = &batches[0];
-    assert_eq!(batch.num_rows(), 1);
-    assert_eq!(batch.num_columns(), 3);
-
-    // current_user now returns user_id
-    let current_user_col = batch.column(0);
-    let current_user_array = current_user_col
-        .as_any()
-        .downcast_ref::<datafusion::arrow::array::StringArray>()
-        .unwrap();
-    assert_eq!(current_user_array.value(0), "u_testuser");
-
-    let user_id_col = batch.column(1);
-    let user_id_array = user_id_col
-        .as_any()
-        .downcast_ref::<datafusion::arrow::array::StringArray>()
-        .unwrap();
-    assert_eq!(user_id_array.value(0), "u_testuser");
-
-    let role_col = batch.column(2);
-    let role_array = role_col
-        .as_any()
-        .downcast_ref::<datafusion::arrow::array::StringArray>()
-        .unwrap();
-    assert_eq!(role_array.value(0), "dba");
+async fn current_user_and_role_follow_the_session() {
+    let cases = [
+        (UserId::new("u_alice"), Role::User, "u_alice", "user"),
+        (UserId::new("u_admin"), Role::Dba, "u_admin", "dba"),
+        (UserId::system(), Role::System, "system", "system"),
+        (UserId::new("u_service"), Role::Service, "u_service", "service"),
+    ];
+    for (user_id, role, expected_user, expected_role) in cases {
+        let auth_session = AuthSession::with_auth_details(
+            user_id,
+            role,
+            kalamdb_commons::models::ConnectionInfo::new(None),
+            kalamdb_session::AuthMethod::Bearer,
+        );
+        let session = ExecutionContext::from_session(auth_session, create_test_session())
+            .create_session_with_user();
+        let batches = session
+            .sql("SELECT KDB_CURRENT_USER() AS user_id, KDB_CURRENT_ROLE() AS role")
+            .await
+            .expect("context query")
+            .collect()
+            .await
+            .expect("collect");
+        let user = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::StringArray>()
+            .unwrap();
+        let role_value = batches[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::StringArray>()
+            .unwrap();
+        assert_eq!(user.value(0), expected_user);
+        assert_eq!(role_value.value(0), expected_role);
+    }
 }
 
 #[tokio::test]

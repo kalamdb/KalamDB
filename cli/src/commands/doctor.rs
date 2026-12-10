@@ -2,8 +2,8 @@ use std::{env, fmt::Write as _, path::PathBuf, time::Duration};
 
 use colored::Colorize;
 use kalam_cli::{
-    config::expand_config_path, workflow::target::DEFAULT_LOCAL_URL, CLIConfiguration, CLIError,
-    FileCredentialStore, Result,
+    config::expand_config_path, terminal_ui, workflow::target::DEFAULT_LOCAL_URL, CLIConfiguration,
+    CLIError, FileCredentialStore, Result,
 };
 use kalam_client::{credentials::CredentialStore, KalamLinkClient};
 use serde::Serialize;
@@ -302,6 +302,10 @@ fn render_doctor_report(
     use_color: bool,
 ) -> String {
     let mut output = String::new();
+    for line in terminal_ui::command_header_lines("doctor", None, use_color) {
+        let _ = writeln!(output, "{line}");
+    }
+    let _ = writeln!(output);
     let header = if verbose {
         "Doctor summary:"
     } else {
@@ -502,6 +506,7 @@ mod tests {
     fn doctor_report_compact_mode_matches_flutter_style() {
         let report = render_doctor_report("local", &sample_checks(), false, false);
 
+        assert!(report.contains("kalam doctor"));
         assert!(report.contains("Doctor summary (to see all details, run kalam doctor -v):"));
         assert!(report.contains("Instance: local"));
         assert!(report.contains("[✓] Kalam CLI"));

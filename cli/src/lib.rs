@@ -17,6 +17,7 @@ pub mod agent_error;
 pub mod completer;
 pub mod config;
 pub mod credentials;
+pub mod design;
 pub mod error;
 pub mod formatter;
 pub mod fs_atomic;

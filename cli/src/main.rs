@@ -46,11 +46,25 @@ fn print_cli_error(err: &CLIError) {
         eprintln!("{}", error.render());
         return;
     }
+    let color = std::env::var_os("NO_COLOR").is_none() && std::io::stderr().is_terminal();
     let message = err.to_string();
-    if message.contains('\n') {
-        eprintln!("Error:\n{message}");
+    let mut lines = message.lines();
+    let summary = lines.next().unwrap_or("Command failed");
+    let details: Vec<&str> = lines.collect();
+    let hints = recovery_hints(&message);
+    for line in terminal_ui::error_lines(summary, &details, &hints, color) {
+        eprintln!("{line}");
+    }
+}
+
+fn recovery_hints(message: &str) -> Vec<&'static str> {
+    let lower = message.to_ascii_lowercase();
+    let local = lower.contains("localhost") || lower.contains("127.0.0.1");
+    let refused = lower.contains("connection refused") || lower.contains("connection failed");
+    if local && refused {
+        vec!["Start the local database with: kalam up"]
     } else {
-        eprintln!("Error: {message}");
+        Vec::new()
     }
 }
 

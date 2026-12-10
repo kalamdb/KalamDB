@@ -73,7 +73,9 @@ impl ServerConfig {
     /// - KALAMDB_CLUSTER_RPC_ADDR: Override cluster.rpc_addr
     /// - KALAMDB_CLUSTER_API_ADDR: Override cluster.api_addr
     /// - KALAMDB_CLUSTER_PEERS: Override cluster.peers
-    /// - KALAMDB_JWT_SECRET: Override auth.jwt_secret
+    /// - KALAMDB_JWT_SECRET: Override auth.jwt_secret. Empty, `auto`, and shipped
+    ///   placeholders still request automatic generation. Any other value is
+    ///   explicit and must be at least 32 characters.
     /// - KALAMDB_PG_AUTH_TOKEN: Override auth.pg_auth_token
     /// - KALAMDB_JWT_TRUSTED_ISSUERS: Override auth.jwt_trusted_issuers
     /// - KALAMDB_JWT_EXPIRY_HOURS: Override auth.jwt_expiry_hours
@@ -748,5 +750,32 @@ mod tests {
         );
 
         env::remove_var("KALAMDB_SECURITY_TRUSTED_PROXY_RANGES");
+    }
+
+    #[test]
+    fn jwt_secret_env_override_replaces_auto() {
+        let _guard = acquire_env_lock();
+        env::set_var("KALAMDB_JWT_SECRET", "env-override-jwt-secret-at-least-32-characters");
+
+        let mut config = ServerConfig::default();
+        config.apply_env_overrides().unwrap();
+
+        assert_eq!(config.auth.jwt_secret, "env-override-jwt-secret-at-least-32-characters");
+
+        env::remove_var("KALAMDB_JWT_SECRET");
+    }
+
+    #[test]
+    fn empty_jwt_secret_env_override_is_kept_for_automatic_generation() {
+        let _guard = acquire_env_lock();
+        env::set_var("KALAMDB_JWT_SECRET", "");
+
+        let mut config = ServerConfig::default();
+        config.auth.jwt_secret = "configured-explicit-secret-32-characters-min".to_string();
+        config.apply_env_overrides().unwrap();
+
+        assert_eq!(config.auth.jwt_secret, "");
+
+        env::remove_var("KALAMDB_JWT_SECRET");
     }
 }

@@ -74,7 +74,7 @@ async fn migration_fixture_preserves_typed_contents_catalog_metadata_and_catches
     let executor = create_executor(Arc::clone(&app_ctx));
     let exec_ctx = request_exec_ctx(&app_ctx, "pg18-migration-harness");
 
-    let fixture_sql = include_str!("../../../../cli/tests/pg18_migration_fixture.sql");
+    let fixture_sql = include_str!("../../../../../cli/tests/pg18_migration_fixture.sql");
     for stmt in split_statements(fixture_sql).expect("split fixture SQL") {
         let trimmed = stmt.trim();
         if !trimmed.is_empty() {

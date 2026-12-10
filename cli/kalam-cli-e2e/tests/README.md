@@ -32,7 +32,6 @@ Authentication flows, JWT tokens, and authorization checks.
 Command-line interface functionality and user interactions.
 - `test_cli.rs` - General CLI features (connection, help, version, config)
 - `test_cli_auth.rs` - Authentication tests (JWT, Basic Auth, sessions)
-- `test_cli_auth_admin.rs` - Admin authorization and role-based access
 
 **Run with**: `cargo test -p kalam-cli-e2e --test cli`
 

@@ -20,6 +20,7 @@ The workflow commands covered here are:
 `kalam.toml` is required for project commands. `kalam up`/`down`/`status`/`logs` also work in an empty folder against `.kalam/` or `--global`.
 
 See `specs/035-cli-everyday-lifecycle/spec.md` and `cli/AGENTS.md` for the agent contract.
+Human-facing layout, color, and progress live in `cli/DESIGN.md` and `cli/src/design.rs`. Do not restyle a single command by hand.
 
 ## Current Status
 

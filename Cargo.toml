@@ -178,8 +178,8 @@ jsonwebtoken = { version = "12.0.0", default-features = false, features = ["aws_
 # rustls-tls would enable reqwest/rustls-tls (webpki-roots). TLS comes from workspace reqwest.
 openidconnect = { version = "4.1.0", default-features = false, features = ["reqwest"] }
 
-# Configuration
-toml = "1.2.3+spec-1.1.0"
+# Configuration. Cargo ignores `+spec-…` build metadata in version requirements.
+toml = "1.2.3"
 dotenvy = "0.15"
 
 # CLI tools
@@ -225,7 +225,7 @@ rand = "0.10.5"
 rcgen = "0.14.12"
 x509-parser = "0.18.1"
 kalamdb-commons = { path = "backend/crates/kalamdb-commons", default-features = false }
-kalamdb-serialization = { path = "backend/crates/kalamdb-serialization"}
+kalamdb-serialization = { path = "backend/crates/kalamdb-serialization", default-features = false }
 kalamdb-observability = { path = "backend/crates/kalamdb-observability", default-features = false }
 link-common = { path = "link/link-common", default-features = false }
 kalam-client = { path = "link/sdks/rust", default-features = false }

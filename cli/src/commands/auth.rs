@@ -19,8 +19,11 @@ use serde_json::json;
 
 use crate::{
     args::{Cli, InviteArgs, LoginArgs, LogoutArgs, TokenCommand, TokenCreateArgs},
-    connect::{build_timeouts, resolve_server_url},
-    terminal_input::{prompt_line, prompt_password},
+    connect::{
+        build_timeouts, exit_quietly_if_blank, read_sign_in_username, render_command_sign_in,
+        resolve_server_url, reusable_saved_username,
+    },
+    terminal_input::prompt_password,
 };
 
 #[derive(Debug, Clone)]
@@ -344,13 +347,32 @@ pub async fn handle_login(
     let server_url = resolve_server_url(cli, credential_store)?;
     require_named_remote_instance(cli, &server_url)?;
     refuse_to_overwrite_other_server(cli, credential_store, &server_url)?;
-    println!("Server: {server_url}");
+    let interactive_sign_in = cli.user.is_none() && std::io::stdin().is_terminal();
+    if !interactive_sign_in {
+        println!("Server: {server_url}");
+    }
     reject_local_login_when_disabled(cli, &server_url).await?;
+    if interactive_sign_in {
+        println!();
+        for line in render_command_sign_in(&server_url, !cli.no_color) {
+            println!("{line}");
+        }
+    }
+    let saved_user =
+        credential_store
+            .get_credentials(&cli.instance)
+            .ok()
+            .flatten()
+            .and_then(|creds| {
+                let label = creds.user.as_ref().map(|user| {
+                    preferred_user_label(user, creds.name.as_deref(), creds.email.as_deref())
+                })?;
+                reusable_saved_username(Some(label.as_str()), &server_url).map(str::to_string)
+            });
     let user = if let Some(user) = &cli.user {
         user.clone()
-    } else if std::io::stdin().is_terminal() {
-        prompt_line(&terminal_ui::prompt_label("User:", !cli.no_color))
-            .map_err(|error| CLIError::FileError(format!("Failed to read user: {}", error)))?
+    } else if interactive_sign_in {
+        read_sign_in_username(!cli.no_color, saved_user.as_deref())?
     } else {
         return Err(CLIError::ConfigurationError(
             "--user is required when stdin is not interactive".to_string(),
@@ -358,10 +380,18 @@ pub async fn handle_login(
     };
 
     if user.trim().is_empty() {
+        if interactive_sign_in {
+            exit_quietly_if_blank(&user);
+        }
         return Err(CLIError::ConfigurationError("User cannot be empty".to_string()));
     }
 
-    let password = password_from_cli_or_prompt(cli)?;
+    let password = if interactive_sign_in && cli.password.is_none() {
+        prompt_password(&terminal_ui::sign_in_field("password", !cli.no_color))
+            .map_err(|error| CLIError::FileError(format!("Failed to read password: {}", error)))?
+    } else {
+        password_from_cli_or_prompt(cli)?
+    };
     let login_response = login_with_password(&server_url, &user, &password, cli.timeout).await?;
     let access_token = login_response.access_token.clone();
 
@@ -384,18 +414,25 @@ pub async fn handle_login(
         })?;
     }
 
+    let signed_in_as = preferred_user_label(
+        &login_response.user.id,
+        login_response.user.name.as_deref(),
+        login_response.user.email.as_deref(),
+    );
     println!(
-        "Logged in as {}",
-        preferred_user_label(
-            &login_response.user.id,
-            login_response.user.name.as_deref(),
-            login_response.user.email.as_deref(),
-        )
+        "{}",
+        terminal_ui::style_success(&format!("✓ Signed in as {signed_in_as}"), !cli.no_color)
     );
     println!("Instance: {}", cli.instance);
     println!("Server: {}", server_url);
     if !args.no_save {
-        println!("Credentials saved: {}", credential_store.path().display());
+        println!(
+            "{}",
+            terminal_ui::style_success(
+                &format!("✓ Credentials saved: {}", credential_store.path().display()),
+                !cli.no_color
+            )
+        );
     }
     print_remote_instance_hint(cli, &server_url);
     println!("Access token expires: {}", login_response.expires_at);
@@ -634,6 +671,9 @@ pub async fn handle_whoami(cli: &Cli, credential_store: &mut FileCredentialStore
             .map_err(|error| CLIError::FormatError(error.to_string()))?
         );
     } else {
+        if !cli.agent && !cli.csv {
+            terminal_ui::print_command_header("whoami", !cli.no_color);
+        }
         println!("User: {}", current.user.id);
         if let Some(name) = current.user.name {
             println!("Name: {}", name);

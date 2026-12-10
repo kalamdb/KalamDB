@@ -294,20 +294,13 @@ pub fn default_rate_limit_cache_ttl_seconds() -> u64 {
     600 // 10 minutes TTL for rate limit cache entries
 }
 
-/// Default JWT secret - MUST be overridden in production.
+/// Default JWT secret request.
 ///
-/// # Security
-/// This default value is intentionally insecure and will be rejected by the server
-/// when running on non-localhost addresses. The server startup in main.rs validates
-/// that the JWT secret is not in the list of known insecure defaults.
-///
-/// Insecure values that will be rejected:
-/// - "CHANGE_ME_IN_PRODUCTION"
-/// - "kalamdb-dev-secret-key-change-in-production"
-/// - "your-secret-key-at-least-32-chars-change-me-in-production"
-/// - Any secret shorter than 32 characters
+/// `auto` tells process startup to generate a secret and store it at
+/// `{data_path}/secrets/jwt.key`. Empty values and older shipped placeholders
+/// use the same path. An explicit secret still has to be at least 32 characters.
 pub fn default_auth_jwt_secret() -> String {
-    "CHANGE_ME_IN_PRODUCTION".to_string()
+    "auto".to_string()
 }
 
 /// Default trusted JWT issuers (empty = no issuer validation)

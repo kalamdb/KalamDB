@@ -36,6 +36,11 @@ fn raise_fd_limit() {
 }
 
 fn main() -> Result<()> {
+    // Pull early_memory.c into this binary. Its constructor must run before
+    // mimalloc; the archive member is otherwise unreferenced and dropped.
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    kalamdb_server::early_memory::keep_linked();
+
     // Install aws-lc-rs before any rustls ServerConfig/ClientConfig is built
     // (pgwire TLS, cluster RPC, OIDC/JWKS HTTPS). Prefer it over ring so
     // rustls 0.23.48+ can negotiate X25519MLKEM768.

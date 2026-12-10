@@ -147,6 +147,7 @@ pub struct ScanParams<'a> {
     pub filters: Vec<(String, String)>,
 }
 
+#[derive(Clone)]
 pub struct RemoteKalamClient {
     channel: Channel,
     config: RemoteServerConfig,

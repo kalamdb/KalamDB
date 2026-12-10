@@ -631,6 +631,19 @@ mod tests {
     }
 
     #[test]
+    fn omitted_jwt_secret_defaults_to_auto() {
+        let mut value = toml::Value::try_from(ServerConfig::default()).expect("serialize default");
+        value
+            .get_mut("auth")
+            .and_then(toml::Value::as_table_mut)
+            .expect("auth table")
+            .remove("jwt_secret");
+
+        let config: ServerConfig = value.try_into().expect("deserialize without jwt_secret");
+        assert_eq!(config.auth.jwt_secret, "auto");
+    }
+
+    #[test]
     fn test_server_example_config_stays_in_sync() {
         let example = include_str!("../../../../server.example.toml");
 
@@ -647,6 +660,7 @@ mod tests {
             "default_retention_max_bytes",
             "retention_check_interval_seconds",
             "retention_batch_size",
+            "jwt_secret = \"auto\"",
         ] {
             assert!(
                 example.contains(required_snippet),

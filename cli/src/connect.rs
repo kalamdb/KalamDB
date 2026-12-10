@@ -566,62 +566,85 @@ fn stored_credential_url(
     Ok(None)
 }
 
-fn render_login_banner(server_url: &str, source: ServerUrlSource, use_color: bool) -> Vec<String> {
-    let mut lines = terminal_ui::banner_lines("KalamDB login", None, use_color);
+const LOCAL_ROOT_HINT: &str = "root password is in kalam/server/server.toml, .kalam/server.toml, \
+                               or KALAMDB_ROOT_PASSWORD";
 
-    let connection_message = match source {
-        ServerUrlSource::DefaultLocalFallback => {
-            "No server URL was configured. Kalam is using its default local address."
-        },
-        ServerUrlSource::StoredCredentials => "Using the server URL stored for this instance.",
-        ServerUrlSource::ProjectConfig => {
-            "Using the server URL from kalam.toml for this credential instance."
-        },
-        ServerUrlSource::InstanceState => {
-            "Using the server URL from this project's managed database."
-        },
-        ServerUrlSource::CliUrl => "Using the server URL you provided.",
-        ServerUrlSource::HostPort => "Using the host and port you provided.",
-    };
-    lines.push(if use_color && source.is_default_local_fallback() {
-        terminal_ui::style_warning(connection_message, use_color)
-    } else if use_color {
-        terminal_ui::style_info(connection_message, use_color)
-    } else {
-        connection_message.to_string()
-    });
-
-    let server_label = terminal_ui::prompt_label("Server:", use_color);
-    let server_value = terminal_ui::style_value(server_url, use_color);
-    lines.push(format!("{} {}", server_label, server_value));
-
-    if source.is_default_local_fallback() {
-        let hint = "Tip: pass --url <server> to connect to a different KalamDB server.";
-        lines.push(terminal_ui::style_muted(hint, use_color));
+pub(crate) fn reusable_saved_username<'a>(
+    user: Option<&'a str>,
+    server_url: &str,
+) -> Option<&'a str> {
+    let user = user.map(str::trim).filter(|value| !value.is_empty())?;
+    if user.eq_ignore_ascii_case("root") && !is_localhost_url(server_url) {
+        return None;
     }
-
-    if is_localhost_url(server_url) {
-        let setup_note =
-            "This local server is already initialized, so setup is not available here.";
-        lines.push(terminal_ui::style_warning(setup_note, use_color));
-
-        let account_note = "Use an existing KalamDB account to sign in.";
-        lines.push(terminal_ui::style_muted(account_note, use_color));
-
-        let cluster_note = "If this came from scripts/cluster.sh, sign in as 'root' with the \
-                            root password from kalam/server/server.toml (or KALAMDB_ROOT_PASSWORD).";
-        lines.push(terminal_ui::style_muted(cluster_note, use_color));
-    }
-
-    let section_title = "Credentials";
-    lines.push(terminal_ui::style_info(section_title, use_color));
-    lines.push(terminal_ui::style_muted(&"-".repeat(section_title.len()), use_color));
-
-    lines
+    Some(user)
 }
 
-fn render_prompt_label(label: &str, use_color: bool) -> String {
-    terminal_ui::prompt_label(label, use_color)
+fn login_source_label(source: ServerUrlSource) -> &'static str {
+    match source {
+        ServerUrlSource::DefaultLocalFallback => "local default",
+        ServerUrlSource::StoredCredentials => "saved login",
+        ServerUrlSource::ProjectConfig => "kalam.toml",
+        ServerUrlSource::InstanceState => "managed database",
+        ServerUrlSource::CliUrl => "--url",
+        ServerUrlSource::HostPort => "--host",
+    }
+}
+
+fn login_hints(server_url: &str, source: ServerUrlSource) -> Vec<&'static str> {
+    let mut hints = Vec::new();
+    if source.is_default_local_fallback() {
+        hints.push("--url <server> uses another server");
+    }
+    if is_localhost_url(server_url) {
+        hints.push(LOCAL_ROOT_HINT);
+    }
+    hints
+}
+
+fn render_login_banner(server_url: &str, source: ServerUrlSource, use_color: bool) -> Vec<String> {
+    let hints = login_hints(server_url, source);
+    terminal_ui::sign_in_lines(server_url, Some(login_source_label(source)), &hints, use_color)
+}
+
+pub(crate) fn render_command_sign_in(server_url: &str, use_color: bool) -> Vec<String> {
+    let hints: Vec<&str> = if is_localhost_url(server_url) {
+        vec![LOCAL_ROOT_HINT]
+    } else {
+        Vec::new()
+    };
+    terminal_ui::sign_in_lines(server_url, None, &hints, use_color)
+}
+
+fn notify_session_expired(color: bool) {
+    eprintln!(
+        "{}",
+        terminal_ui::warning_line("Session expired. Sign in again to continue.", color)
+    );
+}
+
+pub(crate) fn read_sign_in_username(color: bool, default_user: Option<&str>) -> Result<String> {
+    if let Some(default_user) = default_user {
+        let entered =
+            prompt_line(&terminal_ui::prompt_label_with_default("Username", default_user, color))
+                .map_err(|error| CLIError::FileError(format!("Failed to read user: {error}")))?;
+        if entered.is_empty() {
+            return Ok(default_user.to_string());
+        }
+        return Ok(entered);
+    }
+
+    let entered = prompt_line(&terminal_ui::sign_in_field("user", color))
+        .map_err(|error| CLIError::FileError(format!("Failed to read user: {error}")))?;
+    exit_quietly_if_blank(&entered);
+    Ok(entered)
+}
+
+/// A blank reply at the user prompt is a cancel, not a configuration error.
+pub(crate) fn exit_quietly_if_blank(value: &str) {
+    if value.trim().is_empty() {
+        std::process::exit(0);
+    }
 }
 
 fn create_connect_spinner(message: &str) -> ProgressBar {
@@ -706,7 +729,7 @@ pub async fn create_session(
         match temp_client.login(user, password).await {
             Ok(response) => {
                 if let Some(pb) = login_spinner {
-                    pb.finish_with_message("Connected".to_string());
+                    pb.finish_with_message(format!("Signed in as {}", response.user.id));
                 }
                 if verbose {
                     eprintln!(
@@ -750,7 +773,7 @@ pub async fn create_session(
         let password = root_password_for_url(cli, server_url)?;
         match try_login(server_url, "root", &password, verbose, spinner).await {
             LoginResult::Success(response) => {
-                eprintln!("Signed in as root using the password in kalam/server/server.toml.");
+                eprintln!("Signed in as root using the local project root password.");
                 Some(response)
             },
             _ => None,
@@ -845,41 +868,47 @@ pub async fn create_session(
         let email = if email.is_empty() { None } else { Some(email) };
 
         println!();
-        println!("Setting up server...");
+        let setup_spinner = terminal_ui::create_spinner_with_elapsed("Setting up server");
 
         // Create client and call setup endpoint
         let client = KalamLinkClient::builder()
             .base_url(server_url)
             .timeout(Duration::from_secs(30))
             .build()
-            .map_err(|e| format!("Failed to create client: {}", e))?;
+            .map_err(|e| {
+                setup_spinner.finish_and_clear();
+                format!("Failed to create client: {}", e)
+            })?;
 
         let request =
             ServerSetupRequest::new(username.clone(), password.clone(), root_password, email);
 
         match client.server_setup(request).await {
             Ok(_response) => {
-                println!();
-                println!("╔═══════════════════════════════════════════════════════════════════╗");
-                println!("║                    Setup Complete!                                ║");
-                println!("╠═══════════════════════════════════════════════════════════════════╣");
-                println!("║                                                                   ║");
-                println!("║  ✓ Root password has been set                                     ║");
+                setup_spinner.finish_and_clear();
+                println!("{}", terminal_ui::style_success("✓ Server setup complete", use_color));
                 println!(
-                    "║  ✓ DBA user '{}' has been created{} ║",
-                    username,
-                    " ".repeat(36 - username.len().min(36))
+                    "{}",
+                    terminal_ui::style_success("✓ Root password has been set", use_color)
                 );
-                println!("║                                                                   ║");
-                println!("║  Please login with your new credentials.                          ║");
-                println!("║                                                                   ║");
-                println!("╚═══════════════════════════════════════════════════════════════════╝");
-                println!();
+                println!(
+                    "{}",
+                    terminal_ui::style_success(
+                        &format!("✓ DBA user '{username}' has been created"),
+                        use_color
+                    )
+                );
+                println!(
+                    "{}",
+                    terminal_ui::style_muted("  Sign in with the new DBA user.", use_color)
+                );
 
-                // Return the credentials so the caller can login
                 Ok((username, password))
             },
-            Err(e) => Err(format!("Setup failed: {}", e)),
+            Err(e) => {
+                setup_spinner.finish_and_clear();
+                Err(format!("Setup failed: {}", e))
+            },
         }
     }
 
@@ -943,6 +972,7 @@ pub async fn create_session(
         show_progress: bool,
         instance: &str,
         credential_store: &mut FileCredentialStore,
+        default_user: Option<&str>,
     ) -> Result<(AuthProvider, Option<String>, bool)> {
         if local_password_disabled(server_url).await {
             return Err(CLIError::ConfigurationError(format!(
@@ -951,35 +981,31 @@ pub async fn create_session(
             )));
         }
 
-        // Before prompting for credentials, probe the server to detect whether it needs
-        // initial setup. We use two methods:
-        //
-        // 1. check_setup_status() — works for localhost connections (server may block remote).
-        // 2. A probe login as "root" with empty password — the server returns HTTP 428
-        //    (SetupRequired) when root has no password, regardless of origin IP.
-        //
-        // Either detection redirects straight to the setup wizard without showing a username
-        // prompt.
+        // `/v1/api/auth/status` answers on localhost. A refused status check falls
+        // back to login: the server returns HTTP 428 only while root is unconfigured
+        // and the submitted password is empty. That empty value means "not set"; it
+        // does not authenticate.
         let needs_setup = if let Ok(temp_client) = KalamLinkClient::builder()
             .base_url(server_url)
             .timeout(Duration::from_secs(10))
             .build()
         {
-            // Try the status endpoint first (fast, no login attempt).
-            let from_status = if let Ok(status) = temp_client.check_setup_status().await {
-                status.needs_setup
-            } else {
-                false
-            };
-
-            // Fall back to the probe login if status endpoint didn't confirm.
-            if from_status {
-                true
-            } else {
-                matches!(
-                    try_login(server_url, "root", "", verbose, show_progress).await,
-                    LoginResult::SetupRequired
-                )
+            match temp_client.check_setup_status().await {
+                Ok(status) => status.needs_setup,
+                Err(_) => {
+                    let unset_password = String::new();
+                    matches!(
+                        try_login(
+                            server_url,
+                            "root",
+                            unset_password.as_str(),
+                            verbose,
+                            show_progress,
+                        )
+                        .await,
+                        LoginResult::SetupRequired
+                    )
+                },
             }
         } else {
             false
@@ -1000,19 +1026,12 @@ pub async fn create_session(
 
         println!();
         for line in render_login_banner(server_url, server_url_source, use_color) {
-            println!("{}", line);
+            println!("{line}");
         }
 
-        // Prompt for user
-        let username = prompt_line(&render_prompt_label("User:", use_color))
-            .map_err(|e| CLIError::FileError(format!("Failed to read user: {}", e)))?;
+        let username = read_sign_in_username(use_color, default_user)?;
 
-        if username.is_empty() {
-            return Err(CLIError::ConfigurationError("User cannot be empty".to_string()));
-        }
-
-        // Prompt for password
-        let password = prompt_password(&render_prompt_label("Password:", use_color))
+        let password = prompt_password(&terminal_ui::sign_in_field("password", use_color))
             .map_err(|e| CLIError::FileError(format!("Failed to read password: {}", e)))?;
 
         // Try to login with provided credentials
@@ -1021,7 +1040,7 @@ pub async fn create_session(
                 // Ask if user wants to save credentials
                 let save_choice = prompt_line(&format!(
                     "\n{}",
-                    terminal_ui::prompt_label("Save credentials for future use? (y/N):", use_color)
+                    terminal_ui::sign_in_question("save", "keep this login? [y/N]", use_color)
                 ))
                 .unwrap_or_default();
 
@@ -1037,7 +1056,14 @@ pub async fn create_session(
                     if let Err(e) = credential_store.set_credentials(&new_creds) {
                         eprintln!("Warning: Could not save credentials: {}", e);
                     } else {
-                        println!("Credentials saved for instance '{}'", instance);
+                        println!(
+                            "{}",
+                            terminal_ui::sign_in_status(
+                                "saved",
+                                &format!("instance '{instance}'"),
+                                use_color
+                            )
+                        );
                     }
                 }
 
@@ -1071,6 +1097,35 @@ pub async fn create_session(
                 Err(CLIError::LinkError(KalamLinkError::NetworkError(error)))
             },
         }
+    }
+
+    async fn sign_in_after_expired_session(
+        cli: &Cli,
+        credential_store: &mut FileCredentialStore,
+        server_url: &str,
+        server_url_source: ServerUrlSource,
+        saved_user: Option<&str>,
+    ) -> Result<(AuthProvider, Option<String>, bool)> {
+        if let Some(login_response) =
+            try_project_root_login(cli, server_url, cli.verbose, !cli.no_spinner).await
+        {
+            return Ok(auth_from_root_login(login_response));
+        }
+        if std::io::stdin().is_terminal() {
+            notify_session_expired(!cli.no_color);
+            return prompt_and_login(
+                server_url,
+                server_url_source,
+                !cli.no_color,
+                cli.verbose,
+                !cli.no_spinner,
+                &cli.instance,
+                credential_store,
+                saved_user,
+            )
+            .await;
+        }
+        Err(noninteractive_password_required_error())
     }
 
     // Helper function to refresh access token using refresh token
@@ -1203,10 +1258,10 @@ pub async fn create_session(
     } else if let Some(creds) = stored_credentials_for_server(credential_store, cli, &server_url)? {
         // Load from stored credentials (JWT token)
         if creds.is_expired() {
-            // Access token expired - try to refresh using refresh_token
-            eprintln!("Warning: Stored credentials for '{}' have expired.", cli.instance);
-
-            // Try to refresh the token if we have a valid refresh token
+            let saved_label = creds.user.as_ref().map(|user| {
+                preferred_user_label(user, creds.name.as_deref(), creds.email.as_deref())
+            });
+            let saved_user = reusable_saved_username(saved_label.as_deref(), &server_url);
             if creds.can_refresh() {
                 if cli.verbose {
                     eprintln!("Attempting to refresh access token...");
@@ -1220,7 +1275,6 @@ pub async fn create_session(
                 )
                 .await
                 {
-                    // Save the refreshed credentials
                     let new_creds = credentials_from_login_response(
                         cli.instance.clone(),
                         Some(refresh_server_url),
@@ -1231,11 +1285,8 @@ pub async fn create_session(
                         if cli.verbose {
                             eprintln!("Warning: Could not save refreshed credentials: {}", e);
                         }
-                    } else {
-                        eprintln!(
-                            "Successfully refreshed credentials for instance '{}'",
-                            cli.instance
-                        );
+                    } else if cli.verbose {
+                        eprintln!("Refreshed credentials for instance '{}'", cli.instance);
                     }
 
                     (
@@ -1248,52 +1299,24 @@ pub async fn create_session(
                         true,
                     )
                 } else {
-                    // Refresh failed - prompt for credentials if terminal is available
-                    eprintln!("Warning: Could not refresh token.");
-
-                    if let Some(login_response) =
-                        try_project_root_login(cli, &server_url, cli.verbose, !cli.no_spinner).await
-                    {
-                        auth_from_root_login(login_response)
-                    } else if std::io::stdin().is_terminal() {
-                        // Prompt user for credentials interactively
-                        prompt_and_login(
-                            &server_url,
-                            server_url_source,
-                            !cli.no_color,
-                            cli.verbose,
-                            !cli.no_spinner,
-                            &cli.instance,
-                            credential_store,
-                        )
-                        .await?
-                    } else {
-                        return Err(noninteractive_password_required_error());
-                    }
-                }
-            } else {
-                // No refresh token available - prompt for credentials if terminal is available
-                eprintln!("Warning: No refresh token available.");
-
-                if let Some(login_response) =
-                    try_project_root_login(cli, &server_url, cli.verbose, !cli.no_spinner).await
-                {
-                    auth_from_root_login(login_response)
-                } else if std::io::stdin().is_terminal() {
-                    // Prompt user for credentials interactively
-                    prompt_and_login(
+                    sign_in_after_expired_session(
+                        cli,
+                        credential_store,
                         &server_url,
                         server_url_source,
-                        !cli.no_color,
-                        cli.verbose,
-                        !cli.no_spinner,
-                        &cli.instance,
-                        credential_store,
+                        saved_user,
                     )
                     .await?
-                } else {
-                    return Err(noninteractive_password_required_error());
                 }
+            } else {
+                sign_in_after_expired_session(
+                    cli,
+                    credential_store,
+                    &server_url,
+                    server_url_source,
+                    saved_user,
+                )
+                .await?
             }
         } else {
             // Token is still valid
@@ -1329,6 +1352,7 @@ pub async fn create_session(
                 !cli.no_spinner,
                 &cli.instance,
                 credential_store,
+                None,
             )
             .await?
         } else {
@@ -1481,6 +1505,7 @@ pub async fn create_session(
                     !cli.no_spinner,
                     &cli.instance,
                     credential_store,
+                    None,
                 )
                 .await?;
 
@@ -1672,15 +1697,37 @@ mod tests {
             DEFAULT_LOCAL_SERVER_URL,
             ServerUrlSource::DefaultLocalFallback,
             false,
-        )
-        .join("\n");
-
-        assert!(rendered
-            .contains("No server URL was configured. Kalam is using its default local address."));
-        assert!(
-            rendered.contains("Tip: pass --url <server> to connect to a different KalamDB server.")
         );
-        assert!(rendered.contains("If this came from scripts/cluster.sh, sign in as 'root'"));
-        assert!(!rendered.contains("Please enter your credentials to connect to:"));
+
+        let text = rendered.join("\n");
+        assert!(text.contains("sign in"));
+        assert!(text.contains(DEFAULT_LOCAL_SERVER_URL));
+        assert!(text.contains("local default"));
+        assert!(text.contains("--url <server> uses another server"));
+        assert!(text.contains("root password"));
+        assert!(text.contains(".kalam/server.toml"));
+        assert!(text.contains("Ctrl+C to cancel"));
+        assert!(!text.contains("KALAMDB LOGIN"));
+        assert!(!text.contains("Please enter your credentials to connect to:"));
+    }
+
+    #[test]
+    fn test_render_login_banner_for_explicit_remote_url_stays_quiet() {
+        let rendered =
+            render_login_banner("https://db.example.com", ServerUrlSource::CliUrl, false);
+        let text = rendered.join("\n");
+
+        assert!(text.contains("sign in"));
+        assert!(text.contains("https://db.example.com"));
+        assert!(text.contains("--url"));
+        assert!(!text.contains("root password"));
+    }
+
+    #[test]
+    fn saved_root_username_is_not_suggested_for_a_remote_server() {
+        assert_eq!(reusable_saved_username(Some("root"), "https://db.example.com"), None);
+        assert_eq!(reusable_saved_username(Some("root"), DEFAULT_LOCAL_SERVER_URL), Some("root"));
+        assert_eq!(reusable_saved_username(Some("alice"), "https://db.example.com"), Some("alice"));
+        assert_eq!(reusable_saved_username(Some("  "), "https://db.example.com"), None);
     }
 }

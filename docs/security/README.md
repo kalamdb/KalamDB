@@ -40,4 +40,4 @@ This directory contains end-user security guidance for running KalamDB safely in
 
 ---
 
-If you only do one thing first: enable TLS at the edge, set a strong JWT secret (`KALAMDB_JWT_SECRET`), enable cluster `rpc_tls` for multi-node deployments, and keep setup/auth endpoints tightly controlled.
+If you only do one thing first: enable TLS at the edge, keep the signing secret in `secrets/jwt.key` or a shared `KALAMDB_JWT_SECRET`, enable cluster `rpc_tls` for multi-node deployments, and keep setup/auth endpoints tightly controlled.

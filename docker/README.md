@@ -44,10 +44,11 @@ docker run -d \
   -p 2900:2900 \
   -e KALAMDB_SERVER_HOST=0.0.0.0 \
   -e KALAMDB_ROOT_PASSWORD=kalamdb123 \
-  -e KALAMDB_JWT_SECRET="replace-with-a-32-char-secret" \
   -v kalamdb_data:/data \
   kalamdb/kalamdb:latest
 ```
+
+The first start writes `/data/secrets/jwt.key` and later starts reuse it. Set `KALAMDB_JWT_SECRET` only when you want to choose the signing secret yourself.
 
 Verify the server is healthy:
 
@@ -62,7 +63,6 @@ The single-node compose file maps container port `2900` to host port `2900` by d
 
 ```bash
 cd docker/run/single
-export KALAMDB_JWT_SECRET="replace-with-a-32-char-secret"
 docker compose up -d
 ```
 
@@ -78,9 +78,11 @@ KALAMDB_PORT=2900 docker compose up -d
 
 ```bash
 cd docker/run/cluster
-export KALAMDB_JWT_SECRET="replace-with-a-32-char-secret"
+export KALAMDB_JWT_SECRET="$(openssl rand -base64 32)"
 docker compose up -d
 ```
+
+Every node must receive that same `KALAMDB_JWT_SECRET`. The cluster compose file refuses to start when it is unset, and the server does not generate a separate key on each node.
 
 Default node endpoints:
 
@@ -204,7 +206,7 @@ services:
 
 Important environment variables used by the compose files:
 
-- `KALAMDB_JWT_SECRET`: required for safe non-localhost deployments
+- `KALAMDB_JWT_SECRET`: optional for a single node, which otherwise stores `/data/secrets/jwt.key`. Required and identical for every node in a cluster. At least 32 characters when set.
 - `KALAMDB_ROOT_PASSWORD`: optional root password for immediate login
 - `KALAMDB_PORT`: host port override for the single-node compose setup
 - `KALAMDB_LOG_LEVEL`: server log level

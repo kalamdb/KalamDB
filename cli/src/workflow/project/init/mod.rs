@@ -12,28 +12,24 @@ use crate::{
     config::WorkflowLoggingPolicy,
     error::{CLIError, Result},
     output::WorkflowOutput,
-    workflow::{
-        project::{
-            config::{
-                ConnectionEnv, DevSection, FunctionsSection, KalamProjectConfig, LoggingSection,
-                MigrationsSection, ProjectSection, SchemaMode, SchemaSection, SchemaTarget,
-                KALAM_TOML,
-            },
-            dart::{
-                self, DEFAULT_DEV_COMMAND as DART_DEV_COMMAND,
-                SCHEMA_TARGET_OUTPUT as DART_SCHEMA_TARGET_OUTPUT,
-            },
-            guidance::{
-                init_config_validation_failed, init_project_already_exists, init_stage_context,
-            },
-            identifiers::{normalize_namespace_name, parse_namespace_id},
-            repository_examples, templates,
-            ts::{
-                execute_package_install, install_dependencies, resolve_package_manager,
-                resolve_starter, PackageManager, ProjectStarter, SCHEMA_TARGET_OUTPUT,
-            },
+    workflow::project::{
+        config::{
+            ConnectionEnv, DevSection, FunctionsSection, KalamProjectConfig, LoggingSection,
+            MigrationsSection, ProjectSection, SchemaMode, SchemaSection, SchemaTarget, KALAM_TOML,
         },
-        prompts::print_workflow_banner,
+        dart::{
+            self, DEFAULT_DEV_COMMAND as DART_DEV_COMMAND,
+            SCHEMA_TARGET_OUTPUT as DART_SCHEMA_TARGET_OUTPUT,
+        },
+        guidance::{
+            init_config_validation_failed, init_project_already_exists, init_stage_context,
+        },
+        identifiers::{normalize_namespace_name, parse_namespace_id},
+        repository_examples, templates,
+        ts::{
+            execute_package_install, install_dependencies, resolve_package_manager,
+            resolve_starter, PackageManager, ProjectStarter, SCHEMA_TARGET_OUTPUT,
+        },
     },
 };
 
@@ -117,10 +113,10 @@ where
 
     prompts::ensure_interactive_or_yes(&options)?;
 
-    if !options.yes {
-        print_workflow_banner(
-            "KalamDB project setup",
-            "Create a project configuration for development and deployment.",
+    if !options.yes && !output.json && !output.is_agent() {
+        crate::workflow::prompts::print_workflow_banner(
+            "init",
+            "Create a project for development and deployment.",
             output.use_color,
         );
     }
