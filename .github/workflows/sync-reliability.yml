@@ -1,8 +1,28 @@
 name: Sync reliability
 
 on:
+  workflow_dispatch:
+  push:
+    branches:
+      - 'hotfixes/current'
+      - main
+    paths:
+      - 'backend/crates/kalamdb-live/**'
+      - 'backend/crates/kalamdb-api/**'
+      - 'backend/crates/kalamdb-commons/**'
+      - 'backend/crates/kalamdb-serialization/**'
+      - 'link/sdks/dart/link/**'
+      - 'link/sdks/dart/sync/**'
+      - 'link/link-common/**'
+      - 'link/kalam-link-dart/**'
+      - '.github/workflows/sync-reliability.yml'
   pull_request:
     paths:
+      - 'backend/crates/kalamdb-live/**'
+      - 'backend/crates/kalamdb-api/**'
+      - 'backend/crates/kalamdb-commons/**'
+      - 'backend/crates/kalamdb-serialization/**'
+      - 'link/kalam-link-dart/**'
       - 'link/sdks/dart/link/**'
       - 'link/sdks/dart/sync/**'
       - 'link/link-common/**'
@@ -12,7 +32,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: sync-reliability-${{ github.event.pull_request.number }}
+  group: sync-reliability-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 env:

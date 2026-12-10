@@ -45,17 +45,11 @@ Future<int> applyKalamBatch({
   }
 
   var applied = 0;
-  await store.applyAndCheckpoint(
+  await store.applyAndCheckpointWithCurrent(
     accountKey: accountKey,
     subscriptionId: consumer.id,
     seq: checkpoint,
-    apply: () async {
-      // Read inside the write transaction. Another foreground/background
-      // connection may have committed a newer cursor since delivery began.
-      final committed = await store.readCheckpoint(
-        accountKey: accountKey,
-        subscriptionId: consumer.id,
-      );
+    apply: (committed) async {
       var appliedThrough = committed?.seq;
       for (final change in changes) {
         if (appliedThrough != null && change.seq <= appliedThrough) continue;

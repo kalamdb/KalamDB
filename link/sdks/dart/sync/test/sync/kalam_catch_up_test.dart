@@ -141,6 +141,51 @@ void main() {
       expect(result.timedOut, isTrue);
     },
   );
+  test('an idle replay cannot starve later consumers', () async {
+    final database = KalamSyncDatabase(NativeDatabase.memory());
+    addTearDown(database.close);
+    final transport = _OpenCatchUpTransport(replay: true, emitBoundary: false);
+    final result = await Kalam.catchUp(
+      url: 'https://db.example.com',
+      subject: 'user-a',
+      database: database,
+      transport: transport,
+      timeout: const Duration(seconds: 1),
+      consumers: [
+        for (final id in ['messages', 'notifications'])
+          KalamEventConsumer(
+            id: id,
+            sql: 'SELECT * FROM public.$id',
+            apply: (_) {},
+          ),
+      ],
+    );
+    expect(transport.calls, ['messages', 'notifications']);
+    expect(result.appliedByConsumer, {'messages': 2, 'notifications': 2});
+    expect(result.remainingConsumerIds, ['messages', 'notifications']);
+    expect(result.hasMore, isTrue);
+    expect(result.timedOut, isTrue);
+  });
+
+  test('duplicate consumer IDs are rejected before opening transport', () async {
+    final transport = _CatchUpTransport();
+    final consumer = KalamEventConsumer(
+      id: 'messages',
+      sql: 'SELECT * FROM public.messages',
+      apply: (_) {},
+    );
+    await expectLater(
+      Kalam.catchUp(
+        url: 'https://db.example.com',
+        subject: 'user-a',
+        transport: transport,
+        consumers: [consumer, consumer],
+      ),
+      throwsArgumentError,
+    );
+    expect(transport.calls, isEmpty);
+  });
+
   test('catch-up reports timeout and cancels an unfinished snapshot', () async {
     final database = KalamSyncDatabase(NativeDatabase.memory());
     addTearDown(database.close);

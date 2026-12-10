@@ -115,9 +115,18 @@ final class KalamLinkTransport implements KalamSyncTransport {
   }
 
   @override
-  Stream<KalamTransportConnection> get connectionStates async* {
-    yield _connection;
-    yield* _connections.stream;
+  Stream<KalamTransportConnection> get connectionStates {
+    return Stream<KalamTransportConnection>.multi((listener) {
+      // Subscribe before publishing the current value: an async* yield
+      // otherwise leaves a gap where a broadcast disconnect can be lost.
+      final updates = _connections.stream.listen(
+        listener.add,
+        onError: listener.addError,
+        onDone: listener.close,
+      );
+      listener.onCancel = updates.cancel;
+      listener.add(_connection);
+    });
   }
 
   @override

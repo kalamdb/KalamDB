@@ -142,6 +142,11 @@ final class Kalam {
     if (transport != null && transportFactory != null) {
       throw ArgumentError('Pass either a transport or a transport factory.');
     }
+    final pendingConsumers = consumers.toList(growable: false);
+    if (pendingConsumers.map((consumer) => consumer.id).toSet().length !=
+        pendingConsumers.length) {
+      throw ArgumentError('Catch-up consumer IDs must be unique.');
+    }
     final budget = Stopwatch()..start();
     if (transport == null && transportFactory == null) {
       await ensureInitialized();
@@ -180,14 +185,28 @@ final class Kalam {
       var hasMore = false;
       var timedOut = false;
       final appliedByConsumer = <String, int>{};
+      final remainingConsumers = <String>[];
       final context = KalamConsumeContext(actions: actions);
 
-      for (final consumer in consumers) {
-        if (budget.elapsed >= timeout) {
+      for (var index = 0; index < pendingConsumers.length; index++) {
+        final consumer = pendingConsumers[index];
+        final elapsed = budget.elapsed;
+        final remaining = timeout - elapsed;
+        if (remaining <= Duration.zero) {
           timedOut = true;
           hasMore = true;
+          remainingConsumers.addAll(
+            pendingConsumers.skip(index).map((item) => item.id),
+          );
           break;
         }
+        // Until every server supports an explicit replay-end barrier, an
+        // otherwise healthy idle replay may last until its deadline. Reserve
+        // a fair share for each remaining consumer without opening a socket
+        // or buffering a stream per consumer.
+        final slots = pendingConsumers.length - index;
+        final deadline = elapsed +
+            Duration(microseconds: max(1, remaining.inMicroseconds ~/ slots));
         final result = await _catchUpConsumer(
           accountKey: identity.accountKey,
           store: store,
@@ -196,12 +215,15 @@ final class Kalam {
           context: context,
           rowLimit: rowLimit,
           budget: budget,
-          timeout: timeout,
+          timeout: deadline,
           mode: mode,
         );
         appliedByConsumer[consumer.id] = result.applied;
         appliedCount += result.applied;
-        if (result.hasMore) hasMore = true;
+        if (result.hasMore) {
+          hasMore = true;
+          remainingConsumers.add(consumer.id);
+        }
         if (result.timedOut) timedOut = true;
       }
 
@@ -213,7 +235,8 @@ final class Kalam {
         appliedCount: appliedCount,
         hasMore: hasMore,
         timedOut: timedOut,
-        appliedByConsumer: appliedByConsumer,
+        appliedByConsumer: Map.unmodifiable(appliedByConsumer),
+        remainingConsumerIds: List.unmodifiable(remainingConsumers),
       );
     } finally {
       try {
