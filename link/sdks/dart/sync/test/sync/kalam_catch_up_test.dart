@@ -39,6 +39,28 @@ final class _CatchUpTransport implements KalamSyncTransport {
 }
 
 void main() {
+  test('disconnect before completion reports remaining work', () async {
+    final database = KalamSyncDatabase(NativeDatabase.memory());
+    addTearDown(database.close);
+    final transport = _CatchUpTransport();
+    final result = await Kalam.catchUp(
+      url: 'https://db.example.com',
+      subject: 'user-a',
+      database: database,
+      transport: transport,
+      mode: KalamCatchUpMode.snapshot,
+      consumers: [
+        KalamEventConsumer(
+          id: 'messages',
+          sql: 'SELECT * FROM public.messages',
+          apply: (_) {},
+        ),
+      ],
+    );
+    expect(result.hasMore, isTrue);
+    expect(result.timedOut, isFalse);
+  });
+
   test(
     'timeout waits for an in-flight durable apply before returning',
     () async {

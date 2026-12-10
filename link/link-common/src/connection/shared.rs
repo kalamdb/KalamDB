@@ -18,7 +18,7 @@ use crate::{
     auth::ResolvedAuth,
     error::{KalamLinkError, Result},
     event_handlers::EventHandlers,
-    models::{ConnectionOptions, SubscriptionInfo, SubscriptionOptions},
+    models::{ConnectionOptions, SubscriptionAckMode, SubscriptionInfo, SubscriptionOptions},
     subscription::SubscriptionDelivery,
     timeouts::KalamLinkTimeouts,
 };
@@ -155,6 +155,7 @@ impl SharedConnection {
         id: String,
         sql: String,
         options: Option<SubscriptionOptions>,
+        ack_mode: SubscriptionAckMode,
     ) -> Result<(mpsc::Receiver<SubscriptionDelivery>, oneshot::Receiver<SubscriptionReady>)> {
         let (event_tx, event_rx) = mpsc::channel(crate::connection::DEFAULT_EVENT_CHANNEL_CAPACITY);
         let (result_tx, result_rx) = oneshot::channel();
@@ -167,6 +168,7 @@ impl SharedConnection {
                 sql,
                 options,
                 request_initial_data,
+                ack_mode,
                 event_tx,
                 result_tx,
             })
@@ -291,6 +293,8 @@ mod tests {
             last_seq_id: None,
             consumed_seq_id: None,
             batch_seq_id: None,
+            ack_mode: SubscriptionAckMode::Automatic,
+            pending_next_batch: None,
             is_loading: true,
             generation: 1,
             snapshot_epoch: 0,
@@ -356,6 +360,8 @@ mod tests {
             last_seq_id: None,
             consumed_seq_id: None,
             batch_seq_id: None,
+            ack_mode: SubscriptionAckMode::Automatic,
+            pending_next_batch: None,
             is_loading: true,
             generation: 1,
             snapshot_epoch: 0,
@@ -413,6 +419,34 @@ mod tests {
 
         connection.disconnect().await;
         assert!(!connection.is_connected());
+    }
+
+    #[test]
+    fn explicit_batch_progress_releases_only_the_matching_page_once() {
+        let mut entry = make_test_entry("SELECT 1");
+        entry.ack_mode = SubscriptionAckMode::Explicit;
+        entry.pending_next_batch = Some(registry::PendingNextBatch {
+            wire_id: "wire-sub".to_string(),
+            acknowledge_seq: crate::VersionId::from(20),
+            last_seq: Some(crate::VersionId::from(20)),
+        });
+        assert!(registry::take_acknowledged_next_batch(
+            &mut entry, 2, 0, crate::VersionId::from(20)
+        ).is_none());
+        assert!(registry::take_acknowledged_next_batch(
+            &mut entry, 1, 1, crate::VersionId::from(20)
+        ).is_none());
+        assert!(registry::take_acknowledged_next_batch(
+            &mut entry, 1, 0, crate::VersionId::from(19)
+        ).is_none());
+        let page = registry::take_acknowledged_next_batch(
+            &mut entry, 1, 0, crate::VersionId::from(20)
+        ).expect("committed page");
+        assert_eq!(page.wire_id, "wire-sub");
+        assert_eq!(page.last_seq, Some(crate::VersionId::from(20)));
+        assert!(registry::take_acknowledged_next_batch(
+            &mut entry, 1, 0, crate::VersionId::from(20)
+        ).is_none());
     }
 
     #[test]

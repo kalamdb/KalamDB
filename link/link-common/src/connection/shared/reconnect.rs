@@ -17,7 +17,7 @@ use super::{
         advance_entry_progress, cache_entry_seq, clear_startup_deadline, effective_entry_seq,
         merge_resume_from, next_startup_deadline, register_subscription_entry,
         remove_subscription_entry, reset_startup_deadline, should_send_subscription_options,
-        snapshot_subscriptions, ConnCmd, ResumeCache, SubEntry,
+        snapshot_subscriptions, take_acknowledged_next_batch, ConnCmd, ResumeCache, SubEntry,
     },
     routing::{route_event, send_subscribe, send_unsubscribe},
 };
@@ -26,7 +26,8 @@ use crate::{
     connection::{
         apply_ws_auth_headers, authenticate_ws, connect_with_optional_local_bind,
         decode_ws_payload, jitter_keepalive_interval, parse_message, parse_message_domain,
-        resolve_ws_url, send_client_message, WebSocketStream, FAR_FUTURE,
+        resolve_ws_url, send_client_message, send_next_batch_request_with_format, WebSocketStream,
+        FAR_FUTURE,
     },
     error::{KalamLinkError, Result},
     event_handlers::{ConnectionError, DisconnectReason, EventHandlers},
@@ -267,6 +268,7 @@ async fn resubscribe_all(
     );
     for (id, entry) in subs.iter_mut() {
         entry.batch_seq_id = None;
+        entry.pending_next_batch = None;
         entry.is_loading = true;
         reset_startup_deadline(entry, timeouts, true);
         let consumed = effective_entry_seq(entry);
@@ -469,7 +471,7 @@ pub(super) async fn connection_task(
 
                 cmd = cmd_rx.recv() => {
                     match cmd {
-                        Some(ConnCmd::Subscribe { id, sql, options, request_initial_data, event_tx, result_tx }) => {
+                        Some(ConnCmd::Subscribe { id, sql, options, request_initial_data, ack_mode, event_tx, result_tx }) => {
                             if subs.contains_key(&id) {
                                 log::debug!("[kalam-sdk] Replacing existing subscription '{}'", id);
                                 let _ = send_unsubscribe(ws, &id, negotiated_ser).await;
@@ -506,6 +508,7 @@ pub(super) async fn connection_task(
                                     sql,
                                     options,
                                     request_initial_data,
+                                    ack_mode,
                                     event_tx,
                                     result_tx,
                                 );
@@ -549,6 +552,21 @@ pub(super) async fn connection_task(
                                     seq_id,
                                     advance_resume,
                                 );
+                                if advance_resume {
+                                    if let Some(pending) = take_acknowledged_next_batch(
+                                        entry, generation, snapshot_epoch, seq_id,
+                                    ) {
+                                        super::registry::refresh_startup_deadline(entry, &timeouts);
+                                        if let Err(error) = send_next_batch_request_with_format(
+                                            ws,
+                                            &pending.wire_id,
+                                            pending.last_seq,
+                                            negotiated_ser,
+                                        ).await {
+                                            log::warn!("Failed to request committed next batch for {id}: {error}");
+                                        }
+                                    }
+                                }
                             }
                         },
                         Some(ConnCmd::ListSubscriptions { result_tx }) => {
@@ -760,7 +778,7 @@ pub(super) async fn connection_task(
                     biased;
                     cmd = cmd_rx.recv() => {
                         match cmd {
-                            Some(ConnCmd::Subscribe { id, sql, options, request_initial_data, event_tx, result_tx }) => {
+                            Some(ConnCmd::Subscribe { id, sql, options, request_initial_data, ack_mode, event_tx, result_tx }) => {
                                 if subs.contains_key(&id) {
                                     if let Some(mut old_entry) =
                                         remove_subscription_entry(
@@ -784,6 +802,7 @@ pub(super) async fn connection_task(
                                     sql,
                                     options,
                                     request_initial_data,
+                                    ack_mode,
                                     event_tx,
                                     result_tx,
                                 );
