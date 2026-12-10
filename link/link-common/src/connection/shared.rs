@@ -23,6 +23,7 @@ use crate::{
     timeouts::KalamLinkTimeouts,
 };
 
+mod pending_next_batch;
 mod reconnect;
 mod registry;
 mod routing;
@@ -259,9 +260,24 @@ impl Drop for SharedConnection {
 mod tests {
     use std::collections::HashMap;
 
+    use futures_util::{SinkExt, StreamExt};
+    use serde_json::json;
     use tokio::{
+        net::{TcpListener, TcpStream},
         sync::{mpsc, oneshot, watch},
         time::Instant as TokioInstant,
+    };
+
+    use tokio_tungstenite::{
+        accept_async,
+        tungstenite::{protocol::Role, Message},
+        MaybeTlsStream,
+    };
+
+    use crate::{
+        connection::WebSocketStream,
+        models::{ChangeEvent, SerializationType, SubscriptionConfig},
+        KalamLinkClient,
     };
 
     use super::{
@@ -298,6 +314,7 @@ mod tests {
             is_loading: true,
             generation: 1,
             snapshot_epoch: 0,
+            snapshot_reset_pending: false,
             created_at_ms: 0,
             last_event_time_ms: None,
             pending_result_tx: Some(result_tx),
@@ -365,6 +382,7 @@ mod tests {
             is_loading: true,
             generation: 1,
             snapshot_epoch: 0,
+            snapshot_reset_pending: false,
             created_at_ms: 0,
             last_event_time_ms: None,
             pending_result_tx: Some(oneshot::channel().0),
@@ -431,22 +449,38 @@ mod tests {
             last_seq: Some(crate::VersionId::from(20)),
         });
         assert!(registry::take_acknowledged_next_batch(
-            &mut entry, 2, 0, crate::VersionId::from(20)
-        ).is_none());
+            &mut entry,
+            2,
+            0,
+            crate::VersionId::from(20)
+        )
+        .is_none());
         assert!(registry::take_acknowledged_next_batch(
-            &mut entry, 1, 1, crate::VersionId::from(20)
-        ).is_none());
+            &mut entry,
+            1,
+            1,
+            crate::VersionId::from(20)
+        )
+        .is_none());
         assert!(registry::take_acknowledged_next_batch(
-            &mut entry, 1, 0, crate::VersionId::from(19)
-        ).is_none());
-        let page = registry::take_acknowledged_next_batch(
-            &mut entry, 1, 0, crate::VersionId::from(20)
-        ).expect("committed page");
+            &mut entry,
+            1,
+            0,
+            crate::VersionId::from(19)
+        )
+        .is_none());
+        let page =
+            registry::take_acknowledged_next_batch(&mut entry, 1, 0, crate::VersionId::from(20))
+                .expect("committed page");
         assert_eq!(page.wire_id, "wire-sub");
         assert_eq!(page.last_seq, Some(crate::VersionId::from(20)));
         assert!(registry::take_acknowledged_next_batch(
-            &mut entry, 1, 0, crate::VersionId::from(20)
-        ).is_none());
+            &mut entry,
+            1,
+            0,
+            crate::VersionId::from(20)
+        )
+        .is_none());
     }
 
     #[test]
@@ -500,8 +534,304 @@ mod tests {
         let mut resume = SubscriptionOptions::default().with_from(crate::VersionId::from(4));
         assert_eq!(
             registry::merge_resume_from(&mut resume, inherited.as_ref()),
-            Some(crate::VersionId::from(10))
+            Some(crate::VersionId::from(4))
         );
         assert_eq!(resume.version_domain.as_ref(), Some(&domain));
+
+        let mut reused_durable =
+            SubscriptionOptions::default().with_from(crate::VersionId::from(3));
+        assert_eq!(
+            registry::merge_resume_from(&mut reused_durable, same_id.as_ref()),
+            Some(crate::VersionId::from(3)),
+            "a durable cursor must not be advanced by an earlier in-memory session",
+        );
+    }
+    async fn test_socket() -> (WebSocketStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind loopback");
+        let client = TcpStream::connect(listener.local_addr().unwrap()).await.expect("connect");
+        let (server, _) = listener.accept().await.expect("accept");
+        (
+            WebSocketStream::from_raw_socket(MaybeTlsStream::Plain(client), Role::Client, None)
+                .await,
+            server,
+        )
+    }
+
+    #[tokio::test]
+    async fn full_delivery_buffer_returns_without_blocking_socket_actor() {
+        let (mut ws, _peer) = test_socket().await;
+        let (event_tx, _event_rx) = mpsc::channel(1);
+        let mut entry = make_test_entry("SELECT 1");
+        entry.event_tx = event_tx;
+        entry.pending_result_tx = None;
+        entry.last_seq_id = Some(crate::VersionId::from(5));
+        entry.consumed_seq_id = Some(crate::VersionId::from(5));
+        assert!(entry
+            .event_tx
+            .try_send(SubscriptionDelivery::ResetSnapshot { epoch: 0 })
+            .is_ok());
+        let mut subs = HashMap::from([("sub".to_string(), entry)]);
+        let event = ChangeEvent::Insert {
+            subscription_id: "sub".into(),
+            rows: vec![HashMap::from([(
+                "_version".to_string(),
+                crate::models::KalamCellValue::text("6"),
+            )])],
+        };
+        let result = tokio::time::timeout(
+            Duration::from_millis(100),
+            routing::route_event(
+                event,
+                &mut ws,
+                &mut subs,
+                &ResumeCache::default(),
+                &KalamLinkTimeouts::default(),
+                SerializationType::Json,
+            ),
+        )
+        .await
+        .expect("socket actor must remain responsive");
+        assert!(result.is_err());
+        assert_eq!(
+            registry::effective_entry_seq(&subs["sub"]),
+            Some(crate::VersionId::from(5)),
+            "an undelivered change must not advance the resume cursor"
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_cursor_expiry_is_delivered_without_replacing_it_with_snapshot() {
+        let (mut ws, _peer) = test_socket().await;
+        let (event_tx, mut event_rx) = mpsc::channel(2);
+        let mut entry = make_test_entry("SELECT 1");
+        entry.event_tx = event_tx;
+        entry.pending_result_tx = None;
+        entry.ack_mode = SubscriptionAckMode::Explicit;
+        entry.last_seq_id = Some(crate::VersionId::from(5));
+        let mut subs = HashMap::from([("sub".to_string(), entry)]);
+        routing::route_event(
+            ChangeEvent::Error {
+                subscription_id: "sub".into(),
+                code: "CURSOR_EXPIRED".into(),
+                message: "complete-event history expired".into(),
+            },
+            &mut ws,
+            &mut subs,
+            &ResumeCache::default(),
+            &KalamLinkTimeouts::default(),
+            SerializationType::Json,
+        )
+        .await
+        .expect("expiry delivered");
+        assert!(!subs.contains_key("sub"), "durable consumer must stop for reconciliation");
+        assert!(matches!(
+            event_rx.recv().await,
+            Some(SubscriptionDelivery::Event(Ok(ChangeEvent::Error { .. })))
+        ));
+        assert!(event_rx.recv().await.is_none(), "no reset/snapshot may follow the error");
+    }
+
+    #[tokio::test]
+    async fn full_queue_expiry_preserves_explicit_resume_cursor() {
+        let (mut ws, _peer) = test_socket().await;
+        let (event_tx, _event_rx) = mpsc::channel(1);
+        let mut entry = make_test_entry("SELECT 1");
+        entry.event_tx = event_tx;
+        entry.pending_result_tx = None;
+        entry.ack_mode = SubscriptionAckMode::Explicit;
+        entry.options.from = Some(crate::VersionId::from(5));
+        entry.last_seq_id = entry.options.from;
+        entry.consumed_seq_id = entry.options.from;
+        assert!(entry
+            .event_tx
+            .try_send(SubscriptionDelivery::ResetSnapshot { epoch: 0 })
+            .is_ok());
+        let mut subs = HashMap::from([("sub".to_string(), entry)]);
+        let result = routing::route_event(
+            ChangeEvent::Error {
+                subscription_id: "sub".into(),
+                code: "CURSOR_EXPIRED".into(),
+                message: "complete-event history expired".into(),
+            },
+            &mut ws,
+            &mut subs,
+            &ResumeCache::default(),
+            &KalamLinkTimeouts::default(),
+            SerializationType::Json,
+        )
+        .await;
+        assert!(result.is_err(), "full queue reconnects to deliver the error");
+        assert_eq!(subs["sub"].options.from, Some(crate::VersionId::from(5)));
+        assert_eq!(
+            registry::effective_entry_seq(&subs["sub"]),
+            Some(crate::VersionId::from(5)),
+            "a full queue must not turn history expiry into a fresh snapshot"
+        );
+    }
+
+    #[tokio::test]
+    async fn socket_pagination_waits_for_commit_and_replays_unacknowledged_page() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (before_ack_tx, before_ack_rx) = oneshot::channel();
+        let (second_delivered_tx, second_delivered_rx) = oneshot::channel();
+        let (reconnected_tx, reconnected_rx) = oneshot::channel();
+        let deadline = Duration::from_secs(5);
+        let server = tokio::spawn(async move {
+            let auth = json!({
+                "type": "auth_success", "user": "fixture", "role": "user",
+                "protocol": {"serialization": "json", "compression": "none"}
+            });
+            let ack = json!({
+                "type": "subscription_ack", "subscription_id": "messages", "total_rows": 0,
+                "schema": [], "batch_control": {
+                    "status": "loading", "batch_num": 0, "has_more": true
+                }
+            });
+            let first_page = json!({
+                "type": "initial_data_batch", "subscription_id": "messages",
+                "rows": [{"id": "six", "_version": "6"}, {"id": "ten", "_version": "10"}],
+                "batch_control": {"status": "loading", "batch_num": 0,
+                    "has_more": true, "last_seq_id": "10"}
+            });
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = accept_async(socket).await.unwrap();
+            socket.send(Message::Text(auth.to_string().into())).await.unwrap();
+            let subscribe = socket.next().await.unwrap().unwrap().into_text().unwrap();
+            let subscribe: serde_json::Value = serde_json::from_str(&subscribe).unwrap();
+            assert_eq!(subscribe["type"], "subscribe");
+            assert_eq!(subscribe["subscription"]["options"]["from"], "5");
+            socket.send(Message::Text(ack.to_string().into())).await.unwrap();
+            // Delayed first data models a slow network after subscription ACK.
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            socket.send(Message::Text(first_page.to_string().into())).await.unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(80), socket.next()).await.is_err(),
+                "the next page must wait until the first page commits"
+            );
+            before_ack_tx.send(()).unwrap();
+            let request = tokio::time::timeout(deadline, socket.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .into_text()
+                .unwrap();
+            let request: serde_json::Value = serde_json::from_str(&request).unwrap();
+            assert_eq!(request["type"], "next_batch");
+            assert_eq!(request["last_seq_id"], "10");
+            let second_page = json!({
+                "type": "initial_data_batch", "subscription_id": "messages",
+                "rows": [{"id": "eleven", "_version": "11"}, {"id": "twenty", "_version": "20"}],
+                "batch_control": {"status": "loading", "batch_num": 1,
+                    "has_more": true, "last_seq_id": "20"}
+            });
+            socket.send(Message::Text(second_page.to_string().into())).await.unwrap();
+            second_delivered_rx.await.unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(80), socket.next()).await.is_err(),
+                "duplicate ACK of page one must not fetch after uncommitted page two"
+            );
+            socket.close(None).await.unwrap();
+            drop(socket);
+
+            let (resumed, _) = listener.accept().await.unwrap();
+            let mut resumed = accept_async(resumed).await.unwrap();
+            resumed.send(Message::Text(auth.to_string().into())).await.unwrap();
+            let subscribe = resumed.next().await.unwrap().unwrap().into_text().unwrap();
+            let subscribe: serde_json::Value = serde_json::from_str(&subscribe).unwrap();
+            assert_eq!(
+                subscribe["subscription"]["options"]["from"], "10",
+                "received page 20 is not durable; reconnect must resume committed page 10"
+            );
+            let ready = json!({
+                "type": "subscription_ack", "subscription_id": "messages", "total_rows": 0,
+                "schema": [], "batch_control": {"status": "ready", "batch_num": 0, "has_more": false}
+            });
+            resumed.send(Message::Text(ready.to_string().into())).await.unwrap();
+            resumed.send(Message::Text(json!({
+                "type": "change", "change_type": "insert", "subscription_id": "messages",
+                "rows": [{"id": "eleven", "_version": "11"}, {"id": "twenty", "_version": "20"}]
+            }).to_string().into())).await.unwrap();
+            reconnected_tx.send(()).unwrap();
+            while resumed.next().await.is_some() {}
+        });
+
+        let mut timeouts = KalamLinkTimeouts::default();
+        timeouts.keepalive_interval = Duration::ZERO;
+        let client = KalamLinkClient::builder()
+            .base_url(url)
+            .jwt_token("fixture")
+            .timeouts(timeouts)
+            .connection_options(ConnectionOptions::default().with_reconnect_delay_ms(10))
+            .build()
+            .unwrap();
+        let mut config =
+            SubscriptionConfig::new("messages", "SELECT * FROM messages").with_explicit_ack();
+        config.options.as_mut().unwrap().from = Some(crate::VersionId::from(5));
+        config.options.as_mut().unwrap().batch_size = Some(10);
+        let mut subscription =
+            tokio::time::timeout(deadline, client.live_events_with_config(config))
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(matches!(subscription.next().await, Some(Ok(ChangeEvent::Ack { .. }))));
+        let page = tokio::time::timeout(deadline, subscription.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(page, ChangeEvent::InitialDataBatch { .. }));
+        tokio::time::timeout(deadline, before_ack_rx).await.unwrap().unwrap();
+        subscription.acknowledge(crate::VersionId::from(10)).await.unwrap();
+        let page = tokio::time::timeout(deadline, subscription.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(page, ChangeEvent::InitialDataBatch { .. }));
+        subscription.acknowledge(crate::VersionId::from(10)).await.unwrap();
+        second_delivered_tx.send(()).unwrap();
+        tokio::time::timeout(deadline, reconnected_rx).await.unwrap().unwrap();
+        assert!(matches!(subscription.next().await, Some(Ok(ChangeEvent::Ack { .. }))));
+        let replayed = tokio::time::timeout(deadline, subscription.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let ChangeEvent::Insert { rows, .. } = replayed else {
+            panic!("uncommitted rows must replay")
+        };
+        assert_eq!(rows.len(), 2);
+        assert_eq!(crate::seq_tracking::extract_max_seq(&rows), Some(crate::VersionId::from(20)));
+        subscription.close().await.unwrap();
+        client.disconnect().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn snapshot_reset_remains_pending_when_the_delivery_queue_is_full() {
+        let (event_tx, mut event_rx) = mpsc::channel(1);
+        let mut entry = make_test_entry("SELECT 1");
+        entry.event_tx = event_tx;
+        entry.snapshot_epoch = 2;
+        entry.snapshot_reset_pending = true;
+        assert!(entry
+            .event_tx
+            .try_send(SubscriptionDelivery::ResetSnapshot { epoch: 1 })
+            .is_ok());
+
+        assert!(routing::deliver_snapshot_reset(&mut entry).is_err());
+        assert!(entry.snapshot_reset_pending, "reconnect must retry the missing reset");
+        assert!(matches!(
+            event_rx.recv().await,
+            Some(SubscriptionDelivery::ResetSnapshot { epoch: 1 })
+        ));
+        assert!(routing::deliver_snapshot_reset(&mut entry).expect("reset retried"));
+        assert!(!entry.snapshot_reset_pending);
+        assert!(matches!(
+            event_rx.recv().await,
+            Some(SubscriptionDelivery::ResetSnapshot { epoch: 2 })
+        ));
     }
 }

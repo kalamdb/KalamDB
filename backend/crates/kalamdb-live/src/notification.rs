@@ -150,8 +150,8 @@ fn project_delete_identity(row: &Row, pk_columns: &[String]) -> Result<RowData, 
 }
 
 /// Compute UPDATE delta rows from old/new Row data.
-/// `new_map` contains all non-null projected columns + PK + `_seq`.
-/// `old_map` contains only changed columns + PK + `_seq`.
+/// `new_map` contains all projected columns + PK + `_version`, including nulls.
+/// `old_map` contains only changed columns + PK + `_version`.
 fn project_update_delta(
     old_row: &Row,
     new_row: &Row,
@@ -181,38 +181,25 @@ fn project_update_delta(
         }
     }
 
-    let owned_keys = new_row
-        .values
-        .keys()
-        .filter(|column| projection_includes_column(projections, column))
-        .cloned()
-        .collect::<Vec<_>>();
-    let col_names = owned_keys.iter().map(String::as_str);
-
-    for col in col_names {
-        if col.starts_with('_') || pk_columns.iter().any(|pk| pk == col) {
+    for (col, new_sv) in &new_row.values {
+        if !projection_includes_column(projections, col)
+            || col.starts_with('_')
+            || pk_columns.iter().any(|pk| pk == col)
+        {
             continue;
         }
-        let new_sv = new_row.values.get(col);
         let old_sv = old_row.values.get(col);
-        if let Some(nv) = new_sv {
-            if !nv.is_null() {
-                new_map.insert(
-                    col.to_string(),
-                    scalar_value_to_json(nv)
-                        .map_err(|e| LiveError::SerializationError(e.to_string()))?,
-                );
-            }
-        }
-        let changed = match (old_sv, new_sv) {
-            (Some(ov), Some(nv)) => ov != nv,
-            (None, Some(_)) => true,
-            _ => false,
-        };
+        // An explicit NULL is a value change, not an omitted delta field.
+        new_map.insert(
+            col.clone(),
+            scalar_value_to_json(new_sv)
+                .map_err(|error| LiveError::SerializationError(error.to_string()))?,
+        );
+        let changed = old_sv != Some(new_sv);
         if changed {
             if let Some(ov) = old_sv {
                 old_map.insert(
-                    col.to_string(),
+                    col.clone(),
                     scalar_value_to_json(ov)
                         .map_err(|e| LiveError::SerializationError(e.to_string()))?,
                 );
@@ -255,11 +242,25 @@ fn build_shared_payload(
             None,
             Some(vec![project_row(new_row, projections)?]),
         )),
-        VisibleChange::Revoke => Ok(SharedChangePayload::new(
-            kalamdb_commons::websocket::ChangeType::Delete,
-            None,
-            Some(vec![project_delete_identity(new_row, pk_columns)?]),
-        )),
+        VisibleChange::Revoke => {
+            // Remove the identity the subscriber previously saw, but stamp the
+            // triggering update version. An old version would be filtered as
+            // already consumed by resumed and durable subscription clients.
+            let mut identity = project_delete_identity(old_row.unwrap_or(new_row), pk_columns)?;
+            let version = new_row.values.get(SystemColumnNames::VERSION).ok_or_else(|| {
+                LiveError::SerializationError("Visibility change is missing its version".into())
+            })?;
+            identity.insert(
+                SystemColumnNames::VERSION.to_string(),
+                scalar_value_to_json(version)
+                    .map_err(|error| LiveError::SerializationError(error.to_string()))?,
+            );
+            Ok(SharedChangePayload::new(
+                kalamdb_commons::websocket::ChangeType::Delete,
+                None,
+                Some(vec![identity]),
+            ))
+        },
     }
 }
 
@@ -297,7 +298,7 @@ fn visible_change<'a>(
                 (false, false) => None,
                 (false, true) => Some((VisibleChange::Insert, new_row, None)),
                 (true, true) => Some((VisibleChange::Update, new_row, Some(old_row))),
-                (true, false) => Some((VisibleChange::Revoke, old_row, None)),
+                (true, false) => Some((VisibleChange::Revoke, new_row, Some(old_row))),
             }
         },
     }
@@ -822,28 +823,35 @@ fn dispatch_one(
 pub(crate) fn deliver_resume_events(
     handle: SubscriptionHandle,
     events: &[Arc<ChangeNotification>],
-) {
+) -> Result<(), LiveError> {
     let delivery_timestamp_ms = epoch_millis();
     for event in events {
-        if extract_seq(event).is_none() {
-            signal_lapse(&handle);
-            return;
+        if handle.runtime_metadata.is_gapped() {
+            break;
         }
-        if dispatch_one(
+        let version = extract_seq(event).ok_or_else(|| {
+            signal_lapse(&handle);
+            LiveError::InvalidOperation("Replay change is missing its version".into())
+        })?;
+        if let Err(error) = dispatch_one(
             handle.clone(),
             &event.row_data,
             event.old_data.as_ref(),
             &event.change_type,
             &event.pk_columns,
-            extract_seq(event),
+            Some(version),
             delivery_timestamp_ms,
-        )
-        .is_err()
-        {
+        ) {
             signal_lapse(&handle);
-            return;
+            return Err(error);
         }
     }
+    if handle.runtime_metadata.is_gapped() {
+        return Err(LiveError::InvalidOperation(
+            "live delivery gap; replay could not fit the subscription buffer".into(),
+        ));
+    }
+    Ok(())
 }
 
 impl NotificationServiceTrait for NotificationService {
@@ -885,7 +893,8 @@ mod tests {
     use super::*;
     use crate::models::{
         SubscriptionFlowControl, SubscriptionHandle, SubscriptionRuntimeMetadata,
-        MAX_SUBSCRIPTIONS_PER_CONNECTION, NOTIFICATION_CHANNEL_CAPACITY,
+        MAX_BUFFERED_NOTIFICATIONS_PER_SUBSCRIPTION, MAX_SUBSCRIPTIONS_PER_CONNECTION,
+        NOTIFICATION_CHANNEL_CAPACITY,
     };
 
     #[derive(Debug)]
@@ -1276,8 +1285,103 @@ mod tests {
         let old_values = json["old_values"].as_array().unwrap();
         assert_eq!(old_values.len(), 1);
         assert!(old_values[0].get("id").is_some());
-        assert!(old_values[0].get(SystemColumnNames::VERSION).is_some());
+        assert_eq!(old_values[0][SystemColumnNames::VERSION], 11);
         assert!(old_values[0].get("body").is_none());
+    }
+
+    #[test]
+    fn update_payload_preserves_explicit_null_assignments() {
+        let old_row = make_row(7, "previous", 10);
+        let mut new_row = make_row(7, "unused", 11);
+        new_row.values.insert("body".to_string(), ScalarValue::Utf8(None));
+
+        let (new_values, old_values) = project_update_delta(
+            &old_row,
+            &new_row,
+            &["id".to_string()],
+            &Some(Arc::new(vec!["id".to_string(), "body".to_string()])),
+        )
+        .unwrap();
+        let new_json = serde_json::to_value(new_values).unwrap();
+        let old_json = serde_json::to_value(old_values).unwrap();
+        assert!(new_json.get("body").is_some());
+        assert!(new_json["body"].is_null());
+        assert_eq!(new_json[SystemColumnNames::VERSION], 11);
+        assert_eq!(old_json["body"], "previous");
+    }
+
+    #[test]
+    fn replay_buffer_overflow_returns_an_error_instead_of_snapshot_readiness() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let flow = Arc::new(SubscriptionFlowControl::new());
+        let handle = make_shared_handle("bounded-replay", tx, Arc::clone(&flow), None, None);
+        let events = (1..=MAX_BUFFERED_NOTIFICATIONS_PER_SUBSCRIPTION + 1)
+            .map(|version| {
+                Arc::new(ChangeNotification::insert(
+                    make_table_id("app", "messages"),
+                    make_row(version as i64, "body", version as i64),
+                ))
+            })
+            .collect::<Vec<_>>();
+
+        let result = deliver_resume_events(handle, &events);
+        assert!(
+            matches!(result, Err(LiveError::InvalidOperation(message)) if message.contains("live delivery gap"))
+        );
+        assert!(flow.is_gapped());
+        assert!(flow.drain_buffered_notifications().is_empty());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn replay_missing_a_version_is_an_error() {
+        let (tx, _rx) = mpsc::channel(8);
+        let flow = Arc::new(SubscriptionFlowControl::new());
+        let handle = make_shared_handle("invalid-replay", tx, flow, None, None);
+        let mut row = make_row(1, "body", 1);
+        row.values.remove(SystemColumnNames::VERSION);
+        let events = vec![Arc::new(ChangeNotification::insert(
+            make_table_id("app", "messages"),
+            row,
+        ))];
+        assert!(deliver_resume_events(handle, &events).is_err());
+    }
+
+    #[test]
+    fn filtered_update_removal_keeps_old_identity_and_new_version() {
+        let old_row = make_row(7, "old", 10);
+        let new_row = make_row(8, "new", 11);
+        let (tx, mut rx) = mpsc::channel(8);
+        let flow = Arc::new(SubscriptionFlowControl::new());
+        flow.mark_initial_complete();
+        let handle = make_shared_handle(
+            "sub_filter_transition",
+            tx,
+            flow,
+            Some("id = 7"),
+            Some(vec!["id", "body"]),
+        );
+
+        assert_eq!(
+            dispatch_one(
+                handle,
+                &new_row,
+                Some(&old_row),
+                &ChangeType::Update,
+                &["id".to_string()],
+                Some(VersionId::try_from_i64(11).unwrap()),
+                epoch_millis(),
+            )
+            .unwrap(),
+            1,
+        );
+
+        let notification = rx.try_recv().unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&notification.to_json()).unwrap();
+        assert_eq!(json["change_type"], "delete");
+        assert_eq!(json["old_values"][0]["id"], 7);
+        assert_eq!(json["old_values"][0][SystemColumnNames::VERSION], 11);
+        assert!(json["old_values"][0].get("body").is_none());
     }
 
     #[test]

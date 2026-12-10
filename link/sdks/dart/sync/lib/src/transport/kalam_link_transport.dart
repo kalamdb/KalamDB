@@ -104,6 +104,10 @@ final class KalamLinkTransport implements KalamSyncTransport {
         onError: (_) => emit(KalamTransportConnection.disconnected),
       ),
     );
+    if (_disposed) {
+      await client.dispose();
+      throw StateError('KalamLinkTransport was disposed while connecting.');
+    }
     _client = client;
     _connection = current;
     emit = _emitConnection;
@@ -187,10 +191,14 @@ final class KalamLinkTransport implements KalamSyncTransport {
 
   @override
   Future<void> dispose() async {
+    if (_disposed) return;
     _disposed = true;
-    await _client?.dispose();
-    _client = null;
-    await _connections.close();
+    try {
+      await _client?.dispose();
+    } finally {
+      _client = null;
+      await _connections.close();
+    }
   }
 
   void _emitConnection(
@@ -228,7 +236,12 @@ final class KalamLinkTransport implements KalamSyncTransport {
         for (final row in oldRows) _change(KalamChangeKind.delete, row),
       ],
     };
-    changes.sort((first, second) => first.seq.compareTo(second.seq));
+    for (var i = 1; i < changes.length; i++) {
+      if (changes[i - 1].seq > changes[i].seq) {
+        changes.sort((first, second) => first.seq.compareTo(second.seq));
+        break;
+      }
+    }
     return changes;
   }
 

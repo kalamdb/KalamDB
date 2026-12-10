@@ -13,6 +13,7 @@ import 'models/kalam_account_identity.dart';
 import 'models/kalam_catch_up_result.dart';
 import 'models/kalam_sync_state.dart';
 import 'store/kalam_sync_store.dart';
+import 'sync/kalam_batch_applier.dart';
 import 'sync/kalam_consume_context.dart';
 import 'sync/kalam_event_consumer.dart';
 import 'sync/kalam_sync_coordinator.dart';
@@ -24,10 +25,12 @@ import 'transport/kalam_remote_batch.dart';
 import 'transport/kalam_sync_transport.dart';
 
 typedef KalamTransportFactory = Future<KalamSyncTransport> Function();
-typedef KalamDatabaseConstructor =
-    GeneratedDatabase Function(QueryExecutor executor);
-typedef KalamExecutorOpener =
-    Future<QueryExecutor> Function(KalamAccountIdentity identity);
+typedef KalamDatabaseConstructor = GeneratedDatabase Function(
+  QueryExecutor executor,
+);
+typedef KalamExecutorOpener = Future<QueryExecutor> Function(
+  KalamAccountIdentity identity,
+);
 
 /// Selects how a bounded catch-up gets its initial data.
 enum KalamCatchUpMode {
@@ -136,7 +139,10 @@ final class Kalam {
   }) async {
     if (rowLimit <= 0) throw ArgumentError.value(rowLimit, 'rowLimit');
     if (timeout <= Duration.zero) throw ArgumentError.value(timeout, 'timeout');
-    final deadline = DateTime.now().add(timeout);
+    if (transport != null && transportFactory != null) {
+      throw ArgumentError('Pass either a transport or a transport factory.');
+    }
+    final budget = Stopwatch()..start();
     if (transport == null && transportFactory == null) {
       await ensureInitialized();
     }
@@ -147,22 +153,24 @@ final class Kalam {
     );
     final ownedDatabase = database ?? await databaseFactory.open(identity);
     final ownsDatabase = database == null;
-    final ownsTransport = transport == null && transportFactory == null;
-    final activeTransport =
-        transport ??
-        (transportFactory != null
-            ? await transportFactory()
-            : KalamLinkTransport.deferred(
-                url: url,
-                authProvider: authProvider,
-                keepaliveInterval: keepaliveInterval,
-              ));
+    final ownsTransport = transport == null;
+    KalamSyncTransport? activeTransport;
+    KalamActionRunner? actions;
     try {
+      activeTransport =
+          transport ??
+          (transportFactory != null
+              ? await transportFactory()
+              : KalamLinkTransport.deferred(
+                  url: url,
+                  authProvider: authProvider,
+                  keepaliveInterval: keepaliveInterval,
+                ));
       final store = KalamSyncStore(ownedDatabase);
       final resolveClient = activeTransport is KalamLinkTransport
           ? activeTransport.ensureClient
           : null;
-      final actions = KalamActionRunner(
+      actions = KalamActionRunner(
         accountKey: identity.accountKey,
         store: store,
         registry: KalamActionRegistry.of(actionDefinitions),
@@ -175,7 +183,7 @@ final class Kalam {
       final context = KalamConsumeContext(actions: actions);
 
       for (final consumer in consumers) {
-        if (!DateTime.now().isBefore(deadline)) {
+        if (budget.elapsed >= timeout) {
           timedOut = true;
           hasMore = true;
           break;
@@ -187,7 +195,8 @@ final class Kalam {
           consumer: consumer,
           context: context,
           rowLimit: rowLimit,
-          deadline: deadline,
+          budget: budget,
+          timeout: timeout,
           mode: mode,
         );
         appliedByConsumer[consumer.id] = result.applied;
@@ -196,7 +205,7 @@ final class Kalam {
         if (result.timedOut) timedOut = true;
       }
 
-      if (flushOutbox && !timedOut && DateTime.now().isBefore(deadline)) {
+      if (flushOutbox && !timedOut && budget.elapsed < timeout) {
         await actions.flush();
       }
 
@@ -207,8 +216,15 @@ final class Kalam {
         appliedByConsumer: appliedByConsumer,
       );
     } finally {
-      if (ownsTransport) await activeTransport.dispose();
-      if (ownsDatabase) await ownedDatabase.close();
+      try {
+        await actions?.dispose();
+      } finally {
+        try {
+          if (ownsTransport) await activeTransport?.dispose();
+        } finally {
+          if (ownsDatabase) await ownedDatabase.close();
+        }
+      }
     }
   }
 
@@ -379,14 +395,15 @@ Future<_CatchUpConsumerResult> _catchUpConsumer({
   required KalamEventConsumer consumer,
   required KalamConsumeContext context,
   required int rowLimit,
-  required DateTime deadline,
+  required Stopwatch budget,
+  required Duration timeout,
   required KalamCatchUpMode mode,
 }) async {
   final checkpoint = await store.readCheckpoint(
     accountKey: accountKey,
     subscriptionId: consumer.id,
   );
-  final remaining = deadline.difference(DateTime.now());
+  final remaining = timeout - budget.elapsed;
   if (remaining <= Duration.zero) {
     return const _CatchUpConsumerResult(
       applied: 0,
@@ -403,9 +420,16 @@ Future<_CatchUpConsumerResult> _catchUpConsumer({
   final done = Completer<void>();
   late final StreamSubscription<KalamRemoteBatch> subscription;
   Completer<void>? inFlight;
+  var stopped = false;
+  Future<void>? cancellation;
+
+  Future<void> cancel() {
+    stopped = true;
+    return cancellation ??= subscription.cancel();
+  }
 
   Future<void> stop() async {
-    await subscription.cancel();
+    await cancel();
     if (!done.isCompleted) done.complete();
   }
 
@@ -419,72 +443,43 @@ Future<_CatchUpConsumerResult> _catchUpConsumer({
       )
       .listen(
         (batch) async {
+          if (stopped) return;
           subscription.pause();
           final work = Completer<void>();
           inFlight = work;
           try {
-            // KalamLinkTransport already delivers sorted changes. Custom
-            // transports may not; copy/sort only when order is actually wrong.
-            var changes = batch.changes;
-            for (var i = 1; i < changes.length; i++) {
-              if (changes[i - 1].seq > changes[i].seq) {
-                changes = changes.toList(growable: false)
-                  ..sort((first, second) => first.seq.compareTo(second.seq));
-                break;
-              }
-            }
-            final checkpointSeq = batch.checkpoint;
-            if (checkpointSeq != null) {
-              var count = 0;
-              await store.applyAndCheckpoint(
-                accountKey: accountKey,
-                subscriptionId: consumer.id,
-                seq: checkpointSeq,
-                apply: () async {
-                  // Re-read inside the write transaction: another isolate may
-                  // have advanced the durable cursor while we were receiving.
-                  final committed = await store.readCheckpoint(
-                    accountKey: accountKey,
-                    subscriptionId: consumer.id,
-                  );
-                  var appliedThrough = committed?.seq;
-                  for (final change in changes) {
-                    if (appliedThrough != null &&
-                        change.seq <= appliedThrough) {
-                      continue;
-                    }
-                    await consumer.handle(change, context);
-                    appliedThrough = change.seq;
-                    count++;
-                  }
-                  return null;
-                },
-              );
-              applied += count;
-              await batch.acknowledge();
-              if (applied >= rowLimit) {
-                hasMore = true;
-                await stop();
-                return;
-              }
-            } else {
-              if (changes.isNotEmpty) {
-                throw StateError('Sync batch has changes but no checkpoint');
-              }
-              await batch.acknowledge();
-            }
+            applied += await applyKalamBatch(
+              accountKey: accountKey,
+              store: store,
+              consumer: consumer,
+              context: context,
+              batch: batch,
+              // A final committed page needs no ACK on a socket we are about
+              // to close. Avoid requesting another page only to discard it.
+              shouldAcknowledge: (count) =>
+                  !stopped &&
+                  budget.elapsed < timeout &&
+                  applied + count < rowLimit &&
+                  !(mode == KalamCatchUpMode.snapshot &&
+                      batch.snapshotComplete),
+            );
             if (mode == KalamCatchUpMode.snapshot && batch.snapshotComplete) {
               await stop();
               return;
             }
+            if (applied >= rowLimit) {
+              hasMore = true;
+              await stop();
+              return;
+            }
           } catch (error, stackTrace) {
+            stopped = true;
             if (!done.isCompleted) done.completeError(error, stackTrace);
-            await subscription.cancel();
             return;
           } finally {
             work.complete();
           }
-          if (!done.isCompleted) subscription.resume();
+          if (!stopped && !done.isCompleted) subscription.resume();
         },
         onError: (Object error, StackTrace stackTrace) {
           if (!done.isCompleted) done.completeError(error, stackTrace);
@@ -503,10 +498,12 @@ Future<_CatchUpConsumerResult> _catchUpConsumer({
   } on TimeoutException {
     timedOut = true;
     hasMore = true;
-    await subscription.cancel();
   } finally {
-    await subscription.cancel();
-    await inFlight?.future;
+    try {
+      await cancel();
+    } finally {
+      await inFlight?.future;
+    }
   }
 
   return _CatchUpConsumerResult(

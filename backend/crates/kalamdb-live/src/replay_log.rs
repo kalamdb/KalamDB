@@ -151,18 +151,6 @@ impl ReplayState {
     }
 }
 
-/// How a resume cursor relates to the retained log.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ResumeCursor {
-    /// Every commit after the cursor is still queued.
-    Replay,
-    /// The cursor is older than an intact snapshot floor. Rows after it can be
-    /// read from storage, and later commits stay in the log.
-    Snapshot,
-    /// The log lost commits after the cursor, or this table was never tracked.
-    Expired,
-}
-
 /// Process-local resume log. Memory is capped per table and across tables.
 pub(crate) struct ReplayLog {
     inner: Mutex<ReplayState>,
@@ -193,28 +181,6 @@ impl ReplayLog {
             *scope = ScopeLog::new();
             scope.domain = domain.cloned();
         }
-    }
-
-    pub(crate) fn classify_cursor(
-        &self,
-        user_id: Option<&UserId>,
-        table_id: &TableId,
-        from: VersionId,
-    ) -> ResumeCursor {
-        let inner = self.inner.lock();
-        let Some(scope) = inner.scopes.get(&ScopeKey {
-            user_id: user_id.cloned(),
-            table_id: table_id.clone(),
-        }) else {
-            return ResumeCursor::Expired;
-        };
-        if scope.covers(from) {
-            return ResumeCursor::Replay;
-        }
-        if scope.discarded || scope.covered_from.is_none() {
-            return ResumeCursor::Expired;
-        }
-        ResumeCursor::Snapshot
     }
 
     pub(crate) fn tracking(&self, user_id: Option<&UserId>, table_id: &TableId) -> bool {
@@ -276,6 +242,7 @@ impl ReplayLog {
         inner.touch(&key);
     }
 
+    #[cfg(test)]
     pub(crate) fn covers(
         &self,
         user_id: Option<&UserId>,
@@ -298,6 +265,8 @@ impl ReplayLog {
         table_id: &TableId,
         from: VersionId,
     ) -> Option<Vec<Arc<ChangeNotification>>> {
+        // Return `None` for an expired prefix, distinct from a valid empty
+        // replay. Validate coverage while capturing the events under this lock.
         let inner = self.inner.lock();
         let scope = inner.scopes.get(&ScopeKey {
             user_id: user_id.cloned(),
@@ -355,10 +324,10 @@ mod tests {
         let version = VersionId::try_from_raw(65536).unwrap();
         log.bind_domain(None, &table, Some(&domain));
         log.note_snapshot(None, &table, version);
-        assert_eq!(log.classify_cursor(None, &table, version), ResumeCursor::Replay);
+        assert!(log.changes_after(None, &table, version).is_some());
         let changed = VersionDomain::new("second", table.clone(), 0);
         log.bind_domain(None, &table, Some(&changed));
-        assert_eq!(log.classify_cursor(None, &table, version), ResumeCursor::Expired);
+        assert!(log.changes_after(None, &table, version).is_none());
     }
 
     #[test]
@@ -389,6 +358,57 @@ mod tests {
         let covered = VersionId::try_from_i64((MAX_EVENTS_PER_SCOPE as i64) + 3).unwrap();
         assert!(log.covers(Some(&user), &table(), covered));
         assert!(log.changes_after(Some(&user), &table(), covered).unwrap().is_empty());
+    }
+
+    #[test]
+    fn replay_lookup_rechecks_coverage_after_an_earlier_successful_lookup() {
+        let log = ReplayLog::new();
+        let original_table = table();
+        let from = VersionId::try_from_i64(10).unwrap();
+        log.note_snapshot(None, &original_table, from);
+        log.record(None, &original_table, change(11));
+        assert!(log.changes_after(None, &original_table, from).is_some());
+
+        // Another subscription can evict the scope between a cursor check
+        // and capture. That must produce an explicit gap, never an empty replay.
+        for index in 0..MAX_SCOPES {
+            let other = TableId::new("app".into(), format!("other_{index}").into());
+            log.note_snapshot(None, &other, from);
+        }
+        assert!(log.changes_after(None, &original_table, from).is_none());
+    }
+
+    #[test]
+    fn captured_replay_remains_available_after_scope_eviction() {
+        let log = ReplayLog::new();
+        let original_table = table();
+        let from = VersionId::try_from_i64(10).unwrap();
+        log.note_snapshot(None, &original_table, from);
+        log.record(None, &original_table, change(11));
+        let captured = log.changes_after(None, &original_table, from).unwrap();
+
+        for index in 0..MAX_SCOPES {
+            let other = TableId::new("app".into(), format!("other_{index}").into());
+            log.note_snapshot(None, &other, from);
+        }
+        assert!(log.changes_after(None, &original_table, from).is_none());
+        assert_eq!(captured.len(), 1);
+        assert_eq!(version_of(&captured[0]), Some(VersionId::try_from_i64(11).unwrap()));
+    }
+
+    #[test]
+    fn partial_snapshot_cursor_does_not_authorize_a_latest_state_resume() {
+        let log = ReplayLog::new();
+        let table = table();
+        let snapshot_end = VersionId::try_from_i64(1_000).unwrap();
+        let partial_page = VersionId::try_from_i64(10).unwrap();
+        log.note_snapshot(None, &table, snapshot_end);
+        log.record(None, &table, change(1_001));
+
+        // A client that committed only a snapshot page cannot safely claim
+        // event coverage. Require explicit recovery, even with an intact log.
+        assert!(log.changes_after(None, &table, partial_page).is_none());
+        assert_eq!(log.changes_after(None, &table, snapshot_end).unwrap().len(), 1);
     }
 
     #[test]

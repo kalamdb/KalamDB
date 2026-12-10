@@ -22,5 +22,6 @@ final class KalamRemoteBatch {
   Future<void>? _acknowledgement;
 
   /// Advances transport resume progress. Calls are idempotent.
-  Future<void> acknowledge() => _acknowledgement ??= _acknowledge();
+  Future<void> acknowledge() =>
+      _acknowledgement ??= Future<void>.sync(_acknowledge);
 }

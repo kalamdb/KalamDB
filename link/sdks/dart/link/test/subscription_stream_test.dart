@@ -6,6 +6,120 @@ import 'package:kalam_link/src/subscription_stream.dart';
 
 void main() {
   group('runBridgeSubscriptionStream', () {
+    test(
+      'a paused listener stops pulling and resumes without losing events',
+      () async {
+        final source = Queue<int>.from(List.generate(100, (index) => index));
+        final firstReceived = Completer<void>();
+        final completed = Completer<void>();
+        final received = <int>[];
+        var nextCalls = 0;
+        final stream = runBridgeSubscriptionStream<Object, int, int>(
+          description: 'paused-stream',
+          open: () async => Object(),
+          next: (_) async {
+            nextCalls++;
+            return source.isEmpty ? null : source.removeFirst();
+          },
+          close: (_) async {},
+          cancel: () async {},
+          decode: (_, value) => value,
+          isDisposed: () => false,
+        );
+        late StreamSubscription<int> subscription;
+        subscription = stream.listen((value) {
+          received.add(value);
+          if (value == 0) {
+            subscription.pause();
+            firstReceived.complete();
+          }
+        }, onDone: completed.complete);
+
+        await firstReceived.future;
+        await Future<void>.delayed(Duration.zero);
+        expect(received, [0]);
+        expect(
+          nextCalls,
+          lessThanOrEqualTo(2),
+          reason: 'only one in-flight native read may cross the pause',
+        );
+
+        subscription.resume();
+        await completed.future.timeout(const Duration(seconds: 2));
+        expect(received, List.generate(100, (index) => index));
+      },
+    );
+
+    test(
+      'cancel while paused releases the pump and closes the native handle',
+      () async {
+        var nextCalls = 0;
+        var closeCalls = 0;
+        final opened = Completer<void>();
+        final stream = runBridgeSubscriptionStream<Object, int, int>(
+          description: 'cancel-paused-stream',
+          open: () async {
+            opened.complete();
+            return Object();
+          },
+          next: (_) async => ++nextCalls,
+          close: (_) async => closeCalls++,
+          cancel: () async {},
+          decode: (_, value) => value,
+          isDisposed: () => false,
+        );
+        final subscription = stream.listen((_) {});
+        subscription.pause();
+        await opened.future;
+        await Future<void>.delayed(Duration.zero);
+        expect(nextCalls, 0);
+        await subscription.cancel().timeout(const Duration(seconds: 2));
+        expect(closeCalls, 1);
+      },
+    );
+
+    test(
+      'cancellation releases the current ACK wait after earlier progress',
+      () async {
+        final waiting = Completer<void>();
+        final finalAck = Completer<void>();
+        var nextCalls = 0;
+        var closeCalls = 0;
+        final stream = runBridgeSubscriptionStream<Object, int, int>(
+          description: 'cancel-ack-stream',
+          open: () async => Object(),
+          next: (_) async => ++nextCalls,
+          close: (_) async => closeCalls++,
+          cancel: () async {},
+          decode: (_, value) => value,
+          waitBeforeNext: (value) {
+            if (value != 50) return Future.value();
+            waiting.complete();
+            return finalAck.future;
+          },
+          isDisposed: () => false,
+        );
+        final received = <int>[];
+        final subscription = stream.listen(received.add);
+        await waiting.future.timeout(const Duration(seconds: 2));
+        await subscription.cancel().timeout(const Duration(seconds: 2));
+        expect(nextCalls, 50);
+        expect(closeCalls, 1);
+
+        finalAck.complete();
+        await Future<void>.delayed(Duration.zero);
+        expect(
+          nextCalls,
+          50,
+          reason: 'a late ACK cannot restart a closed pump',
+        );
+        expect(
+          received,
+          orderedEquals(List.generate(50, (index) => index + 1)),
+        );
+      },
+    );
+
     test('delivers decoded events and closes the handle when exhausted',
         () async {
       final source = Queue<String>.from(['alpha', 'beta']);

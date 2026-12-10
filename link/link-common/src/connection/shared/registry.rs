@@ -8,6 +8,8 @@ use tokio::{
     time::Instant as TokioInstant,
 };
 
+pub(super) use super::pending_next_batch::PendingNextBatch;
+
 use crate::{
     connection::FAR_FUTURE,
     error::Result,
@@ -210,10 +212,10 @@ pub(super) fn merge_resume_from(
     // same SQL is a fresh snapshot, so rows written while disconnected stay visible.
     let inherited_seq = inherited.and_then(|cursor| cursor.seq);
     let effective_from = match options.from {
-        Some(explicit) => Some(match inherited_seq {
-            Some(cached) => explicit.max(cached),
-            None => explicit,
-        }),
+        // A caller's durable checkpoint is authoritative. Another consumer of
+        // the same SQL (or a previous in-memory session) can be further ahead
+        // without having committed any work to this consumer's local store.
+        Some(explicit) => Some(explicit),
         None if inherited.is_some_and(|cursor| cursor.same_subscription) => inherited_seq,
         None => None,
     };
@@ -271,6 +273,7 @@ pub(super) fn register_subscription_entry(
             is_loading: true,
             generation,
             snapshot_epoch: 0,
+            snapshot_reset_pending: false,
             created_at_ms: now_ms(),
             last_event_time_ms: None,
             pending_result_tx: Some(result_tx),
@@ -321,13 +324,6 @@ pub(super) fn advance_entry_progress(
     entry.last_event_time_ms = Some(now_ms());
 }
 
-/// A snapshot page that cannot be fetched until the preceding page commits.
-pub(super) struct PendingNextBatch {
-    pub(super) wire_id: String,
-    pub(super) acknowledge_seq: crate::VersionId,
-    pub(super) last_seq: Option<crate::VersionId>,
-}
-
 pub(super) fn take_acknowledged_next_batch(
     entry: &mut SubEntry,
     generation: u64,
@@ -337,9 +333,11 @@ pub(super) fn take_acknowledged_next_batch(
     if entry.generation != generation || entry.snapshot_epoch != snapshot_epoch {
         return None;
     }
-    if entry.pending_next_batch.as_ref().is_some_and(|pending| {
-        pending.acknowledge_seq == seq_id
-    }) {
+    if entry
+        .pending_next_batch
+        .as_ref()
+        .is_some_and(|pending| pending.acknowledge_seq == seq_id)
+    {
         entry.pending_next_batch.take()
     } else {
         None
@@ -463,6 +461,7 @@ pub(super) struct SubEntry {
     pub(super) is_loading: bool,
     pub(super) generation: u64,
     pub(super) snapshot_epoch: u64,
+    pub(super) snapshot_reset_pending: bool,
     pub(super) created_at_ms: u64,
     pub(super) last_event_time_ms: Option<u64>,
     pub(super) pending_result_tx: Option<SubscriptionReadySender>,

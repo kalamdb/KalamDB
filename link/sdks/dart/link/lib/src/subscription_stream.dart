@@ -41,7 +41,29 @@ Stream<TEvent> runBridgeSubscriptionStream<THandle, TBridgeEvent, TEvent>({
   var closed = false;
   var closingFromPump = false;
   Future<void>? pump;
-  final cancelled = Completer<void>();
+  Completer<void>? resumed;
+  Completer<void>? cancelCurrentWait;
+
+  Future<void> waitOrCancel(Future<void> work) async {
+    if (closed) return;
+    // A subscription-wide cancellation Future would retain a losing
+    // Future.any listener after every successful ACK/pause. A fresh gate
+    // leaves only the current wait reachable for long-lived subscriptions.
+    final cancellation = Completer<void>();
+    cancelCurrentWait = cancellation;
+    try {
+      await Future.any([work, cancellation.future]);
+    } finally {
+      if (identical(cancelCurrentWait, cancellation)) cancelCurrentWait = null;
+    }
+  }
+
+  Future<void> waitUntilResumed() async {
+    while (controller.isPaused && !closed && !isDisposed()) {
+      final signal = resumed ??= Completer<void>();
+      await waitOrCancel(signal.future);
+    }
+  }
 
   Future<void> runLoop() async {
     THandle? handle;
@@ -50,14 +72,20 @@ Stream<TEvent> runBridgeSubscriptionStream<THandle, TBridgeEvent, TEvent>({
       final openedHandle = handle as THandle;
 
       while (!closed && !isDisposed()) {
+        await waitUntilResumed();
+        if (closed || isDisposed()) break;
         final event = await next(openedHandle);
         if (event == null || closed) {
           break;
         }
+        // A pause can happen during the native read. Keep at most that one
+        // in-flight event here instead of filling StreamController's buffer.
+        await waitUntilResumed();
+        if (closed || isDisposed()) break;
         final decoded = decode(openedHandle, event);
         controller.add(decoded);
         if (waitBeforeNext != null) {
-          await Future.any([waitBeforeNext(decoded), cancelled.future]);
+          await waitOrCancel(waitBeforeNext(decoded));
         }
       }
     } catch (error, stackTrace) {
@@ -96,9 +124,21 @@ Stream<TEvent> runBridgeSubscriptionStream<THandle, TBridgeEvent, TEvent>({
       }();
       unawaited(pump);
     },
+    onPause: () {
+      resumed ??= Completer<void>();
+    },
+    onResume: () {
+      final signal = resumed;
+      resumed = null;
+      if (signal != null && !signal.isCompleted) signal.complete();
+    },
     onCancel: () async {
       closed = true;
-      if (!cancelled.isCompleted) cancelled.complete();
+      final cancellation = cancelCurrentWait;
+      cancelCurrentWait = null;
+      if (cancellation != null && !cancellation.isCompleted) {
+        cancellation.complete();
+      }
       if (closingFromPump) {
         return;
       }

@@ -8,6 +8,7 @@ import 'package:kalam_sync/kalam_sync.dart';
 final class _CatchUpTransport implements KalamSyncTransport {
   final pages = <String, List<KalamRemoteBatch>>{};
   final calls = <({String id, String sql, VersionId? from, int? batchSize})>[];
+  var disposeCount = 0;
 
   @override
   Stream<KalamTransportConnection> get connectionStates => const Stream.empty();
@@ -35,7 +36,7 @@ final class _CatchUpTransport implements KalamSyncTransport {
   Future<void> resume() async {}
 
   @override
-  Future<void> dispose() async {}
+  Future<void> dispose() async => disposeCount++;
 }
 
 void main() {
@@ -100,6 +101,7 @@ void main() {
       release.complete();
       final result = await pending;
       expect(result.timedOut, isTrue);
+      expect(transport.acknowledgements, 0);
       final store = KalamSyncStore(database);
       const identity = KalamAccountIdentity(
         serverUrl: 'https://db.example.com',
@@ -217,57 +219,54 @@ void main() {
       expect(result.timedOut, isFalse);
     },
   );
-  test(
-    'snapshot catch-up fetches without a replay cursor and preserves its checkpoint',
-    () async {
-      final database = KalamSyncDatabase(NativeDatabase.memory());
-      addTearDown(database.close);
-      final store = KalamSyncStore(database);
-      const identity = KalamAccountIdentity(
-        serverUrl: 'https://db.example.com',
-        subject: 'user-a',
-      );
-      await store.applyAndCheckpoint(
-        accountKey: identity.accountKey,
-        subscriptionId: 'messages',
-        seq: const VersionId(10),
-        apply: () => null,
-      );
-      final transport = _CatchUpTransport()
-        ..pages['messages'] = [
-          KalamRemoteBatch(
-            changes: [
-              const KalamRemoteChange(
-                kind: KalamChangeKind.insert,
-                seq: VersionId(11),
-                row: {'id': 'new'},
-              ),
-            ],
-            checkpoint: const VersionId(11),
-            snapshotComplete: true,
-            acknowledge: () async {},
-          ),
-        ];
-      final applied = <int>[];
-      final result = await Kalam.catchUp(
-        url: 'https://db.example.com',
-        subject: 'user-a',
-        database: database,
-        transport: transport,
-        mode: KalamCatchUpMode.snapshot,
-        consumers: [
-          KalamEventConsumer(
-            id: 'messages',
-            sql: 'SELECT * FROM public.messages',
-            apply: (change) => applied.add(change.seq.value),
-          ),
-        ],
-      );
-      expect(transport.calls.single.from, isNull);
-      expect(applied, [11]);
-      expect(result.timedOut, isFalse);
-    },
-  );
+  test('snapshot catch-up fetches without a replay cursor and preserves its checkpoint', () async {
+    final database = KalamSyncDatabase(NativeDatabase.memory());
+    addTearDown(database.close);
+    final store = KalamSyncStore(database);
+    const identity = KalamAccountIdentity(
+      serverUrl: 'https://db.example.com',
+      subject: 'user-a',
+    );
+    await store.applyAndCheckpoint(
+      accountKey: identity.accountKey,
+      subscriptionId: 'messages',
+      seq: const VersionId(10),
+      apply: () => null,
+    );
+    final transport = _CatchUpTransport()
+      ..pages['messages'] = [
+        KalamRemoteBatch(
+          changes: [
+            const KalamRemoteChange(
+              kind: KalamChangeKind.insert,
+              seq: VersionId(11),
+              row: {'id': 'new'},
+            ),
+          ],
+          checkpoint: const VersionId(11),
+          snapshotComplete: true,
+          acknowledge: () async {},
+        ),
+      ];
+    final applied = <int>[];
+    final result = await Kalam.catchUp(
+      url: 'https://db.example.com',
+      subject: 'user-a',
+      database: database,
+      transport: transport,
+      mode: KalamCatchUpMode.snapshot,
+      consumers: [
+        KalamEventConsumer(
+          id: 'messages',
+          sql: 'SELECT * FROM public.messages',
+          apply: (change) => applied.add(change.seq.value),
+        ),
+      ],
+    );
+    expect(transport.calls.single.from, isNull);
+    expect(applied, [11]);
+    expect(result.timedOut, isFalse);
+  });
   test('catch-up uses the live query from the committed checkpoint', () async {
     final database = KalamSyncDatabase(NativeDatabase.memory());
     addTearDown(database.close);
@@ -391,6 +390,109 @@ void main() {
 
     expect(live.calls.single.from, const VersionId(3));
   });
+
+  test('row limit commits without requesting another page', () async {
+    final database = KalamSyncDatabase(NativeDatabase.memory());
+    addTearDown(database.close);
+    var acknowledgements = 0;
+    final transport = _CatchUpTransport()
+      ..pages['messages'] = [
+        KalamRemoteBatch(
+          changes: [
+            const KalamRemoteChange(
+              kind: KalamChangeKind.insert,
+              seq: VersionId(1),
+              row: {'id': '1'},
+            ),
+          ],
+          checkpoint: const VersionId(1),
+          acknowledge: () async => acknowledgements++,
+        ),
+      ];
+    final result = await Kalam.catchUp(
+      url: 'https://db.example.com',
+      subject: 'user-a',
+      database: database,
+      transport: transport,
+      rowLimit: 1,
+      consumers: [
+        KalamEventConsumer(
+          id: 'messages',
+          sql: 'SELECT * FROM app.messages',
+          apply: (_) {},
+        ),
+      ],
+    );
+    expect(result.appliedCount, 1);
+    expect(result.hasMore, isTrue);
+    expect(acknowledgements, 0);
+    expect(
+      transport.disposeCount,
+      0,
+      reason: 'supplied transport belongs to its caller',
+    );
+  });
+
+  test(
+    'completed snapshot at the exact row limit reports completion',
+    () async {
+      final database = KalamSyncDatabase(NativeDatabase.memory());
+      addTearDown(database.close);
+      final transport = _CatchUpTransport()
+        ..pages['messages'] = [
+          KalamRemoteBatch(
+            changes: [
+              const KalamRemoteChange(
+                kind: KalamChangeKind.insert,
+                seq: VersionId(1),
+                row: {'id': '1'},
+              ),
+            ],
+            checkpoint: const VersionId(1),
+            snapshotComplete: true,
+            acknowledge: () async {},
+          ),
+        ];
+      final result = await Kalam.catchUp(
+        url: 'https://db.example.com',
+        subject: 'user-a',
+        database: database,
+        transportFactory: () async => transport,
+        mode: KalamCatchUpMode.snapshot,
+        rowLimit: 1,
+        consumers: [
+          KalamEventConsumer(
+            id: 'messages',
+            sql: 'SELECT * FROM app.messages',
+            apply: (_) {},
+          ),
+        ],
+      );
+      expect(result.appliedCount, 1);
+      expect(result.hasMore, isFalse);
+      expect(result.timedOut, isFalse);
+      expect(
+        transport.disposeCount,
+        1,
+        reason: 'the pass owns the transport it creates',
+      );
+    },
+  );
+
+  test('transport setup failure still closes the database it opened', () async {
+    final factory = _TrackingDatabaseFactory();
+    await expectLater(
+      Kalam.catchUp(
+        url: 'https://db.example.com',
+        subject: 'user-a',
+        databaseFactory: factory,
+        transportFactory: () => throw StateError('auth failed'),
+        consumers: [],
+      ),
+      throwsStateError,
+    );
+    expect(factory.database.closeCount, 1);
+  });
 }
 
 final class _OpenCatchUpTransport implements KalamSyncTransport {
@@ -404,6 +506,7 @@ final class _OpenCatchUpTransport implements KalamSyncTransport {
   final bool markerFirst;
   final calls = <String>[];
   int cancelled = 0;
+  int acknowledgements = 0;
   @override
   Stream<KalamRemoteBatch> subscribe({
     required String sql,
@@ -438,7 +541,7 @@ final class _OpenCatchUpTransport implements KalamSyncTransport {
                   ),
                 ],
                 checkpoint: VersionId(seq),
-                acknowledge: () async {},
+                acknowledge: () async => acknowledgements++,
               ),
             );
           }
@@ -471,4 +574,23 @@ final class _OpenCatchUpTransport implements KalamSyncTransport {
   Future<void> resume() async {}
   @override
   Future<void> dispose() async {}
+}
+
+final class _TrackingDatabaseFactory implements KalamDatabaseFactory {
+  final database = _TrackingDatabase();
+
+  @override
+  Future<KalamSyncDatabase> open(KalamAccountIdentity identity) async =>
+      database;
+}
+
+final class _TrackingDatabase extends KalamSyncDatabase {
+  _TrackingDatabase() : super(NativeDatabase.memory());
+  var closeCount = 0;
+
+  @override
+  Future<void> close() async {
+    closeCount++;
+    await super.close();
+  }
 }

@@ -1,0 +1,55 @@
+name: Sync reliability
+
+on:
+  pull_request:
+    paths:
+      - 'link/sdks/dart/link/**'
+      - 'link/sdks/dart/sync/**'
+      - 'link/link-common/**'
+      - '.github/workflows/sync-reliability.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-reliability-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  FLUTTER_SUPPRESS_ANALYTICS: 'true'
+
+jobs:
+  dart:
+    name: Dart sync interruption regressions
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Test bridge lifecycle without a native library
+        working-directory: link/sdks/dart/link
+        run: |
+          flutter pub get
+          flutter test test/subscription_stream_test.dart test/models_test.dart
+      - name: Use the checked-out SDK for sync tests
+        working-directory: link/sdks/dart/sync
+        run: |
+          cat > pubspec_overrides.yaml <<'YAML'
+          dependency_overrides:
+            kalam_link:
+              path: ../link
+          YAML
+          flutter pub get
+      - name: Test durable application and catch-up
+        working-directory: link/sdks/dart/sync
+        run: |
+          flutter test \
+            test/sync/kalam_batch_applier_test.dart \
+            test/sync/kalam_catch_up_test.dart \
+            test/sync/kalam_sync_coordinator_test.dart \
+            test/transport/kalam_link_transport_test.dart \
+            test/store/durability_regression_test.dart \
+            test/store/kalam_sync_store_test.dart
