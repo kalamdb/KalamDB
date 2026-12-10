@@ -342,10 +342,7 @@ impl LiveQueryManager {
                     // `from` requests complete event replay. A partial snapshot
                     // cursor is not permission to substitute a current-state
                     // scan, which could omit deletes and visibility removals.
-                    if request
-                        .options
-                        .as_ref()
-                        .and_then(|options| options.replay_pages)
+                    if request.options.as_ref().and_then(|options| options.replay_pages)
                         == Some(true)
                     {
                         return self.replay_page(
@@ -576,9 +573,9 @@ impl LiveQueryManager {
         })?;
 
         if let Some(window) = initial_load.replay {
-            let from = window.next_after.ok_or_else(|| {
-                LiveError::InvalidOperation("Replay is already complete".into())
-            })?;
+            let from = window
+                .next_after
+                .ok_or_else(|| LiveError::InvalidOperation("Replay is already complete".into()))?;
             if since_seq != Some(from) {
                 return Err(LiveError::InvalidOperation(
                     "Unexpected replay page acknowledgement".into(),

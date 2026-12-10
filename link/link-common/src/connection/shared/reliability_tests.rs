@@ -96,12 +96,13 @@ async fn open_explicit(
     if let Some(from) = from {
         config.options.as_mut().unwrap().from = Some(from);
     }
-    timeout(DEADLINE, client.live_events_with_config(config)).await.unwrap().unwrap()
+    timeout(DEADLINE, client.live_events_with_config(config))
+        .await
+        .unwrap()
+        .unwrap()
 }
 
-async fn next_event(
-    subscription: &mut crate::subscription::SubscriptionManager,
-) -> ChangeEvent {
+async fn next_event(subscription: &mut crate::subscription::SubscriptionManager) -> ChangeEvent {
     timeout(DEADLINE, subscription.next())
         .await
         .expect("event deadline")
@@ -237,9 +238,7 @@ async fn delayed_reconnect_replays_gap_from_committed_cursor() {
             .await
             .unwrap();
         socket
-            .send(Message::Text(
-                change_rows("messages", &[(5, "five")]).to_string().into(),
-            ))
+            .send(Message::Text(change_rows("messages", &[(5, "five")]).to_string().into()))
             .await
             .unwrap();
         timeout(DEADLINE, server_committed.notified()).await.unwrap();
@@ -272,7 +271,10 @@ async fn delayed_reconnect_replays_gap_from_committed_cursor() {
     let ChangeEvent::Insert { rows, .. } = first else {
         panic!("expected committed insert");
     };
-    subscription.acknowledge(crate::seq_tracking::extract_max_seq(&rows).unwrap()).await.unwrap();
+    subscription
+        .acknowledge(crate::seq_tracking::extract_max_seq(&rows).unwrap())
+        .await
+        .unwrap();
     committed.notify_one();
     assert!(matches!(next_event(&mut subscription).await, ChangeEvent::Ack { .. }));
     assert_eq!(timeout(DEADLINE, gap_rx).await.unwrap().unwrap(), Some("5".into()));
@@ -312,9 +314,7 @@ async fn independent_subscriptions_reconnect_with_their_own_cursors() {
                 .unwrap();
             let version = if id == "messages" { 7 } else { 70 };
             socket
-                .send(Message::Text(
-                    change_rows(&id, &[(version, "row")]).to_string().into(),
-                ))
+                .send(Message::Text(change_rows(&id, &[(version, "row")]).to_string().into()))
                 .await
                 .unwrap();
             subscribed.insert(id, true);
@@ -357,7 +357,10 @@ async fn independent_subscriptions_reconnect_with_their_own_cursors() {
         let ChangeEvent::Insert { rows, .. } = event else {
             panic!("expected insert");
         };
-        subscription.acknowledge(crate::seq_tracking::extract_max_seq(&rows).unwrap()).await.unwrap();
+        subscription
+            .acknowledge(crate::seq_tracking::extract_max_seq(&rows).unwrap())
+            .await
+            .unwrap();
     }
     both_committed.notify_one();
 
@@ -387,9 +390,7 @@ async fn unacknowledged_live_change_is_redelivered_after_reconnect() {
             .await
             .unwrap();
         socket
-            .send(Message::Text(
-                change_rows("messages", &[(9, "nine")]).to_string().into(),
-            ))
+            .send(Message::Text(change_rows("messages", &[(9, "nine")]).to_string().into()))
             .await
             .unwrap();
         // Drop before the client can ACK — received but not durable.
@@ -406,9 +407,7 @@ async fn unacknowledged_live_change_is_redelivered_after_reconnect() {
             .await
             .unwrap();
         resumed
-            .send(Message::Text(
-                change_rows("messages", &[(9, "nine")]).to_string().into(),
-            ))
+            .send(Message::Text(change_rows("messages", &[(9, "nine")]).to_string().into()))
             .await
             .unwrap();
         while resumed.next().await.is_some() {}

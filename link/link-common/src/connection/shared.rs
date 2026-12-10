@@ -613,10 +613,7 @@ mod tests {
         }
 
         let entry = subs.get_mut("sub").unwrap();
-        assert_eq!(
-            registry::effective_entry_seq(entry),
-            Some(crate::VersionId::from(5))
-        );
+        assert_eq!(registry::effective_entry_seq(entry), Some(crate::VersionId::from(5)));
         let pending = entry.pending_next_batch.as_ref().expect("must wait for commit");
         assert_eq!(pending.acknowledge_seq, crate::VersionId::from(7));
         assert_eq!(pending.last_seq, Some(crate::VersionId::from(10)));

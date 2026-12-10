@@ -159,9 +159,8 @@ pub(super) async fn route_event(
     };
 
     if batch_envelope(&event).is_none() {
-        if let Some(entry) = matched_key
-            .as_ref()
-            .and_then(|key| subs.get_mut(key.as_str(&incoming_sub_id)))
+        if let Some(entry) =
+            matched_key.as_ref().and_then(|key| subs.get_mut(key.as_str(&incoming_sub_id)))
         {
             if entry.replaying {
                 if let Some(progress) = event_progress(&event) {

@@ -15,7 +15,9 @@ use kalamdb_commons::{
     constants::SystemColumnNames,
     ids::VersionId,
     models::{rows::Row, ReadContext, TableId},
-    quote_sql_identifier, websocket::WireNotification, Role, TableType,
+    quote_sql_identifier,
+    websocket::WireNotification,
+    Role, TableType,
 };
 use once_cell::sync::OnceCell;
 

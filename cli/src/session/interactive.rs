@@ -370,7 +370,7 @@ impl CLISession {
         if let Some(namespace) = self.current_namespace.as_ref() {
             println!(
                 "{}",
-                terminal_ui::field_line("Namespace", &namespace.to_string(), self.color)
+                terminal_ui::field_line("Namespace", namespace.as_ref(), self.color)
             );
         }
         if let Some(ref version) = self.server_version {

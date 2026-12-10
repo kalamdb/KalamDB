@@ -960,9 +960,7 @@ mod tests {
                     id: "sub-1".to_string(),
                     sql: "SELECT * FROM app.messages".to_string(),
                     options: Some(
-                        SubscriptionOptions::new()
-                            .with_from(version())
-                            .with_replay_pages(true),
+                        SubscriptionOptions::new().with_from(version()).with_replay_pages(true),
                     ),
                 },
             },

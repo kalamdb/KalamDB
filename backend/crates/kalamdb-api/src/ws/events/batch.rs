@@ -126,14 +126,8 @@ pub async fn handle_next_batch(
                 },
                 _ => WsErrorCode::BatchFetchFailed,
             };
-            let _ = send_error(
-                session,
-                subscription_id,
-                code,
-                &e.to_string(),
-                compression_enabled,
-            )
-            .await;
+            let _ = send_error(session, subscription_id, code, &e.to_string(), compression_enabled)
+                .await;
             Ok(())
         },
     }

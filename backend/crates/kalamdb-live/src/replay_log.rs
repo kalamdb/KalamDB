@@ -187,8 +187,7 @@ impl ScopeLog {
         let mut next_after = from;
         for event in self.events.iter().skip(start).take(end.saturating_sub(start)) {
             let next_bytes = bytes.saturating_add(event.estimated_bytes);
-            if events.len() >= limit || (!events.is_empty() && next_bytes > MAX_REPLAY_PAGE_BYTES)
-            {
+            if events.len() >= limit || (!events.is_empty() && next_bytes > MAX_REPLAY_PAGE_BYTES) {
                 break;
             }
             events.push(Arc::clone(&event.notification));
@@ -554,14 +553,9 @@ mod tests {
             if !page.has_more {
                 break;
             }
-            page = log
-                .page_after(None, &table, page.next_after, Some(through), 50)
-                .unwrap();
+            page = log.page_after(None, &table, page.next_after, Some(through), 50).unwrap();
         }
-        assert_eq!(
-            versions,
-            (2_i64..=2_050).map(VersionId::from).collect::<Vec<_>>()
-        );
+        assert_eq!(versions, (2_i64..=2_050).map(VersionId::from).collect::<Vec<_>>());
         assert_eq!(page.next_after, through);
         assert!(!page.has_more);
     }
