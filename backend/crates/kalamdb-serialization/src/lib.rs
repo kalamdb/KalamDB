@@ -19,7 +19,7 @@ mod version;
 mod vix_snapshot;
 mod ws_domain;
 
-pub use bounded_json::decode_bounded_json;
+pub use bounded_json::{decode_bounded_json, decode_bounded_json_as, validate_json_budget};
 pub use domain::{
     canonical_invocation_digest, decode_domain_frame_for_surface, decode_domain_value,
     digest_to_hex, encode_domain_frame, encode_domain_frame_from_payload, encode_domain_value,

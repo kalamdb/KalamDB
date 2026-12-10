@@ -134,6 +134,21 @@ pub(super) async fn run_websocket(
                 }
 
                 msg = msg_stream.next() => {
+                    // Both wire formats share the same connection budget.
+                    // Charge before decompression, decoding or dispatch.
+                    if matches!(&msg, Some(Ok(AggregatedMessage::Text(_) | AggregatedMessage::Binary(_))))
+                        && !handler_context.rate_limiter.check_message_rate(&connection_id)
+                    {
+                        warn!("Message rate limit exceeded: {}", connection_id);
+                        let _ = send_error(
+                            &mut session,
+                            "rate_limit",
+                            WsErrorCode::RateLimitExceeded,
+                            "Too many messages",
+                            handler_context.compression_enabled,
+                        ).await;
+                        continue;
+                    }
                     match msg {
                         Some(Ok(AggregatedMessage::Ping(bytes))) => {
                             connection_state.update_heartbeat();
@@ -163,22 +178,6 @@ pub(super) async fn run_websocket(
                                         "Message exceeds maximum size of {} bytes",
                                         max_message_size
                                     ),
-                                    handler_context.compression_enabled,
-                                )
-                                .await;
-                                continue;
-                            }
-
-                            if !handler_context
-                                .rate_limiter
-                                .check_message_rate(&connection_id)
-                            {
-                                warn!("Message rate limit exceeded: {}", connection_id);
-                                let _ = send_error(
-                                    &mut session,
-                                    "rate_limit",
-                                    WsErrorCode::RateLimitExceeded,
-                                    "Too many messages",
                                     handler_context.compression_enabled,
                                 )
                                 .await;
