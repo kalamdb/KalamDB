@@ -73,3 +73,58 @@ jobs:
             test/transport/kalam_link_transport_test.dart \
             test/store/durability_regression_test.dart \
             test/store/kalam_sync_store_test.dart
+
+  native:
+    name: Rust replay protocol and acknowledgement regressions
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_SPLIT_DEBUGINFO: 'off'
+      CARGO_PROFILE_DEV_SPLIT_DEBUGINFO: 'off'
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.99.1'
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: sync-native
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang libclang-dev pkg-config libssl-dev
+      - name: Test shared Rust routing and wire codec
+        run: |
+          cargo test --locked -p link-common --features tokio-runtime --lib
+          cargo test --locked -p kalamdb-serialization --lib ws_domain
+          cargo check --locked -p kalam-link-dart
+
+  server:
+    name: Server replay history and API
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_SPLIT_DEBUGINFO: 'off'
+      CARGO_PROFILE_DEV_SPLIT_DEBUGINFO: 'off'
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.99.1'
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: sync-server
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang libclang-dev pkg-config libssl-dev
+      - name: Test replay history and validate the WebSocket API
+        run: |
+          cargo test --locked -p kalamdb-live --lib
+          cargo check --locked -p kalamdb-api

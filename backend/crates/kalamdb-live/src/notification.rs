@@ -839,6 +839,9 @@ pub(crate) fn project_resume_page(
     handle: &SubscriptionHandle,
     events: &[Arc<ChangeNotification>],
 ) -> Result<Vec<Arc<WireNotification>>, LiveError> {
+    if handle.runtime_metadata.is_gapped() {
+        return Err(LiveError::InvalidOperation("live delivery gap during replay page".into()));
+    }
     let mut notifications = Vec::with_capacity(events.len());
     for event in events {
         if handle.runtime_metadata.is_gapped() || extract_seq(event).is_none() {
@@ -855,6 +858,9 @@ pub(crate) fn project_resume_page(
         )? {
             notifications.push(notification);
         }
+    }
+    if handle.runtime_metadata.is_gapped() {
+        return Err(LiveError::InvalidOperation("live delivery gap during replay page".into()));
     }
     Ok(notifications)
 }

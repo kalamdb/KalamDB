@@ -386,6 +386,7 @@ fn take_pending(pending: &mut VecDeque<BufferedNotification>) -> Vec<BufferedNot
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ReplayWindow {
+    pub(crate) generation: u64,
     pub(crate) through: VersionId,
     pub(crate) next_after: Option<VersionId>,
 }
@@ -709,12 +710,17 @@ impl ConnectionState {
     pub(crate) fn set_replay_window(
         &self,
         subscription_id: &str,
+        generation: u64,
         through: VersionId,
         next_after: Option<VersionId>,
     ) {
         if let Some(sub) = self.subscriptions.write().get_mut(subscription_id) {
             if let Some(load) = sub.initial_load.as_mut() {
-                load.replay = Some(ReplayWindow { through, next_after });
+                load.replay = Some(ReplayWindow {
+                    generation,
+                    through,
+                    next_after,
+                });
                 load.snapshot_end_seq = Some(through);
                 load.flow_control.set_snapshot_end_seq(Some(through));
             }

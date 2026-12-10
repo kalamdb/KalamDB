@@ -355,6 +355,7 @@ impl LiveQueryManager {
                             scope_user.as_ref(),
                             from,
                             None,
+                            None,
                             batch_size,
                         );
                     }
@@ -512,6 +513,7 @@ impl LiveQueryManager {
         scope_user: Option<&UserId>,
         from: VersionId,
         through: Option<VersionId>,
+        generation: Option<u64>,
         batch_size: usize,
     ) -> Result<InitialDataResult, LiveError> {
         let page = self
@@ -523,6 +525,11 @@ impl LiveQueryManager {
                     "stale resume cursor: complete-event history expired during replay".into(),
                 )
             })?;
+        if generation.is_some_and(|expected| expected != page.generation) {
+            return Err(LiveError::InvalidOperation(
+                "stale resume cursor: replay scope was replaced".into(),
+            ));
+        }
         let handle = match scope_user {
             Some(user_id) => self.registry.user_subscription_handle(user_id, table_id, live_id),
             None => self.registry.shared_subscription_handle(table_id, live_id),
@@ -532,6 +539,7 @@ impl LiveQueryManager {
         })?;
         connection_state.set_replay_window(
             live_id.subscription_id(),
+            page.generation,
             page.through,
             page.has_more.then_some(page.next_after),
         );
@@ -588,6 +596,7 @@ impl LiveQueryManager {
                 scope_user,
                 from,
                 Some(window.through),
+                Some(window.generation),
                 initial_load.batch_size,
             );
         }
