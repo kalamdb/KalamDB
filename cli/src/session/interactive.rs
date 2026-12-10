@@ -368,10 +368,7 @@ impl CLISession {
         println!("{}", terminal_ui::field_line("Server", &self.server_url, self.color));
         println!("{}", terminal_ui::field_line("User", &self.username, self.color));
         if let Some(namespace) = self.current_namespace.as_ref() {
-            println!(
-                "{}",
-                terminal_ui::field_line("Namespace", namespace.as_ref(), self.color)
-            );
+            println!("{}", terminal_ui::field_line("Namespace", namespace.as_ref(), self.color));
         }
         if let Some(ref version) = self.server_version {
             println!("{}", terminal_ui::field_line("Server version", version, self.color));
