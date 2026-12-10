@@ -49,6 +49,24 @@ void main() {
       isTrue,
     );
   });
+  test('a replay barrier is distinct from a snapshot boundary', () {
+    final batch = KalamLinkTransport.decodeDelivery(
+      LiveEventDelivery(
+        event: InitialDataBatch(
+          subscriptionId: 'messages',
+          rowsJson: const [],
+          batchNum: 1,
+          hasMore: false,
+          status: 'replay_ready',
+        ),
+        checkpoint: null,
+        acknowledge: () async {},
+      ),
+    );
+    expect(batch.replayComplete, isTrue);
+    expect(batch.snapshotComplete, isFalse);
+  });
+
   test('decodes initial rows and removes the internal sequence column', () {
     final changes = KalamLinkTransport.decodeEvent(
       InitialDataBatch(

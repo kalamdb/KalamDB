@@ -453,6 +453,7 @@ fn parse_subscribe_options(
             last_rows,
             from,
             auto_fetch_batches: None,
+            replay_pages: None,
         },
         domain_parts,
     ))

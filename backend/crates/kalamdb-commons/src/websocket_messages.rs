@@ -30,6 +30,24 @@ pub enum BatchStatus {
     LoadingBatch,
     /// Initial loading is finished and live updates are active.
     Ready,
+    /// A bounded event-replay page is in progress.
+    ReplayLoading,
+    /// Every retained change through the captured replay fence was sent.
+    ReplayReady,
+}
+
+impl BatchStatus {
+    pub fn is_ready(self) -> bool {
+        matches!(self, Self::Ready | Self::ReplayReady)
+    }
+
+    pub fn is_snapshot_loading(self) -> bool {
+        matches!(self, Self::Loading | Self::LoadingBatch)
+    }
+
+    pub fn is_replay(self) -> bool {
+        matches!(self, Self::ReplayLoading | Self::ReplayReady)
+    }
 }
 
 /// Batch control metadata for paginated initial data loading.
@@ -119,6 +137,10 @@ pub struct SubscriptionOptions {
     /// Resume subscription from a specific row version.
     #[serde(skip_serializing_if = "Option::is_none", alias = "from_seq_id")]
     pub from: Option<VersionId>,
+    /// Opt in to bounded event replay with an explicit completion marker.
+    /// Omitted by legacy clients; requires a matching server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_pages: Option<bool>,
     /// Client-side control for automatically requesting subsequent initial data batches.
     #[serde(default, skip_serializing, alias = "autoFetchBatches")]
     pub auto_fetch_batches: Option<bool>,
@@ -151,6 +173,12 @@ impl SubscriptionOptions {
     /// Attach the version domain that owns `from`. Shared tables reject a cursor without it.
     pub fn with_version_domain(mut self, domain: VersionDomain) -> Self {
         self.version_domain = Some(domain);
+        self
+    }
+
+    /// Opt into the bounded replay protocol rather than legacy replay fanout.
+    pub fn with_replay_pages(mut self, enabled: bool) -> Self {
+        self.replay_pages = Some(enabled);
         self
     }
 

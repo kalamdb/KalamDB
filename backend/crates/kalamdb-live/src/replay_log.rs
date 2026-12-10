@@ -13,8 +13,9 @@ use std::{
 use datafusion_common::ScalarValue;
 use kalamdb_commons::{
     constants::SystemColumnNames,
+    conversions::estimate_scalar_value_size,
     ids::{VersionDomain, VersionId},
-    models::{TableId, UserId},
+    models::{rows::Row, TableId, UserId},
     websocket::ChangeNotification,
 };
 use parking_lot::Mutex;
@@ -25,6 +26,32 @@ const MAX_EVENTS_PER_SCOPE: usize = 16_384;
 /// Table scopes that keep a resume log. Idle scopes are evicted first.
 const MAX_SCOPES: usize = 64;
 
+/// Bound the allocations made for a replay delivery, even for a large request.
+const MAX_REPLAY_PAGE_EVENTS: usize = 128;
+const MAX_REPLAY_PAGE_BYTES: usize = 2 * 1024 * 1024;
+
+pub(crate) struct ReplayPage {
+    pub(crate) through: VersionId,
+    pub(crate) next_after: VersionId,
+    pub(crate) has_more: bool,
+    pub(crate) events: Vec<Arc<ChangeNotification>>,
+}
+
+fn estimated_row_bytes(row: &Row) -> usize {
+    row.values.iter().fold(0usize, |bytes, (column, value)| {
+        bytes
+            .saturating_add(column.len())
+            .saturating_add(estimate_scalar_value_size(value))
+            .saturating_add(64)
+    })
+}
+
+fn estimated_event_bytes(event: &ChangeNotification) -> usize {
+    estimated_row_bytes(&event.row_data)
+        .saturating_add(event.old_data.as_ref().map_or(0, estimated_row_bytes))
+        .saturating_add(128)
+}
+
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct ScopeKey {
     user_id: Option<UserId>,
@@ -34,6 +61,7 @@ struct ScopeKey {
 struct ReplayEvent {
     version: VersionId,
     notification: Arc<ChangeNotification>,
+    estimated_bytes: usize,
 }
 
 struct ScopeLog {
@@ -92,9 +120,16 @@ impl ScopeLog {
         if self.covered_from.is_none() && self.empty_snapshot && !self.discarded {
             self.covered_from = Some(version);
         }
+        // A decreasing version invalidates the ordered replay prefix.
+        if self.events.back().is_some_and(|last| last.version >= version) {
+            self.invalidate();
+            return;
+        }
+        let estimated_bytes = estimated_event_bytes(notification.as_ref());
         self.events.push_back(ReplayEvent {
             version,
             notification,
+            estimated_bytes,
         });
         while self.events.len() > MAX_EVENTS_PER_SCOPE {
             if let Some(dropped) = self.events.pop_front() {
@@ -103,6 +138,51 @@ impl ScopeLog {
                 self.covered_from = Some(dropped.version);
             }
         }
+    }
+
+    fn page_after(
+        &self,
+        from: VersionId,
+        through: Option<VersionId>,
+        limit: usize,
+    ) -> Option<ReplayPage> {
+        if !self.covers(from) {
+            return None;
+        }
+        let latest = self.events.back().map_or(from, |event| event.version.max(from));
+        let through = through.unwrap_or(latest);
+        if from > through || through > latest {
+            return None;
+        }
+
+        // Later writes belong to live delivery, never to an indefinitely
+        // growing background replay.
+        let start = self.events.partition_point(|event| event.version <= from);
+        let end = self.events.partition_point(|event| event.version <= through);
+        let limit = limit.clamp(1, MAX_REPLAY_PAGE_EVENTS);
+        let mut events = Vec::with_capacity(limit.min(end.saturating_sub(start)));
+        let mut bytes = 0usize;
+        let mut next_after = from;
+        for event in self.events.iter().skip(start).take(end.saturating_sub(start)) {
+            let next_bytes = bytes.saturating_add(event.estimated_bytes);
+            if events.len() >= limit || (!events.is_empty() && next_bytes > MAX_REPLAY_PAGE_BYTES)
+            {
+                break;
+            }
+            events.push(Arc::clone(&event.notification));
+            bytes = next_bytes;
+            next_after = event.version;
+        }
+        let has_more = events.len() < end.saturating_sub(start);
+        if !has_more {
+            next_after = through;
+        }
+        Some(ReplayPage {
+            through,
+            next_after,
+            has_more,
+            events,
+        })
     }
 
     fn changes_after(&self, from: VersionId) -> Vec<Arc<ChangeNotification>> {
@@ -259,6 +339,24 @@ impl ReplayLog {
             .is_some_and(|scope| scope.covers(from))
     }
 
+    pub(crate) fn page_after(
+        &self,
+        user_id: Option<&UserId>,
+        table_id: &TableId,
+        from: VersionId,
+        through: Option<VersionId>,
+        limit: usize,
+    ) -> Option<ReplayPage> {
+        let inner = self.inner.lock();
+        inner
+            .scopes
+            .get(&ScopeKey {
+                user_id: user_id.cloned(),
+                table_id: table_id.clone(),
+            })?
+            .page_after(from, through, limit)
+    }
+
     pub(crate) fn changes_after(
         &self,
         user_id: Option<&UserId>,
@@ -409,6 +507,69 @@ mod tests {
         // event coverage. Require explicit recovery, even with an intact log.
         assert!(log.changes_after(None, &table, partial_page).is_none());
         assert_eq!(log.changes_after(None, &table, snapshot_end).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn paged_replay_is_bounded_and_uses_a_fixed_fence() {
+        let log = ReplayLog::new();
+        let table = table();
+        let from = VersionId::from(1);
+        log.note_snapshot(None, &table, from);
+        for version in 2..=2_050 {
+            log.record(None, &table, change(version));
+        }
+        let mut page = log.page_after(None, &table, from, None, 50).unwrap();
+        let through = page.through;
+        assert_eq!(through, VersionId::from(2_050));
+        assert_eq!(page.events.len(), 50);
+        log.record(None, &table, change(2_051));
+
+        let mut versions = Vec::new();
+        loop {
+            assert!(page.events.len() <= 50);
+            versions.extend(page.events.iter().map(|event| version_of(event).unwrap()));
+            if !page.has_more {
+                break;
+            }
+            page = log
+                .page_after(None, &table, page.next_after, Some(through), 50)
+                .unwrap();
+        }
+        assert_eq!(
+            versions,
+            (2_i64..=2_050).map(VersionId::from).collect::<Vec<_>>()
+        );
+        assert_eq!(page.next_after, through);
+        assert!(!page.has_more);
+    }
+
+    #[test]
+    fn replay_pages_fail_when_retained_prefix_expires() {
+        let log = ReplayLog::new();
+        let table = table();
+        let from = VersionId::from(1);
+        log.note_snapshot(None, &table, from);
+        for version in 2..=100 {
+            log.record(None, &table, change(version));
+        }
+        let first = log.page_after(None, &table, from, None, 10).unwrap();
+        for version in 101..=(MAX_EVENTS_PER_SCOPE as i64 + 101) {
+            log.record(None, &table, change(version));
+        }
+        assert!(log
+            .page_after(None, &table, first.next_after, Some(first.through), 10)
+            .is_none());
+    }
+
+    #[test]
+    fn nonmonotonic_history_fails_closed() {
+        let log = ReplayLog::new();
+        let table = table();
+        let from = VersionId::from(1);
+        log.note_snapshot(None, &table, from);
+        log.record(None, &table, change(3));
+        log.record(None, &table, change(2));
+        assert!(log.page_after(None, &table, from, None, 10).is_none());
     }
 
     #[test]

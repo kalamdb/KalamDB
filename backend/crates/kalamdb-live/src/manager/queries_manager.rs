@@ -342,6 +342,22 @@ impl LiveQueryManager {
                     // `from` requests complete event replay. A partial snapshot
                     // cursor is not permission to substitute a current-state
                     // scan, which could omit deletes and visibility removals.
+                    if request
+                        .options
+                        .as_ref()
+                        .and_then(|options| options.replay_pages)
+                        == Some(true)
+                    {
+                        return self.replay_page(
+                            connection_state,
+                            &live_id,
+                            &table_id,
+                            scope_user.as_ref(),
+                            from,
+                            None,
+                            batch_size,
+                        );
+                    }
                     return self.resume_from_replay(
                         connection_state,
                         &live_id,
@@ -477,11 +493,56 @@ impl LiveQueryManager {
         crate::notification::deliver_resume_events(handle, &events)?;
 
         Ok(InitialDataResult {
+            replay_notifications: None,
             rows: Vec::new(),
             last_seq: Some(from),
             last_commit_seq: None,
             has_more: false,
             snapshot_end_seq: Some(from),
+            snapshot_end_commit_seq: None,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn replay_page(
+        &self,
+        connection_state: &SharedConnectionState,
+        live_id: &LiveQueryId,
+        table_id: &TableId,
+        scope_user: Option<&UserId>,
+        from: VersionId,
+        through: Option<VersionId>,
+        batch_size: usize,
+    ) -> Result<InitialDataResult, LiveError> {
+        let page = self
+            .registry
+            .replay()
+            .page_after(scope_user, table_id, from, through, batch_size)
+            .ok_or_else(|| {
+                LiveError::InvalidOperation(
+                    "stale resume cursor: complete-event history expired during replay".into(),
+                )
+            })?;
+        let handle = match scope_user {
+            Some(user_id) => self.registry.user_subscription_handle(user_id, table_id, live_id),
+            None => self.registry.shared_subscription_handle(table_id, live_id),
+        }
+        .ok_or_else(|| {
+            LiveError::NotFound(format!("Subscription not found during replay: {}", live_id))
+        })?;
+        connection_state.set_replay_window(
+            live_id.subscription_id(),
+            page.through,
+            page.has_more.then_some(page.next_after),
+        );
+        let notifications = crate::notification::project_resume_page(&handle, &page.events)?;
+        Ok(InitialDataResult {
+            replay_notifications: Some(notifications),
+            rows: Vec::new(),
+            last_seq: Some(page.next_after),
+            last_commit_seq: None,
+            has_more: page.has_more,
+            snapshot_end_seq: Some(page.through),
             snapshot_end_commit_seq: None,
         })
     }
@@ -505,6 +566,31 @@ impl LiveQueryManager {
                 subscription_id
             ))
         })?;
+
+        if let Some(window) = initial_load.replay {
+            let from = window.next_after.ok_or_else(|| {
+                LiveError::InvalidOperation("Replay is already complete".into())
+            })?;
+            if since_seq != Some(from) {
+                return Err(LiveError::InvalidOperation(
+                    "Unexpected replay page acknowledgement".into(),
+                ));
+            }
+            let scope_user = if sub_state.is_shared {
+                None
+            } else {
+                Some(sub_state.live_id.user_id())
+            };
+            return self.replay_page(
+                connection_state,
+                &sub_state.live_id,
+                &sub_state.table_id,
+                scope_user,
+                from,
+                Some(window.through),
+                initial_load.batch_size,
+            );
+        }
 
         let user_role = connection_state.user_role().ok_or_else(|| {
             LiveError::InvalidOperation("Connection authenticated without role context".to_string())

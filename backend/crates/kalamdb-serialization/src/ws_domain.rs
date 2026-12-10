@@ -359,6 +359,9 @@ fn options_to_domain(options: &SubscriptionOptions) -> Result<DomainValue> {
     if let Some(auto_fetch) = options.auto_fetch_batches {
         fields.push((5, DomainValue::Bool(auto_fetch)));
     }
+    if let Some(replay_pages) = options.replay_pages {
+        fields.push((6, DomainValue::Bool(replay_pages)));
+    }
     Ok(composite(fields))
 }
 
@@ -384,6 +387,10 @@ fn options_from_domain(value: &DomainValue) -> Result<SubscriptionOptions> {
             None => None,
         },
         auto_fetch_batches: match slots.optional(5) {
+            Some(value) => Some(as_bool(value)?),
+            None => None,
+        },
+        replay_pages: match slots.optional(6) {
             Some(value) => Some(as_bool(value)?),
             None => None,
         },
@@ -795,6 +802,8 @@ fn batch_status_name(status: BatchStatus) -> &'static str {
         BatchStatus::Loading => "loading",
         BatchStatus::LoadingBatch => "loading_batch",
         BatchStatus::Ready => "ready",
+        BatchStatus::ReplayLoading => "replay_loading",
+        BatchStatus::ReplayReady => "replay_ready",
     }
 }
 
@@ -803,6 +812,8 @@ fn batch_status_from_name(name: &str) -> Result<BatchStatus> {
         "loading" => Ok(BatchStatus::Loading),
         "loading_batch" => Ok(BatchStatus::LoadingBatch),
         "ready" => Ok(BatchStatus::Ready),
+        "replay_loading" => Ok(BatchStatus::ReplayLoading),
+        "replay_ready" => Ok(BatchStatus::ReplayReady),
         other => Err(decode(format!("unknown batch status {other}"))),
     }
 }

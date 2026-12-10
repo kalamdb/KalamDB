@@ -34,8 +34,8 @@ typedef KalamExecutorOpener = Future<QueryExecutor> Function(
 
 /// Selects how a bounded catch-up gets its initial data.
 enum KalamCatchUpMode {
-  /// Resume the event stream. The server may deliver replay after its snapshot
-  /// marker, so the deadline or row limit bounds this mode.
+  /// Resume the event stream until a confirmed replay barrier, row limit, or
+  /// deadline. A legacy server's snapshot marker is not a replay barrier.
   replay,
 
   /// Read a current-state snapshot, filtering rows by the local checkpoint.
@@ -436,6 +436,10 @@ Future<_CatchUpConsumerResult> _catchUpConsumer({
   }
 
   final batchSize = min(consumer.batchSize ?? rowLimit, rowLimit);
+  bool isComplete(KalamRemoteBatch batch) => switch (mode) {
+    KalamCatchUpMode.replay => batch.replayComplete,
+    KalamCatchUpMode.snapshot => batch.snapshotComplete,
+  };
   if (batchSize <= 0) throw ArgumentError.value(batchSize, 'batchSize');
   var applied = 0;
   var hasMore = false;
@@ -483,10 +487,9 @@ Future<_CatchUpConsumerResult> _catchUpConsumer({
                   !stopped &&
                   budget.elapsed < timeout &&
                   applied + count < rowLimit &&
-                  !(mode == KalamCatchUpMode.snapshot &&
-                      batch.snapshotComplete),
+                  !isComplete(batch),
             );
-            if (mode == KalamCatchUpMode.snapshot && batch.snapshotComplete) {
+            if (isComplete(batch)) {
               await stop();
               return;
             }

@@ -138,6 +138,35 @@ pub async fn send_wire_notification(
     Ok(())
 }
 
+/// Write the page's changes and its barrier in socket order. Reusing the live
+/// notification codec preserves update/delete and visibility semantics.
+pub async fn send_replay_page(
+    session: &mut Session,
+    subscription_id: &str,
+    notifications: &[std::sync::Arc<kalamdb_commons::websocket::WireNotification>],
+    mut control: kalamdb_commons::websocket::BatchControl,
+    serialization: SerializationType,
+    compress: bool,
+) -> Result<(), String> {
+    use kalamdb_commons::websocket::BatchStatus;
+
+    for notification in notifications {
+        send_wire_notification(session, notification.as_ref(), serialization, compress)
+            .await
+            .map_err(|_| "Failed to send replay change".to_string())?;
+    }
+    control.status = if control.has_more {
+        BatchStatus::ReplayLoading
+    } else {
+        BatchStatus::ReplayReady
+    };
+    let marker =
+        WebSocketMessage::initial_data_batch(subscription_id.to_string(), Vec::new(), control);
+    send_message(session, &marker, serialization, compress)
+        .await
+        .map_err(|_| "Failed to send replay page marker".to_string())
+}
+
 pub fn estimate_rows_payload_bytes(rows: &[RowData]) -> u64 {
     rows.iter().map(estimate_row_payload_bytes).sum::<usize>() as u64
 }

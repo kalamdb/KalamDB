@@ -141,6 +141,36 @@ void main() {
       expect(result.timedOut, isTrue);
     },
   );
+  test('confirmed replay barriers finish promptly and reach all consumers', () async {
+    final database = KalamSyncDatabase(NativeDatabase.memory());
+    addTearDown(database.close);
+    final transport = _OpenCatchUpTransport(
+      replay: true,
+      replayBoundary: true,
+    );
+    final applied = <int>[];
+    final result = await Kalam.catchUp(
+      url: 'https://db.example.com',
+      subject: 'user-a',
+      database: database,
+      transport: transport,
+      timeout: const Duration(seconds: 2),
+      consumers: [
+        for (final id in ['messages', 'notifications'])
+          KalamEventConsumer(
+            id: id,
+            sql: 'SELECT * FROM public.$id',
+            apply: (change) => applied.add(change.seq.value),
+          ),
+      ],
+    );
+    expect(transport.calls, ['messages', 'notifications']);
+    expect(applied, [1, 2, 1, 2]);
+    expect(result.hasMore, isFalse);
+    expect(result.timedOut, isFalse);
+    expect(result.remainingConsumerIds, isEmpty);
+  });
+
   test('an idle replay cannot starve later consumers', () async {
     final database = KalamSyncDatabase(NativeDatabase.memory());
     addTearDown(database.close);
@@ -545,7 +575,9 @@ final class _OpenCatchUpTransport implements KalamSyncTransport {
     this.replay = false,
     this.emitBoundary = true,
     this.markerFirst = false,
+    this.replayBoundary = false,
   });
+  final bool replayBoundary;
   final bool replay;
   final bool emitBoundary;
   final bool markerFirst;
@@ -597,7 +629,8 @@ final class _OpenCatchUpTransport implements KalamSyncTransport {
               changes: [],
               checkpoint: null,
               acknowledge: () async {},
-              snapshotComplete: true,
+              snapshotComplete: !replayBoundary,
+              replayComplete: replayBoundary,
             ),
           );
         }

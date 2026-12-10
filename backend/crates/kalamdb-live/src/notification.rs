@@ -784,19 +784,17 @@ fn dispatch_chunk(
     Ok(count)
 }
 
-fn dispatch_one(
-    handle: SubscriptionHandle,
+fn project_notification(
+    handle: &SubscriptionHandle,
     new_row: &Row,
     old_row: Option<&Row>,
     change_type: &ChangeType,
     pk_columns: &[String],
-    seq_value: Option<VersionId>,
-    delivery_timestamp_ms: u64,
-) -> Result<usize, LiveError> {
+) -> Result<Option<Arc<WireNotification>>, LiveError> {
     let Some((visible_change, payload_row, payload_old_row)) =
-        visible_change(&handle, change_type, new_row, old_row)
+        visible_change(handle, change_type, new_row, old_row)
     else {
-        return Ok(0);
+        return Ok(None);
     };
 
     let payload = Arc::new(build_shared_payload(
@@ -806,10 +804,26 @@ fn dispatch_one(
         pk_columns,
         &handle.projections,
     )?);
-    let notification = Arc::new(WireNotification {
+    Ok(Some(Arc::new(WireNotification {
         subscription_id: Arc::clone(&handle.subscription_id),
         payload,
-    });
+    })))
+}
+
+fn dispatch_one(
+    handle: SubscriptionHandle,
+    new_row: &Row,
+    old_row: Option<&Row>,
+    change_type: &ChangeType,
+    pk_columns: &[String],
+    seq_value: Option<VersionId>,
+    delivery_timestamp_ms: u64,
+) -> Result<usize, LiveError> {
+    let Some(notification) =
+        project_notification(&handle, new_row, old_row, change_type, pk_columns)?
+    else {
+        return Ok(0);
+    };
 
     Ok(usize::from(try_deliver(
         &handle,
@@ -817,6 +831,32 @@ fn dispatch_one(
         seq_value,
         delivery_timestamp_ms,
     )))
+}
+
+/// Project a bounded replay page with the same authorization, filter and
+/// delta implementation used by live delivery.
+pub(crate) fn project_resume_page(
+    handle: &SubscriptionHandle,
+    events: &[Arc<ChangeNotification>],
+) -> Result<Vec<Arc<WireNotification>>, LiveError> {
+    let mut notifications = Vec::with_capacity(events.len());
+    for event in events {
+        if handle.runtime_metadata.is_gapped() || extract_seq(event).is_none() {
+            return Err(LiveError::InvalidOperation(
+                "live delivery gap during replay page".into(),
+            ));
+        }
+        if let Some(notification) = project_notification(
+            handle,
+            &event.row_data,
+            event.old_data.as_ref(),
+            &event.change_type,
+            &event.pk_columns,
+        )? {
+            notifications.push(notification);
+        }
+    }
+    Ok(notifications)
 }
 
 /// Replay retained changes into a subscription that is still loading its snapshot.
