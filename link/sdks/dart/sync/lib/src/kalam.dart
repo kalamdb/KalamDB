@@ -13,6 +13,7 @@ import 'models/kalam_account_identity.dart';
 import 'models/kalam_catch_up_result.dart';
 import 'models/kalam_sync_state.dart';
 import 'store/kalam_sync_store.dart';
+import 'sync/kalam_batch_applier.dart';
 import 'sync/kalam_consume_context.dart';
 import 'sync/kalam_event_consumer.dart';
 import 'sync/kalam_sync_coordinator.dart';
@@ -24,15 +25,17 @@ import 'transport/kalam_remote_batch.dart';
 import 'transport/kalam_sync_transport.dart';
 
 typedef KalamTransportFactory = Future<KalamSyncTransport> Function();
-typedef KalamDatabaseConstructor =
-    GeneratedDatabase Function(QueryExecutor executor);
-typedef KalamExecutorOpener =
-    Future<QueryExecutor> Function(KalamAccountIdentity identity);
+typedef KalamDatabaseConstructor = GeneratedDatabase Function(
+  QueryExecutor executor,
+);
+typedef KalamExecutorOpener = Future<QueryExecutor> Function(
+  KalamAccountIdentity identity,
+);
 
 /// Selects how a bounded catch-up gets its initial data.
 enum KalamCatchUpMode {
-  /// Resume the event stream. The server may deliver replay after its snapshot
-  /// marker, so the deadline or row limit bounds this mode.
+  /// Resume the event stream until a confirmed replay barrier, row limit, or
+  /// deadline. A legacy server's snapshot marker is not a replay barrier.
   replay,
 
   /// Read a current-state snapshot, filtering rows by the local checkpoint.
@@ -134,6 +137,17 @@ final class Kalam {
     KalamTransportFactory? transportFactory,
     GeneratedDatabase? database,
   }) async {
+    if (rowLimit <= 0) throw ArgumentError.value(rowLimit, 'rowLimit');
+    if (timeout <= Duration.zero) throw ArgumentError.value(timeout, 'timeout');
+    if (transport != null && transportFactory != null) {
+      throw ArgumentError('Pass either a transport or a transport factory.');
+    }
+    final pendingConsumers = consumers.toList(growable: false);
+    if (pendingConsumers.map((consumer) => consumer.id).toSet().length !=
+        pendingConsumers.length) {
+      throw ArgumentError('Catch-up consumer IDs must be unique.');
+    }
+    final budget = Stopwatch()..start();
     if (transport == null && transportFactory == null) {
       await ensureInitialized();
     }
@@ -144,22 +158,24 @@ final class Kalam {
     );
     final ownedDatabase = database ?? await databaseFactory.open(identity);
     final ownsDatabase = database == null;
-    final ownsTransport = transport == null && transportFactory == null;
-    final activeTransport =
-        transport ??
-        (transportFactory != null
-            ? await transportFactory()
-            : KalamLinkTransport.deferred(
-                url: url,
-                authProvider: authProvider,
-                keepaliveInterval: keepaliveInterval,
-              ));
+    final ownsTransport = transport == null;
+    KalamSyncTransport? activeTransport;
+    KalamActionRunner? actions;
     try {
+      activeTransport =
+          transport ??
+          (transportFactory != null
+              ? await transportFactory()
+              : KalamLinkTransport.deferred(
+                  url: url,
+                  authProvider: authProvider,
+                  keepaliveInterval: keepaliveInterval,
+                ));
       final store = KalamSyncStore(ownedDatabase);
       final resolveClient = activeTransport is KalamLinkTransport
           ? activeTransport.ensureClient
           : null;
-      final actions = KalamActionRunner(
+      actions = KalamActionRunner(
         accountKey: identity.accountKey,
         store: store,
         registry: KalamActionRegistry.of(actionDefinitions),
@@ -169,14 +185,28 @@ final class Kalam {
       var hasMore = false;
       var timedOut = false;
       final appliedByConsumer = <String, int>{};
-      final deadline = DateTime.now().add(timeout);
+      final remainingConsumers = <String>[];
       final context = KalamConsumeContext(actions: actions);
 
-      for (final consumer in consumers) {
-        if (DateTime.now().isAfter(deadline)) {
+      for (var index = 0; index < pendingConsumers.length; index++) {
+        final consumer = pendingConsumers[index];
+        final elapsed = budget.elapsed;
+        final remaining = timeout - elapsed;
+        if (remaining <= Duration.zero) {
           timedOut = true;
+          hasMore = true;
+          remainingConsumers.addAll(
+            pendingConsumers.skip(index).map((item) => item.id),
+          );
           break;
         }
+        // Until every server supports an explicit replay-end barrier, an
+        // otherwise healthy idle replay may last until its deadline. Reserve
+        // a fair share for each remaining consumer without opening a socket
+        // or buffering a stream per consumer.
+        final slots = pendingConsumers.length - index;
+        final deadline = elapsed +
+            Duration(microseconds: max(1, remaining.inMicroseconds ~/ slots));
         final result = await _catchUpConsumer(
           accountKey: identity.accountKey,
           store: store,
@@ -184,16 +214,20 @@ final class Kalam {
           consumer: consumer,
           context: context,
           rowLimit: rowLimit,
-          deadline: deadline,
+          budget: budget,
+          timeout: deadline,
           mode: mode,
         );
         appliedByConsumer[consumer.id] = result.applied;
         appliedCount += result.applied;
-        if (result.hasMore) hasMore = true;
+        if (result.hasMore) {
+          hasMore = true;
+          remainingConsumers.add(consumer.id);
+        }
         if (result.timedOut) timedOut = true;
       }
 
-      if (flushOutbox) {
+      if (flushOutbox && !timedOut && budget.elapsed < timeout) {
         await actions.flush();
       }
 
@@ -201,11 +235,19 @@ final class Kalam {
         appliedCount: appliedCount,
         hasMore: hasMore,
         timedOut: timedOut,
-        appliedByConsumer: appliedByConsumer,
+        appliedByConsumer: Map.unmodifiable(appliedByConsumer),
+        remainingConsumerIds: List.unmodifiable(remainingConsumers),
       );
     } finally {
-      if (ownsTransport) await activeTransport.dispose();
-      if (ownsDatabase) await ownedDatabase.close();
+      try {
+        await actions?.dispose();
+      } finally {
+        try {
+          if (ownsTransport) await activeTransport?.dispose();
+        } finally {
+          if (ownsDatabase) await ownedDatabase.close();
+        }
+      }
     }
   }
 
@@ -376,32 +418,45 @@ Future<_CatchUpConsumerResult> _catchUpConsumer({
   required KalamEventConsumer consumer,
   required KalamConsumeContext context,
   required int rowLimit,
-  required DateTime deadline,
+  required Stopwatch budget,
+  required Duration timeout,
   required KalamCatchUpMode mode,
 }) async {
   final checkpoint = await store.readCheckpoint(
     accountKey: accountKey,
     subscriptionId: consumer.id,
   );
-  final remaining = deadline.difference(DateTime.now());
-  if (remaining.isNegative) {
+  final remaining = timeout - budget.elapsed;
+  if (remaining <= Duration.zero) {
     return const _CatchUpConsumerResult(
       applied: 0,
-      hasMore: false,
+      hasMore: true,
       timedOut: true,
     );
   }
 
   final batchSize = min(consumer.batchSize ?? rowLimit, rowLimit);
+  bool isComplete(KalamRemoteBatch batch) => switch (mode) {
+    KalamCatchUpMode.replay => batch.replayComplete,
+    KalamCatchUpMode.snapshot => batch.snapshotComplete,
+  };
+  if (batchSize <= 0) throw ArgumentError.value(batchSize, 'batchSize');
   var applied = 0;
   var hasMore = false;
   var timedOut = false;
   final done = Completer<void>();
   late final StreamSubscription<KalamRemoteBatch> subscription;
   Completer<void>? inFlight;
+  var stopped = false;
+  Future<void>? cancellation;
+
+  Future<void> cancel() {
+    stopped = true;
+    return cancellation ??= subscription.cancel();
+  }
 
   Future<void> stop() async {
-    await subscription.cancel();
+    await cancel();
     if (!done.isCompleted) done.complete();
   }
 
@@ -415,65 +470,51 @@ Future<_CatchUpConsumerResult> _catchUpConsumer({
       )
       .listen(
         (batch) async {
+          if (stopped) return;
           subscription.pause();
           final work = Completer<void>();
           inFlight = work;
           try {
-            final committed = await store.readCheckpoint(
+            applied += await applyKalamBatch(
               accountKey: accountKey,
-              subscriptionId: consumer.id,
+              store: store,
+              consumer: consumer,
+              context: context,
+              batch: batch,
+              // A final committed page needs no ACK on a socket we are about
+              // to close. Avoid requesting another page only to discard it.
+              shouldAcknowledge: (count) =>
+                  !stopped &&
+                  budget.elapsed < timeout &&
+                  applied + count < rowLimit &&
+                  !isComplete(batch),
             );
-            final changes = batch.changes.toList(growable: false)
-              ..sort((first, second) => first.seq.compareTo(second.seq));
-            final checkpointSeq = batch.checkpoint;
-            if (checkpointSeq != null) {
-              var count = 0;
-              await store.applyAndCheckpoint(
-                accountKey: accountKey,
-                subscriptionId: consumer.id,
-                seq: checkpointSeq,
-                apply: () async {
-                  var appliedThrough = committed?.seq;
-                  for (final change in changes) {
-                    if (appliedThrough != null &&
-                        change.seq <= appliedThrough) {
-                      continue;
-                    }
-                    await consumer.handle(change, context);
-                    appliedThrough = change.seq;
-                    count++;
-                  }
-                  return null;
-                },
-              );
-              applied += count;
-              await batch.acknowledge();
-              if (applied >= rowLimit) {
-                hasMore = true;
-                await stop();
-                return;
-              }
-            } else {
-              await batch.acknowledge();
+            if (isComplete(batch)) {
+              await stop();
+              return;
             }
-            if (mode == KalamCatchUpMode.snapshot && batch.snapshotComplete) {
+            if (applied >= rowLimit) {
+              hasMore = true;
               await stop();
               return;
             }
           } catch (error, stackTrace) {
+            stopped = true;
             if (!done.isCompleted) done.completeError(error, stackTrace);
-            await subscription.cancel();
             return;
           } finally {
             work.complete();
           }
-          if (!done.isCompleted) subscription.resume();
+          if (!stopped && !done.isCompleted) subscription.resume();
         },
         onError: (Object error, StackTrace stackTrace) {
           if (!done.isCompleted) done.completeError(error, stackTrace);
         },
         onDone: () {
-          if (!done.isCompleted) done.complete();
+          if (!done.isCompleted) {
+            hasMore = true;
+            done.complete();
+          }
         },
         cancelOnError: true,
       );
@@ -482,9 +523,13 @@ Future<_CatchUpConsumerResult> _catchUpConsumer({
     await done.future.timeout(remaining);
   } on TimeoutException {
     timedOut = true;
-    await subscription.cancel();
+    hasMore = true;
   } finally {
-    await inFlight?.future;
+    try {
+      await cancel();
+    } finally {
+      await inFlight?.future;
+    }
   }
 
   return _CatchUpConsumerResult(

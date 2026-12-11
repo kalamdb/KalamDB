@@ -99,30 +99,6 @@ async fn create_test_app_context() -> (Arc<AppContext>, TestDb) {
 }
 
 #[tokio::test]
-#[ignore = "Requires Raft for CREATE SCHEMA"]
-async fn test_typed_handler_create_namespace() {
-    let (app_ctx, _test_db) = create_test_app_context().await;
-    let executor = create_executor(Arc::clone(&app_ctx));
-    let exec_ctx =
-        ExecutionContext::new(UserId::from("admin"), Role::Dba, app_ctx.base_session_context());
-
-    // Test CREATE SCHEMA with typed handler
-    let namespace = format!("integration_test_ns_{}", std::process::id());
-    let sql = format!("CREATE SCHEMA {}", namespace);
-    let result = executor.execute(&sql, &exec_ctx, vec![]).await;
-
-    assert!(result.is_ok(), "CREATE SCHEMA should succeed");
-
-    match result.unwrap() {
-        ExecutionResult::Success { message } => {
-            assert!(message.contains(&namespace));
-            assert!(message.contains("created successfully"));
-        },
-        _ => panic!("Expected Success result"),
-    }
-}
-
-#[tokio::test]
 async fn test_typed_handler_authorization() {
     let (app_ctx, _temp_dir) = create_test_app_context().await;
     let executor = create_executor(Arc::clone(&app_ctx));

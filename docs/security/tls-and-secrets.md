@@ -105,17 +105,17 @@ If these are missing, startup/config validation fails.
 
 ## 5) Secret generation and storage
 
-### Generate a strong JWT secret
+### JWT signing secret
+
+Leave `auth.jwt_secret` as `auto` for a single node. The first start writes `{data_path}/secrets/jwt.key` and later starts reuse that file. The secret is not printed.
+
+Set an explicit secret when a cluster or an external secret store must share one value:
 
 ```bash
-openssl rand -base64 32
+export KALAMDB_JWT_SECRET="$(openssl rand -base64 32)"
 ```
 
-### Set via environment variable
-
-```bash
-export KALAMDB_JWT_SECRET="<your-random-secret>"
-```
+`KALAMDB_JWT_SECRET` overrides `auto`. An explicit value must be at least 32 characters. Cluster nodes refuse to start until they all receive the same explicit secret.
 
 ### Useful security env overrides
 

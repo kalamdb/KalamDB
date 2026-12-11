@@ -172,7 +172,6 @@ fn start_user_table_import_sync(
         let form = multipart::Form::new()
             .text("namespace_id", namespace)
             .text("table_name", table)
-            .text("table_type", "user")
             .text("user_id", username)
             .part(
                 "file",

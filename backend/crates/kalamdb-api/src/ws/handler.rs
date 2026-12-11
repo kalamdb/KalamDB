@@ -118,6 +118,7 @@ pub async fn websocket_handler(
             if let Some(pending) = pending_auth {
                 pending.auth_task.abort();
             }
+            connection_registry.unregister_connection(&connection_id);
             return Err(error);
         },
     };

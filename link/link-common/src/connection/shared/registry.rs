@@ -8,10 +8,12 @@ use tokio::{
     time::Instant as TokioInstant,
 };
 
+pub(super) use super::pending_next_batch::PendingNextBatch;
+
 use crate::{
     connection::FAR_FUTURE,
     error::Result,
-    models::{SubscriptionInfo, SubscriptionOptions},
+    models::{SubscriptionAckMode, SubscriptionInfo, SubscriptionOptions},
     realtime::resume_timeout,
     seq_tracking,
     subscription::{final_resume_seq, SubscriptionDelivery},
@@ -188,9 +190,9 @@ pub(super) fn effective_entry_seq(entry: &SubEntry) -> Option<crate::VersionId> 
     final_resume_seq(entry.last_seq_id, entry.consumed_seq_id)
 }
 
-pub(super) fn forget_resume_cursor(entry: &mut SubEntry, resume_cache: &ResumeCache, id: &str) {
-    entry.last_seq_id = None;
-    entry.consumed_seq_id = None;
+/// Clear the wire resume token while keeping the local consumed cursor for
+/// client-side dedupe of a restarted snapshot.
+pub(super) fn clear_wire_resume_token(entry: &mut SubEntry, resume_cache: &ResumeCache, id: &str) {
     entry.options.from = None;
     entry.options.version_domain = None;
     resume_cache.forget(id, &entry.sql);
@@ -210,10 +212,10 @@ pub(super) fn merge_resume_from(
     // same SQL is a fresh snapshot, so rows written while disconnected stay visible.
     let inherited_seq = inherited.and_then(|cursor| cursor.seq);
     let effective_from = match options.from {
-        Some(explicit) => Some(match inherited_seq {
-            Some(cached) => explicit.max(cached),
-            None => explicit,
-        }),
+        // A caller's durable checkpoint is authoritative. Another consumer of
+        // the same SQL (or a previous in-memory session) can be further ahead
+        // without having committed any work to this consumer's local store.
+        Some(explicit) => Some(explicit),
         None if inherited.is_some_and(|cursor| cursor.same_subscription) => inherited_seq,
         None => None,
     };
@@ -247,6 +249,7 @@ pub(super) fn register_subscription_entry(
     sql: String,
     mut options: SubscriptionOptions,
     request_initial_data: bool,
+    ack_mode: SubscriptionAckMode,
     event_tx: mpsc::Sender<SubscriptionDelivery>,
     result_tx: SubscriptionReadySender,
 ) -> (u64, Option<crate::VersionId>) {
@@ -265,9 +268,14 @@ pub(super) fn register_subscription_entry(
             last_seq_id: effective_from,
             consumed_seq_id: effective_from,
             batch_seq_id: None,
+            replaying: false,
+            replay_page_last_seq: None,
+            ack_mode,
+            pending_next_batch: None,
             is_loading: true,
             generation,
             snapshot_epoch: 0,
+            snapshot_reset_pending: false,
             created_at_ms: now_ms(),
             last_event_time_ms: None,
             pending_result_tx: Some(result_tx),
@@ -316,6 +324,26 @@ pub(super) fn advance_entry_progress(
         seq_tracking::advance_seq(&mut entry.last_seq_id, seq_id);
     }
     entry.last_event_time_ms = Some(now_ms());
+}
+
+pub(super) fn take_acknowledged_next_batch(
+    entry: &mut SubEntry,
+    generation: u64,
+    snapshot_epoch: u64,
+    seq_id: crate::VersionId,
+) -> Option<PendingNextBatch> {
+    if entry.generation != generation || entry.snapshot_epoch != snapshot_epoch {
+        return None;
+    }
+    if entry
+        .pending_next_batch
+        .as_ref()
+        .is_some_and(|pending| pending.acknowledge_seq == seq_id)
+    {
+        entry.pending_next_batch.take()
+    } else {
+        None
+    }
 }
 
 pub(super) fn startup_deadline(timeouts: &KalamLinkTimeouts) -> Option<TokioInstant> {
@@ -399,6 +427,7 @@ pub(super) enum ConnCmd {
         sql: String,
         options: SubscriptionOptions,
         request_initial_data: bool,
+        ack_mode: SubscriptionAckMode,
         event_tx: mpsc::Sender<SubscriptionDelivery>,
         result_tx: SubscriptionReadySender,
     },
@@ -429,9 +458,14 @@ pub(super) struct SubEntry {
     pub(super) last_seq_id: Option<crate::VersionId>,
     pub(super) consumed_seq_id: Option<crate::VersionId>,
     pub(super) batch_seq_id: Option<crate::VersionId>,
+    pub(super) replaying: bool,
+    pub(super) replay_page_last_seq: Option<crate::VersionId>,
+    pub(super) ack_mode: SubscriptionAckMode,
+    pub(super) pending_next_batch: Option<PendingNextBatch>,
     pub(super) is_loading: bool,
     pub(super) generation: u64,
     pub(super) snapshot_epoch: u64,
+    pub(super) snapshot_reset_pending: bool,
     pub(super) created_at_ms: u64,
     pub(super) last_event_time_ms: Option<u64>,
     pub(super) pending_result_tx: Option<SubscriptionReadySender>,

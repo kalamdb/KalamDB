@@ -384,9 +384,17 @@ fn take_pending(pending: &mut VecDeque<BufferedNotification>) -> Vec<BufferedNot
     drained
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ReplayWindow {
+    pub(crate) generation: u64,
+    pub(crate) through: VersionId,
+    pub(crate) next_after: Option<VersionId>,
+}
+
 /// Optional initial-load state for subscriptions that fetch a snapshot.
 #[derive(Debug, Clone)]
 pub struct InitialLoadState {
+    pub(crate) replay: Option<ReplayWindow>,
     /// Batch size for initial data loading
     pub batch_size: usize,
     /// Snapshot boundary VersionId for consistent batch loading
@@ -695,6 +703,26 @@ impl ConnectionState {
                 initial_load.snapshot_end_seq = snapshot_end_seq;
                 initial_load.snapshot_end_commit_seq = snapshot_end_commit_seq;
                 initial_load.flow_control.set_snapshot_end_seq(snapshot_end_seq);
+            }
+        }
+    }
+
+    pub(crate) fn set_replay_window(
+        &self,
+        subscription_id: &str,
+        generation: u64,
+        through: VersionId,
+        next_after: Option<VersionId>,
+    ) {
+        if let Some(sub) = self.subscriptions.write().get_mut(subscription_id) {
+            if let Some(load) = sub.initial_load.as_mut() {
+                load.replay = Some(ReplayWindow {
+                    generation,
+                    through,
+                    next_after,
+                });
+                load.snapshot_end_seq = Some(through);
+                load.flow_control.set_snapshot_end_seq(Some(through));
             }
         }
     }

@@ -96,7 +96,7 @@ export class KalamClient {
      */
     delete(table_name: string, row_id: string): Promise<void>;
     /**
-     * Disconnect from KalamDB server (T046, T063E)
+     * Disconnect the WebSocket and end its subscriptions.
      */
     disconnect(): Promise<void>;
     /**
@@ -146,10 +146,7 @@ export class KalamClient {
      */
     insert(table_name: string, data: string): Promise<string>;
     /**
-     * Check if client is currently connected (T047)
-     *
-     * # Returns
-     * true if WebSocket connection is active, false otherwise
+     * Whether the socket is authenticated and its subscriptions have resumed.
      */
     isConnected(): boolean;
     /**
@@ -647,12 +644,12 @@ export interface InitOutput {
     readonly wasmtimestampformatter_formatRelative: (a: number, b: number, c: number) => void;
     readonly wasmtimestampformatter_new: () => number;
     readonly wasmtimestampformatter_withFormat: (a: number, b: number, c: number) => void;
-    readonly __wasm_bindgen_func_elem_1987: (a: number, b: number, c: number, d: any) => void;
-    readonly __wasm_bindgen_func_elem_1989: (a: number, b: number, c: any, d: any) => void;
-    readonly __wasm_bindgen_func_elem_656: (a: number, b: number, c: any) => void;
-    readonly __wasm_bindgen_func_elem_656_53: (a: number, b: number, c: any) => void;
-    readonly __wasm_bindgen_func_elem_656_54: (a: number, b: number, c: any) => void;
-    readonly __wasm_bindgen_func_elem_655: (a: number, b: number) => void;
+    readonly __wasm_bindgen_func_elem_1989: (a: number, b: number, c: number, d: any) => void;
+    readonly __wasm_bindgen_func_elem_1991: (a: number, b: number, c: any, d: any) => void;
+    readonly __wasm_bindgen_func_elem_690: (a: number, b: number, c: any) => void;
+    readonly __wasm_bindgen_func_elem_690_53: (a: number, b: number, c: any) => void;
+    readonly __wasm_bindgen_func_elem_690_54: (a: number, b: number, c: any) => void;
+    readonly __wasm_bindgen_func_elem_689: (a: number, b: number) => void;
     readonly __wbindgen_export: (a: number) => void;
     readonly __wbindgen_export2: () => number;
     readonly __wbindgen_externrefs: WebAssembly.Table;

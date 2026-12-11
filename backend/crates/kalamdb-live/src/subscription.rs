@@ -131,6 +131,7 @@ impl SubscriptionService {
             filter_expr: filter_expr_arc.clone(),
             projections: projections_arc.clone(),
             initial_load: flow_control.as_ref().map(|flow_control| InitialLoadState {
+                replay: None,
                 batch_size,
                 snapshot_end_seq: None,
                 snapshot_end_commit_seq: None,

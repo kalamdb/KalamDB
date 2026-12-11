@@ -1,0 +1,159 @@
+name: Sync reliability
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - 'hotfixes/current'
+      - main
+    paths:
+      - 'backend/crates/kalamdb-live/**'
+      - 'backend/crates/kalamdb-api/**'
+      - 'backend/crates/kalamdb-commons/**'
+      - 'backend/crates/kalamdb-serialization/**'
+      - 'link/sdks/dart/link/**'
+      - 'link/sdks/dart/sync/**'
+      - 'link/link-common/**'
+      - 'link/kalam-link-dart/**'
+      - '.github/workflows/sync-reliability.yml'
+  pull_request:
+    paths:
+      - 'backend/crates/kalamdb-live/**'
+      - 'backend/crates/kalamdb-api/**'
+      - 'backend/crates/kalamdb-commons/**'
+      - 'backend/crates/kalamdb-serialization/**'
+      - 'link/kalam-link-dart/**'
+      - 'link/sdks/dart/link/**'
+      - 'link/sdks/dart/sync/**'
+      - 'link/link-common/**'
+      - '.github/workflows/sync-reliability.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-reliability-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  FLUTTER_SUPPRESS_ANALYTICS: 'true'
+  RUST_VERSION: '1.99.1'
+
+jobs:
+  rust-protocol:
+    name: Rust shared WS resume/replay
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Install nextest
+        uses: taiki-e/install-action@nextest
+      - name: Shared protocol reliability (link-common)
+        run: |
+          cargo nextest run -p link-common --features tokio-runtime -- \
+            reliability \
+            socket_pagination \
+            explicit_cursor_expiry \
+            full_delivery_buffer \
+            full_queue_expiry
+
+  dart:
+    name: Dart sync interruption regressions
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Test bridge lifecycle without a native library
+        working-directory: link/sdks/dart/link
+        run: |
+          flutter pub get
+          flutter test test/subscription_stream_test.dart test/models_test.dart
+      - name: Use the checked-out SDK for sync tests
+        working-directory: link/sdks/dart/sync
+        run: |
+          cat > pubspec_overrides.yaml <<'YAML'
+          dependency_overrides:
+            kalam_link:
+              path: ../link
+          YAML
+          flutter pub get
+      - name: Test durable application and catch-up
+        working-directory: link/sdks/dart/sync
+        run: |
+          flutter test \
+            test/reliability \
+            test/sync/kalam_batch_applier_test.dart \
+            test/sync/kalam_catch_up_test.dart \
+            test/sync/kalam_sync_coordinator_test.dart \
+            test/transport/kalam_link_transport_test.dart \
+            test/store/durability_regression_test.dart \
+            test/store/kalam_sync_store_test.dart
+      - name: Test native bridge pause and reconnect helpers
+        working-directory: link/sdks/dart/link
+        run: |
+          flutter test \
+            test/subscription_stream_test.dart \
+            test/reconnect_transport_test.dart
+
+  native:
+    name: Rust replay protocol and acknowledgement regressions
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_SPLIT_DEBUGINFO: 'off'
+      CARGO_PROFILE_DEV_SPLIT_DEBUGINFO: 'off'
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.99.1'
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: sync-native
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang libclang-dev pkg-config libssl-dev
+      - name: Test shared Rust routing and wire codec
+        run: |
+          cargo test --locked -p link-common --features tokio-runtime --lib
+          cargo test --locked -p kalamdb-serialization --lib ws_domain
+          cargo check --locked -p kalam-link-dart
+
+  server:
+    name: Server replay history and API
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_SPLIT_DEBUGINFO: 'off'
+      CARGO_PROFILE_DEV_SPLIT_DEBUGINFO: 'off'
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.99.1'
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: sync-server
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang libclang-dev pkg-config libssl-dev
+      - name: Test replay history and validate the WebSocket API
+        run: |
+          cargo test --locked -p kalamdb-live --lib
+          cargo check --locked -p kalamdb-api

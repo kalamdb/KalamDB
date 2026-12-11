@@ -5,6 +5,11 @@
 host = "0.0.0.0"
 port = 2900
 
+[auth]
+# auto writes /data/secrets/jwt.key on first start and reuses it.
+# Set KALAMDB_JWT_SECRET to share one secret across cluster nodes.
+jwt_secret = "auto"
+
 [storage]
 data_path = "/data"
 

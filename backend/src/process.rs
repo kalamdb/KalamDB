@@ -15,19 +15,11 @@ use log::info;
 
 use crate::{
     http_server::effective_max_blocking_threads,
+    jwt_secret::{report_jwt_secret, resolve_jwt_secret},
     lifecycle::{bootstrap, run},
     logging,
     startup::configure_auth_runtime,
 };
-
-const INSECURE_JWT_SECRETS: &[&str] = &[
-    "CHANGE_ME_IN_PRODUCTION",
-    "kalamdb-dev-secret-key-change-in-production",
-    "your-secret-key-at-least-32-chars-change-me-in-production",
-    "test",
-    "secret",
-    "password",
-];
 
 #[derive(Debug)]
 enum StartupCommand {
@@ -254,33 +246,14 @@ fn resolve_tokio_worker_threads(config: &ServerConfig) -> usize {
         .unwrap_or_else(|| num_cpus::get().min(4))
 }
 
-fn validate_jwt_secret(host: &str, secret: &str) -> Result<()> {
-    let insecure = secret.len() < 32 || INSECURE_JWT_SECRETS.contains(&secret);
-    if !insecure {
-        return Ok(());
-    }
-
-    let localhost = matches!(host, "127.0.0.1" | "localhost" | "::1");
-    if localhost {
-        eprintln!(
-            "⚠️  Insecure JWT secret allowed for localhost development only; configure at least \
-             32 random characters before non-local deployment"
-        );
-        return Ok(());
-    }
-
-    Err(anyhow!(
-        "refusing to start with an insecure JWT secret on non-local address '{host}'"
-    ))
-}
-
 async fn start_server(
-    config: ServerConfig,
+    mut config: ServerConfig,
     worker_threads: usize,
     max_blocking_threads: usize,
 ) -> Result<()> {
     let main_start = std::time::Instant::now();
-    validate_jwt_secret(&config.server.host, &config.auth.jwt_secret)?;
+    let jwt_secret = resolve_jwt_secret(&mut config)?;
+    report_jwt_secret(&jwt_secret);
     configure_auth_runtime(&config)?;
 
     let log_extension = if config.logging.format.eq_ignore_ascii_case("json") {
@@ -324,7 +297,7 @@ impl Drop for TelemetryGuard {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_startup_command, validate_jwt_secret, StartupCommand};
+    use super::{parse_startup_command, StartupCommand};
 
     #[test]
     fn parses_version_flag_before_config_resolution() {
@@ -346,24 +319,5 @@ mod tests {
     fn rejects_unknown_flags() {
         let error = parse_startup_command(["kalamdb-server", "--bogus"]).unwrap_err();
         assert!(error.to_string().contains("Unknown option '--bogus'"));
-    }
-
-    #[test]
-    fn rejects_insecure_jwt_secret_on_non_local_bind() {
-        let error = validate_jwt_secret("0.0.0.0", "secret").unwrap_err();
-
-        assert!(error.to_string().contains("insecure JWT secret"));
-    }
-
-    #[test]
-    fn accepts_operator_jwt_secret_on_non_local_bind() {
-        validate_jwt_secret("0.0.0.0", "operator-generated-unique-jwt-secret-32plus")
-            .expect("a sufficiently long operator secret should be accepted");
-    }
-
-    #[test]
-    fn allows_insecure_jwt_secret_for_local_development() {
-        validate_jwt_secret("127.0.0.1", "secret")
-            .expect("localhost development should retain the insecure-secret exception");
     }
 }

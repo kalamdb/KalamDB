@@ -177,7 +177,7 @@ default_query_limit = 50
 
 [logging]
 # Log level: error, warn, info, debug, trace (default: info)
-level = "debug"
+level = "info"
 
 # Directory for server and slow-query log files (default: "./logs")
 # Procedure invocation/V8 logs live under {data_path}/functions/runtime/<procedure>/logs/
@@ -354,9 +354,10 @@ heartbeat_interval_secs = 15
 
 [auth]
 # JWT configuration (session tokens for local login, OIDC exchange, and API bearer auth)
-# This placeholder is rejected while the server binds beyond localhost.
-# Set KALAMDB_JWT_SECRET to a unique random value of at least 32 characters.
-jwt_secret = "CHANGE_ME_IN_PRODUCTION"
+# auto generates secrets/jwt.key under storage.data_path on first start and reuses it.
+# KALAMDB_JWT_SECRET or any other explicit value must be at least 32 characters.
+# Cluster nodes need the same explicit secret; they do not generate one.
+jwt_secret = "auto"
 
 # Trusted JWT issuers for internal KalamDB tokens and the configured OIDC provider.
 # Local Dex/testcontainer-compatible development issuer:

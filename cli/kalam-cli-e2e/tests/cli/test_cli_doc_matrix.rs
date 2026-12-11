@@ -551,7 +551,6 @@ fn test_docs_matrix_has_execution_tests_for_documented_flags_and_commands() {
     let test_sources = concat!(
         include_str!("test_cli.rs"),
         include_str!("test_cli_auth.rs"),
-        include_str!("test_cli_auth_admin.rs"),
         include_str!("test_cli_doc_matrix.rs"),
         include_str!("../../../src/args.rs"),
         include_str!("../users/test_admin.rs"),

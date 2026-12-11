@@ -34,15 +34,28 @@ impl AtomicRateWindow {
     /// does not block. A later call in the same window is the one that is refused.
     #[inline]
     pub fn try_acquire(&self) -> bool {
+        self.try_acquire_many(1)
+    }
+
+    /// Record `amount` hits atomically when the current window has enough room.
+    ///
+    /// Returns `false` without consuming capacity when the complete amount does
+    /// not fit in the current window.
+    #[inline]
+    pub fn try_acquire_many(&self, amount: u32) -> bool {
+        if amount == 0 {
+            return true;
+        }
+
         self.roll_window();
         let mut used = self.used.load(Ordering::Relaxed);
         loop {
-            if used >= self.limit {
-                return false;
-            }
-            let Some(next) = used.checked_add(1) else {
+            let Some(next) = used.checked_add(amount) else {
                 return false;
             };
+            if next > self.limit {
+                return false;
+            }
             match self
                 .used
                 .compare_exchange_weak(used, next, Ordering::Relaxed, Ordering::Relaxed)

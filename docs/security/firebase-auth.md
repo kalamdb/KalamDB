@@ -8,7 +8,7 @@ Configure the Firebase project issuer and client values under `[auth.oidc]`:
 
 ```toml
 [auth]
-jwt_secret = "replace-with-a-strong-random-secret-at-least-32-chars"
+jwt_secret = "auto"
 jwt_trusted_issuers = "kalamdb,https://securetoken.google.com/my-project-id"
 jwt_expiry_hours = 24
 allow_remote_setup = false

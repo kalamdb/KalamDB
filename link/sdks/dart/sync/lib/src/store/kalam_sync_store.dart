@@ -448,6 +448,21 @@ final class KalamSyncStore {
     required String subscriptionId,
     required VersionId seq,
     required FutureOr<Object?> Function() apply,
+  }) => applyAndCheckpointWithCurrent(
+    accountKey: accountKey,
+    subscriptionId: subscriptionId,
+    seq: seq,
+    apply: (_) => apply(),
+  );
+
+  /// Like [applyAndCheckpoint], but passes the checkpoint read in the same
+  /// write transaction to the projector. Batch consumers need not query it
+  /// a second time, and cannot accidentally use a stale pre-transaction read.
+  Future<bool> applyAndCheckpointWithCurrent({
+    required String accountKey,
+    required String subscriptionId,
+    required VersionId seq,
+    required FutureOr<Object?> Function(KalamCheckpoint? current) apply,
   }) {
     return database.transaction(() async {
       final current = await readCheckpoint(
@@ -456,7 +471,7 @@ final class KalamSyncStore {
       );
       if (current != null && current.seq >= seq) return false;
 
-      await apply();
+      await apply(current);
       final now = _clock();
       await database
           .into(_tables.kalamCheckpoints)

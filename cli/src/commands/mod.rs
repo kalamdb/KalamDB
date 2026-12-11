@@ -154,6 +154,9 @@ async fn run_pre_session_command(
 pub async fn handle_early_commands(cli: &Cli) -> Result<bool> {
     match &cli.subcommand {
         Some(CliCommand::Version) => {
+            if !cli.agent && !cli.json && !cli.csv {
+                kalam_cli::terminal_ui::print_command_header("version", !cli.no_color);
+            }
             println!("{}", crate::args::version_report());
             Ok(true)
         },

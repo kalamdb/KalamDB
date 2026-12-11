@@ -2,6 +2,10 @@
 
 KalamDB CLI for projects, SQL, development, and deployment.
 
+## Terminal design
+
+Human output shares one presentation layer: a compact `◆ kalam <command>` header, `❯` input prompts, and semantic status marks (`✓`, `✗`, `!`, `⠋`). SQL results keep their boxed grid. `--agent`, `--json`, and `--csv` stay free of that chrome. `KALAM_ASCII=1` switches glyphs without turning color off. See [DESIGN.md](DESIGN.md).
+
 ## Features
 
 - 🎯 **Interactive SQL Execution** - Execute queries with instant results

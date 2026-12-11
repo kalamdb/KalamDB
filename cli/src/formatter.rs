@@ -74,9 +74,14 @@ impl OutputFormatter {
         }
     }
 
+    /// Display width in Unicode scalar values. Box borders use this, not bytes.
+    fn display_width(value: &str) -> usize {
+        value.chars().count()
+    }
+
     /// Truncate a string to max width with ellipsis
     fn truncate_value(value: &str, max_width: usize) -> String {
-        if value.len() <= max_width {
+        if Self::display_width(value) <= max_width {
             value.to_string()
         } else if max_width <= 3 {
             value.chars().take(max_width).collect()
@@ -169,19 +174,19 @@ impl OutputFormatter {
         }
 
         let plan_type_header = &columns[0];
-        let mut plan_type_width = plan_type_header.len();
+        let mut plan_type_width = Self::display_width(plan_type_header);
         for row in &display_rows {
-            plan_type_width = plan_type_width.max(row.plan_type.len());
+            plan_type_width = plan_type_width.max(Self::display_width(&row.plan_type));
         }
 
         let border_padding = 7; // two columns: "│ " + " │" + separator between cols
         let available_for_plan = terminal_width.saturating_sub(border_padding + plan_type_width);
         let mut plan_width = display_rows
             .iter()
-            .map(|row| row.plan_line.len())
+            .map(|row| Self::display_width(&row.plan_line))
             .max()
-            .unwrap_or(columns[1].len());
-        plan_width = plan_width.max(columns[1].len());
+            .unwrap_or_else(|| Self::display_width(&columns[1]));
+        plan_width = plan_width.max(Self::display_width(&columns[1]));
         if available_for_plan >= MIN_COLUMN_WIDTH {
             plan_width = plan_width.min(available_for_plan);
         }
@@ -228,7 +233,7 @@ impl OutputFormatter {
             output.push(' ');
             output.push('│');
             output.push(' ');
-            let plan_cell = if row.plan_line.len() <= col_widths[1] {
+            let plan_cell = if Self::display_width(&row.plan_line) <= col_widths[1] {
                 row.plan_line.clone()
             } else {
                 Self::truncate_value(&row.plan_line, col_widths[1])
@@ -312,7 +317,8 @@ impl OutputFormatter {
             // Precompute string values once to avoid double formatting
             // Rows are now arrays of values ordered by schema index
             let mut string_rows: Vec<Vec<String>> = Vec::with_capacity(rows.len());
-            let mut col_widths: Vec<usize> = columns.iter().map(|c| c.len()).collect();
+            let mut col_widths: Vec<usize> =
+                columns.iter().map(|column| Self::display_width(column)).collect();
             for row in rows {
                 let mut srow: Vec<String> = Vec::with_capacity(columns.len());
                 for (i, _col) in columns.iter().enumerate() {
@@ -321,7 +327,7 @@ impl OutputFormatter {
                         .get(i)
                         .map(|v| self.format_json_value_with_type(v, data_type))
                         .unwrap_or_else(|| "NULL".to_string());
-                    col_widths[i] = col_widths[i].max(value.len());
+                    col_widths[i] = col_widths[i].max(Self::display_width(&value));
                     srow.push(value);
                 }
                 string_rows.push(srow);
@@ -867,5 +873,14 @@ mod tests {
 
         let output = formatter.format_response(&response).unwrap();
         assert!(output.contains("(1 row)\n\nAs: alice\nTook: 2.146 ms"));
+        assert!(output.contains('┌') && output.contains('│') && output.contains('└'));
+        assert!(output.contains('├') && output.contains('┤'));
+    }
+
+    #[test]
+    fn table_width_uses_characters_so_unicode_stays_inside_the_grid() {
+        assert_eq!(OutputFormatter::display_width("héllo"), 5);
+        assert_eq!(OutputFormatter::display_width("héllo"), "héllo".chars().count());
+        assert!(OutputFormatter::display_width("héllo") < "héllo".len());
     }
 }

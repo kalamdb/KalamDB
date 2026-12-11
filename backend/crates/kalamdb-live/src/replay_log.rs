@@ -7,14 +7,18 @@
 
 use std::{
     collections::{HashMap, VecDeque},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
 };
 
 use datafusion_common::ScalarValue;
 use kalamdb_commons::{
     constants::SystemColumnNames,
+    conversions::estimate_scalar_value_size,
     ids::{VersionDomain, VersionId},
-    models::{TableId, UserId},
+    models::{rows::Row, TableId, UserId},
     websocket::ChangeNotification,
 };
 use parking_lot::Mutex;
@@ -25,6 +29,36 @@ const MAX_EVENTS_PER_SCOPE: usize = 16_384;
 /// Table scopes that keep a resume log. Idle scopes are evicted first.
 const MAX_SCOPES: usize = 64;
 
+/// Bound the allocations made for a replay delivery, even for a large request.
+const MAX_REPLAY_PAGE_EVENTS: usize = 128;
+const MAX_REPLAY_PAGE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_RETAINED_SCOPE_BYTES: usize = 8 * 1024 * 1024;
+
+static NEXT_SCOPE_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) struct ReplayPage {
+    pub(crate) generation: u64,
+    pub(crate) through: VersionId,
+    pub(crate) next_after: VersionId,
+    pub(crate) has_more: bool,
+    pub(crate) events: Vec<Arc<ChangeNotification>>,
+}
+
+fn estimated_row_bytes(row: &Row) -> usize {
+    row.values.iter().fold(0usize, |bytes, (column, value)| {
+        bytes
+            .saturating_add(column.len())
+            .saturating_add(estimate_scalar_value_size(value))
+            .saturating_add(64)
+    })
+}
+
+fn estimated_event_bytes(event: &ChangeNotification) -> usize {
+    estimated_row_bytes(&event.row_data)
+        .saturating_add(event.old_data.as_ref().map_or(0, estimated_row_bytes))
+        .saturating_add(128)
+}
+
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct ScopeKey {
     user_id: Option<UserId>,
@@ -34,9 +68,12 @@ struct ScopeKey {
 struct ReplayEvent {
     version: VersionId,
     notification: Arc<ChangeNotification>,
+    estimated_bytes: usize,
 }
 
 struct ScopeLog {
+    generation: u64,
+    retained_bytes: usize,
     domain: Option<VersionDomain>,
     /// Exclusive resume floor. A cursor `from` is covered when `from >= covered_from`
     /// and every later commit is still queued.
@@ -51,6 +88,8 @@ struct ScopeLog {
 impl ScopeLog {
     fn new() -> Self {
         Self {
+            generation: NEXT_SCOPE_GENERATION.fetch_add(1, Ordering::Relaxed),
+            retained_bytes: 0,
             domain: None,
             covered_from: None,
             discarded: false,
@@ -64,10 +103,11 @@ impl ScopeLog {
             return;
         }
         self.empty_snapshot = false;
-        self.covered_from = Some(match self.covered_from {
-            Some(existing) => existing.min(snapshot),
-            None => snapshot,
-        });
+        // A later, more restrictive query may see an older maximum.
+        // Never claim coverage of an earlier prefix we did not retain.
+        if self.covered_from.is_none() {
+            self.covered_from = Some(snapshot);
+        }
     }
 
     fn note_empty(&mut self) {
@@ -83,6 +123,8 @@ impl ScopeLog {
 
     fn invalidate(&mut self) {
         self.events.clear();
+        self.retained_bytes = 0;
+        self.generation = NEXT_SCOPE_GENERATION.fetch_add(1, Ordering::Relaxed);
         self.covered_from = None;
         self.discarded = true;
         self.empty_snapshot = false;
@@ -92,17 +134,77 @@ impl ScopeLog {
         if self.covered_from.is_none() && self.empty_snapshot && !self.discarded {
             self.covered_from = Some(version);
         }
+        // A decreasing version invalidates the ordered replay prefix.
+        if self.events.back().is_some_and(|last| last.version >= version) {
+            self.invalidate();
+            return;
+        }
+        let estimated_bytes = estimated_event_bytes(notification.as_ref());
+        if estimated_bytes > MAX_RETAINED_SCOPE_BYTES {
+            self.invalidate();
+            return;
+        }
+        self.retained_bytes = self.retained_bytes.saturating_add(estimated_bytes);
         self.events.push_back(ReplayEvent {
             version,
             notification,
+            estimated_bytes,
         });
-        while self.events.len() > MAX_EVENTS_PER_SCOPE {
+        while self.events.len() > MAX_EVENTS_PER_SCOPE
+            || self.retained_bytes > MAX_RETAINED_SCOPE_BYTES
+        {
             if let Some(dropped) = self.events.pop_front() {
+                self.retained_bytes = self.retained_bytes.saturating_sub(dropped.estimated_bytes);
                 self.discarded = true;
                 self.empty_snapshot = false;
                 self.covered_from = Some(dropped.version);
             }
         }
+    }
+
+    fn page_after(
+        &self,
+        from: VersionId,
+        through: Option<VersionId>,
+        limit: usize,
+    ) -> Option<ReplayPage> {
+        if !self.covers(from) {
+            return None;
+        }
+        let latest = self.events.back().map_or(from, |event| event.version.max(from));
+        let through = through.unwrap_or(latest);
+        if from > through || through > latest {
+            return None;
+        }
+
+        // Later writes belong to live delivery, never to an indefinitely
+        // growing background replay.
+        let start = self.events.partition_point(|event| event.version <= from);
+        let end = self.events.partition_point(|event| event.version <= through);
+        let limit = limit.clamp(1, MAX_REPLAY_PAGE_EVENTS);
+        let mut events = Vec::with_capacity(limit.min(end.saturating_sub(start)));
+        let mut bytes = 0usize;
+        let mut next_after = from;
+        for event in self.events.iter().skip(start).take(end.saturating_sub(start)) {
+            let next_bytes = bytes.saturating_add(event.estimated_bytes);
+            if events.len() >= limit || (!events.is_empty() && next_bytes > MAX_REPLAY_PAGE_BYTES) {
+                break;
+            }
+            events.push(Arc::clone(&event.notification));
+            bytes = next_bytes;
+            next_after = event.version;
+        }
+        let has_more = events.len() < end.saturating_sub(start);
+        if !has_more {
+            next_after = through;
+        }
+        Some(ReplayPage {
+            generation: self.generation,
+            through,
+            next_after,
+            has_more,
+            events,
+        })
     }
 
     fn changes_after(&self, from: VersionId) -> Vec<Arc<ChangeNotification>> {
@@ -151,18 +253,6 @@ impl ReplayState {
     }
 }
 
-/// How a resume cursor relates to the retained log.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ResumeCursor {
-    /// Every commit after the cursor is still queued.
-    Replay,
-    /// The cursor is older than an intact snapshot floor. Rows after it can be
-    /// read from storage, and later commits stay in the log.
-    Snapshot,
-    /// The log lost commits after the cursor, or this table was never tracked.
-    Expired,
-}
-
 /// Process-local resume log. Memory is capped per table and across tables.
 pub(crate) struct ReplayLog {
     inner: Mutex<ReplayState>,
@@ -193,28 +283,6 @@ impl ReplayLog {
             *scope = ScopeLog::new();
             scope.domain = domain.cloned();
         }
-    }
-
-    pub(crate) fn classify_cursor(
-        &self,
-        user_id: Option<&UserId>,
-        table_id: &TableId,
-        from: VersionId,
-    ) -> ResumeCursor {
-        let inner = self.inner.lock();
-        let Some(scope) = inner.scopes.get(&ScopeKey {
-            user_id: user_id.cloned(),
-            table_id: table_id.clone(),
-        }) else {
-            return ResumeCursor::Expired;
-        };
-        if scope.covers(from) {
-            return ResumeCursor::Replay;
-        }
-        if scope.discarded || scope.covered_from.is_none() {
-            return ResumeCursor::Expired;
-        }
-        ResumeCursor::Snapshot
     }
 
     pub(crate) fn tracking(&self, user_id: Option<&UserId>, table_id: &TableId) -> bool {
@@ -276,6 +344,7 @@ impl ReplayLog {
         inner.touch(&key);
     }
 
+    #[cfg(test)]
     pub(crate) fn covers(
         &self,
         user_id: Option<&UserId>,
@@ -292,12 +361,32 @@ impl ReplayLog {
             .is_some_and(|scope| scope.covers(from))
     }
 
+    pub(crate) fn page_after(
+        &self,
+        user_id: Option<&UserId>,
+        table_id: &TableId,
+        from: VersionId,
+        through: Option<VersionId>,
+        limit: usize,
+    ) -> Option<ReplayPage> {
+        let inner = self.inner.lock();
+        inner
+            .scopes
+            .get(&ScopeKey {
+                user_id: user_id.cloned(),
+                table_id: table_id.clone(),
+            })?
+            .page_after(from, through, limit)
+    }
+
     pub(crate) fn changes_after(
         &self,
         user_id: Option<&UserId>,
         table_id: &TableId,
         from: VersionId,
     ) -> Option<Vec<Arc<ChangeNotification>>> {
+        // Return `None` for an expired prefix, distinct from a valid empty
+        // replay. Validate coverage while capturing the events under this lock.
         let inner = self.inner.lock();
         let scope = inner.scopes.get(&ScopeKey {
             user_id: user_id.cloned(),
@@ -355,10 +444,10 @@ mod tests {
         let version = VersionId::try_from_raw(65536).unwrap();
         log.bind_domain(None, &table, Some(&domain));
         log.note_snapshot(None, &table, version);
-        assert_eq!(log.classify_cursor(None, &table, version), ResumeCursor::Replay);
+        assert!(log.changes_after(None, &table, version).is_some());
         let changed = VersionDomain::new("second", table.clone(), 0);
         log.bind_domain(None, &table, Some(&changed));
-        assert_eq!(log.classify_cursor(None, &table, version), ResumeCursor::Expired);
+        assert!(log.changes_after(None, &table, version).is_none());
     }
 
     #[test]
@@ -389,6 +478,143 @@ mod tests {
         let covered = VersionId::try_from_i64((MAX_EVENTS_PER_SCOPE as i64) + 3).unwrap();
         assert!(log.covers(Some(&user), &table(), covered));
         assert!(log.changes_after(Some(&user), &table(), covered).unwrap().is_empty());
+    }
+
+    #[test]
+    fn replay_lookup_rechecks_coverage_after_an_earlier_successful_lookup() {
+        let log = ReplayLog::new();
+        let original_table = table();
+        let from = VersionId::try_from_i64(10).unwrap();
+        log.note_snapshot(None, &original_table, from);
+        log.record(None, &original_table, change(11));
+        assert!(log.changes_after(None, &original_table, from).is_some());
+
+        // Another subscription can evict the scope between a cursor check
+        // and capture. That must produce an explicit gap, never an empty replay.
+        for index in 0..MAX_SCOPES {
+            let other = TableId::new("app".into(), format!("other_{index}").into());
+            log.note_snapshot(None, &other, from);
+        }
+        assert!(log.changes_after(None, &original_table, from).is_none());
+    }
+
+    #[test]
+    fn captured_replay_remains_available_after_scope_eviction() {
+        let log = ReplayLog::new();
+        let original_table = table();
+        let from = VersionId::try_from_i64(10).unwrap();
+        log.note_snapshot(None, &original_table, from);
+        log.record(None, &original_table, change(11));
+        let captured = log.changes_after(None, &original_table, from).unwrap();
+
+        for index in 0..MAX_SCOPES {
+            let other = TableId::new("app".into(), format!("other_{index}").into());
+            log.note_snapshot(None, &other, from);
+        }
+        assert!(log.changes_after(None, &original_table, from).is_none());
+        assert_eq!(captured.len(), 1);
+        assert_eq!(version_of(&captured[0]), Some(VersionId::try_from_i64(11).unwrap()));
+    }
+
+    #[test]
+    fn partial_snapshot_cursor_does_not_authorize_a_latest_state_resume() {
+        let log = ReplayLog::new();
+        let table = table();
+        let snapshot_end = VersionId::try_from_i64(1_000).unwrap();
+        let partial_page = VersionId::try_from_i64(10).unwrap();
+        log.note_snapshot(None, &table, snapshot_end);
+        log.record(None, &table, change(1_001));
+
+        // A client that committed only a snapshot page cannot safely claim
+        // event coverage. Require explicit recovery, even with an intact log.
+        assert!(log.changes_after(None, &table, partial_page).is_none());
+        assert_eq!(log.changes_after(None, &table, snapshot_end).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn paged_replay_is_bounded_and_uses_a_fixed_fence() {
+        let log = ReplayLog::new();
+        let table = table();
+        let from = VersionId::from(1);
+        log.note_snapshot(None, &table, from);
+        for version in 2..=2_050 {
+            log.record(None, &table, change(version));
+        }
+        let mut page = log.page_after(None, &table, from, None, 50).unwrap();
+        let through = page.through;
+        assert_eq!(through, VersionId::from(2_050));
+        assert_eq!(page.events.len(), 50);
+        log.record(None, &table, change(2_051));
+
+        let mut versions = Vec::new();
+        loop {
+            assert!(page.events.len() <= 50);
+            versions.extend(page.events.iter().map(|event| version_of(event).unwrap()));
+            if !page.has_more {
+                break;
+            }
+            page = log.page_after(None, &table, page.next_after, Some(through), 50).unwrap();
+        }
+        assert_eq!(versions, (2_i64..=2_050).map(VersionId::from).collect::<Vec<_>>());
+        assert_eq!(page.next_after, through);
+        assert!(!page.has_more);
+    }
+
+    #[test]
+    fn replay_pages_fail_when_retained_prefix_expires() {
+        let log = ReplayLog::new();
+        let table = table();
+        let from = VersionId::from(1);
+        log.note_snapshot(None, &table, from);
+        for version in 2..=100 {
+            log.record(None, &table, change(version));
+        }
+        let first = log.page_after(None, &table, from, None, 10).unwrap();
+        for version in 101..=(MAX_EVENTS_PER_SCOPE as i64 + 101) {
+            log.record(None, &table, change(version));
+        }
+        assert!(log
+            .page_after(None, &table, first.next_after, Some(first.through), 10)
+            .is_none());
+    }
+
+    #[test]
+    fn restrictive_snapshot_does_not_expand_history_coverage_backwards() {
+        let log = ReplayLog::new();
+        let table = table();
+        let floor = VersionId::from(100);
+        log.note_snapshot(None, &table, floor);
+        log.note_snapshot(None, &table, VersionId::from(10));
+        assert!(log.page_after(None, &table, VersionId::from(50), None, 10).is_none());
+        assert!(log.page_after(None, &table, floor, None, 10).is_some());
+    }
+
+    #[test]
+    fn recreated_scope_has_a_new_generation() {
+        let log = ReplayLog::new();
+        let table = table();
+        let from = VersionId::from(1);
+        log.note_snapshot(None, &table, from);
+        log.record(None, &table, change(2));
+        let page = log.page_after(None, &table, from, None, 1).unwrap();
+        for index in 0..MAX_SCOPES {
+            let other = TableId::new("app".into(), format!("other_{index}").into());
+            log.note_snapshot(None, &other, from);
+        }
+        log.note_snapshot(None, &table, from);
+        let recreated = log.page_after(None, &table, from, None, 1).unwrap();
+        assert_ne!(page.generation, recreated.generation);
+    }
+
+    #[test]
+    fn nonmonotonic_history_fails_closed() {
+        let log = ReplayLog::new();
+        let table = table();
+        let from = VersionId::from(1);
+        log.note_snapshot(None, &table, from);
+        log.record(None, &table, change(3));
+        log.record(None, &table, change(2));
+        assert!(log.page_after(None, &table, from, None, 10).is_none());
     }
 
     #[test]

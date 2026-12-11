@@ -171,7 +171,11 @@ pub fn routine_value_as_json(arg: &RoutineValue) -> Option<JsonValue> {
     if arg.json_sql {
         return match &arg.value {
             ScalarValue::Utf8(Some(text)) | ScalarValue::LargeUtf8(Some(text)) => {
-                serde_json::from_str(text).ok()
+                kalamdb_serialization::decode_bounded_json(
+                    text.as_bytes(),
+                    kalamdb_serialization::DomainDecodeBudget::default(),
+                )
+                .ok()
             },
             ScalarValue::Utf8(None) | ScalarValue::LargeUtf8(None) | ScalarValue::Null => {
                 Some(JsonValue::Null)

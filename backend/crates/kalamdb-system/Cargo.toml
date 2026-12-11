@@ -14,7 +14,7 @@ categories = ["database"]
 # Internal crates
 kalamdb-commons = { path = "../kalamdb-commons", features = ["full", "scheduling"] }
 kalamdb-macros = { path = "../kalamdb-macros" }
-kalamdb-serialization = { workspace = true }
+kalamdb-serialization = { workspace = true, features = ["backend-adapters"] }
 kalamdb-session-datafusion = { path = "../kalamdb-session-datafusion" }
 kalamdb-store = { path = "../kalamdb-store", features = ["datafusion"] }
 kalamdb-transactions = { path = "../kalamdb-transactions" }

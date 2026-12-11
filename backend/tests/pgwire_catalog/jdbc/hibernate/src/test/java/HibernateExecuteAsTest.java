@@ -59,13 +59,15 @@ class HibernateExecuteAsTest {
         try (var factory = new MetadataSources(registry).addAnnotatedClass(UserMessage.class)
                 .buildMetadata().buildSessionFactory()) {
             try (var session = factory.openSession()) {
-                var transaction = session.beginTransaction();
                 for (String user : List.of(alice, bob, alice)) {
+                    var transaction = session.beginTransaction();
                     var rows = session.createNativeQuery("EXECUTE AS '" + user
                             + "' (SELECT current_user, id, body FROM " + schema + ".messages WHERE id = ?)", Message.class)
                             .setParameter(1, "same-id").getResultList();
                     assertEquals(List.of(new Message(user, "same-id", user)), rows);
+                    transaction.commit();
                 }
+                var transaction = session.beginTransaction();
                 assertEquals(service, session.createNativeQuery("SELECT current_user", String.class).getSingleResult());
                 transaction.commit();
             }

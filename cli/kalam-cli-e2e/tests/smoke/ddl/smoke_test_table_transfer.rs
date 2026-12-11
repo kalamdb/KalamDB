@@ -93,7 +93,7 @@ fn start_table_import_sync(
     let token = token.to_string();
     let namespace = namespace.to_string();
     let table = table.to_string();
-    let table_type = table_type.to_string();
+    let _table_type = table_type;
     let user_id = user_id.map(ToOwned::to_owned);
     let filename = filename.to_string();
 
@@ -101,7 +101,6 @@ fn start_table_import_sync(
         let mut form = multipart::Form::new()
             .text("namespace_id", namespace)
             .text("table_name", table)
-            .text("table_type", table_type)
             .part(
                 "file",
                 multipart::Part::bytes(zip_bytes)

@@ -35,10 +35,11 @@ docker run -d \
   -p 2900:2900 \
   -e KALAMDB_SERVER_HOST=0.0.0.0 \
   -e KALAMDB_ROOT_PASSWORD=kalamdb123 \
-  -e KALAMDB_JWT_SECRET=replace-with-a-32-char-secret \
   -v kalamdb_data:/data \
   kalamdb/kalamdb:latest
 ```
+
+The first start writes `/data/secrets/jwt.key` and later starts reuse it.
 
 The admin UI, when the image is built with it, is at `http://localhost:2900`. Sign in as `root` with `KALAMDB_ROOT_PASSWORD`.
 
@@ -87,7 +88,6 @@ docker run -d \
   -p 5432:5432 \
   -e KALAMDB_SERVER_HOST=0.0.0.0 \
   -e KALAMDB_ROOT_PASSWORD=kalamdb123 \
-  -e KALAMDB_JWT_SECRET=replace-with-a-32-char-secret \
   -v kalamdb_data:/data \
   -v "$PWD/server.toml":/config/server.toml:ro \
   kalamdb/kalamdb:latest
@@ -108,7 +108,6 @@ Single node. The compose file publishes host port **8088**:
 ```bash
 git clone https://github.com/kalamdb/KalamDB.git
 cd KalamDB/docker/run/single
-export KALAMDB_JWT_SECRET=replace-with-a-32-char-secret
 docker compose up -d
 ```
 
@@ -121,6 +120,7 @@ Three-node cluster. Host HTTP ports are **8081**, **8082**, and **8083**:
 ```bash
 git clone https://github.com/kalamdb/KalamDB.git
 cd KalamDB
+export KALAMDB_JWT_SECRET="$(openssl rand -base64 32)"
 docker compose -f docker/run/cluster/docker-compose.yml up -d
 ```
 
@@ -150,7 +150,7 @@ docker start kalamdb
 | --- | --- | --- |
 | `KALAMDB_SERVER_HOST` | Bind address inside the container | `0.0.0.0` |
 | `KALAMDB_ROOT_PASSWORD` | Root password for the first login | `kalamdb123` |
-| `KALAMDB_JWT_SECRET` | JWT signing secret, at least 32 characters | `replace-with-a-32-char-secret` |
+| `KALAMDB_JWT_SECRET` | Explicit JWT signing secret, at least 32 characters. Unset single-node servers store `/data/secrets/jwt.key`. Cluster nodes need the same value. | `openssl rand -base64 32` |
 | `KALAMDB_LOG_LEVEL` | Server log level | `info` |
 | `KALAMDB_PORT` | Host port for the single-node compose file | `8088` |
 | `KALAMDB_ALLOW_REMOTE_SETUP` | Allow initial setup from outside the container | `true` |
@@ -176,7 +176,7 @@ docker run --rm \
 
 ## Troubleshooting
 
-If the container is up and the port does not answer, check `docker logs kalamdb`. The server must listen on `0.0.0.0`, and port `2900` (or the compose host port) must be published. A non-localhost bind needs `KALAMDB_JWT_SECRET`.
+If the container is up and the port does not answer, check `docker logs kalamdb`. The server must listen on `0.0.0.0`, and port `2900` (or the compose host port) must be published. A single node stores its signing secret at `/data/secrets/jwt.key` when `KALAMDB_JWT_SECRET` is unset. Cluster nodes need the same `KALAMDB_JWT_SECRET`.
 
 Login uses the `KALAMDB_ROOT_PASSWORD` from container startup.
 

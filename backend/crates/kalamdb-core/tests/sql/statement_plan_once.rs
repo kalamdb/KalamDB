@@ -33,7 +33,7 @@ async fn select_and_parameterized_dml_replan_the_same_statement() {
         inserted_retry.display_indent().to_string()
     );
 
-    let executor = include_str!("../src/sql/executor/sql_executor/mod.rs");
+    let executor = include_str!("../../src/sql/executor/sql_executor/mod.rs");
     assert!(
         !executor.contains("session.sql("),
         "sql executor must plan the parsed statement"

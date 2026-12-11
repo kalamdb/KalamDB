@@ -5,7 +5,7 @@ Use this checklist before production rollout and during operations.
 ## A) Pre-production checklist
 
 - [ ] API is exposed over HTTPS only (TLS termination at edge)
-- [ ] `KALAMDB_JWT_SECRET` is strong and rotated from defaults
+- [ ] JWT signing secret is a persisted `secrets/jwt.key` or one shared `KALAMDB_JWT_SECRET` of at least 32 characters. Cluster nodes use the same value.
 - [ ] Trusted issuers configured (`auth.jwt_trusted_issuers`) when using external IdP
 - [ ] `auth.allow_remote_setup = false`
 - [ ] Local password login policy set explicitly with `auth.local.enabled`

@@ -13,8 +13,7 @@ pub fn interactive_available() -> bool {
 }
 
 pub fn print_workflow_banner(title: &str, subtitle: &str, color: bool) {
-    terminal_ui::print_banner(title, Some(subtitle), color);
-    println!();
+    terminal_ui::print_command_header_with(title, Some(subtitle), color);
 }
 
 fn prompt_input_error(error: io::Error) -> CLIError {

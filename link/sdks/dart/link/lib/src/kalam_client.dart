@@ -670,9 +670,10 @@ class KalamClient {
         subscriptionId: logicalSubscriptionId,
       ),
       decode: (subscription, event) {
-        final checkpoint = _checkpointFromBridgeChangeEvent(event);
+        final changeEvent = _fromBridgeChangeEvent(event, onError: onError);
+        final checkpoint = _checkpointFromChangeEvent(changeEvent);
         return LiveEventDelivery(
-          event: _fromBridgeChangeEvent(event, onError: onError),
+          event: changeEvent,
           checkpoint: checkpoint,
           acknowledge: () => checkpoint == null
               ? Future.value()
@@ -980,9 +981,9 @@ class KalamClient {
     if (changeEvent case SubscriptionError error) {
       onError?.call(error);
     }
-    final checkpoint = _checkpointFromBridgeChangeEvent(event);
-    if (checkpoint != null) {
-      onCheckpoint?.call(checkpoint);
+    if (onCheckpoint != null) {
+      final checkpoint = _checkpointFromChangeEvent(changeEvent);
+      if (checkpoint != null) onCheckpoint(checkpoint);
     }
     return changeEvent;
   }
@@ -1026,42 +1027,33 @@ class KalamClient {
     };
   }
 
-  static LiveCheckpoint? _checkpointFromBridgeChangeEvent(
-    gen.DartChangeEvent event,
-  ) {
+  static LiveCheckpoint? _checkpointFromChangeEvent(ChangeEvent event) {
     return switch (event) {
-      gen.DartChangeEvent_InitialDataBatch(
-        :final subscriptionId,
-        :final rowsJson,
-      ) =>
-        _checkpointFromRowsJson(subscriptionId, rowsJson),
-      gen.DartChangeEvent_Insert(
-        :final subscriptionId,
-        :final rowsJson,
-      ) =>
-        _checkpointFromRowsJson(subscriptionId, rowsJson),
-      gen.DartChangeEvent_Update(
-        :final subscriptionId,
-        :final rowsJson,
-        :final oldRowsJson,
-      ) =>
-        _checkpointFromRowsJson(subscriptionId, rowsJson) ??
-            _checkpointFromRowsJson(subscriptionId, oldRowsJson),
-      gen.DartChangeEvent_Delete(
-        :final subscriptionId,
-        :final oldRowsJson,
-      ) =>
-        _checkpointFromRowsJson(subscriptionId, oldRowsJson),
-      gen.DartChangeEvent_Ack() || gen.DartChangeEvent_Error() => null,
+      InitialDataBatch(:final subscriptionId, :final rows) =>
+        _checkpointFromRows(subscriptionId, rows),
+      InsertEvent(:final subscriptionId, :final rows) => _checkpointFromRows(
+          subscriptionId,
+          rows,
+        ),
+      UpdateEvent update =>
+        _checkpointFromRows(update.subscriptionId, update.rows) ??
+            _checkpointFromRows(update.subscriptionId, update.oldRows),
+      DeleteEvent(:final subscriptionId, :final oldRows) => _checkpointFromRows(
+          subscriptionId,
+          oldRows,
+        ),
+      AckEvent() || SubscriptionError() => null,
     };
   }
 
-  static LiveCheckpoint? _checkpointFromRowsJson(
+  // Reuse the event's lazily decoded rows. Checkpoint extraction and the
+  // consumer must not independently decode the same JSON batch.
+  static LiveCheckpoint? _checkpointFromRows(
     String subscriptionId,
-    List<String> rowsJson,
+    List<Map<String, KalamCellValue>> rows,
   ) {
     VersionId? maxVersionId;
-    for (final row in _decodeTypedRows(rowsJson)) {
+    for (final row in rows) {
       final seqId = row['_version']?.asVersionId();
       if (seqId != null &&
           (maxVersionId == null || seqId.compareTo(maxVersionId) > 0)) {
@@ -1073,7 +1065,9 @@ class KalamClient {
       return null;
     }
     return LiveCheckpoint(
-        subscriptionId: subscriptionId, lastVersionId: maxVersionId);
+      subscriptionId: subscriptionId,
+      lastVersionId: maxVersionId,
+    );
   }
 
   static List<Map<String, KalamCellValue>> _decodeTypedRows(

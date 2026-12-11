@@ -660,6 +660,7 @@ mod tests {
         assert_eq!(password.len(), LOCAL_DEV_ROOT_PASSWORD_LEN);
         assert!(password.chars().all(|ch| ch.is_ascii_alphanumeric()));
         assert!(contents.contains(&format!("root_password = \"{password}\"")));
+        assert!(contents.contains("jwt_secret = \"auto\""));
         assert!(!contents.contains("kalamdb123"));
         #[cfg(unix)]
         {

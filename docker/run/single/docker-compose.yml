@@ -31,8 +31,9 @@ services:
       # To change settings, mount a custom server.toml (see volumes above)
       KALAMDB_SERVER_HOST: "0.0.0.0"
       RUST_LOG: "${RUST_LOG:-info}"
-      # Required for non-localhost bind addresses (prevents insecure default)
-      KALAMDB_JWT_SECRET: "${KALAMDB_JWT_SECRET:-kalamdb-docker-dev-secret-please-change-32chars}"
+      # Optional. When unset, the server writes /data/secrets/jwt.key on first
+      # start and reuses it for the life of the data volume.
+      KALAMDB_JWT_SECRET: "${KALAMDB_JWT_SECRET:-}"
       # Allow initial setup from host machine when running in Docker
       KALAMDB_ALLOW_REMOTE_SETUP: "true"
       # TESTING ONLY: allow any browser origin so the sample Admin UI works out of the box.

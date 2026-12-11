@@ -81,6 +81,7 @@ struct DexTokenResponse {
 async fn e2e_scenario_mobilechat_oidc_pg_subscription_embeddings() {
     let env = TestEnv::global().await;
     let base_url = env.kalamdb_base_url();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .build()

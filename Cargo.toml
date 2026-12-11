@@ -63,7 +63,6 @@ members = [
     "link/kalam-consumer-wasm",
     "link/kalam-link-dart",
     "link/sdks/python",
-    "third_party/datafusion-functions-json",
 ]
 exclude = ["benchv2"]
 
@@ -121,7 +120,7 @@ ctor = "1.0.14"
 # Time handling
 croner = "5.0.1"
 chrono-tz = "0.10"
-chrono = { version = "0.4.45", features = ["serde"] }
+chrono = { version = "0.4.46", features = ["serde"] }
 
 # Storage
 # Lz4 stays compiled so existing SST files can be read; new writes use Zstd only (cf_tuning.rs).
@@ -143,9 +142,7 @@ datafusion = { version = "56.0.0", default-features = false, features = ["sql", 
 datafusion-datasource = { version = "56.0.0", default-features = false }
 datafusion-common = { version = "56.0.0", default-features = false }
 datafusion-expr = { version = "56.0.0" }
-datafusion-functions-json = { path = "third_party/datafusion-functions-json" }
-jiter = "0.17.0"
-pastey = "0.1.1"
+datafusion-functions-json = "0.56.0"
 sqlparser = { version = ">=0.63.0, <0.64.0" }
 parquet = { version = ">=60.1.0", default-features = false, features = ["snap", "zstd", "arrow", "async"] }
 
@@ -160,7 +157,7 @@ actix-cors = "0.7.2"
 # Pin net+signal here and depend on this crate from kalamdb-api so unification
 # enables TcpStream and Unix signal handlers.
 actix-rt = { version = "2.16.0", features = ["macros", "net", "signal"] }
-actix-files = "0.7.6"
+actix-files = "0.7.7"
 actix-multipart = "0.8.11"
 
 # UUID generation. v4/v7 require randomness; browser wasm has no getrandom,
@@ -178,8 +175,8 @@ jsonwebtoken = { version = "12.0.0", default-features = false, features = ["aws_
 # rustls-tls would enable reqwest/rustls-tls (webpki-roots). TLS comes from workspace reqwest.
 openidconnect = { version = "4.1.0", default-features = false, features = ["reqwest"] }
 
-# Configuration
-toml = "1.2.3+spec-1.1.0"
+# Configuration. Cargo ignores `+spec-…` build metadata in version requirements.
+toml = "1.2.3"
 dotenvy = "0.15"
 
 # CLI tools
@@ -213,8 +210,8 @@ rmp-serde = "1.3"
 axum = { version = "0.8.9", default-features = false }
 http = "1.6.0"
 tower = { version = "0.5.3", features = ["util"] }
-tonic = { version = "0.14.9" }
-tonic-prost = "0.14.9"
+tonic = { version = "0.14.10" }
+tonic-prost = "0.14.10"
 tonic-build = "0.14.9"
 prost = "0.14.6"
 prost-types = "0.14.6"
@@ -225,7 +222,7 @@ rand = "0.10.5"
 rcgen = "0.14.12"
 x509-parser = "0.18.1"
 kalamdb-commons = { path = "backend/crates/kalamdb-commons", default-features = false }
-kalamdb-serialization = { path = "backend/crates/kalamdb-serialization"}
+kalamdb-serialization = { path = "backend/crates/kalamdb-serialization", default-features = false }
 kalamdb-observability = { path = "backend/crates/kalamdb-observability", default-features = false }
 link-common = { path = "link/link-common", default-features = false }
 kalam-client = { path = "link/sdks/rust", default-features = false }

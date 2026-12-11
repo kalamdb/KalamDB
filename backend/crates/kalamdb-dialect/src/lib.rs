@@ -19,8 +19,9 @@ pub mod validation;
 
 pub use batch_execution::{
     parse_batch_statements, parse_execution_batch, parse_execution_statement,
-    prepare_execution_batch, split_statements, BatchParseError, ExecutionBatchParseError,
-    ExecutionBatchPrepareError, ParsedExecutionStatement, PreparedExecutionBatchStatement,
+    prepare_execution_batch, split_statements, split_statements_with_limit, BatchParseError,
+    ExecutionBatchParseError, ExecutionBatchPrepareError, ParsedExecutionStatement,
+    PreparedExecutionBatchStatement,
 };
 pub use classifier::{SqlStatement, SqlStatementKind, StatementClassificationError};
 pub use compatibility::{map_sql_type_to_kalam, sql_type_to_type_reference};

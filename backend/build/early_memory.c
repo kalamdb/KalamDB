@@ -15,8 +15,13 @@
  * default is 65535). On Linux, hosts with transparent_hugepage=always collapse
  * mimalloc arenas into 2MiB pages, so idle purge cannot return RSS to the OS.
  * Disable THP on Linux and install reclaim-friendly mimalloc defaults before
- * mi_process_init() on both Linux and macOS unless the operator already set them. */
-__attribute__((constructor(100))) static void kalamdb_early_memory_policy(void) {
+ * mi_process_init() on both Linux and macOS unless the operator already set them.
+ *
+ * This must be a global symbol. The object is archived, and a static function
+ * is left out of the archive index: ranlib reports an empty table of contents
+ * and the linker drops the member, so the constructor never runs. Rust
+ * references this symbol to pull the member in. */
+__attribute__((constructor(100))) void kalamdb_early_memory_policy(void) {
     (void)setenv("MIMALLOC_ALLOW_THP", "0", 0);
     (void)setenv("MIMALLOC_PURGE_DELAY", "0", 0);
     (void)setenv("MIMALLOC_PURGE_DECOMMITS", "1", 0);

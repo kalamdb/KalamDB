@@ -67,13 +67,11 @@ impl IndexedSubscriberRelation {
     pub fn handle_for_subscription(
         &self,
         table_id: &TableId,
-        subscription_id: &str,
+        live_id: &LiveQueryId,
     ) -> Option<SubscriptionHandle> {
-        self.subscribers.iter().find_map(|entry| {
+        self.subscribers.get(live_id).and_then(|entry| {
             let subscriber = entry.value();
-            (subscriber.table_id == *table_id
-                && subscriber.handle.subscription_id.as_ref() == subscription_id)
-                .then(|| subscriber.handle.clone())
+            (subscriber.table_id == *table_id).then(|| subscriber.handle.clone())
         })
     }
 
@@ -328,6 +326,36 @@ mod tests {
 
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].subscription_id.as_ref(), "alice-sub");
+    }
+
+    #[test]
+    fn replay_handle_lookup_distinguishes_same_id_on_different_users_and_connections() {
+        let relation = IndexedSubscriberRelation::default();
+        let table = TableId::from_strings("chat", "messages");
+        let alice = live_id("alice", "messages");
+        let bob = live_id("bob", "messages");
+        let alice_background = LiveQueryId::new(
+            UserId::new("alice"),
+            ConnectionId::new("alice-background"),
+            "messages",
+        );
+        let mut expected = Vec::new();
+        for id in [&alice, &bob, &alice_background] {
+            let handle = handle("messages");
+            expected.push(handle.notification_tx.clone());
+            relation.index(table.clone(), id.clone(), &LiveRoute::Broadcast, handle);
+        }
+
+        for (id, sender) in [&alice, &bob, &alice_background].into_iter().zip(expected) {
+            assert!(relation
+                .handle_for_subscription(&table, id)
+                .unwrap()
+                .notification_tx
+                .same_channel(&sender));
+        }
+        assert!(relation
+            .handle_for_subscription(&TableId::from_strings("chat", "other"), &alice)
+            .is_none());
     }
 
     #[test]

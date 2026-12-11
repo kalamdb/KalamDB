@@ -21,10 +21,11 @@ use kalamdb_commons::{
 };
 use kalamdb_configs::FileUploadSettings;
 use kalamdb_filestore::FileStorageService;
+use kalamdb_serialization::{decode_bounded_json_as, DomainDecodeBudget};
 use kalamdb_system::{FileRef, FileSubfolderState};
 
 use super::models::{ErrorCode, FileError, ParsedMultipartRequest, ParsedSqlPayload, QueryRequest};
-use crate::http::HTTP_PAYLOAD_BODY_LIMIT;
+use crate::http::{input_limits::MultipartFields, HTTP_PAYLOAD_BODY_LIMIT};
 
 const MAX_MULTIPART_BUFFERED_BYTES: usize = HTTP_PAYLOAD_BODY_LIMIT;
 const MAX_MULTIPART_TEXT_FIELD_SIZE: usize = kalamdb_commons::constants::MAX_SQL_QUERY_LENGTH;
@@ -116,6 +117,7 @@ pub async fn parse_multipart_request(
     let mut files: HashMap<String, (String, Bytes, Option<String>)> = HashMap::new();
     let mut file_count = 0;
     let mut total_buffered_bytes = 0usize;
+    let mut fields = MultipartFields::default();
 
     while let Some(field_result) = payload.next().await {
         let mut field = match field_result {
@@ -130,9 +132,17 @@ pub async fn parse_multipart_request(
 
         let content_disposition = match field.content_disposition() {
             Some(cd) => cd,
-            None => continue,
+            None => {
+                return Err(FileError::new(
+                    ErrorCode::InvalidInput,
+                    "Missing multipart disposition",
+                ));
+            },
         };
         let field_name = content_disposition.get_name().unwrap_or("").to_string();
+        fields
+            .accept(&field_name)
+            .map_err(|message| FileError::new(ErrorCode::InvalidInput, message))?;
 
         if field_name == "sql" {
             let mut data = BytesMut::new();
@@ -153,7 +163,7 @@ pub async fn parse_multipart_request(
                     },
                 }
             }
-            sql = Some(String::from_utf8_lossy(&data).to_string());
+            sql = Some(strict_text_field(&data, "sql")?);
         } else if field_name == "params" {
             let mut data = BytesMut::new();
             while let Some(chunk) = field.next().await {
@@ -173,7 +183,7 @@ pub async fn parse_multipart_request(
                     },
                 }
             }
-            params_json = Some(String::from_utf8_lossy(&data).to_string());
+            params_json = Some(strict_text_field(&data, "params")?);
         } else if field_name == "namespace_id" {
             let mut data = BytesMut::new();
             while let Some(chunk) = field.next().await {
@@ -193,7 +203,7 @@ pub async fn parse_multipart_request(
                     },
                 }
             }
-            namespace_id = Some(SchemaId::new(String::from_utf8_lossy(&data).as_ref()));
+            namespace_id = Some(SchemaId::new(&strict_text_field(&data, "namespace_id")?));
         } else if field_name.starts_with("file:") {
             if file_count >= max_files {
                 return Err(FileError::new(
@@ -211,7 +221,10 @@ pub async fn parse_multipart_request(
                 .unwrap_or_else(|| file_key.clone());
             let mime_type = field.content_type().map(|m| m.to_string());
 
-            let mut data = BytesMut::with_capacity(1024 * 1024);
+            if file_key.is_empty() || original_name.len() > 4096 {
+                return Err(FileError::new(ErrorCode::InvalidInput, "Invalid file metadata"));
+            }
+            let mut data = BytesMut::new();
             while let Some(chunk) = field.next().await {
                 match chunk {
                     Ok(bytes) => {
@@ -250,6 +263,8 @@ pub async fn parse_multipart_request(
 
             files.insert(file_key, (original_name, data.freeze(), mime_type));
             file_count += 1;
+        } else {
+            return Err(FileError::new(ErrorCode::InvalidInput, "Unknown multipart field"));
         }
     }
 
@@ -266,6 +281,12 @@ pub async fn parse_multipart_request(
         namespace_id,
         files,
     })
+}
+
+fn strict_text_field(data: &[u8], name: &str) -> Result<String, FileError> {
+    std::str::from_utf8(data)
+        .map(str::to_owned)
+        .map_err(|_| FileError::new(ErrorCode::InvalidInput, format!("Invalid UTF-8 in {name}")))
 }
 
 /// Parse JSON or multipart SQL payload
@@ -287,22 +308,21 @@ pub async fn parse_sql_payload(
         Either::Right(multipart) => {
             let parsed = parse_multipart_request(multipart, config).await?;
             let params = match parsed.params_json {
-                Some(json_str) => {
-                    match serde_json::from_str(&json_str).map_err(|e| {
+                Some(json_str) => Some(
+                    decode_bounded_json_as::<Vec<serde_json::Value>>(
+                        json_str.as_bytes(),
+                        DomainDecodeBudget {
+                            max_wire_bytes: MAX_MULTIPART_TEXT_FIELD_SIZE,
+                            ..DomainDecodeBudget::default()
+                        },
+                    )
+                    .map_err(|error| {
                         FileError::new(
                             ErrorCode::InvalidParameter,
-                            format!("Invalid params JSON: {}", e),
+                            format!("Invalid params JSON array: {error}"),
                         )
-                    })? {
-                        serde_json::Value::Array(values) => Some(values),
-                        _ => {
-                            return Err(FileError::new(
-                                ErrorCode::InvalidParameter,
-                                "Params must be a JSON array",
-                            ));
-                        },
-                    }
-                },
+                    })?,
+                ),
                 None => None,
             };
 

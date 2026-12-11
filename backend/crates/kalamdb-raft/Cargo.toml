@@ -15,7 +15,7 @@ kalamdb-observability = { path = "../kalamdb-observability" }
 kalamdb-server-auth = { path = "../kalamdb-server-auth" }
 kalamdb-system = { path = "../kalamdb-system" }
 kalamdb-store = { path = "../kalamdb-store" }
-kalamdb-serialization = { workspace = true }
+kalamdb-serialization = { workspace = true, features = ["backend-adapters"] }
 kalamdb-sharding = { path = "../kalamdb-sharding" }
 kalamdb-transactions = { path = "../kalamdb-transactions" }
 

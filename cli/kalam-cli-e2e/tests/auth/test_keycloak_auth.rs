@@ -408,7 +408,7 @@ fn test_hs256_with_external_issuer_rejected() {
     });
 
     let secret = std::env::var("KALAMDB_JWT_SECRET")
-        .unwrap_or_else(|_| "CHANGE_ME_IN_PRODUCTION".to_string());
+        .unwrap_or_else(|_| "keycloak-e2e-fallback-secret-at-least-32-chars".to_string());
 
     let forged_token = {
         use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
@@ -466,7 +466,7 @@ fn test_untrusted_issuer_rejected() {
     });
 
     let secret = std::env::var("KALAMDB_JWT_SECRET")
-        .unwrap_or_else(|_| "CHANGE_ME_IN_PRODUCTION".to_string());
+        .unwrap_or_else(|_| "keycloak-e2e-fallback-secret-at-least-32-chars".to_string());
 
     let token = {
         use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};

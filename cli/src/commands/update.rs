@@ -8,6 +8,7 @@ use kalam_cli::{
     release_target::{ReleaseTarget, CLI_ARTIFACT_PREFIX},
     release_version::ReleaseVersion,
     self_update::replace_installed_binary,
+    terminal_ui,
     update_check::{self, UpdateChannel, UpdateDecision},
     workflow::dev::server::{install_managed_server_version, managed_server_install_dir},
     CLIError, Result, CLI_BUILD_DATE, CLI_VERSION,
@@ -18,6 +19,9 @@ use crate::args::{Cli, UpdateArgs};
 const RELEASE_BASE_URL_ENV: &str = "KALAM_CLI_RELEASE_BASE_URL";
 
 pub async fn handle_update(cli: &Cli, args: &UpdateArgs) -> Result<bool> {
+    if !cli.agent && !cli.json && !cli.csv {
+        terminal_ui::print_command_header("update", !cli.no_color);
+    }
     let client = kalam_cli::http::client_builder()
         .timeout(Duration::from_secs(cli.timeout.max(30)))
         .user_agent(format!("kalam-cli/{}", CLI_VERSION))

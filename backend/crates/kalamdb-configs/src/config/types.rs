@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, fmt};
 
 use serde::{Deserialize, Serialize};
 
@@ -1506,14 +1506,18 @@ pub struct RateLimitSettings {
 }
 
 /// Authentication settings (T105 - Phase 7, User Story 5)
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct AuthSettings {
     /// Root password set via config file (alternative to KALAMDB_ROOT_PASSWORD env var)
     /// If set, root user will have remote access enabled with this password.
     #[serde(default)]
     pub root_password: Option<String>,
 
-    /// JWT secret for token validation (required for JWT auth)
+    /// JWT signing secret.
+    ///
+    /// `auto`, an empty value, or a shipped placeholder asks startup to generate
+    /// `{data_path}/secrets/jwt.key`. `KALAMDB_JWT_SECRET` and any other explicit
+    /// value are used as written and must be at least 32 characters.
     #[serde(default = "default_auth_jwt_secret")]
     pub jwt_secret: String,
 
@@ -1665,6 +1669,23 @@ impl Default for AuthOidcSettings {
             default_role: default_auth_oidc_default_role(),
             audience: None,
         }
+    }
+}
+
+impl fmt::Debug for AuthSettings {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AuthSettings")
+            .field("root_password", &self.root_password)
+            .field("jwt_secret", &"<redacted>")
+            .field("jwt_trusted_issuers", &self.jwt_trusted_issuers)
+            .field("jwt_expiry_hours", &self.jwt_expiry_hours)
+            .field("cookie_secure", &self.cookie_secure)
+            .field("allow_remote_setup", &self.allow_remote_setup)
+            .field("pg_auth_token", &self.pg_auth_token)
+            .field("local", &self.local)
+            .field("oidc", &self.oidc)
+            .finish()
     }
 }
 

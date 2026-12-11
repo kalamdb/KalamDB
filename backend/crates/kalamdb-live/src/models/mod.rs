@@ -15,7 +15,8 @@ pub use connection::{
     EventReceiver, EventSender, InitialLoadState, NotificationReceiver, NotificationSender,
     SharedConnectionState, SubscriptionFlowControl, SubscriptionHandle,
     SubscriptionRuntimeMetadata, SubscriptionState, EVENT_CHANNEL_CAPACITY,
-    MAX_SUBSCRIPTIONS_PER_CONNECTION, NOTIFICATION_CHANNEL_CAPACITY,
+    MAX_BUFFERED_NOTIFICATIONS_PER_SUBSCRIPTION, MAX_SUBSCRIPTIONS_PER_CONNECTION,
+    NOTIFICATION_CHANNEL_CAPACITY,
 };
 pub use live_route::LiveRoute;
 pub use subscription::{ChangeNotification, ChangeType, SubscriptionResult};

@@ -174,7 +174,7 @@ impl WorkflowOutput {
             self.append_log(line);
             return;
         }
-        self.emit_cli_line(&self.colorize_status(line), line);
+        self.emit_cli_line(line, line);
     }
 
     /// Show an in-progress `[cli]` status until the returned guard is dropped.
@@ -186,7 +186,7 @@ impl WorkflowOutput {
     pub fn status_spinner(&self, message: impl AsRef<str>) -> StatusSpinnerGuard {
         let running = message.as_ref();
         if self.emits_human_status() && self.should_animate_status() {
-            let display = format_cli_line(&self.colorize_status(running));
+            let display = format_cli_line(running);
             self.buffer_terminal_line(&display, TerminalLineKind::Cli);
             self.append_log(running);
             StatusSpinnerGuard {
@@ -195,14 +195,6 @@ impl WorkflowOutput {
         } else {
             self.status(running);
             StatusSpinnerGuard { bar: None }
-        }
-    }
-
-    fn colorize_status(&self, line: &str) -> String {
-        if self.use_color {
-            line.green().to_string()
-        } else {
-            line.to_string()
         }
     }
 
@@ -226,10 +218,11 @@ impl WorkflowOutput {
             return;
         }
         let persisted = format!("WARN: {line}");
+        let shown = format!("! {line}");
         let formatted = if self.use_color {
-            line.yellow().to_string()
+            shown.yellow().bold().to_string()
         } else {
-            line.to_string()
+            shown
         };
         self.emit_cli_line(&formatted, &persisted);
     }
@@ -245,10 +238,11 @@ impl WorkflowOutput {
             return;
         }
         let persisted = format!("ERROR: {line}");
+        let shown = format!("✗ {line}");
         let formatted = if self.use_color {
-            line.red().bold().to_string()
+            shown.red().bold().to_string()
         } else {
-            line.to_string()
+            shown
         };
         self.emit_cli_line(&formatted, &persisted);
     }
@@ -263,10 +257,11 @@ impl WorkflowOutput {
             self.append_log(line);
             return;
         }
+        let shown = format!("↳ {line}");
         let formatted = if self.use_color {
-            line.bright_black().to_string()
+            shown.bright_black().to_string()
         } else {
-            line.to_string()
+            shown
         };
         self.emit_cli_line(&formatted, line);
     }
@@ -847,6 +842,24 @@ mod tests {
             vec![
                 "[cli] installing npm dependencies",
                 "[cli] installed npm dependencies"
+            ]
+        );
+    }
+
+    #[test]
+    fn warn_error_and_detail_use_semantic_symbols() {
+        let output = WorkflowOutput::new(false, WorkflowLoggingPolicy::disabled());
+        output.status("database ready");
+        output.warn("port in use");
+        output.error("connection refused");
+        output.detail("retrying");
+        assert_eq!(
+            output.buffered_terminal_lines(),
+            vec![
+                "[cli] database ready",
+                "[cli] ! port in use",
+                "[cli] ✗ connection refused",
+                "[cli] ↳ retrying",
             ]
         );
     }

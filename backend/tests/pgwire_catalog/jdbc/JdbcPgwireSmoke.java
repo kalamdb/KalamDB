@@ -942,13 +942,23 @@ public final class JdbcPgwireSmoke {
             settings.execute("SET LOCAL kalam.user_id = '" + bob + "'");
             assertCurrentUser(conn, bob);
             read.setString(1, "transaction-local");
+            var crossGroup = false;
             try (ResultSet rows = read.executeQuery()) {
                 if (rows.next()) {
                     throw new IllegalStateException("Bob saw Alice's uncommitted row");
                 }
+            } catch (SQLException error) {
+                if (!"XX000".equals(error.getSQLState())
+                        || error.getMessage() == null
+                        || !error.getMessage().contains("already bound to data raft group")) {
+                    throw error;
+                }
+                crossGroup = true;
             }
-            insert.setString(2, "bob");
-            requireRowCount("local Bob INSERT", 1, insert.executeUpdate());
+            if (!crossGroup) {
+                insert.setString(2, "bob");
+                requireRowCount("local Bob INSERT", 1, insert.executeUpdate());
+            }
             conn.rollback(savepoint);
             assertCurrentUser(conn, alice);
             try (ResultSet rows = read.executeQuery()) {

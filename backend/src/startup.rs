@@ -2,26 +2,18 @@
 
 use std::sync::Arc;
 
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use kalamdb_commons::StorageId;
 use kalamdb_configs::ServerConfig;
 use kalamdb_core::app_context::AppContext;
 use kalamdb_system::{providers::storages::models::StorageType, Storage};
 use log::{debug, info};
 
-const RETIRED_JWT_SECRETS: &[&str] = &["kalamdb-local-dev-2026-02-23-strong-jwt-secret-32plus"];
+use crate::jwt_secret::validate_retired_jwt_secret;
 
-fn validate_retired_jwt_secret(secret: &str) -> Result<()> {
-    if RETIRED_JWT_SECRETS.contains(&secret) {
-        return Err(anyhow!(
-            "refusing to start with a retired JWT secret; configure a new random secret"
-        ));
-    }
-
-    Ok(())
-}
-
-/// Initialize global auth/proxy runtime state from the already-finalized config.
+/// Initialize global auth/proxy runtime state from the already-resolved config.
+///
+/// Process startup resolves `auth.jwt_secret` before calling this function.
 pub fn configure_auth_runtime(config: &ServerConfig) -> Result<()> {
     validate_retired_jwt_secret(&config.auth.jwt_secret)?;
     kalamdb_auth::services::unified::init_auth_config(&config.auth);
@@ -61,16 +53,4 @@ pub fn create_default_storage_if_needed(
     info!("Default 'local' storage created successfully");
 
     Ok(0)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{validate_retired_jwt_secret, RETIRED_JWT_SECRETS};
-
-    #[test]
-    fn rejects_retired_jwt_secret() {
-        let error = validate_retired_jwt_secret(RETIRED_JWT_SECRETS[0]).unwrap_err();
-
-        assert!(error.to_string().contains("retired JWT secret"));
-    }
 }

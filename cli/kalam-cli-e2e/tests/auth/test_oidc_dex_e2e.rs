@@ -320,7 +320,7 @@ async fn oidc_cli_browser_login_with_dex_works_and_auto_provisions_user() -> Res
         "unexpected OIDC browser login output: {login_stdout}"
     );
     assert!(
-        login_stdout.contains("OIDC BROWSER LOGIN"),
+        login_stdout.contains("Browser authentication"),
         "OIDC browser login should show the shared CLI prompt: {login_stdout}"
     );
 
@@ -414,7 +414,7 @@ async fn oidc_cli_headless_direct_device_login_with_local_dex_works() -> Result<
 
     let login_stdout = String::from_utf8_lossy(&login_output.stdout);
     assert!(
-        login_stdout.contains("OIDC DEVICE LOGIN"),
+        login_stdout.contains("Device authentication"),
         "real Dex device login should show the shared prompt: {login_stdout}"
     );
     assert!(
@@ -510,7 +510,7 @@ async fn assert_headless_login_saves_usable_credentials(
         "unexpected OIDC login output: {login_stdout}"
     );
     assert!(
-        login_stdout.contains("OIDC DEVICE LOGIN"),
+        login_stdout.contains("Device authentication"),
         "OIDC device login should show the shared CLI prompt: {login_stdout}"
     );
     let refresh_token = saved_refresh_token(&credentials_path, instance)?;
@@ -947,7 +947,7 @@ fn spawn_stdout_reader<R: Read + Send + 'static>(
             if read == 0 {
                 break;
             }
-            if line.contains("Open this URL") {
+            if line.contains("Open this URL") || line.contains("Visit:") {
                 prompt_seen = true;
             }
             if prompt_seen && !sent_url {

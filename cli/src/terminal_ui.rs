@@ -15,17 +15,25 @@ use crossterm::{
 };
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 
-use crate::terminal_input;
+use crate::{
+    design::{self, Glyphs, Tone},
+    terminal_input,
+};
 
 const SPINNER_TICKS: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+const ASCII_SPINNER_TICKS: &[&str] = &["|", "/", "-", "\\"];
 const SPINNER_TICK_INTERVAL_MS: u64 = 80;
 const PROGRESS_DETAIL_INDENT: &str = "    ";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProgressTaskStatus {
+    Pending,
     Running,
     Succeeded,
     Failed,
+    Skipped,
+    Paused,
+    Cancelled,
 }
 
 #[derive(Debug, Clone)]
@@ -107,32 +115,72 @@ pub fn print_banner(title: &str, subtitle: Option<&str>, color: bool) {
 }
 
 pub fn banner_lines(title: &str, subtitle: Option<&str>, color: bool) -> Vec<String> {
-    let normalized_title = format!(" {} ", title.trim().to_ascii_uppercase());
-    let border = "=".repeat(normalized_title.len());
-    let mut lines = Vec::with_capacity(if subtitle.is_some() { 4 } else { 3 });
+    command_header_lines(&design::normalize_command_title(title), subtitle, color)
+}
 
-    lines.push(style_accent(&border, color));
-    lines.push(if color {
-        normalized_title.white().bold().on_blue().to_string()
-    } else {
-        normalized_title
-    });
-    lines.push(style_accent(&border, color));
+pub fn command_header_lines(command: &str, subtitle: Option<&str>, color: bool) -> Vec<String> {
+    design::command_header_lines(command, subtitle, color, Glyphs::detect())
+}
 
-    if let Some(subtitle) = subtitle {
-        lines.push(style_info(subtitle, color));
+pub fn print_command_header(command: &str, color: bool) {
+    print_command_header_with(command, None, color);
+}
+
+pub fn print_command_header_with(command: &str, subtitle: Option<&str>, color: bool) {
+    for line in command_header_lines(command, subtitle, color) {
+        println!("{line}");
     }
+    println!();
+}
 
-    lines
+pub fn kv_lines(fields: &[(&str, &str)], color: bool) -> Vec<String> {
+    design::kv_lines(fields, color)
+}
+
+pub fn field_line(label: &str, value: &str, color: bool) -> String {
+    kv_lines(&[(label, value)], color).into_iter().next().unwrap_or_default()
+}
+
+pub fn error_lines<D: AsRef<str>, H: AsRef<str>>(
+    summary: &str,
+    details: &[D],
+    hints: &[H],
+    color: bool,
+) -> Vec<String> {
+    design::error_lines(summary, details, hints, color, Glyphs::detect())
+}
+
+pub fn warning_line(message: &str, color: bool) -> String {
+    design::status_line(Glyphs::detect().warning, message, color, Tone::Warning)
+}
+
+/// Sign-in header. Field prompts use [`sign_in_field`], which stays a real input.
+pub fn sign_in_lines(
+    server_url: &str,
+    source: Option<&str>,
+    hints: &[&str],
+    color: bool,
+) -> Vec<String> {
+    design::sign_in_lines(server_url, source, hints, color, Glyphs::detect())
+}
+
+/// Username or password prompt. The cursor sits after the colon.
+pub fn sign_in_field(label: &str, color: bool) -> String {
+    prompt_label(design::sign_in_label(label), color)
+}
+
+/// Follow-up confirmation. `question` is the full prompt text.
+pub fn sign_in_question(_label: &str, question: &str, color: bool) -> String {
+    prompt_label(question, color)
+}
+
+/// Completed sign-in row, such as credentials saved.
+pub fn sign_in_status(label: &str, value: &str, color: bool) -> String {
+    style_success(&format!("{} {label} {value}", Glyphs::detect().success), color)
 }
 
 pub fn prompt_label(label: &str, color: bool) -> String {
-    let label = label.trim_end();
-    if color {
-        format!("{} ", label.bright_cyan().bold())
-    } else {
-        format!("{label} ")
-    }
+    design::prompt_text(label, color, Glyphs::detect())
 }
 
 pub fn prompt_label_with_default(label: &str, default: &str, color: bool) -> String {
@@ -308,15 +356,23 @@ pub fn render_progress_task(task: &ProgressTask, color: bool) -> Vec<String> {
     lines
 }
 
+fn progress_symbol(status: ProgressTaskStatus) -> &'static str {
+    let glyphs = Glyphs::UNICODE;
+    match status {
+        ProgressTaskStatus::Pending => glyphs.pending,
+        ProgressTaskStatus::Running => glyphs.spinner,
+        ProgressTaskStatus::Succeeded => glyphs.success,
+        ProgressTaskStatus::Failed => glyphs.failure,
+        ProgressTaskStatus::Skipped => glyphs.skipped,
+        ProgressTaskStatus::Paused => glyphs.warning,
+        ProgressTaskStatus::Cancelled => glyphs.skipped,
+    }
+}
+
 fn render_progress_task_line(task: &ProgressTask, color: bool) -> String {
-    let symbol = match task.status {
-        ProgressTaskStatus::Running => "⠋",
-        ProgressTaskStatus::Succeeded => "✓",
-        ProgressTaskStatus::Failed => "✗",
-    };
-    let line = format!("{symbol} {}", task.message);
+    let line = format!("{} {}", progress_symbol(task.status), task.message);
     match task.status {
-        ProgressTaskStatus::Running => line,
+        ProgressTaskStatus::Running | ProgressTaskStatus::Pending => line,
         ProgressTaskStatus::Succeeded => style_success(&line, color),
         ProgressTaskStatus::Failed => {
             if color {
@@ -325,6 +381,8 @@ fn render_progress_task_line(task: &ProgressTask, color: bool) -> String {
                 line
             }
         },
+        ProgressTaskStatus::Skipped | ProgressTaskStatus::Cancelled => style_muted(&line, color),
+        ProgressTaskStatus::Paused => style_warning(&line, color),
     }
 }
 
@@ -360,11 +418,20 @@ fn sync_progress_task_bar(state: &mut ProgressTasksState, id: &str) {
                 bar.reset();
             }
             bar.set_style(running_progress_style());
-            bar.set_message(task_snapshot.message);
+            bar.set_message(task_snapshot.message.clone());
             bar.enable_steady_tick(Duration::from_millis(SPINNER_TICK_INTERVAL_MS));
         },
-        ProgressTaskStatus::Succeeded | ProgressTaskStatus::Failed => {
-            bar.finish_with_message(render_progress_task_line(&task_snapshot, color));
+        ProgressTaskStatus::Pending
+        | ProgressTaskStatus::Succeeded
+        | ProgressTaskStatus::Failed
+        | ProgressTaskStatus::Skipped
+        | ProgressTaskStatus::Paused
+        | ProgressTaskStatus::Cancelled => {
+            let mut line = render_progress_task_line(&task_snapshot, color);
+            if task_snapshot.status != ProgressTaskStatus::Pending {
+                line.push_str(&design::elapsed_suffix(bar.elapsed()));
+            }
+            bar.finish_with_message(line);
         },
     }
 }
@@ -396,9 +463,17 @@ fn sync_progress_task_detail_bars(state: &mut ProgressTasksState, id: &str, max_
 
 fn running_progress_style() -> ProgressStyle {
     ProgressStyle::default_spinner()
-        .tick_strings(SPINNER_TICKS)
-        .template("{spinner:.cyan} {msg}")
+        .tick_strings(active_spinner_ticks())
+        .template("{spinner:.cyan} {msg} {elapsed}")
         .expect("progress task spinner template should be valid")
+}
+
+fn active_spinner_ticks() -> &'static [&'static str] {
+    if Glyphs::detect().unicode {
+        SPINNER_TICKS
+    } else {
+        ASCII_SPINNER_TICKS
+    }
 }
 
 fn detail_progress_style() -> ProgressStyle {
@@ -424,7 +499,7 @@ fn create_spinner_inner(message: &str, elapsed: bool) -> ProgressBar {
     };
     progress_bar.set_style(
         ProgressStyle::default_spinner()
-            .tick_strings(SPINNER_TICKS)
+            .tick_strings(active_spinner_ticks())
             .template(template)
             .expect("spinner template should be valid"),
     );
@@ -528,11 +603,16 @@ pub fn prompt_multi_select(
 }
 
 pub fn print_oidc_browser_prompt(provider: &str, authorization_url: &str, color: bool) {
-    print_banner("OIDC browser login", Some("Authenticate with your identity provider."), color);
-    println!("{} {}", prompt_label("Provider:", color), style_value(provider, color));
-    println!("{}", style_info("Open this URL to continue:", color));
-    println!("{}", terminal_hyperlink(authorization_url, color));
+    print_command_header_with("sign in", Some("Browser authentication"), color);
+    for line in kv_lines(&[("Provider", provider)], color) {
+        println!("{line}");
+    }
     println!();
+    println!("{}", style_muted("  Browser did not open?", color));
+    println!("  Visit: {}", terminal_hyperlink(authorization_url, color));
+    println!("{}", style_muted("  Ctrl+C to cancel", color));
+    println!();
+    flush_stdout();
 }
 
 pub fn print_oidc_device_prompt(
@@ -542,12 +622,40 @@ pub fn print_oidc_device_prompt(
     user_code: &str,
     color: bool,
 ) {
-    print_banner("OIDC device login", Some("Authenticate from any device."), color);
-    println!("{} {}", prompt_label("Provider:", color), style_value(provider, color));
-    println!("{}", style_info("Open this URL on any device:", color));
-    println!("{}", terminal_hyperlink(complete_uri.unwrap_or(verification_uri), color));
-    println!("{} {}", prompt_label("User code:", color), style_value(user_code, color));
+    print_oidc_device_prompt_with_expiry(
+        provider,
+        verification_uri,
+        complete_uri,
+        user_code,
+        None,
+        color,
+    );
+}
+
+pub fn print_oidc_device_prompt_with_expiry(
+    provider: &str,
+    verification_uri: &str,
+    complete_uri: Option<&str>,
+    user_code: &str,
+    expires_in_seconds: Option<u64>,
+    color: bool,
+) {
+    print_command_header_with("sign in", Some("Device authentication"), color);
+    let mut fields = vec![("Provider", provider), ("Code", user_code)];
+    let expires;
+    if let Some(seconds) = expires_in_seconds {
+        expires = format!("{seconds}s");
+        fields.push(("Expires", expires.as_str()));
+    }
+    for line in kv_lines(&fields, color) {
+        println!("{line}");
+    }
     println!();
+    println!("{}", style_muted("  Open this URL:", color));
+    println!("  {}", terminal_hyperlink(complete_uri.unwrap_or(verification_uri), color));
+    println!("{}", style_muted("  Ctrl+C to cancel", color));
+    println!();
+    flush_stdout();
 }
 
 fn run_menu<T>(mut f: impl FnMut(&mut io::Stdout, &mut usize) -> io::Result<T>) -> io::Result<T> {
@@ -595,11 +703,16 @@ fn render_select_menu(
     selected: usize,
     color: bool,
 ) -> io::Result<()> {
+    let glyphs = Glyphs::detect();
     menu_line(stdout, style_accent(title, color))?;
     menu_blank_line(stdout)?;
     for (idx, option) in options.iter().enumerate() {
-        let cursor = if idx == selected { ">" } else { " " };
-        let radio = if idx == selected { "(*)" } else { "( )" };
+        let cursor = if idx == selected { glyphs.prompt } else { " " };
+        let radio = if idx == selected {
+            glyphs.selected
+        } else {
+            glyphs.pending
+        };
         let label = if option.disabled {
             style_muted(option.label, color)
         } else if idx == selected {
@@ -613,7 +726,7 @@ fn render_select_menu(
         }
     }
     menu_blank_line(stdout)?;
-    menu_line(stdout, style_muted("  Up/Down move, Enter confirm, Esc cancel", color))
+    menu_line(stdout, style_muted(&format!("  {}", menu_help(false, glyphs)), color))
 }
 
 fn first_enabled_index(options: &[SelectOption<'_>], preferred: usize) -> usize {
@@ -662,11 +775,20 @@ fn render_multi_select_menu(
     cursor_index: usize,
     color: bool,
 ) -> io::Result<()> {
+    let glyphs = Glyphs::detect();
     menu_line(stdout, style_accent(title, color))?;
     menu_blank_line(stdout)?;
     for (idx, option) in options.iter().enumerate() {
-        let cursor = if idx == cursor_index { ">" } else { " " };
-        let checkbox = if selected[idx] { "[x]" } else { "[ ]" };
+        let cursor = if idx == cursor_index {
+            glyphs.prompt
+        } else {
+            " "
+        };
+        let checkbox = if selected[idx] {
+            glyphs.selected
+        } else {
+            glyphs.pending
+        };
         let label = if idx == cursor_index {
             style_value(option.label, color)
         } else {
@@ -678,10 +800,16 @@ fn render_multi_select_menu(
         }
     }
     menu_blank_line(stdout)?;
-    menu_line(
-        stdout,
-        style_muted("  Up/Down move, Space toggle, Enter confirm, Esc cancel", color),
-    )
+    menu_line(stdout, style_muted(&format!("  {}", menu_help(true, glyphs)), color))
+}
+
+fn menu_help(multi: bool, glyphs: Glyphs) -> &'static str {
+    match (glyphs.unicode, multi) {
+        (true, false) => "↑ ↓ Navigate · Enter Confirm · Esc Cancel",
+        (true, true) => "↑ ↓ Navigate · Space Toggle · Enter Confirm · Esc Cancel",
+        (false, false) => "Up/Down navigate, Enter confirm, Esc cancel",
+        (false, true) => "Up/Down navigate, Space toggle, Enter confirm, Esc cancel",
+    }
 }
 
 fn menu_line_count(options: &[SelectOption<'_>]) -> usize {
@@ -734,6 +862,10 @@ fn read_menu_key() -> io::Result<MenuKey> {
             _ => {},
         }
     }
+}
+
+fn flush_stdout() {
+    let _ = io::stdout().flush();
 }
 
 fn terminal_hyperlink(url: &str, color: bool) -> String {
@@ -790,5 +922,42 @@ mod tests {
     #[test]
     fn alert_action_required_does_not_panic() {
         alert_action_required();
+    }
+
+    #[test]
+    fn sign_in_fields_are_labeled_inputs() {
+        let user = sign_in_field("user", false);
+        let password = sign_in_field("password", false);
+        assert!(user.contains("Username:"));
+        assert!(password.contains("Password:"));
+        assert!(user.ends_with(' '));
+        assert!(password.ends_with(' '));
+        let lines = sign_in_lines("http://localhost:2900", Some("local default"), &[], false);
+        let text = lines.join("\n");
+        assert!(text.contains("sign in"));
+        assert!(text.contains("http://localhost:2900"));
+        assert!(text.contains("Ctrl+C to cancel"));
+    }
+
+    #[test]
+    fn progress_task_states_use_distinct_symbols() {
+        let cases = [
+            (ProgressTaskStatus::Pending, "○ Waiting"),
+            (ProgressTaskStatus::Running, "⠋ Starting"),
+            (ProgressTaskStatus::Succeeded, "✓ Ready"),
+            (ProgressTaskStatus::Failed, "✗ Failed"),
+            (ProgressTaskStatus::Skipped, "– Skipped"),
+            (ProgressTaskStatus::Paused, "! Paused"),
+            (ProgressTaskStatus::Cancelled, "– Cancelled"),
+        ];
+        for (status, expected) in cases {
+            let task = ProgressTask {
+                id: "task".into(),
+                message: expected.split_once(' ').unwrap().1.into(),
+                status,
+                details: Vec::new(),
+            };
+            assert_eq!(render_progress_task_line(&task, false), expected);
+        }
     }
 }

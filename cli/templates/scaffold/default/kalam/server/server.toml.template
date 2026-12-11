@@ -17,7 +17,8 @@ log_to_console = true
 
 [auth]
 root_password = "{{root_password}}"
-jwt_secret = "dev-local-jwt-secret-minimum-32-chars"
+# auto generates secrets/jwt.key under data_path on first start and reuses it.
+jwt_secret = "auto"
 
 [postgres_wire]
 enabled = false

@@ -359,6 +359,9 @@ fn options_to_domain(options: &SubscriptionOptions) -> Result<DomainValue> {
     if let Some(auto_fetch) = options.auto_fetch_batches {
         fields.push((5, DomainValue::Bool(auto_fetch)));
     }
+    if let Some(replay_pages) = options.replay_pages {
+        fields.push((6, DomainValue::Bool(replay_pages)));
+    }
     Ok(composite(fields))
 }
 
@@ -384,6 +387,10 @@ fn options_from_domain(value: &DomainValue) -> Result<SubscriptionOptions> {
             None => None,
         },
         auto_fetch_batches: match slots.optional(5) {
+            Some(value) => Some(as_bool(value)?),
+            None => None,
+        },
+        replay_pages: match slots.optional(6) {
             Some(value) => Some(as_bool(value)?),
             None => None,
         },
@@ -795,6 +802,8 @@ fn batch_status_name(status: BatchStatus) -> &'static str {
         BatchStatus::Loading => "loading",
         BatchStatus::LoadingBatch => "loading_batch",
         BatchStatus::Ready => "ready",
+        BatchStatus::ReplayLoading => "replay_loading",
+        BatchStatus::ReplayReady => "replay_ready",
     }
 }
 
@@ -803,6 +812,8 @@ fn batch_status_from_name(name: &str) -> Result<BatchStatus> {
         "loading" => Ok(BatchStatus::Loading),
         "loading_batch" => Ok(BatchStatus::LoadingBatch),
         "ready" => Ok(BatchStatus::Ready),
+        "replay_loading" => Ok(BatchStatus::ReplayLoading),
+        "replay_ready" => Ok(BatchStatus::ReplayReady),
         other => Err(decode(format!("unknown batch status {other}"))),
     }
 }
@@ -944,6 +955,15 @@ mod tests {
     fn client_messages_roundtrip_and_reject_messagepack() {
         let messages = vec![
             ClientMessage::Ping,
+            ClientMessage::Subscribe {
+                subscription: SubscriptionRequest {
+                    id: "sub-1".to_string(),
+                    sql: "SELECT * FROM app.messages".to_string(),
+                    options: Some(
+                        SubscriptionOptions::new().with_from(version()).with_replay_pages(true),
+                    ),
+                },
+            },
             ClientMessage::Unsubscribe {
                 subscription_id: "sub-1".to_string(),
             },
@@ -967,6 +987,24 @@ mod tests {
         }
         let error = decode_client_message(&[0x82, 0xa4]).expect_err("msgpack");
         assert!(matches!(error, SerializationError::UnsupportedFormat(_)));
+    }
+
+    #[test]
+    fn replay_markers_roundtrip_without_snapshot_status() {
+        for (status, has_more) in [
+            (BatchStatus::ReplayLoading, true),
+            (BatchStatus::ReplayReady, false),
+        ] {
+            let mut batch_control = BatchControl::new(1, has_more, Some(version()));
+            batch_control.status = status;
+            let message = ServerMessage::InitialDataBatch {
+                subscription_id: "sub-1".to_string(),
+                rows: Vec::new(),
+                batch_control,
+            };
+            let bytes = encode_server_message(&message).expect("encode");
+            assert_eq!(decode_server_message(&bytes).expect("decode"), message);
+        }
     }
 
     #[test]

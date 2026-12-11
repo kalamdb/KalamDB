@@ -231,10 +231,10 @@ fn test_cli_syntax_error_handling() {
     // Should contain error message
     assert!(result.is_err(), "Should fail with syntax error");
     let error_msg = result.err().unwrap().to_string();
+    let normalized = error_msg.to_ascii_lowercase();
     assert!(
-        error_msg.contains("ERROR") || error_msg.contains("Error") || error_msg.contains("syntax"),
-        "Should display error message: {}",
-        error_msg
+        normalized.contains("sql parser error") && normalized.contains("invalid"),
+        "Should display error message: {error_msg}"
     );
 }
 

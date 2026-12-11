@@ -13,7 +13,7 @@ All authentication settings live under `[auth]` in `server.toml`. The legacy aut
 
 ```toml
 [auth]
-jwt_secret = "replace-with-a-strong-random-secret-at-least-32-chars"
+jwt_secret = "auto"
 jwt_trusted_issuers = "kalamdb,https://idp.example.com/realms/kalamdb"
 jwt_expiry_hours = 24
 allow_remote_setup = false
@@ -154,7 +154,7 @@ CREATE USER INVITE 'alice@example.com'
 
 ## Operational Notes
 
-- Set a strong `auth.jwt_secret` in every non-local deployment.
+- Single-node deployments can keep `auth.jwt_secret = "auto"` and reuse `secrets/jwt.key`. Cluster nodes need the same explicit secret.
 - Include `kalamdb` and the configured OIDC issuer in `auth.jwt_trusted_issuers`.
 - Configure the IdP redirect URI for the Admin UI callback: `https://your-host/ui/oauth/callback`.
 - Enable TLS at the edge and set `auth.cookie_secure = true` in production.

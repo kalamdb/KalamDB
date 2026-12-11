@@ -6,7 +6,7 @@
 //! - [`parse_execute_statement`] – EXECUTE AS USER envelope parsing
 //! - [`parse_incoming_payload`] – JSON / multipart payload extraction
 //! - [`validate_sql_length`] – length guard
-//! - [`split_and_prepare_statements`] – split → parse → classify pipeline
+//! - [`split_sql_statements`] and [`prepare_statements`] – bounded split → parse → classify pipeline
 //! - [`classify_sql`] – single-statement classification with error mapping
 //! - [`execute_file_upload_path`] – file-upload specific execution branch
 //! - [`execute_batch_path`] – normal (possibly multi-statement) execution branch
@@ -49,8 +49,8 @@ use super::{
     models::{ErrorCode, QueryRequest, SqlResponse},
     request::{parse_incoming_payload, took_ms, validate_sql_length},
     statements::{
-        authorized_username, split_and_prepare_statements, split_and_prepare_statements_light,
-        PreparedApiExecutionStatement,
+        authorized_username, prepare_statements, split_sql_statements,
+        PreparedApiExecutionStatement, MAX_SQL_BATCH_STATEMENTS,
     },
 };
 use crate::{http::client_cancel::HttpClientCancel, limiter::RateLimiter};
@@ -211,30 +211,53 @@ pub async fn execute_sql_v1(
     let mut exec_ctx = ExecutionContext::from_session(session, Arc::clone(&base_session))
         .with_namespace_id(default_namespace);
 
-    // 5. Split, parse, and classify SQL statements once. FILE() uploads use light prepare
-    // (classify + table extract only) because execute_file_upload_path fully prepares
-    // the substituted SQL before execution.
+    // 5. Split with a hard count bound enforced before each statement allocation
+    // and before any statement preparation.
     let file_upload_request = files_present || sql_may_contain_file_placeholder(&sql);
-    let prepared_statements = {
+    let raw_statements = {
         let _prepare = stage_guard(SqlStage::Prepare);
-        if file_upload_request {
-            match split_and_prepare_statements_light(
-                &sql,
-                &exec_ctx,
-                sql_executor.get_ref(),
-                start_time,
-            ) {
-                Ok(stmts) => stmts,
-                Err(resp) => return resp,
-            }
-        } else {
-            match split_and_prepare_statements(&sql, &exec_ctx, sql_executor.get_ref(), start_time)
-            {
-                Ok(stmts) => stmts,
-                Err(resp) => return resp,
-            }
+        match split_sql_statements(&sql, &exec_ctx, start_time) {
+            Ok(stmts) => stmts,
+            Err(resp) => return resp,
         }
     };
+
+    // The request admission above accounts for the first statement. Charge the
+    // remaining bounded batch cost before statements are prepared or executed.
+    if raw_statements.len() > 1 {
+        if let Some(ref limiter) = rate_limiter {
+            debug_assert!(raw_statements.len() <= MAX_SQL_BATCH_STATEMENTS);
+            let additional_query_cost = u32::try_from(raw_statements.len() - 1).unwrap_or(u32::MAX);
+            if !limiter.check_query_rate_cost(exec_ctx.user_id(), additional_query_cost) {
+                log::warn!(
+                    "Rate limit exceeded for user: {} (batch statement cost)",
+                    exec_ctx.user_id().as_str()
+                );
+                return HttpResponse::TooManyRequests().json(SqlResponse::error(
+                    ErrorCode::RateLimitExceeded,
+                    "Too many queries per second. Please slow down.",
+                    took_ms(start_time),
+                ));
+            }
+        }
+    }
+
+    // FILE() uploads use light prepare (classify + table extract only) because
+    // execute_file_upload_path fully prepares the substituted SQL before execution.
+    let prepared_statements = {
+        let _prepare = stage_guard(SqlStage::Prepare);
+        match prepare_statements(
+            &raw_statements,
+            &exec_ctx,
+            sql_executor.get_ref(),
+            start_time,
+            file_upload_request,
+        ) {
+            Ok(stmts) => stmts,
+            Err(resp) => return resp,
+        }
+    };
+    drop(raw_statements);
 
     // Dashboard polls of system.stats must not keep the process "busy", or idle
     // trim never returns the heap after a load burst.

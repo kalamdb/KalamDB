@@ -17,7 +17,7 @@ At a minimum, production deployment should ensure:
 Use this as your baseline before exposing the service to user traffic:
 
 - Bind HTTP API behind a TLS termination proxy (Nginx/Caddy/Ingress)
-- Set `server.host` to a non-local address **only** after setting a strong JWT secret
+- Single-node servers can use `jwt_secret = "auto"` and persist `secrets/jwt.key` under the data directory. Set one shared `KALAMDB_JWT_SECRET` before starting a cluster.
 - Keep `auth.allow_remote_setup = false` unless in controlled bootstrap windows
 - Keep `rate_limit.enable_connection_protection = true`
 - Restrict CORS origins to exact domains (no wildcard in production)
@@ -37,7 +37,7 @@ bcrypt_cost = 12
 min_password_length = 8
 max_password_length = 72
 disable_common_password_check = false
-jwt_secret = "replace-with-strong-random-secret"
+jwt_secret = "auto"
 jwt_trusted_issuers = "kalamdb,https://your-idp.example.com"
 allow_remote_setup = false
 cookie_secure = true
@@ -57,7 +57,7 @@ default_role = "user"
 
 ### Important behaviors to rely on
 
-- Insecure/short JWT secrets are rejected for non-localhost startup.
+- `auto`, an empty secret, and shipped placeholders generate `{data_path}/secrets/jwt.key` on first start and reuse it. Explicit secrets shorter than 32 characters are rejected on every bind address. Cluster nodes do not generate a secret.
 - JWT validation includes signature/expiry checks.
 - `auth.local.enabled = false` disables password login and setup server-side.
 - External OIDC ID tokens are validated against the configured `[auth.oidc]` issuer and audience.

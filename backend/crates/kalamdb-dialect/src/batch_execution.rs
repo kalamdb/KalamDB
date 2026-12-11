@@ -353,6 +353,24 @@ pub fn parse_batch_statements(sql: &str) -> Result<Vec<String>, BatchParseError>
 /// assert_eq!(statements[1], "INSERT INTO t VALUES (1)");
 /// ```
 pub fn split_statements(sql: &str) -> Result<Vec<String>, BatchParseError> {
+    split_statements_with_optional_limit(sql, None)
+}
+
+/// Split a SQL batch while rejecting statement counts above `max_statements`.
+///
+/// The limit is checked before allocating each statement string, which keeps
+/// untrusted batch payloads from creating an unbounded collection.
+pub fn split_statements_with_limit(
+    sql: &str,
+    max_statements: usize,
+) -> Result<Vec<String>, BatchParseError> {
+    split_statements_with_optional_limit(sql, Some(max_statements))
+}
+
+fn split_statements_with_optional_limit(
+    sql: &str,
+    max_statements: Option<usize>,
+) -> Result<Vec<String>, BatchParseError> {
     let mut statements = Vec::new();
     let mut current = String::new();
     let mut chars = sql.chars().peekable();
@@ -473,6 +491,7 @@ pub fn split_statements(sql: &str) -> Result<Vec<String>, BatchParseError> {
             ';' if !(in_single_quote || in_double_quote || in_backtick) => {
                 let stmt = current.trim();
                 if !stmt.is_empty() {
+                    reject_statement_over_limit(statements.len(), max_statements)?;
                     statements.push(stmt.to_string());
                 }
                 current.clear();
@@ -497,10 +516,26 @@ pub fn split_statements(sql: &str) -> Result<Vec<String>, BatchParseError> {
     }
 
     if !current.trim().is_empty() {
+        reject_statement_over_limit(statements.len(), max_statements)?;
         statements.push(current.trim().to_string());
     }
 
     Ok(statements)
+}
+
+#[inline]
+fn reject_statement_over_limit(
+    statement_count: usize,
+    max_statements: Option<usize>,
+) -> Result<(), BatchParseError> {
+    if let Some(limit) = max_statements {
+        if statement_count >= limit {
+            return Err(BatchParseError::new(format!(
+                "SQL batch exceeds the maximum of {limit} statements"
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

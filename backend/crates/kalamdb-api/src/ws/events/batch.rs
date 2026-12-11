@@ -12,7 +12,7 @@ use kalamdb_observability::record_subscription_delivery;
 use log::error;
 use tracing::debug;
 
-use super::{estimate_rows_payload_bytes, send_error, send_message};
+use super::{estimate_rows_payload_bytes, send_error, send_message, send_replay_page};
 use crate::ws::models::WsErrorCode;
 
 /// Handle next batch request
@@ -43,6 +43,21 @@ pub async fn handle_next_batch(
         Ok(result) => {
             // Use BatchControl::new() which handles status based on batch_num and has_more
             let batch_control = BatchControl::new(batch_num, result.has_more, result.last_seq);
+            if let Some(notifications) = result.replay_notifications {
+                send_replay_page(
+                    session,
+                    subscription_id,
+                    &notifications,
+                    batch_control,
+                    connection_state.serialization_type(),
+                    compression_enabled,
+                )
+                .await?;
+                if !result.has_more {
+                    connection_state.complete_initial_load(subscription_id);
+                }
+                return Ok(());
+            }
 
             debug!(
                 "Sending batch {}: {} rows, has_more={}",
@@ -103,14 +118,16 @@ pub async fn handle_next_batch(
             Ok(())
         },
         Err(e) => {
-            let _ = send_error(
-                session,
-                subscription_id,
-                WsErrorCode::BatchFetchFailed,
-                &e.to_string(),
-                compression_enabled,
-            )
-            .await;
+            let code = match &e {
+                kalamdb_live::error::LiveError::InvalidOperation(message)
+                    if message.contains("stale resume cursor") =>
+                {
+                    WsErrorCode::CursorExpired
+                },
+                _ => WsErrorCode::BatchFetchFailed,
+            };
+            let _ = send_error(session, subscription_id, code, &e.to_string(), compression_enabled)
+                .await;
             Ok(())
         },
     }

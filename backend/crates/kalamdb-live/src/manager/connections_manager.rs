@@ -63,6 +63,8 @@ pub struct ConnectionsManager {
     // === Primary Storage ===
     /// All active connections: ConnectionId → SharedConnectionState
     connections: DashMap<ConnectionId, SharedConnectionState>,
+    /// Active non-loopback connections grouped by their securely extracted client IP.
+    connections_by_ip: DashMap<ConnectionInfo, usize>,
 
     // === Secondary Indices (for efficient lookups) ===
     /// (UserId, TableId) → handles for per-user table notification delivery.
@@ -84,6 +86,8 @@ pub struct ConnectionsManager {
     heartbeat_interval: Duration,
     /// Maximum concurrent connections allowed (DoS protection)
     max_connections: usize,
+    /// Maximum concurrent connections from one IP; None disables the per-IP limit.
+    max_connections_per_ip: Option<usize>,
 
     // === Shutdown Coordination ===
     shutdown_token: CancellationToken,
@@ -105,6 +109,7 @@ impl ConnectionsManager {
     pub fn trim_idle_capacity(&self) {
         if self.connection_count() == 0 && self.subscription_count() == 0 {
             self.connections.shrink_to_fit();
+            self.connections_by_ip.shrink_to_fit();
             self.user_table_subscriptions.shrink_to_fit();
             self.shared_subscribers.shrink_to_fit();
             self.empty_subscriptions.shrink_to_fit();
@@ -112,6 +117,7 @@ impl ConnectionsManager {
         }
 
         shrink_dashmap_if_sparse(&self.connections);
+        shrink_dashmap_if_sparse(&self.connections_by_ip);
         shrink_dashmap_if_sparse(&self.user_table_subscriptions);
         self.shared_subscribers.shrink_if_sparse();
     }
@@ -143,10 +149,30 @@ impl ConnectionsManager {
         heartbeat_interval: Duration,
         max_connections: usize,
     ) -> Arc<Self> {
+        Self::with_connection_limits(
+            node_id,
+            client_timeout,
+            auth_timeout,
+            heartbeat_interval,
+            max_connections,
+            None,
+        )
+    }
+
+    /// Create a new connections manager with global and optional per-IP limits.
+    pub fn with_connection_limits(
+        node_id: NodeId,
+        client_timeout: Duration,
+        auth_timeout: Duration,
+        heartbeat_interval: Duration,
+        max_connections: usize,
+        max_connections_per_ip: Option<usize>,
+    ) -> Arc<Self> {
         let shutdown_token = CancellationToken::new();
 
         let registry = Arc::new(Self {
             connections: DashMap::new(),
+            connections_by_ip: DashMap::new(),
             user_table_subscriptions: DashMap::new(),
             shared_subscribers: IndexedSubscriberRelation::default(),
             empty_subscriptions: Arc::new(DashMap::new()),
@@ -155,6 +181,7 @@ impl ConnectionsManager {
             auth_timeout,
             heartbeat_interval,
             max_connections,
+            max_connections_per_ip,
             shutdown_token,
             is_shutting_down: AtomicBool::new(false),
             total_connections: AtomicUsize::new(0),
@@ -208,12 +235,26 @@ impl ConnectionsManager {
             return None;
         }
 
+        if !self.try_reserve_ip_slot(&client_ip) {
+            self.release_connection_slot();
+            warn!(
+                "Rejecting connection {}: max connections per IP ({}) reached",
+                connection_id,
+                self.max_connections_per_ip.unwrap_or_default()
+            );
+            return None;
+        }
+
         // Use bounded channels for backpressure and memory control
         let (event_tx, event_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
         let (notification_tx, notification_rx) = mpsc::channel(NOTIFICATION_CHANNEL_CAPACITY);
 
-        let state =
-            ConnectionState::new(connection_id.clone(), client_ip, notification_tx, event_tx);
+        let state = ConnectionState::new(
+            connection_id.clone(),
+            client_ip.clone(),
+            notification_tx,
+            event_tx,
+        );
 
         let shared_state = Arc::new(state);
         match self.connections.entry(connection_id.clone()) {
@@ -221,6 +262,7 @@ impl ConnectionsManager {
                 entry.insert(Arc::clone(&shared_state));
             },
             Entry::Occupied(_) => {
+                self.release_ip_slot(&client_ip);
                 self.release_connection_slot();
                 warn!("Rejecting duplicate connection id: {}", connection_id);
                 return None;
@@ -268,6 +310,48 @@ impl ConnectionsManager {
         }
     }
 
+    fn try_reserve_ip_slot(&self, client_ip: &ConnectionInfo) -> bool {
+        let Some(max_connections) = self.max_connections_per_ip else {
+            return true;
+        };
+        if client_ip.is_localhost() {
+            return true;
+        }
+
+        match self.connections_by_ip.entry(client_ip.clone()) {
+            Entry::Vacant(entry) => {
+                if max_connections == 0 {
+                    false
+                } else {
+                    entry.insert(1);
+                    true
+                }
+            },
+            Entry::Occupied(mut entry) => {
+                if *entry.get() >= max_connections {
+                    false
+                } else {
+                    *entry.get_mut() += 1;
+                    true
+                }
+            },
+        }
+    }
+
+    fn release_ip_slot(&self, client_ip: &ConnectionInfo) {
+        if self.max_connections_per_ip.is_none() || client_ip.is_localhost() {
+            return;
+        }
+
+        if let Entry::Occupied(mut entry) = self.connections_by_ip.entry(client_ip.clone()) {
+            if *entry.get() <= 1 {
+                entry.remove();
+            } else {
+                *entry.get_mut() -= 1;
+            }
+        }
+    }
+
     /// Unregister a connection and all its subscriptions
     ///
     /// Returns the list of removed LiveQueryIds for cleanup.
@@ -276,6 +360,9 @@ impl ConnectionsManager {
         let removed_live_ids =
             if let Some((_, shared_state)) = self.connections.remove(connection_id) {
                 self.release_connection_slot();
+                if let Some(client_ip) = shared_state.client_ip() {
+                    self.release_ip_slot(client_ip);
+                }
 
                 // Drain once, then touch only the index that owns each subscription.
                 // This avoids a read pass plus a write pass and removes two needless
@@ -437,20 +524,21 @@ impl ConnectionsManager {
         &self,
         user_id: &UserId,
         table_id: &TableId,
-        subscription_id: &str,
+        live_id: &LiveQueryId,
     ) -> Option<SubscriptionHandle> {
-        self.get_subscriptions_for_table(user_id, table_id).iter().find_map(|entry| {
-            let handle = entry.value();
-            (handle.subscription_id.as_ref() == subscription_id).then(|| handle.clone())
-        })
+        // Client subscription ids are reused across devices and connections.
+        // The full live id keeps replay on the socket that requested it.
+        self.get_subscriptions_for_table(user_id, table_id)
+            .get(live_id)
+            .map(|entry| entry.value().clone())
     }
 
     pub fn shared_subscription_handle(
         &self,
         table_id: &TableId,
-        subscription_id: &str,
+        live_id: &LiveQueryId,
     ) -> Option<SubscriptionHandle> {
-        self.shared_subscribers.handle_for_subscription(table_id, subscription_id)
+        self.shared_subscribers.handle_for_subscription(table_id, live_id)
     }
 
     pub fn shared_handles_for_table(&self, table_id: &TableId) -> Vec<SubscriptionHandle> {
@@ -550,6 +638,7 @@ impl ConnectionsManager {
             if remaining > 0 {
                 warn!("Force closing {} connections without graceful wait", remaining);
                 self.connections.clear();
+                self.connections_by_ip.clear();
                 self.user_table_subscriptions.clear();
                 self.shared_subscribers.clear();
                 self.total_connections.store(0, Ordering::Release);
@@ -571,6 +660,7 @@ impl ConnectionsManager {
         if remaining > 0 {
             warn!("Force closing {} connections after timeout", remaining);
             self.connections.clear();
+            self.connections_by_ip.clear();
             self.user_table_subscriptions.clear();
             self.shared_subscribers.clear();
             self.total_connections.store(0, Ordering::Release);
@@ -1067,6 +1157,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn replay_handle_lookup_is_scoped_to_the_requesting_connection() {
+        let registry = create_test_registry();
+        let user = UserId::new("same-user");
+        let table = make_table_id("app", "messages");
+        let connection_a = ConnectionId::new("foreground");
+        let connection_b = ConnectionId::new("background");
+        let live_a = LiveQueryId::new(user.clone(), connection_a.clone(), "messages");
+        let live_b = LiveQueryId::new(user.clone(), connection_b.clone(), "messages");
+        let (tx_a, _rx_a) = mpsc::channel(8);
+        let (tx_b, _rx_b) = mpsc::channel(8);
+        let mut handle_a = create_test_handle(tx_a.clone());
+        let mut handle_b = create_test_handle(tx_b.clone());
+        handle_a.subscription_id = Arc::from("messages");
+        handle_b.subscription_id = Arc::from("messages");
+        registry.index_subscription(&user, &connection_a, live_a.clone(), table.clone(), handle_a);
+        registry.index_subscription(&user, &connection_b, live_b.clone(), table.clone(), handle_b);
+
+        assert!(registry
+            .user_subscription_handle(&user, &table, &live_a)
+            .unwrap()
+            .notification_tx
+            .same_channel(&tx_a));
+        assert!(registry
+            .user_subscription_handle(&user, &table, &live_b)
+            .unwrap()
+            .notification_tx
+            .same_channel(&tx_b));
+        let other = LiveQueryId::new(user.clone(), ConnectionId::new("absent"), "messages");
+        assert!(registry.user_subscription_handle(&user, &table, &other).is_none());
+    }
+
+    #[tokio::test]
     async fn test_shared_subscription_index_and_unindex() {
         let registry = create_test_registry();
         let conn_id = ConnectionId::new("sc1");
@@ -1226,6 +1348,7 @@ mod tests {
             filter_expr: None,
             projections: None,
             initial_load: Some(super::super::super::models::InitialLoadState {
+                replay: None,
                 batch_size: 100,
                 snapshot_end_seq: None,
                 snapshot_end_commit_seq: None,
