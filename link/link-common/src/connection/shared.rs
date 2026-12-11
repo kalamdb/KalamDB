@@ -676,6 +676,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn automatic_snapshot_expiry_keeps_consumed_cursor_for_client_dedupe() {
+        use tokio::io::AsyncReadExt;
+
+        let (mut ws, mut peer) = test_socket().await;
+        let drain = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            while peer.read(&mut buf).await.unwrap_or(0) > 0 {}
+        });
+        let (event_tx, mut event_rx) = mpsc::channel(8);
+        let mut entry = make_test_entry("SELECT * FROM messages");
+        entry.event_tx = event_tx;
+        entry.pending_result_tx = None;
+        entry.ack_mode = SubscriptionAckMode::Automatic;
+        entry.consumed_seq_id = Some(crate::VersionId::from(12));
+        entry.options.from = Some(crate::VersionId::from(12));
+        let mut subs = HashMap::from([("sub".to_string(), entry)]);
+        routing::route_event(
+            ChangeEvent::Error {
+                subscription_id: "sub".into(),
+                code: "CURSOR_EXPIRED".into(),
+                message: "stale resume cursor: complete-event history expired".into(),
+            },
+            &mut ws,
+            &mut subs,
+            &ResumeCache::default(),
+            &KalamLinkTimeouts::default(),
+            SerializationType::Json,
+        )
+        .await
+        .expect("snapshot recovery");
+
+        assert_eq!(
+            registry::effective_entry_seq(&subs["sub"]),
+            Some(crate::VersionId::from(12)),
+            "automatic snapshot restart must keep the local filter cursor"
+        );
+        assert!(subs["sub"].options.from.is_none(), "wire from must be cleared");
+        assert!(matches!(
+            event_rx.recv().await,
+            Some(SubscriptionDelivery::ResetSnapshot { .. })
+        ));
+
+        let stale = ChangeEvent::InitialDataBatch {
+            subscription_id: "sub".into(),
+            rows: vec![HashMap::from([
+                ("id".to_string(), crate::models::KalamCellValue::text("seed-0")),
+                (
+                    "_version".to_string(),
+                    crate::models::KalamCellValue::text("3"),
+                ),
+            ])],
+            batch_control: crate::models::BatchControl::new(
+                0,
+                true,
+                Some(crate::VersionId::from(3)),
+            ),
+        };
+        routing::route_event(
+            stale,
+            &mut ws,
+            &mut subs,
+            &ResumeCache::default(),
+            &KalamLinkTimeouts::default(),
+            SerializationType::Json,
+        )
+        .await
+        .expect("filtered snapshot page");
+
+        match event_rx.recv().await {
+            Some(SubscriptionDelivery::Event(Ok(ChangeEvent::InitialDataBatch { rows, .. }))) => {
+                assert!(rows.is_empty(), "already-consumed snapshot rows must be filtered");
+            },
+            _ => panic!("expected filtered initial batch"),
+        }
+        drop(ws);
+        let _ = drain.await;
+    }
+
+    #[tokio::test]
     async fn explicit_cursor_expiry_is_delivered_without_replacing_it_with_snapshot() {
         let (mut ws, _peer) = test_socket().await;
         let (event_tx, mut event_rx) = mpsc::channel(2);

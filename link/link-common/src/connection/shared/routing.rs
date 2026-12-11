@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use tokio::sync::mpsc::{error::TrySendError, Sender};
 
 use super::registry::{
-    cache_entry_seq, clear_startup_deadline, effective_entry_seq, forget_resume_cursor, now_ms,
+    cache_entry_seq, clear_startup_deadline, clear_wire_resume_token, effective_entry_seq, now_ms,
     refresh_startup_deadline, reset_startup_deadline, resolve_subscription_key,
     should_send_subscription_options, PendingNextBatch, ResumeCache, SubEntry,
 };
@@ -262,7 +262,10 @@ pub(super) async fn route_event(
                     if action == Some(SubscriptionRecovery::Snapshot)
                         && entry.ack_mode == SubscriptionAckMode::Automatic
                     {
-                        forget_resume_cursor(entry, resume_cache, key_str);
+                        // Drop the wire resume token so the server restarts a
+                        // snapshot, but keep the local consumed cursor so
+                        // already-delivered rows are filtered client-side.
+                        clear_wire_resume_token(entry, resume_cache, key_str);
                     }
                     awaiting_resume = entry.reconnect_resubscribe_pending;
                     clear_startup_deadline(entry);

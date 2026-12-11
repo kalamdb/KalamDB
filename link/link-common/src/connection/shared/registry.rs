@@ -190,9 +190,13 @@ pub(super) fn effective_entry_seq(entry: &SubEntry) -> Option<crate::VersionId> 
     final_resume_seq(entry.last_seq_id, entry.consumed_seq_id)
 }
 
-pub(super) fn forget_resume_cursor(entry: &mut SubEntry, resume_cache: &ResumeCache, id: &str) {
-    entry.last_seq_id = None;
-    entry.consumed_seq_id = None;
+/// Clear the wire resume token while keeping the local consumed cursor for
+/// client-side dedupe of a restarted snapshot.
+pub(super) fn clear_wire_resume_token(
+    entry: &mut SubEntry,
+    resume_cache: &ResumeCache,
+    id: &str,
+) {
     entry.options.from = None;
     entry.options.version_domain = None;
     resume_cache.forget(id, &entry.sql);

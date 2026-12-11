@@ -31,7 +31,9 @@ use crate::{
     },
     error::{KalamLinkError, Result},
     event_handlers::{ConnectionError, DisconnectReason, EventHandlers},
-    models::{ChangeEvent, CompressionType, ConnectionOptions, SerializationType},
+    models::{
+        ChangeEvent, CompressionType, ConnectionOptions, SerializationType, SubscriptionAckMode,
+    },
     realtime::{resume_from, RetryBackoff},
     subscription::SubscriptionDelivery,
     timeouts::KalamLinkTimeouts,
@@ -321,6 +323,7 @@ async fn resubscribe_all(
         if !deliver_snapshot_reset(entry)? {
             continue;
         }
+        let was_loading = entry.is_loading;
         entry.batch_seq_id = None;
         entry.replaying = false;
         entry.replay_page_last_seq = None;
@@ -328,7 +331,16 @@ async fn resubscribe_all(
         entry.is_loading = true;
         reset_startup_deadline(entry, timeouts, true);
         let consumed = effective_entry_seq(entry);
-        resume_from(&mut entry.options, consumed);
+        // A mid-snapshot cursor is not durable event history. Sending it as
+        // `from` makes the server attempt replay, fail closed, and force a
+        // fresh snapshot that also drops the local filter cursor. Restart the
+        // snapshot without a wire `from` and keep `consumed_seq_id` so
+        // route_event can drop rows the consumer already saw.
+        if was_loading && entry.ack_mode == SubscriptionAckMode::Automatic {
+            entry.options.from = None;
+        } else {
+            resume_from(&mut entry.options, consumed);
+        }
 
         log::info!(
             "[kalam-sdk] Re-subscribing '{}' with from={:?}",
