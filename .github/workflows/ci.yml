@@ -564,15 +564,34 @@ jobs:
 
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name "github-actions[bot]"
-          git checkout -B ci-test-badge-update
-          git add .github/badges/tests.json
-          if git diff --staged --quiet; then
-            echo "Test badge file already up to date"
-            exit 0
-          fi
 
-          git commit -m "Update test badge [skip ci]"
-          git push origin HEAD:main
+          # Preserve the badge generated earlier in this job across rebases onto
+          # a newer origin/main (other workflows often land badge commits first).
+          BADGE_SRC="$(mktemp)"
+          cp .github/badges/tests.json "$BADGE_SRC"
+
+          for attempt in 1 2 3; do
+            git fetch origin main
+            git checkout -B ci-test-badge-update origin/main
+            mkdir -p .github/badges
+            cp "$BADGE_SRC" .github/badges/tests.json
+            git add .github/badges/tests.json
+            if git diff --staged --quiet; then
+              echo "Test badge file already up to date"
+              exit 0
+            fi
+
+            git commit -m "Update test badge [skip ci]"
+            if git push origin HEAD:main; then
+              exit 0
+            fi
+
+            echo "Test badge push was not a fast-forward; retrying from latest origin/main (attempt ${attempt}/3)."
+            sleep 2
+          done
+
+          echo "Failed to push test badge update after retries" >&2
+          exit 1
 
   license_compliance:
     name: License Compliance
