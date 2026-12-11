@@ -136,10 +136,10 @@ pub(super) async fn route_event(
         None => return Ok(()),
     };
     let matched_key = resolve_subscription_key(&incoming_sub_id, subs);
-    let resume_from = matched_key
-        .as_ref()
-        .and_then(|key| subs.get(key.as_str(&incoming_sub_id)))
-        .and_then(effective_entry_seq);
+    let resume_from = matched_key.as_ref().and_then(|key| {
+        let entry = subs.get(key.as_str(&incoming_sub_id))?;
+        effective_entry_seq(entry).or(entry.options.from)
+    });
     let Some(event) = filter_replayed_event(event, resume_from) else {
         return Ok(());
     };
@@ -300,11 +300,29 @@ pub(super) async fn route_event(
             }
 
             if !remove_after_send && recovery.is_none() {
+                // Automatic subscriptions advance the reconnect cursor as soon as
+                // delivery is queued. Waiting for the consumer Progress command
+                // races a mid-snapshot disconnect and restarts from an empty from.
+                let auto_progress = (entry.ack_mode == SubscriptionAckMode::Automatic)
+                    .then(|| event_progress(&event))
+                    .flatten();
                 if !try_deliver(&entry.event_tx, SubscriptionDelivery::Event(Ok(event)))? {
                     log::debug!("Subscription {} receiver dropped", incoming_sub_id);
                     remove_after_send = true;
                 } else {
                     delivered_event = true;
+                    if let Some(progress) = auto_progress {
+                        crate::seq_tracking::advance_seq(
+                            &mut entry.consumed_seq_id,
+                            progress.seq_id,
+                        );
+                        if progress.advance_resume {
+                            crate::seq_tracking::advance_seq(
+                                &mut entry.last_seq_id,
+                                progress.seq_id,
+                            );
+                        }
+                    }
                 }
             }
         }
