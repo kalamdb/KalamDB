@@ -722,10 +722,7 @@ mod tests {
             subscription_id: "sub".into(),
             rows: vec![HashMap::from([
                 ("id".to_string(), crate::models::KalamCellValue::text("seed-0")),
-                (
-                    "_version".to_string(),
-                    crate::models::KalamCellValue::text("3"),
-                ),
+                ("_version".to_string(), crate::models::KalamCellValue::text("3")),
             ])],
             batch_control: crate::models::BatchControl::new(
                 0,
@@ -745,7 +742,9 @@ mod tests {
         .expect("filtered snapshot page");
 
         match event_rx.recv().await {
-            Some(SubscriptionDelivery::Event(Ok(ChangeEvent::InitialDataBatch { rows, .. }))) => {
+            Some(SubscriptionDelivery::Event(Ok(ChangeEvent::InitialDataBatch {
+                rows, ..
+            }))) => {
                 assert!(rows.is_empty(), "already-consumed snapshot rows must be filtered");
             },
             _ => panic!("expected filtered initial batch"),
