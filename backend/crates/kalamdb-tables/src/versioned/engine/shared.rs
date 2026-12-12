@@ -8,10 +8,12 @@ use datafusion::{
 use kalamdb_commons::{
     ids::VersionId,
     models::{rows::Row, Role, UserId},
-    NotLeaderError, PolicyCommand,
+    NotLeaderError, PkBucketKey, PolicyCommand,
 };
+use kalamdb_datafusion_sources::exec::ParquetBatchDecoder;
 use kalamdb_rls::{BoundAuthorization, BoundLiveAuthorization, BoundTablePolicies};
 use kalamdb_session_datafusion::RlsCommandContext;
+use kalamdb_store::EntityStore;
 use kalamdb_transactions::extract_transaction_query_context;
 
 use crate::{
@@ -21,7 +23,7 @@ use crate::{
 
 use super::{
     provider::VersionedTable,
-    scope::{SharedScanContext, SharedScope},
+    scope::{SharedScanContext, SharedScope, TableScope},
 };
 
 impl VersionedTable<SharedScope> {
@@ -142,6 +144,81 @@ impl VersionedTable<SharedScope> {
             },
             other => crate::error::into_datafusion(other),
         })
+    }
+
+    /// A conservative emptiness proof for destructive cleanup only. A live
+    /// hot version or an unmasked cold candidate ends the probe immediately.
+    /// Cold-only tombstones may postpone reclamation until compaction.
+    pub(crate) async fn can_reclaim_archive(
+        &self,
+        expected_rows: u64,
+        expected_files: usize,
+    ) -> Result<bool, KalamDbError> {
+        let store = self.store.clone();
+        let all_deleted = tokio::task::spawn_blocking(move || -> Result<bool, KalamDbError> {
+            let partition = store.partition();
+            for item in store.backend().scan(&partition, None, None, None)? {
+                let (_, bytes) = item?;
+                if store.row_deleted_flag(&bytes)? != Some(true) {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })
+        .await
+        .map_err(|err| KalamDbError::Other(err.to_string()))??;
+        if !all_deleted {
+            return Ok(false);
+        }
+
+        let pk = self.primary_key_field_name();
+        let columns = base::compute_metadata_only_cold_columns(pk);
+        let mut read =
+            base::scan_provider_parquet_result(&self.core, None, None, Some(&columns)).await?;
+        let mut seen = 0;
+        while let Some(batch) = read.next_batch().await {
+            let batch = batch?;
+            seen += batch.num_rows() as u64;
+            let store = self.store.clone();
+            let index = self.pk_index.clone();
+            let name = pk.to_owned();
+            let masked = tokio::task::spawn_blocking(move || -> Result<bool, KalamDbError> {
+                let Some(keys) = batch.column_by_name(&name) else {
+                    return Ok(false);
+                };
+                let decoder = ParquetBatchDecoder::new(&batch, Some(&name))
+                    .map_err(|err| KalamDbError::DataFusion(err.to_string()))?;
+                for i in 0..batch.num_rows() {
+                    let row = decoder
+                        .metadata_at(i)
+                        .map_err(|err| KalamDbError::DataFusion(err.to_string()))?;
+                    if row.deleted {
+                        continue;
+                    }
+                    if matches!(row.pk_bucket, PkBucketKey::Version(_)) {
+                        return Ok(false);
+                    }
+                    let key = ScalarValue::try_from_array(keys, i)
+                        .map_err(|err| KalamDbError::DataFusion(err.to_string()))?;
+                    let prefix = SharedScope::pk_prefix(&index, None, &key);
+                    if !matches!(store.get_latest_deleted_flag_by_index_prefix(0, &prefix)?,
+                        Some((version, true)) if version > row.version)
+                    {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            })
+            .await
+            .map_err(|err| KalamDbError::Other(err.to_string()))??;
+            if !masked {
+                return Ok(false);
+            }
+        }
+        let stats = read.stats().await;
+        Ok(seen == expected_rows
+            && stats.scanned_files == expected_files
+            && stats.skipped_files == 0)
     }
 
     pub async fn row_by_pk_value(&self, pk_value: &str) -> Result<Option<Row>, KalamDbError> {

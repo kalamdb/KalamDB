@@ -4,7 +4,12 @@
 //! the complete file-operation API for KalamDB cold storage. All operations are
 //! async-first; thin `_sync` wrappers delegate via `run_blocking`.
 
-use std::sync::Arc;
+use std::{
+    fs::{File, OpenOptions},
+    io::{BufWriter, Write},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use arrow::{datatypes::SchemaRef, record_batch::RecordBatch};
 use bytes::Bytes;
@@ -24,7 +29,7 @@ use super::operations::{
 use crate::{
     core::runtime::run_blocking,
     error::{FilestoreError, Result},
-    parquet::writer::{serialize_to_temp_parquet, ParquetWriteResult},
+    parquet::writer::{serialize_to_temp_parquet, write_ordered_batches, ParquetWriteResult},
     paths::{PathResolver, TemplateResolver},
 };
 
@@ -521,6 +526,112 @@ impl StorageCached {
         Ok(ParquetWriteResult { size_bytes })
     }
 
+    /// Write a reserved temporary object. The caller publishes it via rename
+    /// only after all batches and the Parquet footer have been written.
+    pub fn write_ordered_parquet_sync<E: From<FilestoreError>>(
+        &self,
+        table_type: TableType,
+        table_id: &TableId,
+        user_id: Option<&UserId>,
+        filename: &str,
+        schema: SchemaRef,
+        batches: impl Iterator<Item = std::result::Result<RecordBatch, E>>,
+        rows: u64,
+        bloom_columns: Option<Vec<String>>,
+        compression: TableCompression,
+    ) -> std::result::Result<ParquetWriteResult, E> {
+        let local = matches!(self.storage.storage_type, StorageType::Filesystem);
+        let mut file = if local {
+            let path = self.get_file_path(table_type, table_id, user_id, filename);
+            self.create_local_temp(&self.to_object_path(&path.relative_path)?)?
+        } else {
+            tempfile::tempfile().map_err(FilestoreError::from)?
+        };
+        let result = write_ordered_batches(
+            &mut file,
+            schema,
+            batches,
+            rows,
+            bloom_columns,
+            self.parquet_writer_options(compression),
+        )?;
+        if local {
+            // Persist the footer and data before making this file reachable.
+            file.sync_all().map_err(FilestoreError::from)?;
+        } else {
+            run_blocking(|| self.upload_file(table_type, table_id, user_id, filename, &file))?;
+        }
+        Ok(result)
+    }
+
+    fn create_local_temp(&self, object: &ObjectPath) -> Result<File> {
+        let path = self.local_write_path(object)?;
+        Ok(OpenOptions::new().create_new(true).write(true).open(path)?)
+    }
+
+    fn local_write_path(&self, object: &ObjectPath) -> Result<PathBuf> {
+        self.object_store_internal()?;
+        let base = Path::new(self.base_directory()).canonicalize()?;
+        let path = object_store::local::LocalFileSystem::new_with_prefix(&base)
+            .and_then(|store| store.path_to_filesystem(object))
+            .map_err(|err| FilestoreError::Path(err.to_string()))?;
+        let parent = path.parent().ok_or_else(|| FilestoreError::Path(object.to_string()))?;
+        std::fs::create_dir_all(parent)?;
+        if !parent.canonicalize()?.starts_with(base) {
+            return Err(FilestoreError::PathTraversal(object.to_string()));
+        }
+        Ok(path)
+    }
+
+    /// Publish a reserved immutable segment. Never overwrite a previous local
+    /// batch if the on-disk file and manifest disagree after recovery.
+    pub fn publish_parquet_sync(
+        &self,
+        table_type: TableType,
+        table_id: &TableId,
+        user_id: Option<&UserId>,
+        temporary: &str,
+        destination: &str,
+    ) -> Result<()> {
+        if !matches!(self.storage.storage_type, StorageType::Filesystem) {
+            self.rename_sync(table_type, table_id, user_id, temporary, destination)?;
+            return Ok(());
+        }
+        let resolve = |filename| {
+            let path = self.get_file_path(table_type, table_id, user_id, filename);
+            self.local_write_path(&self.to_object_path(&path.relative_path)?)
+        };
+        let source = resolve(temporary)?;
+        let target = resolve(destination)?;
+        std::fs::hard_link(&source, &target)?;
+        // Both names refer to the synced file. An orphaned temporary name
+        // is safe to remove during recovery.
+        if let Err(error) = std::fs::remove_file(&source) {
+            log::warn!("Could not unlink published Parquet temporary file: {error}");
+        }
+        if let Err(error) = Self::sync_parent(&target) {
+            // This attempt created the link. Leave a pre-existing destination alone:
+            // hard_link fails when the target already exists.
+            if let Err(cleanup) = std::fs::remove_file(&target) {
+                log::warn!("Could not remove unpublished Parquet file: {cleanup}");
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn sync_parent(path: &Path) -> Result<()> {
+        #[cfg(unix)]
+        {
+            let parent =
+                path.parent().ok_or_else(|| FilestoreError::Path(path.display().to_string()))?;
+            File::open(parent)?.sync_all()?;
+        }
+        #[cfg(not(unix))]
+        let _ = path;
+        Ok(())
+    }
+
     /// Upload a seekable file in fixed-size parts and abort the multipart upload on failure.
     ///
     /// The caller owns cleanup of the local file. Peak memory is one part, not the object.
@@ -555,10 +666,11 @@ impl StorageCached {
             .map_err(|error| FilestoreError::ObjectStore(error.to_string()))?;
 
         let mut reader = std::io::BufReader::new(file);
-        let mut buffer = vec![0_u8; PART_BYTES];
-        loop {
+        let mut remaining = size_bytes;
+        while remaining > 0 {
+            let mut buffer = vec![0_u8; remaining.min(PART_BYTES as u64) as usize];
             let mut filled = 0;
-            while filled < PART_BYTES {
+            while filled < buffer.len() {
                 match reader.read(&mut buffer[filled..]) {
                     Ok(0) => break,
                     Ok(read) => filled += read,
@@ -570,16 +682,15 @@ impl StorageCached {
                     },
                 }
             }
-            if filled == 0 {
-                break;
+            if filled != buffer.len() {
+                upload.abort().await.ok();
+                return Err(FilestoreError::Other("truncated parquet upload".into()));
             }
-            let part = Bytes::copy_from_slice(&buffer[..filled]);
+            remaining -= filled as u64;
+            let part = Bytes::from(buffer);
             if let Err(error) = upload.put_part(part.into()).await {
                 upload.abort().await.ok();
                 return Err(FilestoreError::ObjectStore(error.to_string()));
-            }
-            if filled < PART_BYTES {
-                break;
             }
         }
 
@@ -630,6 +741,20 @@ impl StorageCached {
         user_id: Option<&UserId>,
         manifest: &T,
     ) -> Result<()> {
+        if matches!(self.storage.storage_type, StorageType::Filesystem) {
+            let path = self.get_manifest_path(table_type, table_id, user_id);
+            let target = self.local_write_path(&self.to_object_path(&path.relative_path)?)?;
+            let parent = target.parent().ok_or_else(|| FilestoreError::Path(path.relative_path))?;
+            let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+            {
+                let mut writer = BufWriter::new(temp.as_file_mut());
+                serde_json::to_writer(&mut writer, manifest)?;
+                writer.flush()?;
+            }
+            temp.as_file().sync_all()?;
+            temp.persist(&target).map_err(|err| FilestoreError::Io(err.error))?;
+            return Self::sync_parent(&target);
+        }
         // Use compact serialization — pretty-printing adds ~30% overhead
         // for manifests with many segments and provides no runtime benefit.
         let data = serde_json::to_vec(manifest)

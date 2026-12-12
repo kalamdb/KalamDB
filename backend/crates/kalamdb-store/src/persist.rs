@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use kalamdb_commons::KSerializable;
+use kalamdb_commons::{ids::VersionId, KSerializable, PkBucketKey};
 use kalamdb_serialization::{decode_object, encode_object};
 
 use crate::storage_trait::{Result, StorageError};
@@ -32,6 +32,17 @@ pub trait EntityCodec<K, V>: Send + Sync {
     /// Decode only the requested storage ordinals. Defaults to a full decode.
     fn decode_selected(&self, key: &K, bytes: &[u8], _ordinals: &[usize]) -> Result<V> {
         self.decode(key, bytes)
+    }
+
+    /// Project just the primary key and deletion bit for version resolution.
+    /// Object codecs can opt out and let the caller decode the entity.
+    fn row_identity(
+        &self,
+        _bytes: &[u8],
+        _pk: &str,
+        _version: VersionId,
+    ) -> Result<Option<(PkBucketKey, bool)>> {
+        Ok(None)
     }
 
     /// Tombstone bit without decoding user columns. `Ok(None)` means the codec

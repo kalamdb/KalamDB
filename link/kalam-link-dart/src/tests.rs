@@ -487,7 +487,13 @@ fn subscription_config_enables_explicit_acknowledgement() {
     let native = cfg.into_native();
 
     assert_eq!(native.ack_mode, kalam_client::SubscriptionAckMode::Explicit);
-    assert_eq!(native.options.unwrap().from.unwrap().as_i64(), 41);
+    let options = native.options.unwrap();
+    assert_eq!(options.from.unwrap().as_i64(), 41);
+    assert_eq!(
+        options.replay_pages,
+        Some(true),
+        "explicit ack requests bounded replay; the connection omits slot 6 on older servers"
+    );
 }
 
 // -----------------------------------------------------------------------

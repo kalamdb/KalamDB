@@ -5,8 +5,11 @@
 
 use std::sync::{Arc, RwLock};
 
-use datafusion::{arrow::array::RecordBatch, logical_expr::Expr};
-use kalamdb_commons::{models::rows::SystemTableRow, ManifestId, StorageKey, SystemTable, TableId};
+use datafusion::{arrow::array::RecordBatch, logical_expr::Expr, scalar::ScalarValue};
+use kalamdb_commons::{
+    models::rows::{Row, SystemTableRow},
+    ManifestId, StorageKey, SystemTable, TableId,
+};
 use kalamdb_store::{entity_store::EntityStore, IndexedEntityStore, StorageBackend, StorageError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -144,7 +147,14 @@ impl ManifestTableProvider {
         old_entry: &ManifestCacheEntry,
         new_entry: &ManifestCacheEntry,
     ) -> Result<(), StorageError> {
-        let old_row = Self::encode_manifest_row(old_entry).map_err(Self::to_storage_error)?;
+        // The pending-write index only reads sync_state. update_with_old uses
+        // this row exclusively to extract old index keys, never for storage.
+        let old_row = SystemTableRow {
+            fields: Row::from_vec(vec![(
+                "sync_state".to_owned(),
+                ScalarValue::Utf8(Some(old_entry.sync_state.to_string())),
+            )]),
+        };
         let new_row = Self::encode_manifest_row(new_entry).map_err(Self::to_storage_error)?;
         self.sql.store().update_with_old(manifest_id, Some(&old_row), &new_row)
     }

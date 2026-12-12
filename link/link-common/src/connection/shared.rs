@@ -607,6 +607,7 @@ mod tests {
                 &cache,
                 &timeouts,
                 SerializationType::Json,
+                false,
             )
             .await
             .unwrap();
@@ -663,6 +664,7 @@ mod tests {
                 &ResumeCache::default(),
                 &KalamLinkTimeouts::default(),
                 SerializationType::Json,
+                false,
             ),
         )
         .await
@@ -703,6 +705,7 @@ mod tests {
             &ResumeCache::default(),
             &KalamLinkTimeouts::default(),
             SerializationType::Json,
+            false,
         )
         .await
         .expect("snapshot recovery");
@@ -737,6 +740,7 @@ mod tests {
             &ResumeCache::default(),
             &KalamLinkTimeouts::default(),
             SerializationType::Json,
+            false,
         )
         .await
         .expect("filtered snapshot page");
@@ -774,6 +778,7 @@ mod tests {
             &ResumeCache::default(),
             &KalamLinkTimeouts::default(),
             SerializationType::Json,
+            false,
         )
         .await
         .expect("expiry delivered");
@@ -812,6 +817,7 @@ mod tests {
             &ResumeCache::default(),
             &KalamLinkTimeouts::default(),
             SerializationType::Json,
+            false,
         )
         .await;
         assert!(result.is_err(), "full queue reconnects to deliver the error");

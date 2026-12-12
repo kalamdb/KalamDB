@@ -36,10 +36,21 @@ fn build_token_cookie<'a>(
 ) -> Cookie<'a> {
     let expiry = Utc::now() + expires_in;
 
+    // Always set Secure=true so session cookies are never sent over cleartext
+    // HTTP. Browsers treat localhost, 127.0.0.1, and ::1 as secure contexts, so
+    // local HTTP admin UI keeps working. Non-localhost HTTP origins cannot store
+    // or clear these cookies; those deployments must use HTTPS.
+    // `auth.cookie_secure = false` cannot disable the Secure flag.
+    if !config.secure {
+        log::debug!(
+            "forcing Secure on auth cookie; auth.cookie_secure=false cannot disable HTTPS-only \
+             cookies"
+        );
+    }
     let mut cookie = Cookie::build(name, value)
         .path(config.path.clone())
         .http_only(true)
-        .secure(config.secure)
+        .secure(true)
         .same_site(config.same_site)
         .expires(OffsetDateTime::from_unix_timestamp(expiry.timestamp()).unwrap_or_else(|_| {
             log::warn!(
@@ -59,10 +70,16 @@ fn build_token_cookie<'a>(
 }
 
 fn build_expired_cookie<'a>(name: &'a str, config: &CookieConfig) -> Cookie<'a> {
+    if !config.secure {
+        log::debug!(
+            "forcing Secure on logout cookie; auth.cookie_secure=false cannot disable HTTPS-only \
+             cookies"
+        );
+    }
     let mut cookie = Cookie::build(name, "")
         .path(config.path.clone())
         .http_only(true)
-        .secure(config.secure)
+        .secure(true)
         .same_site(config.same_site)
         .expires(OffsetDateTime::UNIX_EPOCH)
         .finish();
@@ -184,6 +201,7 @@ mod tests {
         assert_eq!(cookie.name(), AUTH_COOKIE_NAME);
         assert_eq!(cookie.value(), token);
         assert!(cookie.http_only().unwrap_or(false));
+        assert!(cookie.secure().unwrap_or(false));
         assert_eq!(cookie.same_site(), Some(SameSite::Strict));
         assert_eq!(cookie.path(), Some("/"));
     }
@@ -196,6 +214,7 @@ mod tests {
         assert_eq!(cookie.name(), AUTH_COOKIE_NAME);
         assert_eq!(cookie.value(), "");
         assert!(cookie.http_only().unwrap_or(false));
+        assert!(cookie.secure().unwrap_or(false));
     }
 
     #[test]
@@ -209,6 +228,7 @@ mod tests {
         assert_eq!(cookie.name(), REFRESH_COOKIE_NAME);
         assert_eq!(cookie.value(), token);
         assert!(cookie.http_only().unwrap_or(false));
+        assert!(cookie.secure().unwrap_or(false));
         assert_eq!(cookie.same_site(), Some(SameSite::Strict));
         assert_eq!(cookie.path(), Some("/"));
     }
@@ -221,6 +241,19 @@ mod tests {
         assert_eq!(cookie.name(), REFRESH_COOKIE_NAME);
         assert_eq!(cookie.value(), "");
         assert!(cookie.http_only().unwrap_or(false));
+        assert!(cookie.secure().unwrap_or(false));
+    }
+
+    #[test]
+    fn auth_cookies_are_secure_even_when_config_requests_insecure() {
+        let config = CookieConfig {
+            secure: false,
+            ..CookieConfig::default()
+        };
+        let cookie = create_auth_cookie("tok", Duration::hours(1), &config);
+        assert!(cookie.secure().unwrap_or(false));
+        let expired = create_logout_cookie(&config);
+        assert!(expired.secure().unwrap_or(false));
     }
 
     #[test]

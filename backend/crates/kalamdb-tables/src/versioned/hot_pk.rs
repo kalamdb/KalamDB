@@ -6,10 +6,12 @@ use std::{
 
 use datafusion::{arrow::datatypes::SchemaRef, scalar::ScalarValue};
 use kalamdb_commons::{
-    ids::VersionId, models::rows::Row, websocket::ChangeNotification, KSerializable, StorageKey,
-    TableId, UserId,
+    ids::VersionId, models::rows::Row, scalar_to_pk_string, websocket::ChangeNotification,
+    KSerializable, StorageKey, TableId, UserId,
 };
-use kalamdb_store::{entity_store::EntityStore, storage_trait::Operation, IndexedEntityStore};
+use kalamdb_store::{
+    entity_store::EntityStore, storage_trait::Operation, IndexedEntityStore, StorageError,
+};
 
 use crate::{
     error::KalamDbError, error_extensions::KalamDbResultExt, utils::core::TableProviderCore,
@@ -51,29 +53,40 @@ where
     K: StorageKey,
     V: KSerializable + 'static,
 {
-    let payload = store
-        .get_latest_payloads_by_index_prefixes(0, &[prefix])
-        .into_kalamdb_error("PK index scan failed")?
-        .into_iter()
-        .next()
-        .flatten();
-    let Some((key, bytes)) = payload else {
-        return Ok(InsertPredecessor::Missing);
-    };
-    match store.row_deleted_flag(&bytes).into_kalamdb_error("PK index scan failed")? {
-        Some(false) => Err(KalamDbError::AlreadyExists(format!(
-            "Primary key violation: value '{pk_str}' already exists in column '{pk_name}' (hot \
-             storage)"
-        ))),
+    let mut result = InsertPredecessor::Missing;
+    let mut duplicate = false;
+    store
+        .visit_latest_payloads_by_index_prefixes(0, &[prefix], |_, key, bytes| {
+            if let Some(row) = insert_tombstone(store, &key, bytes)? {
+                result = InsertPredecessor::Tombstone(key, row);
+            } else {
+                duplicate = true;
+            }
+            Ok(())
+        })
+        .into_kalamdb_error("PK index scan failed")?;
+    if duplicate {
+        return Err(pk_already_exists(pk_str, pk_name, Some("hot storage")));
+    }
+    Ok(result)
+}
+
+/// A live predecessor is a duplicate. Only decode a complete tombstone
+/// when the insert needs its old index keys for atomic replacement.
+fn insert_tombstone<K: StorageKey, V: KSerializable + 'static>(
+    store: &IndexedEntityStore<K, V>,
+    key: &K,
+    bytes: &[u8],
+) -> Result<Option<V>, StorageError> {
+    match store.row_deleted_flag(bytes)? {
+        Some(false) => Ok(None),
         Some(true) => {
-            let row = store
-                .decode_entity(&key, &bytes)
-                .into_kalamdb_error("PK tombstone load failed")?;
+            let row = store.decode_entity(key, bytes)?;
             kalamdb_observability::dml_stage::record_baseline_decode();
-            Ok(InsertPredecessor::Tombstone(key, row))
+            Ok(Some(row))
         },
-        None => Err(KalamDbError::InvalidOperation(
-            "row codec cannot report a tombstone without a full decode".to_string(),
+        None => Err(StorageError::Other(
+            "row codec cannot report a tombstone without a full decode".into(),
         )),
     }
 }
@@ -201,12 +214,10 @@ where
 {
     match storage_ordinals {
         Some(ordinals) => store
-            .get_latest_by_index_prefix_selected_async(0, prefix, ordinals.to_vec())
-            .await
+            .get_latest_by_index_prefix_selected(0, &prefix, ordinals)
             .into_kalamdb_error("PK index scan failed"),
         None => store
-            .get_latest_by_index_prefix_async(0, prefix)
-            .await
+            .get_latest_by_index_prefix(0, &prefix)
             .into_kalamdb_error("PK index scan failed"),
     }
 }
@@ -442,72 +453,97 @@ where
     K: StorageKey,
     V: KSerializable + 'static,
 {
-    let prefix_refs: Vec<&[u8]> = pk_prefixes.iter().map(|(_, prefix)| prefix.as_slice()).collect();
-    let payloads =
-        store.get_latest_payloads_by_index_prefixes(0, &prefix_refs).map_err(|error| {
-            KalamDbError::InvalidOperation(format!("PK index scan failed: {error}"))
-        })?;
-    let mut tombstones = HashMap::with_capacity(pk_prefixes.len());
-    for ((pk_str, _), payload) in pk_prefixes.iter().zip(payloads) {
-        let Some((key, bytes)) = payload else {
-            continue;
-        };
-        match store.row_deleted_flag(&bytes).map_err(|error| {
-            KalamDbError::InvalidOperation(format!("PK index scan failed: {error}"))
-        })? {
-            Some(false) => {
-                return Ok(HotInsertScan {
-                    duplicate: Some(pk_str.clone()),
-                    tombstones: HashMap::new(),
-                });
-            },
-            Some(true) => {
-                let row = store.decode_entity(&key, &bytes).map_err(|error| {
-                    KalamDbError::InvalidOperation(format!("PK tombstone load failed: {error}"))
-                })?;
-                kalamdb_observability::dml_stage::record_baseline_decode();
-                tombstones.insert(pk_str.clone(), (key, row));
-            },
-            None => {
-                return Err(KalamDbError::InvalidOperation(
-                    "row codec cannot report a tombstone without a full decode".to_string(),
-                ));
-            },
-        }
-    }
-    Ok(HotInsertScan {
+    let mut result = HotInsertScan {
         duplicate: None,
-        tombstones,
-    })
+        tombstones: HashMap::new(),
+    };
+    let mut visit = |position: usize, key: K, bytes: &[u8]| {
+        if result.duplicate.is_none() {
+            let pk = &pk_prefixes[position].0;
+            if let Some(row) = insert_tombstone(store, &key, bytes)? {
+                result.tombstones.insert(pk.clone(), (key, row));
+            } else {
+                result.duplicate = Some(pk.clone());
+                result.tombstones.clear();
+            }
+        }
+        Ok(())
+    };
+    if let [(_, prefix)] = pk_prefixes {
+        store.visit_latest_payloads_by_index_prefixes(0, &[prefix], &mut visit)
+    } else {
+        let prefixes: Vec<_> = pk_prefixes.iter().map(|(_, prefix)| prefix.as_slice()).collect();
+        store.visit_latest_payloads_by_index_prefixes(0, &prefixes, &mut visit)
+    }
+    .into_kalamdb_error("PK index scan failed")?;
+    Ok(result)
 }
 
-/// Primary keys in one insert batch, rejecting a value that appears twice.
-pub(crate) fn batch_primary_keys<'a>(
-    pk_name: &str,
-    rows: impl IntoIterator<Item = &'a Row>,
-) -> Result<Vec<(String, ScalarValue)>, KalamDbError> {
-    let rows = rows.into_iter();
-    let (lower_bound, upper_bound) = rows.size_hint();
-    let capacity = upper_bound.unwrap_or(lower_bound);
-    let mut pk_values = Vec::with_capacity(capacity);
-    let mut seen = HashSet::with_capacity(capacity);
-    for row in rows {
-        let Some(pk_value) = row.get(pk_name) else {
-            continue;
-        };
-        if matches!(pk_value, ScalarValue::Null) {
-            continue;
+/// Bind PKs directly from either ordinal columns or logical rows. The
+/// single-row path needs neither a duplicate set nor a temporary Row.
+pub(crate) async fn validate_insert_keys<'a, K, V>(
+    store: &Arc<IndexedEntityStore<K, V>>,
+    core: &TableProviderCore,
+    scope: Option<&UserId>,
+    values: impl Iterator<Item = &'a ScalarValue>,
+    prefix_for: impl Fn(&ScalarValue) -> Vec<u8>,
+) -> Result<HashMap<String, (K, V)>, KalamDbError>
+where
+    K: StorageKey + Clone + Send + Sync + 'static,
+    V: KSerializable + Send + Sync + 'static,
+{
+    let pk_name = core.primary_key_field_name();
+    let mut keys = values.filter(|value| !matches!(value, ScalarValue::Null)).map(|value| {
+        let text = scalar_to_pk_string(value).map_err(|_| {
+            KalamDbError::InvalidOperation(format!(
+                "Primary key column '{pk_name}' has unsupported or NULL value"
+            ))
+        })?;
+        Ok::<_, KalamDbError>((text, prefix_for(value)))
+    });
+    let Some(first) = keys.next().transpose()? else {
+        return Ok(HashMap::new());
+    };
+    let Some(second) = keys.next().transpose()? else {
+        let single = [first];
+        let scan = scan_hot_pk_insert(store, &single)?;
+        if let Some(duplicate) = scan.duplicate {
+            return Err(pk_already_exists(&duplicate, pk_name, Some("hot")));
         }
-        let pk_str = crate::utils::unified_dml::extract_user_pk_value(row, pk_name)?;
-        if !seen.insert(pk_str.clone()) {
+        if scan.tombstones.is_empty() {
+            let keys = std::slice::from_ref(&single[0].0);
+            if let Some(duplicate) =
+                crate::utils::base::pk_exists_batch_in_cold(core, scope, keys).await?
+            {
+                return Err(pk_already_exists(&duplicate, pk_name, Some("cold")));
+            }
+        }
+        return Ok(scan.tombstones);
+    };
+    let mut prefixes = Vec::with_capacity(keys.size_hint().1.unwrap_or(0).saturating_add(2));
+    prefixes.extend([first, second]);
+    for key in keys {
+        prefixes.push(key?);
+    }
+    let mut seen = HashSet::with_capacity(prefixes.len());
+    for (text, _) in &prefixes {
+        if !seen.insert(text.as_str()) {
             return Err(KalamDbError::AlreadyExists(format!(
-                "Primary key violation: value '{pk_str}' appears multiple times in the insert \
-                 batch for column '{pk_name}'"
+                "Primary key violation: value '{text}' appears multiple times in the insert batch for column '{pk_name}'"
             )));
         }
-        pk_values.push((pk_str, pk_value.clone()));
     }
-    Ok(pk_values)
+    drop(seen);
+    tombstones_replacing_insert_keys(
+        Arc::clone(store),
+        core,
+        scope,
+        pk_name,
+        prefixes,
+        Some("hot"),
+        Some("cold"),
+    )
+    .await
 }
 
 /// Hot tombstones an insert must replace, after rejecting live hot and cold keys.
@@ -528,24 +564,24 @@ where
         return Ok(HashMap::new());
     }
 
-    let pk_strings: Vec<String> = prefixes.iter().map(|(pk_str, _)| pk_str.clone()).collect();
-    let hot_scan = if prefixes.len() <= 1 {
-        scan_hot_pk_insert(&store, &prefixes)?
+    let (hot_scan, prefixes) = if prefixes.len() == 1 {
+        (scan_hot_pk_insert(&store, &prefixes)?, prefixes)
     } else {
-        let store = Arc::clone(&store);
-        tokio::task::spawn_blocking(move || scan_hot_pk_insert(&store, &prefixes))
-            .await
-            .map_err(|error| {
-                KalamDbError::InvalidOperation(format!("spawn_blocking error: {error}"))
-            })??
+        tokio::task::spawn_blocking(move || {
+            scan_hot_pk_insert(&store, &prefixes).map(|scan| (scan, prefixes))
+        })
+        .await
+        .map_err(|error| {
+            KalamDbError::InvalidOperation(format!("spawn_blocking error: {error}"))
+        })??
     };
 
     if let Some(duplicate) = hot_scan.duplicate {
         return Err(pk_already_exists(&duplicate, pk_name, hot_qualifier));
     }
 
-    let mut cold_keys = Vec::with_capacity(pk_strings.len());
-    for pk_str in pk_strings {
+    let mut cold_keys = Vec::with_capacity(prefixes.len());
+    for (pk_str, _) in prefixes {
         if !hot_scan.tombstones.contains_key(&pk_str) {
             cold_keys.push(pk_str);
         }

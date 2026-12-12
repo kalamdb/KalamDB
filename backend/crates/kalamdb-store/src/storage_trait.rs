@@ -98,6 +98,44 @@ pub trait StorageBackend: Send + Sync {
         keys.iter().map(|key| self.get(partition, key)).collect()
     }
 
+    /// Visit the newest index entry and its row for each matching prefix.
+    /// Positions refer to the input (including duplicates). Missing entries
+    /// and dangling index pointers produce no callback. Implementations may
+    /// lend the callback buffers pinned in the storage engine.
+    fn visit_latest_indexed(
+        &self,
+        index: &Partition,
+        rows: &Partition,
+        prefixes: &[&[u8]],
+        visit: &mut dyn FnMut(usize, &[u8], &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let mut positions = Vec::new();
+        let mut keys = Vec::new();
+        for (position, prefix) in prefixes.iter().enumerate() {
+            let mut entries = match self.scan_reverse(index, Some(prefix), None, Some(1)) {
+                Ok(entries) => entries,
+                Err(StorageError::PartitionNotFound(_)) => return Ok(()),
+                Err(error) => return Err(error),
+            };
+            if let Some((_, key)) = entries.next().transpose()? {
+                positions.push(position);
+                keys.push(key);
+            }
+        }
+        if !keys.is_empty() {
+            let values = self.get_many(rows, &keys)?;
+            if values.len() != keys.len() {
+                return Err(StorageError::Other("incomplete indexed multi-get".into()));
+            }
+            for ((position, key), value) in positions.into_iter().zip(keys).zip(values) {
+                if let Some(bytes) = value {
+                    visit(position, &key, &bytes)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Stores a key-value pair in the specified partition.
     ///
     /// If the key already exists, its value is updated.

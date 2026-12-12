@@ -15,68 +15,56 @@ pub fn json_value_to_scalar_for_column(
     let scalar = match data_type {
         KalamDataType::Boolean => ScalarValue::Boolean(Some(value.as_bool().unwrap_or(false))),
         KalamDataType::SmallInt => {
-            let num = value
-                .as_i64()
-                .or_else(|| value.as_u64().and_then(|v| i64::try_from(v).ok()))
-                .unwrap_or(0);
-            ScalarValue::Int16(Some(num as i16))
+            let num = json_to_i64(value, data_type)?;
+            let narrowed = i16::try_from(num).map_err(|_| out_of_range(value, data_type))?;
+            ScalarValue::Int16(Some(narrowed))
         },
         KalamDataType::Int => {
-            let num = value
-                .as_i64()
-                .or_else(|| value.as_u64().and_then(|v| i64::try_from(v).ok()))
-                .unwrap_or(0);
-            ScalarValue::Int32(Some(num as i32))
+            let num = json_to_i64(value, data_type)?;
+            let narrowed = i32::try_from(num).map_err(|_| out_of_range(value, data_type))?;
+            ScalarValue::Int32(Some(narrowed))
         },
-        KalamDataType::BigInt => {
-            let num = value
-                .as_i64()
-                .or_else(|| value.as_u64().and_then(|v| i64::try_from(v).ok()))
-                .unwrap_or(0);
-            ScalarValue::Int64(Some(num))
-        },
+        KalamDataType::BigInt => ScalarValue::Int64(Some(json_to_i64(value, data_type)?)),
         KalamDataType::Timestamp => {
             let num = match value {
                 Value::String(text) => parse_timestamp_micros(text)?,
-                _ => value
-                    .as_i64()
-                    .or_else(|| value.as_u64().and_then(|v| i64::try_from(v).ok()))
-                    .unwrap_or(0),
+                _ => json_to_i64(value, data_type)?,
             };
             ScalarValue::TimestampMicrosecond(Some(num), None)
         },
         KalamDataType::DateTime => {
             let num = match value {
                 Value::String(text) => parse_timestamp_micros(text)?,
-                _ => value
-                    .as_i64()
-                    .or_else(|| value.as_u64().and_then(|v| i64::try_from(v).ok()))
-                    .unwrap_or(0),
+                _ => json_to_i64(value, data_type)?,
             };
             ScalarValue::TimestampMicrosecond(Some(num), Some("UTC".into()))
         },
         KalamDataType::Time => {
             let num = match value {
                 Value::String(text) => parse_time_micros(text)?,
-                _ => value
-                    .as_i64()
-                    .or_else(|| value.as_u64().and_then(|v| i64::try_from(v).ok()))
-                    .unwrap_or(0),
+                _ => json_to_i64(value, data_type)?,
             };
             ScalarValue::Time64Microsecond(Some(num))
         },
         KalamDataType::Date => {
             let num = match value {
                 Value::String(text) => parse_date_days(text)?,
-                _ => value
-                    .as_i64()
-                    .or_else(|| value.as_u64().and_then(|v| i64::try_from(v).ok()))
-                    .unwrap_or(0) as i32,
+                _ => {
+                    let num = json_to_i64(value, data_type)?;
+                    i32::try_from(num).map_err(|_| out_of_range(value, data_type))?
+                },
             };
             ScalarValue::Date32(Some(num))
         },
-        KalamDataType::Double => ScalarValue::Float64(Some(value.as_f64().unwrap_or(0.0))),
-        KalamDataType::Float => ScalarValue::Float32(Some(value.as_f64().unwrap_or(0.0) as f32)),
+        KalamDataType::Double => ScalarValue::Float64(Some(json_to_f64(value, data_type)?)),
+        KalamDataType::Float => {
+            let num = json_to_f64(value, data_type)?;
+            let narrowed = num as f32;
+            if num.is_finite() && !narrowed.is_finite() {
+                return Err(out_of_range(value, data_type));
+            }
+            ScalarValue::Float32(Some(narrowed))
+        },
         KalamDataType::Text | KalamDataType::Uuid => {
             let text = value.as_str().map(str::to_string).unwrap_or_else(|| value.to_string());
             ScalarValue::Utf8(Some(text))
@@ -118,6 +106,39 @@ pub fn json_value_to_scalar_for_column(
     };
 
     Ok(scalar)
+}
+
+/// Read an integer from a JSON number or a numeric string.
+///
+/// Fractional numbers, values outside `i64`, and non-numeric JSON are errors
+/// rather than a silent `0`.
+fn json_to_i64(value: &Value, data_type: &KalamDataType) -> Result<i64, String> {
+    match value {
+        Value::Number(number) => number.as_i64().ok_or_else(|| invalid_number(value, data_type)),
+        Value::String(text) => {
+            text.trim().parse::<i64>().map_err(|_| invalid_number(value, data_type))
+        },
+        _ => Err(invalid_number(value, data_type)),
+    }
+}
+
+/// Read a float from a JSON number or a numeric string.
+fn json_to_f64(value: &Value, data_type: &KalamDataType) -> Result<f64, String> {
+    match value {
+        Value::Number(number) => number.as_f64().ok_or_else(|| invalid_number(value, data_type)),
+        Value::String(text) => {
+            text.trim().parse::<f64>().map_err(|_| invalid_number(value, data_type))
+        },
+        _ => Err(invalid_number(value, data_type)),
+    }
+}
+
+fn invalid_number(value: &Value, data_type: &KalamDataType) -> String {
+    format!("invalid {} value: {value}", data_type.sql_name())
+}
+
+fn out_of_range(value: &Value, data_type: &KalamDataType) -> String {
+    format!("{} value out of range: {value}", data_type.sql_name())
 }
 
 fn parse_date_days(text: &str) -> Result<i32, String> {
@@ -530,5 +551,46 @@ mod tests {
         .expect("time to json");
 
         assert_eq!(value, json!(45_296_123_456_i64));
+    }
+
+    #[test]
+    fn test_integer_out_of_range_is_rejected() {
+        assert!(json_value_to_scalar_for_column(&json!(70_000), &KalamDataType::SmallInt).is_err());
+        assert!(json_value_to_scalar_for_column(&json!(3_000_000_000_i64), &KalamDataType::Int)
+            .is_err());
+        assert!(json_value_to_scalar_for_column(&json!(u64::MAX), &KalamDataType::BigInt).is_err());
+        assert!(json_value_to_scalar_for_column(&json!(i64::MAX), &KalamDataType::Date).is_err());
+        assert!(json_value_to_scalar_for_column(&json!(1e300), &KalamDataType::Float).is_err());
+    }
+
+    #[test]
+    fn test_non_numeric_value_is_rejected() {
+        for data_type in [
+            KalamDataType::SmallInt,
+            KalamDataType::Int,
+            KalamDataType::BigInt,
+            KalamDataType::Double,
+            KalamDataType::Float,
+        ] {
+            assert!(json_value_to_scalar_for_column(&json!("abc"), &data_type).is_err());
+            assert!(json_value_to_scalar_for_column(&json!(true), &data_type).is_err());
+        }
+        assert!(json_value_to_scalar_for_column(&json!(1.5), &KalamDataType::Int).is_err());
+    }
+
+    #[test]
+    fn test_numeric_strings_and_bounds_are_accepted() {
+        assert_eq!(
+            json_value_to_scalar_for_column(&json!("42"), &KalamDataType::Int).unwrap(),
+            ScalarValue::Int32(Some(42))
+        );
+        assert_eq!(
+            json_value_to_scalar_for_column(&json!(-32_768), &KalamDataType::SmallInt).unwrap(),
+            ScalarValue::Int16(Some(i16::MIN))
+        );
+        assert_eq!(
+            json_value_to_scalar_for_column(&json!("2.5"), &KalamDataType::Double).unwrap(),
+            ScalarValue::Float64(Some(2.5))
+        );
     }
 }

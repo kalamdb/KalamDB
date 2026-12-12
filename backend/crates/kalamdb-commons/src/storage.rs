@@ -59,7 +59,7 @@
 //! }
 //! ```
 
-use std::{any::Any, fmt};
+use std::{any::Any, fmt, sync::Arc};
 
 /// Type alias for a boxed key-value iterator to simplify function signatures.
 ///
@@ -124,13 +124,16 @@ impl std::error::Error for StorageError {}
 /// - In-memory: HashMap namespace
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Partition {
-    name: String,
+    // A batch repeats the same partition for every row and index operation.
+    name: Arc<str>,
 }
 
 impl Partition {
     /// Creates a new partition with the given name.
     pub fn new(name: impl Into<String>) -> Self {
-        Self { name: name.into() }
+        Self {
+            name: Arc::from(name.into()),
+        }
     }
 
     /// Returns the partition name.

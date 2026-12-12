@@ -414,8 +414,9 @@ pub async fn pk_exists_in_cold(
 
 /// Batch check if any PK values exist in cold storage (Parquet files) (async).
 ///
-/// **OPTIMIZED for batch INSERT**: Checks multiple PK values in a single pass through cold storage.
-/// This is O(files) instead of O(files × N) where N is the number of PK values.
+/// For disjoint batches, checking the incoming keys against the cached bounds
+/// takes O(keys) regardless of file count. Overlap falls back to segment pruning
+/// and version resolution across candidate files.
 ///
 /// # Arguments
 /// * `core` - Table identity, primary key, and manifest access

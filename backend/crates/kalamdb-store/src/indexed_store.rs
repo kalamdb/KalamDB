@@ -102,7 +102,7 @@ use std::sync::Arc;
 use datafusion::logical_expr::{Expr, Operator};
 #[cfg(feature = "datafusion")]
 use datafusion::scalar::ScalarValue;
-use kalamdb_commons::{ids::VersionId, models::UserId, KSerializable, StorageKey};
+use kalamdb_commons::{ids::VersionId, models::UserId, KSerializable, PkBucketKey, StorageKey};
 
 use crate::{
     async_utils::run_blocking_result,
@@ -185,6 +185,12 @@ where
     /// - Use big-endian encoding for numbers (preserves sort order)
     /// - Append primary key to ensure uniqueness
     fn extract_key(&self, primary_key: &K, entity: &V) -> Option<Vec<u8>>;
+
+    /// Opt in only for a one-column PK whose index value is the storage key.
+    /// All conditional, covering and composite indexes use full extraction.
+    fn primary_key_from_column(&self, _key: &K, _column: &str, _value: Vec<u8>) -> Option<Vec<u8>> {
+        None
+    }
 
     /// Returns the value to store in the index.
     ///
@@ -687,6 +693,37 @@ where
         self.backend.batch(operations)
     }
 
+    /// Store a validated, live, pre-encoded row and its sole PK index in
+    /// one atomic write. On fallback the caller still owns the encoded body.
+    pub fn try_insert_preencoded_pk(
+        &self,
+        key: &K,
+        column: &str,
+        pk_bytes: Vec<u8>,
+        body: &mut Vec<u8>,
+    ) -> Result<bool> {
+        let [index] = self.indexes.as_slice() else {
+            return Ok(false);
+        };
+        let Some(index_key) = index.primary_key_from_column(key, column, pk_bytes) else {
+            return Ok(false);
+        };
+        let storage_key = key.storage_key();
+        self.backend.batch(vec![
+            Operation::Put {
+                partition: self.main_partition.clone(),
+                key: storage_key.clone(),
+                value: std::mem::take(body),
+            },
+            Operation::Put {
+                partition: self.index_partitions[0].clone(),
+                key: index_key,
+                value: storage_key,
+            },
+        ])?;
+        Ok(true)
+    }
+
     /// Batch insert with pre-encoded entity bytes.
     ///
     /// Unlike [`insert_batch`] which encodes each entity at the storage boundary,
@@ -709,10 +746,16 @@ where
             "store.insert_batch_preencoded",
             count = entries.len()
         );
+        if entries.len() != encoded_values.len() {
+            return Err(StorageError::SerializationError(format!(
+                "preencoded insert has {} entries but {} payloads",
+                entries.len(),
+                encoded_values.len()
+            )));
+        }
         if entries.is_empty() {
             return Ok(());
         }
-        debug_assert_eq!(entries.len(), encoded_values.len());
 
         let ops_per_entry = 1 + self.indexes.len();
         let mut operations = Vec::with_capacity(entries.len() * ops_per_entry);
@@ -1188,40 +1231,60 @@ where
         Ok(rows)
     }
 
-    /// Newest index hit's tombstone flag, without decoding user columns when the codec can say.
+    /// Pass borrowed row bodies straight to the decoder. The backend owns
+    /// the snapshot and buffers for the duration of this synchronous call.
+    pub fn visit_latest_payloads_by_index_prefixes(
+        &self,
+        index_idx: usize,
+        prefixes: &[&[u8]],
+        mut visit: impl FnMut(usize, K, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        if prefixes.is_empty() {
+            return Ok(());
+        }
+        let index = self
+            .index_partitions
+            .get(index_idx)
+            .ok_or_else(|| StorageError::Other(format!("Index {} not found", index_idx)))?;
+        self.backend.visit_latest_indexed(
+            index,
+            &self.main_partition,
+            prefixes,
+            &mut |position, bytes, body| {
+                let key = K::from_storage_key(bytes).map_err(StorageError::SerializationError)?;
+                visit(position, key, body)
+            },
+        )
+    }
+
+    fn map_latest<T>(
+        &self,
+        index_idx: usize,
+        prefix: &[u8],
+        decode: impl Fn(&K, &[u8]) -> Result<T>,
+    ) -> Result<Option<(K, T)>> {
+        let mut hit = None;
+        self.visit_latest_payloads_by_index_prefixes(index_idx, &[prefix], |_, key, bytes| {
+            let value = decode(&key, bytes)?;
+            hit = Some((key, value));
+            Ok(())
+        })?;
+        Ok(hit)
+    }
+
+    /// Newest index hit's tombstone flag, without decoding user columns.
     pub fn get_latest_deleted_flag_by_index_prefix(
         &self,
         index_idx: usize,
         prefix: &[u8],
     ) -> Result<Option<(K, bool)>> {
-        let index_partition = self
-            .index_partitions
-            .get(index_idx)
-            .ok_or_else(|| StorageError::Other(format!("Index {} not found", index_idx)))?
-            .clone();
-        let mut iter =
-            match self.backend.scan_reverse(&index_partition, Some(prefix), None, Some(1)) {
-                Ok(iter) => iter,
-                Err(StorageError::PartitionNotFound(_)) => return Ok(None),
-                Err(error) => return Err(error),
-            };
-        let Some((_index_key, primary_key_bytes)) = iter.next().transpose()? else {
-            return Ok(None);
-        };
-        let primary_key =
-            K::from_storage_key(&primary_key_bytes).map_err(StorageError::SerializationError)?;
-        let Some(bytes) = self.backend.get(&self.main_partition, &primary_key.storage_key())?
-        else {
-            return Ok(None);
-        };
-        if let Some(deleted) = self.codec.row_deleted_flag(&bytes)? {
-            return Ok(Some((primary_key, deleted)));
-        }
-        let entity = self.codec.decode(&primary_key, &bytes)?;
-        let _ = entity;
-        Err(StorageError::Other(
-            "row codec cannot report a tombstone without a full decode".to_string(),
-        ))
+        self.map_latest(index_idx, prefix, |_, bytes| {
+            self.codec.row_deleted_flag(bytes)?.ok_or_else(|| {
+                StorageError::Other(
+                    "row codec cannot report a tombstone without a full decode".into(),
+                )
+            })
+        })
     }
 
     /// Scan an index using a planned prefix, optional UTF-8 bounds, and residual key filters.
@@ -1424,96 +1487,45 @@ where
         prefix: &[u8],
     ) -> Result<Option<(K, V)>> {
         let _span = kalamdb_observability::kdb_info_span_entered!("store.pk_get");
-        let index_partition = self
-            .index_partitions
-            .get(index_idx)
-            .ok_or_else(|| StorageError::Other(format!("Index {} not found", index_idx)))?
-            .clone();
-        let mut iter =
-            match self.backend.scan_reverse(&index_partition, Some(prefix), None, Some(1)) {
-                Ok(iter) => iter,
-                Err(StorageError::PartitionNotFound(_)) => return Ok(None),
-                Err(error) => return Err(error),
-            };
-
-        while let Some((_index_key, primary_key_bytes)) = iter.next().transpose()? {
-            let primary_key = K::from_storage_key(&primary_key_bytes)
-                .map_err(StorageError::SerializationError)?;
-
-            if let Some(bytes) =
-                self.backend.get(&self.main_partition, &primary_key.storage_key())?
-            {
-                let entity = self.codec.decode(&primary_key, &bytes)?;
-                return Ok(Some((primary_key, entity)));
-            }
-        }
-
-        Ok(None)
+        self.map_latest(index_idx, prefix, |key, bytes| self.codec.decode(key, bytes))
     }
 
-    /// Newest index hit's raw payload for each prefix, in `prefixes` order.
-    ///
-    /// Prefix seeks stay inside this call. The row bodies are one `get_many`.
-    /// A missing index partition, or a hit whose body is gone, is `None`.
+    /// Newest index hit's raw payload for each prefix, in input order.
     pub fn get_latest_payloads_by_index_prefixes(
         &self,
         index_idx: usize,
         prefixes: &[&[u8]],
     ) -> Result<Vec<IndexedPayload<K>>> {
-        if prefixes.is_empty() {
-            return Ok(Vec::new());
+        self.collect_latest(index_idx, prefixes, |_, bytes| Ok(bytes.to_vec()))
+    }
+
+    fn collect_latest<T>(
+        &self,
+        index_idx: usize,
+        prefixes: &[&[u8]],
+        decode: impl Fn(&K, &[u8]) -> Result<T>,
+    ) -> Result<Vec<Option<(K, T)>>> {
+        let mut hits: Vec<_> = (0..prefixes.len()).map(|_| None).collect();
+        match self.visit_latest_payloads_by_index_prefixes(index_idx, prefixes, |i, key, bytes| {
+            let value = decode(&key, bytes)?;
+            hits[i] = Some((key, value));
+            Ok(())
+        }) {
+            Ok(()) => Ok(hits),
+            Err(StorageError::PartitionNotFound(_)) => {
+                Ok((0..prefixes.len()).map(|_| None).collect())
+            },
+            Err(err) => Err(err),
         }
-        let index_partition = self
-            .index_partitions
-            .get(index_idx)
-            .ok_or_else(|| StorageError::Other(format!("Index {} not found", index_idx)))?
-            .clone();
-        let mut row_keys = Vec::with_capacity(prefixes.len());
-        for prefix in prefixes {
-            let mut iter =
-                match self.backend.scan_reverse(&index_partition, Some(prefix), None, Some(1)) {
-                    Ok(iter) => iter,
-                    Err(StorageError::PartitionNotFound(_)) => {
-                        row_keys.push(None);
-                        continue;
-                    },
-                    Err(error) => return Err(error),
-                };
-            let key = match iter.next().transpose()? {
-                Some((_index_key, primary_key_bytes)) => Some(
-                    K::from_storage_key(&primary_key_bytes)
-                        .map_err(StorageError::SerializationError)?,
-                ),
-                None => None,
-            };
-            row_keys.push(key);
-        }
-        let encoded: Vec<Vec<u8>> =
-            row_keys.iter().filter_map(|key| key.as_ref().map(K::storage_key)).collect();
-        let fetched = if encoded.is_empty() {
-            Vec::new()
-        } else {
-            match self.backend.get_many(&self.main_partition, &encoded) {
-                Ok(fetched) => fetched,
-                Err(StorageError::PartitionNotFound(_)) => {
-                    return Ok((0..prefixes.len()).map(|_| None).collect());
-                },
-                Err(error) => return Err(error),
-            }
-        };
-        let mut fetched = fetched.into_iter();
-        let mut rows = Vec::with_capacity(prefixes.len());
-        for key in row_keys {
-            let Some(key) = key else {
-                rows.push(None);
-                continue;
-            };
-            match fetched.next() {
-                Some(Some(bytes)) => rows.push(Some((key, bytes))),
-                _ => rows.push(None),
-            }
-        }
-        Ok(rows)
+    }
+
+    pub fn row_identity(
+        &self,
+        bytes: &[u8],
+        pk: &str,
+        version: VersionId,
+    ) -> Result<Option<(PkBucketKey, bool)>> {
+        self.codec.row_identity(bytes, pk, version)
     }
 
     /// Tombstone bit from bytes this store already loaded.
@@ -1528,24 +1540,14 @@ where
 
     /// Newest row for each index prefix.
     ///
-    /// Prefix seeks stay inside this call. The row bodies are one `get_many`.
-    /// A missing index partition is a miss for that prefix, not a failed batch.
+    /// Missing entries keep their input positions.
     pub fn get_latest_many_by_index_prefixes(
         &self,
         index_idx: usize,
         prefixes: &[Vec<u8>],
     ) -> Result<Vec<Option<(K, V)>>> {
         let refs: Vec<&[u8]> = prefixes.iter().map(Vec::as_slice).collect();
-        self.get_latest_payloads_by_index_prefixes(index_idx, &refs)?
-            .into_iter()
-            .map(|payload| {
-                let Some((key, bytes)) = payload else {
-                    return Ok(None);
-                };
-                let entity = self.codec.decode(&key, &bytes)?;
-                Ok(Some((key, entity)))
-            })
-            .collect()
+        self.collect_latest(index_idx, &refs, |key, bytes| self.codec.decode(key, bytes))
     }
 
     /// Load `keys` with one multi-get. Missing keys are `None` in order.
@@ -1579,31 +1581,9 @@ where
         ordinals: &[usize],
     ) -> Result<Option<(K, V)>> {
         let _span = kalamdb_observability::kdb_info_span_entered!("store.pk_get");
-        let index_partition = self
-            .index_partitions
-            .get(index_idx)
-            .ok_or_else(|| StorageError::Other(format!("Index {} not found", index_idx)))?
-            .clone();
-        let mut iter =
-            match self.backend.scan_reverse(&index_partition, Some(prefix), None, Some(1)) {
-                Ok(iter) => iter,
-                Err(StorageError::PartitionNotFound(_)) => return Ok(None),
-                Err(error) => return Err(error),
-            };
-
-        while let Some((_index_key, primary_key_bytes)) = iter.next().transpose()? {
-            let primary_key = K::from_storage_key(&primary_key_bytes)
-                .map_err(StorageError::SerializationError)?;
-
-            if let Some(bytes) =
-                self.backend.get(&self.main_partition, &primary_key.storage_key())?
-            {
-                let entity = self.codec.decode_selected(&primary_key, &bytes, ordinals)?;
-                return Ok(Some((primary_key, entity)));
-            }
-        }
-
-        Ok(None)
+        self.map_latest(index_idx, prefix, |key, bytes| {
+            self.codec.decode_selected(key, bytes, ordinals)
+        })
     }
 
     /// Checks if any entry exists in an index with the given prefix.

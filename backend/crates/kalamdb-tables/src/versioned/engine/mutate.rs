@@ -11,8 +11,9 @@ use kalamdb_commons::{
 use tracing::Instrument;
 
 use crate::{
-    error::KalamDbError, manifest::manifest_helpers::ensure_manifest_ready,
-    utils::base::BaseTableProvider,
+    error::KalamDbError,
+    manifest::manifest_helpers::ensure_manifest_ready,
+    utils::{base::BaseTableProvider, row_utils::ScanRow},
 };
 
 use super::{
@@ -161,15 +162,14 @@ where
             )?;
             let entity = S::make_row(scope, version, false, row_data);
             let row_key = S::make_row_id(scope, version);
-            let stored_fields = S::row_fields(&entity).clone();
             let failed = format!("Failed to insert {} table row", S::LABEL);
             self.persist_replaced(PersistReplacedParams {
                 actor,
                 scope,
                 planned_ops,
                 previous: hot_predecessor,
-                row_key: row_key.clone(),
-                entity: entity.clone(),
+                row_key: &row_key,
+                entity: &entity,
                 error_context: &failed,
                 effect: PersistEffect::Upsert,
             })
@@ -179,7 +179,7 @@ where
                 self.core.table_id().clone(),
                 || Self::notification_row(&entity),
             );
-            Ok((row_key, notification, stored_fields))
+            Ok((row_key, notification, entity.into_row()))
         }
         .instrument(span)
         .await
@@ -271,8 +271,8 @@ where
                 scope,
                 planned_ops,
                 previous,
-                row_key: row_key.clone(),
-                entity: entity.clone(),
+                row_key: &row_key,
+                entity: &entity,
                 error_context: &failed,
                 effect: PersistEffect::Upsert,
             })
@@ -368,11 +368,14 @@ where
             let Some(loaded) = loaded else {
                 return Ok(None);
             };
-            let (previous, latest_row) = match loaded {
-                crate::versioned::LoadedBaseline::Hot(key, row) => (Some((key, row.clone())), row),
-                crate::versioned::LoadedBaseline::Cold(row) => (None, row),
+            let (previous, fields) = match loaded {
+                crate::versioned::LoadedBaseline::Hot(key, row) => {
+                    let fields = S::row_fields(&row).clone();
+                    (Some((key, row)), fields)
+                },
+                crate::versioned::LoadedBaseline::Cold(row) => (None, row.into_row()),
             };
-            let entity = S::make_row(scope, version, true, S::row_fields(&latest_row).clone());
+            let entity = S::make_row(scope, version, true, fields);
             let row_key = S::make_row_id(scope, version);
             let failed = format!("Failed to delete {} table row", S::LABEL);
             self.persist_replaced(PersistReplacedParams {
@@ -380,8 +383,8 @@ where
                 scope,
                 planned_ops,
                 previous,
-                row_key: row_key.clone(),
-                entity: entity.clone(),
+                row_key: &row_key,
+                entity: &entity,
                 error_context: &failed,
                 effect: PersistEffect::Delete { pk: pk_value },
             })
@@ -545,16 +548,16 @@ where
                 &self.store,
                 operations,
                 previous,
-                &row_key,
-                &entity,
+                row_key,
+                entity,
                 error_context,
             )?;
             return Ok(());
         }
-        let version = S::row_version(&entity);
-        self.write_replaced_row(previous, row_key, entity.clone(), error_context)
+        let version = S::row_version(entity);
+        self.write_replaced_row(previous, row_key.clone(), entity.clone(), error_context)
             .await?;
-        self.stage_persist_effect(actor, scope, version, &entity, effect).await;
+        self.stage_persist_effect(actor, scope, version, entity, effect).await;
         crate::versioned::mark_table_pending_write(&self.core, scope);
         Ok(())
     }
@@ -576,8 +579,8 @@ struct PersistReplacedParams<'a, Rid, Row> {
     scope: Option<&'a UserId>,
     planned_ops: Option<&'a mut Vec<kalamdb_store::Operation>>,
     previous: Option<(Rid, Row)>,
-    row_key: Rid,
-    entity: Row,
+    row_key: &'a Rid,
+    entity: &'a Row,
     error_context: &'a str,
     effect: PersistEffect<'a>,
 }

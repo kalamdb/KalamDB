@@ -146,6 +146,38 @@ pub fn serialize_record_batch_receiver_to_temp_parquet(
     Ok(file)
 }
 
+/// Consume the version-ordered snapshot directly on the blocking flush worker.
+pub(crate) fn write_ordered_batches<E: From<FilestoreError>>(
+    file: &mut std::fs::File,
+    schema: SchemaRef,
+    batches: impl Iterator<Item = std::result::Result<RecordBatch, E>>,
+    rows: u64,
+    bloom_columns: Option<Vec<String>>,
+    options: ParquetWriterOptions,
+) -> std::result::Result<ParquetWriteResult, E> {
+    let props = writer_properties(rows, bloom_columns, options);
+    let mut writer = ArrowWriter::try_new(&mut *file, schema, Some(props))
+        .map_err(|err| FilestoreError::Parquet(err.to_string()))?;
+    let mut written = 0;
+    for batch in batches {
+        let batch = batch?;
+        written += batch.num_rows() as u64;
+        writer.write(&batch).map_err(|err| FilestoreError::Parquet(err.to_string()))?;
+        if writer.in_progress_size() >= 8 * 1024 * 1024 {
+            writer.flush().map_err(|err| FilestoreError::Parquet(err.to_string()))?;
+        }
+    }
+    if written != rows {
+        return Err(
+            FilestoreError::Parquet(format!("expected {rows} rows, wrote {written}")).into()
+        );
+    }
+    writer.close().map_err(|err| FilestoreError::Parquet(err.to_string()))?;
+    Ok(ParquetWriteResult {
+        size_bytes: file.metadata().map_err(FilestoreError::from)?.len(),
+    })
+}
+
 fn write_record_batches<W>(
     sink: W,
     schema: SchemaRef,

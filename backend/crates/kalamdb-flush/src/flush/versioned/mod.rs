@@ -2,8 +2,11 @@
 //!
 //! Segment encoding stays in those jobs. This type only chooses the scope.
 
+mod cleanup;
+mod row_action;
 mod shared;
 mod user;
+mod window;
 
 use std::sync::Arc;
 
