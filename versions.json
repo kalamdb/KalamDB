@@ -2,7 +2,7 @@
   "schema_version": 1,
   "channels": {
     "latest": {
-      "core": "0.9.1",
+      "core": "0.9.2",
       "protocol": "v1",
       "stability": "stable"
     },
@@ -247,26 +247,32 @@
       "protocol": "v1",
       "released_at": "2026-12-05",
       "stability": "stable"
+    },
+    {
+      "core": "0.9.1",
+      "protocol": "v1",
+      "released_at": "2026-12-12",
+      "stability": "stable"
     }
   ],
   "packages": {
     "core_components": {
       "server": {
-        "version": "0.9.1",
+        "version": "0.9.2",
         "published": "0.7.0-beta.0",
-        "compatible_core": "0.9.1",
+        "compatible_core": "0.9.2",
         "protocol": "v1"
       },
       "cli": {
-        "version": "0.9.1",
+        "version": "0.9.2",
         "published": "0.7.0-beta.0",
-        "compatible_core": "0.9.1",
+        "compatible_core": "0.9.2",
         "protocol": "v1"
       },
       "pg_extension": {
-        "version": "0.9.1",
+        "version": "0.9.2",
         "published": "0.7.0-beta.0",
-        "compatible_core": "0.9.1",
+        "compatible_core": "0.9.2",
         "protocol": "v1"
       }
     },
@@ -316,9 +322,9 @@
     },
     "npm": {
       "@kalamdb/cli": {
-        "version": "0.9.1",
+        "version": "0.9.2",
         "published": "0.9.0",
-        "compatible_core": "0.9.1",
+        "compatible_core": "0.9.2",
         "protocol": "v1"
       }
     },

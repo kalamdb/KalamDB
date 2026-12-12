@@ -490,7 +490,10 @@ impl DartSubscriptionConfig {
                 last_rows: self.last_rows.map(|v| v as u32),
                 from: self.from.and_then(|value| kalam_client::VersionId::try_from_i64(value).ok()),
                 auto_fetch_batches: None,
-                replay_pages: self.explicit_ack.then_some(true),
+                // Keep omitted for released servers that reject domain slot 6.
+                // Bounded replay is a separate opt-in once the paired server
+                // advertises support; explicit ack must stay wire-compatible.
+                replay_pages: None,
             }),
             ws_url: None,
             ack_mode: if self.explicit_ack {

@@ -252,8 +252,9 @@ void main() {
         id: 'messages',
         sql: 'SELECT * FROM app.messages',
         apply: (change) {
-          if (change.seq == const VersionId(1))
+          if (change.seq == const VersionId(1)) {
             throw StateError('decode failed');
+          }
         },
       ),
     );
