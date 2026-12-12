@@ -1476,13 +1476,15 @@ impl ManifestService {
             // Replacement can succeed before the parent directory sync fails.
             // Reload the published manifest so the cache matches disk before retry.
             if let Ok(Some(published)) = self.read_manifest_from_storage(table_id, user_id) {
-                let sync_state = self
-                    .cached_entry_snapshot(&Self::manifest_id(table_id, user_id))
-                    .ok()
-                    .flatten()
-                    .map(|entry| entry.sync_state)
-                    .unwrap_or(SyncState::InSync);
-                let _ = self.upsert_cache_entry(table_id, user_id, &published, None, sync_state);
+                let _ = self.with_manifest_state_lock(table_id, user_id, || {
+                    let sync_state = self
+                        .cached_entry_snapshot(&Self::manifest_id(table_id, user_id))
+                        .ok()
+                        .flatten()
+                        .map(|entry| entry.sync_state)
+                        .unwrap_or(SyncState::InSync);
+                    self.upsert_cache_entry(table_id, user_id, &published, None, sync_state)
+                });
             }
             return Err(StorageError::IoError(error.to_string()));
         }

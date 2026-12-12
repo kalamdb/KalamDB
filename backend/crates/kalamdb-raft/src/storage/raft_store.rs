@@ -1688,6 +1688,7 @@ impl<SM: KalamStateMachine + Send + Sync + 'static> KalamRaftStorage<SM> {
             log::error!(
                 "WAL sync failed after Raft apply; deferred effects were still run: {error}"
             );
+            return Err(StorageError::<KalamTypeConfig>::write(error_source(&error)));
         }
         Ok(results)
     }

@@ -577,30 +577,31 @@ impl StorageCached {
             .and_then(|store| store.path_to_filesystem(object))
             .map_err(|err| FilestoreError::Path(err.to_string()))?;
         let parent = path.parent().ok_or_else(|| FilestoreError::Path(object.to_string()))?;
-        let mut created = Vec::new();
-        let mut cursor = parent.to_path_buf();
-        while !cursor.as_os_str().is_empty() && !cursor.exists() {
-            created.push(cursor.clone());
-            let Some(next) = cursor.parent() else {
-                break;
-            };
-            if next.as_os_str().is_empty() {
-                break;
-            }
-            cursor = next.to_path_buf();
-        }
         std::fs::create_dir_all(parent)?;
-        // A new directory is durable only after its name is synced in the parent.
-        #[cfg(unix)]
-        for dir in created.iter().rev() {
-            if let Some(ancestor) = dir.parent() {
-                File::open(ancestor)?.sync_all()?;
-            }
-        }
-        #[cfg(not(unix))]
-        let _ = created;
-        if !parent.canonicalize()?.starts_with(base) {
+        let canonical_parent = parent.canonicalize()?;
+        if !canonical_parent.starts_with(&base) {
             return Err(FilestoreError::PathTraversal(object.to_string()));
+        }
+        // Sync the ancestor chain on every attempt. A retry after a failed
+        // directory sync must not skip ancestors that already exist.
+        #[cfg(unix)]
+        {
+            let mut cursor = canonical_parent;
+            loop {
+                File::open(&cursor)?.sync_all()?;
+                if cursor == base {
+                    break;
+                }
+                let Some(next) = cursor.parent() else {
+                    break;
+                };
+                cursor = next.to_path_buf();
+            }
+            if let Some(above) = base.parent() {
+                if above.exists() {
+                    File::open(above)?.sync_all()?;
+                }
+            }
         }
         Ok(path)
     }
