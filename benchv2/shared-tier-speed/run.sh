@@ -159,6 +159,8 @@ start_kalam() {
     echo "Starting one ${PROFILE} KalamDB server (pgwire 127.0.0.1:${KALAM_PG_PORT})"
     (
         cd "$KALAM_SETUP"
+        unset KALAMDB_SERVER_HOST KALAMDB_SERVER_PORT KALAMDB_ENABLE_PGWIRE \
+            KALAMDB_PGWIRE_HOST KALAMDB_PGWIRE_PORT KALAMDB_ROOT_PASSWORD
         exec "$SERVER_BIN" "$KALAM_SETUP/server.toml"
     ) >"$LOGS/kalamdb-server.log" 2>&1 &
     KALAM_PID=$!

@@ -106,7 +106,7 @@ impl FlushWindow {
             .map(|(version, _)| *version);
         let range = published.next().map(|min| (min, published.next_back().unwrap_or(min)));
         let outcome = (|| -> Result<Option<FlushScopeWriteResult>> {
-            let mut cleanup = Cleanup::default();
+            let cleanup = std::cell::RefCell::new(Cleanup::default());
             let mut reader = self.payloads.into_reader()?;
             let mut bytes = Vec::new();
             let last_version = self.versions.last().map(|(version, _)| *version);
@@ -121,7 +121,7 @@ impl FlushWindow {
                     }
                     let key = key_for(version);
                     let row = store.deserialize(&key, &bytes)?;
-                    cleanup.stage(store, &key, &row)?;
+                    cleanup.borrow_mut().stage(store, &key, &row)?;
                     if action == RowAction::Publish {
                         size += bytes.len();
                         rows.push(add_system_columns(row.into_fields(), version.as_i64(), false));
@@ -139,32 +139,48 @@ impl FlushWindow {
             };
             let batches = std::iter::from_fn(move || next_batch().transpose());
             let result = if let Some((min, max)) = range {
-                Some(writer.write_scope(user_id, live, min, max, batches)?)
+                Some(writer.write_scope(user_id, live, min, max, batches, || {
+                    cleanup.borrow_mut().prepare()
+                })?)
             } else {
                 // Drain superseded versions even when no Parquet file is needed.
                 for batch in batches {
                     batch?;
                 }
+                cleanup.borrow_mut().prepare()?;
                 None
             };
             // Never remove hot versions before publication and the scope hook.
-            cleanup.apply(store)?;
+            cleanup.into_inner().apply(store)?;
             if result.is_none() {
                 writer.note_retained_hot(user_id);
             } else if let Some(last) = last_version {
                 // A write between snapshot creation and mark_syncing can have
                 // observed the previous PendingWrite flag. Re-arm that scope
                 // if newer data was already present when we published.
-                let start = next_storage_key_bytes(&key_for(last).storage_key());
-                let prefix = user_id.map(UserTableRowId::user_prefix);
-                let mut newer = store.backend().scan(
-                    &store.partition(),
-                    prefix.as_deref(),
-                    Some(&start),
-                    Some(1),
-                )?;
-                if newer.next().transpose()?.is_some() {
-                    writer.mark_pending(user_id)?;
+                let follow_up = (|| -> Result<()> {
+                    let start = next_storage_key_bytes(&key_for(last).storage_key());
+                    let prefix = user_id.map(UserTableRowId::user_prefix);
+                    let mut newer = store.backend().scan(
+                        &store.partition(),
+                        prefix.as_deref(),
+                        Some(&start),
+                        Some(1),
+                    )?;
+                    if newer.next().transpose()?.is_some() {
+                        writer.mark_pending(user_id)?;
+                    }
+                    Ok(())
+                })();
+                if let Err(err) = follow_up {
+                    log::error!(
+                        "Flush follow-up check failed after the segment was committed: {err}"
+                    );
+                    if let Err(mark_err) = writer.mark_pending(user_id) {
+                        log::error!(
+                            "Could not requeue pending writes after flush follow-up failure: {mark_err}"
+                        );
+                    }
                 }
             }
             Ok(result)

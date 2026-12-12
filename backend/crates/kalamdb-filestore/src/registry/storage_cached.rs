@@ -609,7 +609,15 @@ impl StorageCached {
         if let Err(error) = std::fs::remove_file(&source) {
             log::warn!("Could not unlink published Parquet temporary file: {error}");
         }
-        Self::sync_parent(&target)
+        if let Err(error) = Self::sync_parent(&target) {
+            // This attempt created the link. Leave a pre-existing destination alone:
+            // hard_link fails when the target already exists.
+            if let Err(cleanup) = std::fs::remove_file(&target) {
+                log::warn!("Could not remove unpublished Parquet file: {cleanup}");
+            }
+            return Err(error);
+        }
+        Ok(())
     }
 
     fn sync_parent(path: &Path) -> Result<()> {

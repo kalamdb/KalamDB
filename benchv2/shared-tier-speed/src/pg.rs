@@ -49,18 +49,16 @@ pub async fn flush_dirty(
     let started = Instant::now();
     let mut messages = Vec::new();
     if main.dirty {
-        if let Some(key) = main.live_key {
-            let message =
-                flush_table(client, SCALE_TABLE, SCALE_FLUSH_KEY, key, data_dir, timeout).await?;
-            messages.push(format!("{SCALE_TABLE}: {message}"));
-        }
+        let message =
+            flush_table(client, SCALE_TABLE, SCALE_FLUSH_KEY, main.live_key, data_dir, timeout)
+                .await?;
+        messages.push(format!("{SCALE_TABLE}: {message}"));
     }
     if index.dirty {
-        if let Some(key) = index.live_key {
-            let message =
-                flush_table(client, INDEX_TABLE, INDEX_FLUSH_KEY, key, data_dir, timeout).await?;
-            messages.push(format!("{INDEX_TABLE}: {message}"));
-        }
+        let message =
+            flush_table(client, INDEX_TABLE, INDEX_FLUSH_KEY, index.live_key, data_dir, timeout)
+                .await?;
+        messages.push(format!("{INDEX_TABLE}: {message}"));
     }
     let parquet_files = count_parquet(data_dir)?;
     Ok(FlushReport {
@@ -70,26 +68,41 @@ pub async fn flush_dirty(
     })
 }
 
+async fn before_deadline<T>(
+    deadline: Instant,
+    fut: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::time::timeout_at(deadline, fut)
+        .await
+        .map_err(|_| anyhow::anyhow!("timed out waiting for a flush query"))?
+}
+
 async fn flush_table(
     client: &Client,
     qualified: &str,
     idempotency_key: &str,
-    lookup_key: i64,
+    lookup_key: Option<i64>,
     data_dir: &Path,
     timeout: Duration,
 ) -> Result<String> {
     check_key(idempotency_key)?;
     let deadline = Instant::now() + timeout;
     let before_files = count_parquet(data_dir)?;
-    let before_id = latest_job(client, idempotency_key).await?.map(|job| job.id);
+    let before_id = before_deadline(deadline, latest_job(client, idempotency_key))
+        .await?
+        .map(|job| job.id);
 
     let mut attempt = 0u32;
     let job = loop {
         attempt += 1;
-        client
-            .simple_query(&format!("STORAGE FLUSH TABLE {qualified}"))
-            .await
-            .with_context(|| format!("STORAGE FLUSH TABLE {qualified}"))?;
+        before_deadline(deadline, async {
+            client
+                .simple_query(&format!("STORAGE FLUSH TABLE {qualified}"))
+                .await
+                .with_context(|| format!("STORAGE FLUSH TABLE {qualified}"))?;
+            Ok(())
+        })
+        .await?;
         match wait_for_job(client, idempotency_key, before_id.as_deref(), deadline).await? {
             Some(job) => break job,
             None => {
@@ -114,15 +127,18 @@ async fn flush_table(
     };
 
     let status = job.status.to_ascii_lowercase();
-    if status == "skipped" {
-        bail!("flush of {qualified} was skipped ({})", job.message);
+    if let Some(lookup_key) = lookup_key {
+        if status == "skipped" {
+            bail!("flush of {qualified} was skipped ({})", job.message);
+        }
+        if flushed_row_count(&job.message) == Some(0) {
+            bail!("flush of {qualified} wrote 0 rows ({})", job.message);
+        }
+        wait_for_parquet(data_dir, before_files, deadline).await?;
+        wait_for_key(client, qualified, lookup_key, deadline).await?;
+    } else if status == "failed" || status == "cancelled" {
+        bail!("flush of {qualified} finished with status {status} ({})", job.message);
     }
-    if flushed_row_count(&job.message) == Some(0) {
-        bail!("flush of {qualified} wrote 0 rows ({})", job.message);
-    }
-
-    wait_for_parquet(data_dir, before_files, deadline).await?;
-    wait_for_key(client, qualified, lookup_key, deadline).await?;
     if job.id.is_empty() {
         Ok(job.message)
     } else {
@@ -139,7 +155,7 @@ async fn wait_for_job(
     let appear_deadline = (Instant::now() + JOB_APPEAR_WAIT).min(deadline);
     let mut saw_new_job = false;
     loop {
-        if let Some(job) = latest_job(client, idempotency_key).await? {
+        if let Some(job) = before_deadline(deadline, latest_job(client, idempotency_key)).await? {
             if before_id != Some(job.id.as_str()) {
                 saw_new_job = true;
                 match job.status.to_ascii_lowercase().as_str() {
@@ -182,10 +198,13 @@ async fn wait_for_parquet(data_dir: &Path, before_files: u64, deadline: Instant)
 async fn wait_for_key(client: &Client, qualified: &str, key: i64, deadline: Instant) -> Result<()> {
     let sql = format!("SELECT a FROM {qualified} WHERE a = {key}");
     loop {
-        let messages = client
-            .simple_query(&sql)
-            .await
-            .with_context(|| format!("lookup {qualified} a={key}"))?;
+        let messages = before_deadline(deadline, async {
+            client
+                .simple_query(&sql)
+                .await
+                .with_context(|| format!("lookup {qualified} a={key}"))
+        })
+        .await?;
         let grid = grid_from_messages(&messages)?;
         if !grid.rows.is_empty() {
             return Ok(());

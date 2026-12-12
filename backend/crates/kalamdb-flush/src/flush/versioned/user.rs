@@ -99,6 +99,7 @@ impl TableFlush for UserTableFlushJob {
         let mut scope_hints = Vec::new();
         let mut total_rows_flushed = 0;
         let mut error_messages = Vec::new();
+        let mut staging_errors = Vec::new();
         let writer = self.scope_writer();
         let mut finish_user =
             |user: UserId, window: FlushWindow, stats: &mut FlushDedupStats| match window.finish(
@@ -127,20 +128,43 @@ impl TableFlush for UserTableFlushJob {
         let partition = self.store.partition();
         let mut current: Option<UserId> = None;
         let mut window = FlushWindow::default();
+        let mut skip_user = false;
         for item in self.store.backend().scan(&partition, None, None, None)? {
             let (key, bytes) = item?;
             let id =
                 UserTableRowId::from_storage_key(&key).map_err(FlushError::SerializationError)?;
             if current.as_ref() != Some(id.user_id()) {
                 if let Some(user) = current.replace(id.user_id().clone()) {
-                    finish_user(user, std::mem::take(&mut window), &mut stats);
+                    if skip_user {
+                        window = FlushWindow::default();
+                    } else {
+                        finish_user(user, std::mem::take(&mut window), &mut stats);
+                    }
                 }
+                skip_user = false;
             }
-            window.push(&self.store, &id, id.version(), &bytes, &pk, &mut stats)?;
+            if skip_user {
+                continue;
+            }
+            if let Err(err) = window.push(&self.store, &id, id.version(), &bytes, &pk, &mut stats) {
+                let user = id.user_id().clone();
+                staging_errors.push(format!("Failed to flush user {}: {err}", user.as_str()));
+                if let Err(mark_err) = writer.mark_pending(Some(&user)) {
+                    log::error!(
+                        "Could not requeue failed flush for user {}: {mark_err}",
+                        user.as_str()
+                    );
+                }
+                window = FlushWindow::default();
+                skip_user = true;
+            }
         }
         if let Some(user) = current {
-            finish_user(user, window, &mut stats);
+            if !skip_user {
+                finish_user(user, window, &mut stats);
+            }
         }
+        error_messages.extend(staging_errors);
         let users_count = scope_hints.len();
         stats.log_summary(&self.table_id.to_string());
         if total_rows_flushed == 0 && error_messages.is_empty() {

@@ -1,5 +1,7 @@
+use std::io::Read;
+
 use kalamdb_commons::{KSerializable, StorageKey};
-use kalamdb_filestore::spool::FlushSpool;
+use kalamdb_filestore::spool::{FlushSpool, FlushSpoolReader};
 use kalamdb_store::{EntityStore, IndexedEntityStore, Operation};
 
 use crate::{flush::base::config::DELETE_BATCH_SIZE, Result};
@@ -10,6 +12,7 @@ use crate::{flush::base::config::DELETE_BATCH_SIZE, Result};
 pub(super) struct Cleanup {
     keys: FlushSpool,
     rows: usize,
+    prepared: Option<FlushSpoolReader>,
 }
 
 impl Cleanup {
@@ -28,8 +31,19 @@ impl Cleanup {
         Ok(())
     }
 
+    /// Flush and rewind the cleanup spool so a later tail write cannot fail
+    /// after the segment has already been published.
+    pub fn prepare(&mut self) -> Result<()> {
+        if self.rows == 0 || self.prepared.is_some() {
+            return Ok(());
+        }
+        let keys = std::mem::take(&mut self.keys);
+        self.prepared = Some(keys.into_reader()?);
+        Ok(())
+    }
+
     pub fn apply<K: StorageKey, V: KSerializable + 'static>(
-        self,
+        mut self,
         store: &IndexedEntityStore<K, V>,
     ) -> Result<()> {
         if self.rows == 0 {
@@ -38,7 +52,10 @@ impl Cleanup {
         let partitions: Vec<_> = std::iter::once(store.partition())
             .chain(store.indexes().iter().map(|index| index.partition()))
             .collect();
-        let mut reader = self.keys.into_reader()?;
+        let mut reader: Box<dyn Read> = match self.prepared.take() {
+            Some(reader) => Box::new(reader),
+            None => Box::new(self.keys.into_reader()?),
+        };
         let mut operations = Vec::new();
         let mut bytes = 0;
         let mut rows = 0;

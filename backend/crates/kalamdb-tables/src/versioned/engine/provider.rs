@@ -602,10 +602,7 @@ where
         if replaced_tombstones.is_empty() {
             if let ([columns], Some(ordinal)) = (decoded_columns.as_slice(), pk_ordinal) {
                 if let Some(pk) = columns.get(ordinal).filter(|pk| !pk.is_null()) {
-                    if self.store.indexes().len() == 1
-                        && !self.has_vector_columns()
-                        && !crate::versioned::table_watch(&self.core, scope).any()
-                    {
+                    if self.store.indexes().len() == 1 && !self.has_vector_columns() {
                         let mut body = encode(columns)?;
                         let key = S::make_row_id(scope, versions[0]);
                         if self.store.try_insert_preencoded_pk(
@@ -615,7 +612,30 @@ where
                             &mut body,
                         )? {
                             crate::versioned::mark_table_pending_write(&self.core, scope);
-                            return Ok(Vec::new());
+                            // Check watchers after the write so a subscriber that
+                            // registered before this point either sees the row in
+                            // its snapshot or receives the insert notification.
+                            if !crate::versioned::table_watch(&self.core, scope).any() {
+                                return Ok(Vec::new());
+                            }
+                            let names: Vec<_> =
+                                storage.fields.iter().map(|field| field.name.clone()).collect();
+                            let entries = decoded_columns
+                                .into_iter()
+                                .zip(versions.iter().copied())
+                                .map(|(columns, version)| {
+                                    (
+                                        S::make_row_id(scope, version),
+                                        S::make_row(
+                                            scope,
+                                            version,
+                                            false,
+                                            Row::from_aligned(&names, columns),
+                                        ),
+                                    )
+                                })
+                                .collect();
+                            return Ok(entries);
                         }
                         encoded_values.push(body);
                     }

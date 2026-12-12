@@ -310,11 +310,23 @@ async fn establish_ws(
     Ok((ws_stream, serialization))
 }
 
+fn http_base_url(base_url: &str) -> String {
+    let base = base_url.trim().trim_end_matches('/');
+    if base.len() >= 5 && base[..5].eq_ignore_ascii_case("ws://") {
+        format!("http://{}", &base[5..])
+    } else if base.len() >= 6 && base[..6].eq_ignore_ascii_case("wss://") {
+        format!("https://{}", &base[6..])
+    } else {
+        base.to_string()
+    }
+}
+
 async fn server_supports_replay_pages(
     http_client: &reqwest::Client,
     base_url: &str,
     resolved_auth: &Arc<RwLock<ResolvedAuth>>,
 ) -> Result<bool> {
+    let http_base = http_base_url(base_url);
     let resolved = resolved_auth
         .read()
         .map_err(|_| {
@@ -326,12 +338,13 @@ async fn server_supports_replay_pages(
     let provider = resolved.resolve().await?;
     let provider = match provider {
         AuthProvider::BasicAuth(user, password) => {
-            let login = exchange_login_credentials(http_client, base_url, &user, &password).await?;
+            let login =
+                exchange_login_credentials(http_client, &http_base, &user, &password).await?;
             AuthProvider::JwtToken(login.access_token)
         },
         other => other,
     };
-    let url = format!("{}/v1/api/capabilities", base_url.trim_end_matches('/'));
+    let url = format!("{http_base}/v1/api/capabilities");
     let request = provider.apply_to_request(http_client.get(url))?;
     let response = request.send().await.map_err(|error| {
         KalamLinkError::NetworkError(format!("Capability discovery request failed: {error}"))
@@ -402,7 +415,84 @@ async fn replay_pages_supported(
 }
 
 fn requests_replay_pages(options: &SubscriptionOptions) -> bool {
-    options.replay_pages.is_some()
+    options.replay_pages == Some(true)
+}
+
+struct PendingSubscribe {
+    id: String,
+    sql: String,
+    options: SubscriptionOptions,
+    request_initial_data: bool,
+    ack_mode: SubscriptionAckMode,
+    event_tx: mpsc::Sender<SubscriptionDelivery>,
+    result_tx: oneshot::Sender<super::registry::SubscriptionReady>,
+}
+
+fn fail_pending_subscribes(waiting: &mut Vec<PendingSubscribe>, message: &str) {
+    for pending in waiting.drain(..) {
+        let _ = pending.result_tx.send(Err(KalamLinkError::WebSocketError(message.to_string())));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_subscribe(
+    ws: &mut WebSocketStream,
+    subs: &mut HashMap<String, SubEntry>,
+    resume_cache: &ResumeCache,
+    next_generation: &mut u64,
+    timeouts: &KalamLinkTimeouts,
+    serialization: SerializationType,
+    supported: bool,
+    pending: PendingSubscribe,
+) {
+    let inherited = resume_cache.peek(&pending.id, &pending.sql);
+    let mut send_options = pending.options.clone();
+    let effective_from = merge_resume_from(&mut send_options, inherited.as_ref());
+    let wire_options =
+        should_send_subscription_options(pending.request_initial_data, &send_options)
+            .then_some(send_options);
+    let result =
+        send_subscribe(ws, &pending.id, &pending.sql, wire_options, serialization, supported).await;
+    if result.is_ok() {
+        register_subscription_entry(
+            subs,
+            resume_cache,
+            next_generation,
+            timeouts,
+            pending.id,
+            pending.sql,
+            pending.options,
+            pending.request_initial_data,
+            pending.ack_mode,
+            pending.event_tx,
+            pending.result_tx,
+        );
+    } else {
+        let _ = pending.result_tx.send(result.map(|()| (*next_generation, effective_from)));
+    }
+}
+
+fn start_replay_pages_discovery(
+    epoch: u64,
+    http_client: reqwest::Client,
+    base_url: String,
+    resolved_auth: Arc<RwLock<ResolvedAuth>>,
+    auth_timeout: std::time::Duration,
+    tx: mpsc::UnboundedSender<(u64, Result<bool>)>,
+) {
+    tokio::spawn(async move {
+        let mut cached = None;
+        let result = replay_pages_supported(
+            &mut cached,
+            true,
+            &http_client,
+            &base_url,
+            &resolved_auth,
+            auth_timeout,
+        )
+        .await;
+        let _ = tx.send((epoch, result));
+    });
 }
 
 async fn resubscribe_all(
@@ -540,6 +630,10 @@ pub(super) async fn connection_task(
     let mut negotiated_ser = SerializationType::Json;
     let mut retry = RetryBackoff::default();
     let mut replay_pages_capability: Option<bool> = None;
+    let (discovery_tx, mut discovery_rx) = mpsc::unbounded_channel::<(u64, Result<bool>)>();
+    let mut discovery_pending = false;
+    let mut discovery_epoch = 0u64;
+    let mut waiting_subscribes: Vec<PendingSubscribe> = Vec::new();
 
     let keepalive_duration = if timeouts.keepalive_interval.is_zero() {
         FAR_FUTURE
@@ -636,6 +730,48 @@ pub(super) async fn connection_task(
                     continue;
                 }
 
+                discovered = discovery_rx.recv(), if discovery_pending => {
+                    let outcome = match discovered {
+                        Some((epoch, result)) if epoch == discovery_epoch => {
+                            discovery_pending = false;
+                            result
+                        },
+                        Some(_) => continue,
+                        None => {
+                            discovery_pending = false;
+                            Err(KalamLinkError::NetworkError(
+                                "Capability discovery stopped before it completed".to_string(),
+                            ))
+                        },
+                    };
+                    if let Ok(supported) = &outcome {
+                        replay_pages_capability = Some(*supported);
+                    }
+                    let waiting = std::mem::take(&mut waiting_subscribes);
+                    for pending in waiting {
+                        match &outcome {
+                            Ok(supported) => {
+                                dispatch_subscribe(
+                                    ws,
+                                    &mut subs,
+                                    &resume_cache,
+                                    &mut next_generation,
+                                    &timeouts,
+                                    negotiated_ser,
+                                    *supported,
+                                    pending,
+                                )
+                                .await;
+                            },
+                            Err(error) => {
+                                let _ = pending.result_tx.send(Err(
+                                    KalamLinkError::NetworkError(error.to_string()),
+                                ));
+                            },
+                        }
+                    }
+                }
+
                 cmd = cmd_rx.recv() => {
                     match cmd {
                         Some(ConnCmd::Subscribe { id, sql, options, request_initial_data, ack_mode, event_tx, result_tx }) => {
@@ -655,60 +791,57 @@ pub(super) async fn connection_task(
                                     }
                                 }
                             }
-                            let inherited = resume_cache.peek(&id, &sql);
-                            let mut send_options = options.clone();
-                            let effective_from =
-                                merge_resume_from(&mut send_options, inherited.as_ref());
-                            let requested_replay_pages = requests_replay_pages(&send_options);
-                            let wire_options = should_send_subscription_options(
-                                request_initial_data,
-                                &send_options,
-                            )
-                            .then_some(send_options);
-                            let supported = match replay_pages_supported(
-                                &mut replay_pages_capability,
-                                requested_replay_pages,
-                                &http_client,
-                                &base_url,
-                                &resolved_auth,
-                                timeouts.auth_timeout,
-                            )
-                            .await
+                            if let Some(index) =
+                                waiting_subscribes.iter().position(|pending| pending.id == id)
                             {
-                                Ok(supported) => supported,
-                                Err(error) => {
-                                    let _ = result_tx.send(Err(error));
-                                    continue;
-                                },
+                                let old = waiting_subscribes.remove(index);
+                                let _ = old.result_tx.send(Err(KalamLinkError::Cancelled));
+                            }
+                            let pending = PendingSubscribe {
+                                id,
+                                sql,
+                                options,
+                                request_initial_data,
+                                ack_mode,
+                                event_tx,
+                                result_tx,
                             };
-                            let result = send_subscribe(
-                                ws,
-                                &id,
-                                &sql,
-                                wire_options,
-                                negotiated_ser,
-                                supported,
-                            )
-                            .await;
-                            if result.is_ok() {
-                                register_subscription_entry(
+                            let requested = requests_replay_pages(&pending.options);
+                            if requested && replay_pages_capability.is_none() {
+                                waiting_subscribes.push(pending);
+                                if !discovery_pending {
+                                    discovery_pending = true;
+                                    start_replay_pages_discovery(
+                                        discovery_epoch,
+                                        http_client.clone(),
+                                        base_url.clone(),
+                                        Arc::clone(&resolved_auth),
+                                        timeouts.auth_timeout,
+                                        discovery_tx.clone(),
+                                    );
+                                }
+                            } else {
+                                let supported = replay_pages_capability.unwrap_or(false);
+                                dispatch_subscribe(
+                                    ws,
                                     &mut subs,
                                     &resume_cache,
                                     &mut next_generation,
                                     &timeouts,
-                                    id.clone(),
-                                    sql,
-                                    options,
-                                    request_initial_data,
-                                    ack_mode,
-                                    event_tx,
-                                    result_tx,
-                                );
-                            } else {
-                                let _ = result_tx.send(result.map(|()| (next_generation, effective_from)));
+                                    negotiated_ser,
+                                    supported,
+                                    pending,
+                                )
+                                .await;
                             }
                         },
                         Some(ConnCmd::Unsubscribe { id, generation }) => {
+                            if let Some(index) =
+                                waiting_subscribes.iter().position(|pending| pending.id == id)
+                            {
+                                let old = waiting_subscribes.remove(index);
+                                let _ = old.result_tx.send(Err(KalamLinkError::Cancelled));
+                            }
                             if let Some(mut entry) =
                                 remove_subscription_entry(
                                     &mut subs,
@@ -772,11 +905,19 @@ pub(super) async fn connection_task(
                             let _ = result_tx.send(snapshot_subscriptions(&subs, &resume_cache));
                         },
                         Some(ConnCmd::Shutdown { completed }) => {
+                            fail_pending_subscribes(
+                                &mut waiting_subscribes,
+                                "Capability discovery stopped because the client disconnected",
+                            );
                             shutdown_completed = completed;
                             shutdown_requested = true;
                             continue;
                         },
                         None => {
+                            fail_pending_subscribes(
+                                &mut waiting_subscribes,
+                                "Capability discovery stopped because the client disconnected",
+                            );
                             shutdown_requested = true;
                             continue;
                         },
@@ -814,37 +955,16 @@ pub(super) async fn connection_task(
                         Some(Ok(frame @ (Message::Text(_) | Message::Binary(_)))) => {
                             let delivery = match decode_subscription_frame(&frame, negotiated_ser, &event_handlers) {
                                 Ok(Some(event)) => {
-                                    let discovered = if subs
-                                        .values()
-                                        .any(|entry| requests_replay_pages(&entry.options))
-                                    {
-                                        replay_pages_supported(
-                                            &mut replay_pages_capability,
-                                            true,
-                                            &http_client,
-                                            &base_url,
-                                            &resolved_auth,
-                                            timeouts.auth_timeout,
-                                        )
-                                        .await
-                                    } else {
-                                        Ok(replay_pages_capability.unwrap_or(false))
-                                    };
-                                    match discovered {
-                                        Ok(supported) => {
-                                            route_event(
-                                                event,
-                                                ws,
-                                                &mut subs,
-                                                &resume_cache,
-                                                &timeouts,
-                                                negotiated_ser,
-                                                supported,
-                                            )
-                                            .await
-                                        },
-                                        Err(error) => Err(error),
-                                    }
+                                    route_event(
+                                        event,
+                                        ws,
+                                        &mut subs,
+                                        &resume_cache,
+                                        &timeouts,
+                                        negotiated_ser,
+                                        replay_pages_capability.unwrap_or(false),
+                                    )
+                                    .await
                                 },
                                 Ok(None) => Ok(()),
                                 Err(error) => Err(error),
@@ -910,6 +1030,12 @@ pub(super) async fn connection_task(
                 mark_connected(&connected, &event_handlers);
             }
         } else {
+            fail_pending_subscribes(
+                &mut waiting_subscribes,
+                "Capability discovery stopped because the WebSocket disconnected",
+            );
+            discovery_pending = false;
+            discovery_epoch = discovery_epoch.wrapping_add(1);
             let Some(delay) = retry.next_delay(&connection_options) else {
                 cmd_rx.close();
                 let message = if connection_options.auto_reconnect {
@@ -1026,6 +1152,37 @@ pub(super) async fn connection_task(
                 continue;
             }
 
+            replay_pages_capability = None;
+            discovery_epoch = discovery_epoch.wrapping_add(1);
+            discovery_pending = false;
+            fail_pending_subscribes(
+                &mut waiting_subscribes,
+                "Capability discovery stopped because the WebSocket disconnected",
+            );
+            let supported = if subs.values().any(|entry| requests_replay_pages(&entry.options)) {
+                match replay_pages_supported(
+                    &mut replay_pages_capability,
+                    true,
+                    &http_client,
+                    &base_url,
+                    &resolved_auth,
+                    timeouts.auth_timeout,
+                )
+                .await
+                {
+                    Ok(supported) => supported,
+                    Err(error) => {
+                        event_handlers.emit_error(ConnectionError::new(
+                            format!("Failed to discover replay_pages capability: {error}"),
+                            true,
+                        ));
+                        continue;
+                    },
+                }
+            } else {
+                false
+            };
+
             match establish_ws(
                 &base_url,
                 &http_client,
@@ -1038,33 +1195,6 @@ pub(super) async fn connection_task(
             {
                 Ok((mut stream, serialization)) => {
                     negotiated_ser = serialization;
-                    replay_pages_capability = None;
-                    let supported = if subs
-                        .values()
-                        .any(|entry| requests_replay_pages(&entry.options))
-                    {
-                        match replay_pages_supported(
-                            &mut replay_pages_capability,
-                            true,
-                            &http_client,
-                            &base_url,
-                            &resolved_auth,
-                            timeouts.auth_timeout,
-                        )
-                        .await
-                        {
-                            Ok(supported) => supported,
-                            Err(error) => {
-                                event_handlers.emit_error(ConnectionError::new(
-                                    format!("Failed to discover replay_pages capability: {error}"),
-                                    true,
-                                ));
-                                continue;
-                            },
-                        }
-                    } else {
-                        false
-                    };
                     if let Err(error) =
                         resubscribe_all(&mut stream, &mut subs, &timeouts, serialization, supported)
                             .await
@@ -1127,5 +1257,13 @@ mod tests {
             decode_subscription_frame(&frame, SerializationType::Domain, &EventHandlers::default())
                 .expect_err("oversize frame");
         assert!(error.to_string().contains("size limit"));
+    }
+
+    #[test]
+    fn websocket_base_urls_become_http_for_capability_discovery() {
+        assert_eq!(http_base_url("ws://localhost:3000/"), "http://localhost:3000");
+        assert_eq!(http_base_url("wss://example.test"), "https://example.test");
+        assert_eq!(http_base_url("http://localhost:3000/"), "http://localhost:3000");
+        assert_eq!(http_base_url("https://example.test"), "https://example.test");
     }
 }
