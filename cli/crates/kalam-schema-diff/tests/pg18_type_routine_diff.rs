@@ -72,6 +72,7 @@ fn pg18_type_and_routine_diff_emits_alter_and_respects_destructive_flag() {
         after,
         &DiffOptions {
             allow_destructive: true,
+            assume_starter_shared_table_policy: false,
             default_schema: None,
         },
     )

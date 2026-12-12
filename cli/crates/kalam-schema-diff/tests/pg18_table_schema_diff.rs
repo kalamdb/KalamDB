@@ -92,6 +92,7 @@ fn pg18_table_schema_diff_orders_schemas_types_tables_routines_and_drops() {
         "",
         &DiffOptions {
             allow_destructive: true,
+            assume_starter_shared_table_policy: false,
             default_schema: None,
         },
     )

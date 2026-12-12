@@ -24,7 +24,10 @@ use crate::{
         add_topic_source::emit_add_topic_source,
         alter_policy::emit_alter_policy,
         create_namespace::emit_create_namespace,
-        create_policy::{emit_create_policy, emit_starter_shared_table_policy, policies_for_table},
+        create_policy::{
+            emit_create_policy, emit_starter_shared_table_policy, policies_for_table,
+            starter_shared_table_policy,
+        },
         create_table::emit_create_table,
         create_topic::emit_create_topic,
         drop_policy::emit_drop_policy,
@@ -40,6 +43,7 @@ pub(crate) fn diff_schema_parts(
     current: &Schema,
     target: &Schema,
     allow_drop: bool,
+    assume_starter_shared_table_policy: bool,
 ) -> (Vec<String>, Vec<String>, Vec<String>) {
     let mut namespaces = Vec::new();
     let mut body = Vec::new();
@@ -53,7 +57,15 @@ pub(crate) fn diff_schema_parts(
         match current.tables.get(table_key) {
             Some(current_table) => {
                 diff_existing_table(current_table, target_table, allow_drop, &mut body);
-                diff_existing_table_policies(current, target, table_key, allow_drop, &mut body);
+                diff_existing_table_policies(
+                    current,
+                    target,
+                    table_key,
+                    current_table,
+                    allow_drop,
+                    assume_starter_shared_table_policy,
+                    &mut body,
+                );
             },
             None => {
                 body.push(emit_create_table(target_table));
@@ -129,7 +141,7 @@ pub(crate) fn diff_schema(current: &Schema, target: &Schema, allow_drop: bool) -
         String::new(),
     ];
 
-    let (namespaces, body, drops) = diff_schema_parts(current, target, allow_drop);
+    let (namespaces, body, drops) = diff_schema_parts(current, target, allow_drop, false);
     if !namespaces.is_empty() {
         out.extend(namespaces);
         out.push(String::new());
@@ -148,16 +160,43 @@ fn diff_existing_table_policies(
     current: &Schema,
     target: &Schema,
     table_key: &str,
+    current_table: &crate::model::Table,
     allow_drop: bool,
+    assume_starter_shared_table_policy: bool,
     out: &mut Vec<String>,
 ) {
     let start_len = out.len();
     let current_policies = policies_for_table(&current.policies, table_key);
     let target_policies = policies_for_table(&target.policies, table_key);
-    let current_by_key = current_policies
+
+    let starter_policy = if assume_starter_shared_table_policy
+        && current_table.is_shared()
+        && current_policies.is_empty()
+    {
+        Some(starter_shared_table_policy(current_table))
+    } else {
+        None
+    };
+
+    let mut current_by_key = current_policies
         .iter()
         .map(|policy| (policy.key.as_str(), *policy))
         .collect::<std::collections::BTreeMap<_, _>>();
+
+    if let Some(starter) = starter_policy.as_ref() {
+        current_by_key.insert(starter.key.as_str(), starter);
+    }
+
+    let starter_removed = starter_policy.as_ref().is_some_and(|starter| {
+        !target_policies.is_empty()
+            && !target_policies.iter().any(|policy| policy.key == starter.key)
+    });
+
+    if starter_removed {
+        if let Some(starter) = starter_policy.as_ref() {
+            emit_drop_policy(starter, allow_drop, out);
+        }
+    }
 
     for policy in target_policies {
         match current_by_key.get(policy.key.as_str()) {

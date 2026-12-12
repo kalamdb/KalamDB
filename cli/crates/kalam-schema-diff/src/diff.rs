@@ -33,6 +33,9 @@ pub struct DiffOptions {
     /// When `false` (the default for manual `migration create`) those changes are
     /// replaced with advisory comments so the developer reviews them explicitly.
     pub allow_destructive: bool,
+    /// When `true`, existing shared tables without explicit policies are
+    /// treated as having the generated KalamDB starter policy.
+    pub assume_starter_shared_table_policy: bool,
     /// Default connection schema for unqualified contract objects (defaults to `"public"`).
     pub default_schema: Option<String>,
 }
@@ -72,8 +75,12 @@ pub fn diff_schema_sql_with_options(
 ) -> Result<MigrationStatements, SchemaDiffError> {
     let current = parse_schema("before schema", before_sql)?;
     let target = parse_schema("after schema", after_sql)?;
-    let (namespaces, table_and_topic_body, table_and_topic_drops) =
-        diff_schema_parts(&current, &target, options.allow_destructive);
+    let (namespaces, table_and_topic_body, table_and_topic_drops) = diff_schema_parts(
+        &current,
+        &target,
+        options.allow_destructive,
+        options.assume_starter_shared_table_policy,
+    );
 
     let default_schema = options.default_schema.as_deref().unwrap_or("public");
     let current_contract =
