@@ -46,7 +46,8 @@ pub async fn capabilities_v1(
             "typed_json_rpc",
             "binary_ws",
             "scoped_etags",
-            "idempotency_receipts"
+            "idempotency_receipts",
+            "replay_pages"
         ],
         "limits": {
             "maxFrameWireBytes": kalamdb_serialization::DEFAULT_MAX_FRAME_WIRE_BYTES,

@@ -31,6 +31,7 @@ use crate::{
     },
     error::{KalamLinkError, Result},
     event_handlers::{ConnectionError, DisconnectReason, EventHandlers},
+    models::SubscriptionOptions,
     models::{
         ChangeEvent, CompressionType, ConnectionOptions, SerializationType, SubscriptionAckMode,
     },
@@ -309,11 +310,76 @@ async fn establish_ws(
     Ok((ws_stream, serialization))
 }
 
+async fn server_supports_replay_pages(
+    http_client: &reqwest::Client,
+    base_url: &str,
+    resolved_auth: &Arc<RwLock<ResolvedAuth>>,
+) -> bool {
+    let resolved = match resolved_auth.read() {
+        Ok(guard) => guard.clone(),
+        Err(_) => return false,
+    };
+    let Ok(provider) = resolved.resolve().await else {
+        return false;
+    };
+    let provider = match provider {
+        AuthProvider::BasicAuth(user, password) => {
+            match exchange_login_credentials(http_client, base_url, &user, &password).await {
+                Ok(login) => AuthProvider::JwtToken(login.access_token),
+                Err(_) => return false,
+            }
+        },
+        other => other,
+    };
+    let url = format!("{}/v1/api/capabilities", base_url.trim_end_matches('/'));
+    let Ok(request) = provider.apply_to_request(http_client.get(url)) else {
+        return false;
+    };
+    let Ok(response) = request.send().await else {
+        return false;
+    };
+    if !response.status().is_success() {
+        return false;
+    }
+    let Ok(payload) = response.json::<serde_json::Value>().await else {
+        return false;
+    };
+    payload
+        .get("features")
+        .and_then(|features| features.as_array())
+        .is_some_and(|features| {
+            features.iter().any(|feature| feature.as_str() == Some("replay_pages"))
+        })
+}
+
+async fn replay_pages_supported(
+    cached: &mut Option<bool>,
+    requested: bool,
+    http_client: &reqwest::Client,
+    base_url: &str,
+    resolved_auth: &Arc<RwLock<ResolvedAuth>>,
+) -> bool {
+    if !requested {
+        return cached.unwrap_or(false);
+    }
+    if let Some(supported) = *cached {
+        return supported;
+    }
+    let supported = server_supports_replay_pages(http_client, base_url, resolved_auth).await;
+    *cached = Some(supported);
+    supported
+}
+
+fn requests_replay_pages(options: &SubscriptionOptions) -> bool {
+    options.replay_pages.is_some()
+}
+
 async fn resubscribe_all(
     ws: &mut WebSocketStream,
     subs: &mut HashMap<String, SubEntry>,
     timeouts: &KalamLinkTimeouts,
     serialization: SerializationType,
+    replay_pages_supported: bool,
 ) -> Result<()> {
     log::info!(
         "[kalam-sdk] Re-subscribing {} active subscription(s) after reconnect",
@@ -351,7 +417,8 @@ async fn resubscribe_all(
         let send_options =
             should_send_subscription_options(entry.request_initial_data, &entry.options)
                 .then(|| entry.options.clone());
-        send_subscribe(ws, id, &entry.sql, send_options, serialization).await?;
+        send_subscribe(ws, id, &entry.sql, send_options, serialization, replay_pages_supported)
+            .await?;
     }
     Ok(())
 }
@@ -441,6 +508,7 @@ pub(super) async fn connection_task(
     let mut next_generation: u64 = 1;
     let mut negotiated_ser = SerializationType::Json;
     let mut retry = RetryBackoff::default();
+    let mut replay_pages_capability: Option<bool> = None;
 
     let keepalive_duration = if timeouts.keepalive_interval.is_zero() {
         FAR_FUTURE
@@ -560,12 +628,29 @@ pub(super) async fn connection_task(
                             let mut send_options = options.clone();
                             let effective_from =
                                 merge_resume_from(&mut send_options, inherited.as_ref());
+                            let requested_replay_pages = requests_replay_pages(&send_options);
                             let wire_options = should_send_subscription_options(
                                 request_initial_data,
                                 &send_options,
                             )
                             .then_some(send_options);
-                            let result = send_subscribe(ws, &id, &sql, wire_options, negotiated_ser).await;
+                            let supported = replay_pages_supported(
+                                &mut replay_pages_capability,
+                                requested_replay_pages,
+                                &http_client,
+                                &base_url,
+                                &resolved_auth,
+                            )
+                            .await;
+                            let result = send_subscribe(
+                                ws,
+                                &id,
+                                &sql,
+                                wire_options,
+                                negotiated_ser,
+                                supported,
+                            )
+                            .await;
                             if result.is_ok() {
                                 register_subscription_entry(
                                     &mut subs,
@@ -689,14 +774,33 @@ pub(super) async fn connection_task(
                     match frame {
                         Some(Ok(frame @ (Message::Text(_) | Message::Binary(_)))) => {
                             let delivery = match decode_subscription_frame(&frame, negotiated_ser, &event_handlers) {
-                                Ok(Some(event)) => route_event(
-                                    event,
-                                    ws,
-                                    &mut subs,
-                                    &resume_cache,
-                                    &timeouts,
-                                    negotiated_ser,
-                                ).await,
+                                Ok(Some(event)) => {
+                                    let supported = if subs
+                                        .values()
+                                        .any(|entry| requests_replay_pages(&entry.options))
+                                    {
+                                        replay_pages_supported(
+                                            &mut replay_pages_capability,
+                                            true,
+                                            &http_client,
+                                            &base_url,
+                                            &resolved_auth,
+                                        )
+                                        .await
+                                    } else {
+                                        replay_pages_capability.unwrap_or(false)
+                                    };
+                                    route_event(
+                                        event,
+                                        ws,
+                                        &mut subs,
+                                        &resume_cache,
+                                        &timeouts,
+                                        negotiated_ser,
+                                        supported,
+                                    )
+                                    .await
+                                },
                                 Ok(None) => Ok(()),
                                 Err(error) => Err(error),
                             };
@@ -889,8 +993,23 @@ pub(super) async fn connection_task(
             {
                 Ok((mut stream, serialization)) => {
                     negotiated_ser = serialization;
+                    replay_pages_capability = None;
+                    let supported =
+                        if subs.values().any(|entry| requests_replay_pages(&entry.options)) {
+                            replay_pages_supported(
+                                &mut replay_pages_capability,
+                                true,
+                                &http_client,
+                                &base_url,
+                                &resolved_auth,
+                            )
+                            .await
+                        } else {
+                            false
+                        };
                     if let Err(error) =
-                        resubscribe_all(&mut stream, &mut subs, &timeouts, serialization).await
+                        resubscribe_all(&mut stream, &mut subs, &timeouts, serialization, supported)
+                            .await
                     {
                         event_handlers.emit_error(ConnectionError::new(
                             format!("Failed to resume WebSocket subscriptions: {error}"),

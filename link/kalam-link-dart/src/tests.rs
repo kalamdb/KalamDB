@@ -490,8 +490,9 @@ fn subscription_config_enables_explicit_acknowledgement() {
     let options = native.options.unwrap();
     assert_eq!(options.from.unwrap().as_i64(), 41);
     assert_eq!(
-        options.replay_pages, None,
-        "explicit ack must not opt into replay_pages against older servers"
+        options.replay_pages,
+        Some(true),
+        "explicit ack requests bounded replay; the connection omits slot 6 on older servers"
     );
 }
 
