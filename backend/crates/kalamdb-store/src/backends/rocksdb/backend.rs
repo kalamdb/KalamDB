@@ -521,7 +521,7 @@ impl StorageBackend for RocksDBBackend {
         index: &Partition,
         rows: &Partition,
         prefixes: &[&[u8]],
-        visit: &mut dyn FnMut(usize, &[u8], &[u8]) -> Result<()>,
+        visit: &mut crate::storage_trait::LatestIndexedVisitor<'_>,
     ) -> Result<()> {
         if prefixes.is_empty() {
             return Ok(());

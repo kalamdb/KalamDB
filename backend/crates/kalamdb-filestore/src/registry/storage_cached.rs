@@ -528,6 +528,7 @@ impl StorageCached {
 
     /// Write a reserved temporary object. The caller publishes it via rename
     /// only after all batches and the Parquet footer have been written.
+    #[allow(clippy::too_many_arguments)]
     pub fn write_ordered_parquet_sync<E: From<FilestoreError>>(
         &self,
         table_type: TableType,

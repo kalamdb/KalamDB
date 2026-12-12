@@ -504,7 +504,7 @@ mod tests {
         let value = json!("42");
         let scalar =
             json_value_to_scalar_for_column(&value, &KalamDataType::BigInt).expect("bigint parse");
-        assert!(matches!(scalar, ScalarValue::Int64(Some(0))));
+        assert!(matches!(scalar, ScalarValue::Int64(Some(42))));
     }
 
     #[test]
