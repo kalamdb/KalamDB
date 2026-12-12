@@ -1,6 +1,6 @@
 # Firebase Authentication Through OIDC
 
-Firebase can be used with KalamDB through the standard OIDC path. KalamDB does not keep Firebase-specific provider code in the active auth model; Firebase is configured as the single `[auth.oidc]` issuer for the server.
+Firebase ID tokens are verified on the existing OIDC bearer path. Configure Firebase as the single `[auth.oidc]` issuer. KalamDB loads Google's securetoken signing keys directly, because Firebase's discovery document omits the authorization endpoint that generic OpenID discovery requires.
 
 ## Configuration
 
@@ -27,7 +27,17 @@ auto_provision = true
 default_role = "user"
 ```
 
-Replace `my-project-id` with the Firebase project ID. Include `kalamdb` in `jwt_trusted_issuers` so internally issued KalamDB tokens continue to verify.
+Replace `my-project-id` with the Firebase project ID. `client_id` must be that same project id, because Firebase sets the ID token audience to the project id. Include `kalamdb` in `jwt_trusted_issuers` so internally issued KalamDB tokens continue to verify.
+
+## Bearer tokens
+
+Send the Firebase ID token the client already has:
+
+```text
+Authorization: Bearer <firebase-id-token>
+```
+
+KalamDB checks the RS256 signature, issuer, audience, and expiry. The token `sub` claim is the KalamDB user id. The mapping rules below apply to SQL identity and `system.users`.
 
 ## Login Discovery
 
@@ -41,10 +51,12 @@ The response tells the Admin UI and CLI whether local login is enabled and which
 
 ## Browser Login
 
-The Admin UI uses Authorization Code with PKCE:
+Firebase securetoken discovery does not publish an authorization endpoint. Sign in with the Firebase ID token shown above.
+
+For an OpenID provider that does publish an authorization endpoint, the Admin UI uses Authorization Code with PKCE:
 
 1. Fetch login options from KalamDB.
-2. Redirect the user to the configured Firebase/OIDC authorization endpoint.
+2. Redirect the user to the configured OIDC authorization endpoint.
 3. Receive the callback at `/ui/oauth/callback`.
 4. Send the authorization code, redirect URI, and PKCE verifier to `/v1/api/auth/oidc/exchange-code`.
 5. Store the returned KalamDB access and refresh tokens for the session.
