@@ -28,13 +28,19 @@ pub struct ExecuteAsEnvelope {
     pub inner_sql: String,
 }
 
+/// The prefix must end at a token boundary so that `EXECUTE AS user1 (...)` is not
+/// read as the legacy `EXECUTE AS USER` form targeting user `1`.
 #[inline]
 fn match_execute_as_prefix(sql: &str) -> Option<usize> {
     let trimmed = sql.trim();
     EXECUTE_AS_PREFIXES.iter().find_map(|prefix| {
         let prefix_len = prefix.len();
         (trimmed.len() >= prefix_len
-            && trimmed.as_bytes()[..prefix_len].eq_ignore_ascii_case(prefix.as_bytes()))
+            && trimmed.as_bytes()[..prefix_len].eq_ignore_ascii_case(prefix.as_bytes())
+            && trimmed[prefix_len..]
+                .chars()
+                .next()
+                .is_none_or(|c| c.is_whitespace() || matches!(c, '\'' | '(')))
         .then_some(prefix_len)
     })
 }
@@ -352,6 +358,29 @@ mod tests {
 
         assert_eq!(result.username, "bob");
         assert_eq!(result.inner_sql, "INSERT INTO default.t VALUES (1)");
+    }
+
+    #[test]
+    fn parse_bare_username_starting_with_user() {
+        for name in ["user1", "user_123", "user-1", "username", "USER2"] {
+            for prefix in ["EXECUTE AS", "EXECUTE AS USER"] {
+                let result = parse_execute_as(&format!("{prefix} {name} (SELECT 1)"))
+                    .expect("should parse")
+                    .expect("should be an envelope");
+
+                assert_eq!(result.username, name);
+                assert_eq!(result.inner_sql, "SELECT 1");
+            }
+        }
+    }
+
+    #[test]
+    fn parse_legacy_prefix_without_space_before_quote() {
+        let result = parse_execute_as("EXECUTE AS USER'alice' (SELECT 1)")
+            .expect("should parse")
+            .expect("should be an envelope");
+
+        assert_eq!(result.username, "alice");
     }
 
     #[test]
