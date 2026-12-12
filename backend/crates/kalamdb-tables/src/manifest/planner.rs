@@ -20,6 +20,7 @@ use kalamdb_commons::{
 use kalamdb_filestore::{ParquetReadOptions, StorageCached};
 use kalamdb_system::{Manifest, SchemaRegistry as SchemaRegistryTrait, SegmentMetadata};
 
+use super::key_range::KeyRange;
 use crate::{error::KalamDbError, error_extensions::KalamDbResultExt};
 
 const MAX_RECORDED_COLD_FILES: usize = 16;
@@ -302,6 +303,14 @@ impl ManifestAccessPlanner {
         manifest: &Manifest,
         pruning: &ColdScanPruning,
     ) -> Vec<(String, u32)> {
+        if pruning.indexed_equalities.iter().any(|(id, key)| {
+            manifest
+                .column_stats
+                .get(id)
+                .is_some_and(|stats| !Self::pk_value_in_range(key, stats))
+        }) {
+            return Vec::new();
+        }
         let mut selected = Vec::new();
         for segment in &manifest.segments {
             if !segment.is_readable() {
@@ -576,6 +585,13 @@ impl ManifestAccessPlanner {
         pk_column_id: u64,
         pk_value: &str,
     ) -> Vec<String> {
+        if manifest
+            .column_stats
+            .get(&pk_column_id)
+            .is_some_and(|stats| !Self::pk_value_in_range(pk_value, stats))
+        {
+            return Vec::new();
+        }
         Self::select_readable_segment_paths(manifest, |segment| {
             segment
                 .column_stats
@@ -586,7 +602,8 @@ impl ManifestAccessPlanner {
 
     /// Union of segments that may contain any of the given PK values.
     ///
-    /// Walks each segment once instead of cloning paths per PK.
+    /// A disjoint batch skips all segments. For overlapping batches retain
+    /// the exact per-key check so gaps between sparse keys stay pruned.
     pub fn plan_by_pk_values(
         &self,
         manifest: &Manifest,
@@ -596,11 +613,20 @@ impl ManifestAccessPlanner {
         if pk_values.is_empty() {
             return Vec::new();
         }
+        if manifest
+            .column_stats
+            .get(&pk_column_id)
+            .and_then(KeyRange::from_stats)
+            .is_some_and(|bounds| !bounds.overlaps_batch(pk_values))
+        {
+            return Vec::new();
+        }
         Self::select_readable_segment_paths(manifest, |segment| {
             segment
                 .column_stats
                 .get(&pk_column_id)
-                .is_none_or(|stats| pk_values.iter().any(|pk| Self::pk_value_in_range(pk, stats)))
+                .and_then(KeyRange::from_stats)
+                .is_none_or(|bounds| pk_values.iter().any(|pk| bounds.may_contain(pk)))
         })
     }
 
@@ -628,26 +654,7 @@ impl ManifestAccessPlanner {
     ///
     /// Supports string and numeric comparisons.
     fn pk_value_in_range(pk_value: &str, stats: &kalamdb_system::ColumnStats) -> bool {
-        // If no min/max stats, conservatively assume it could be in range
-        if stats.min.is_none() || stats.max.is_none() {
-            return true;
-        }
-
-        // Try numeric comparison first (most common for PKs)
-        if let Ok(pk_num) = pk_value.parse::<i64>() {
-            // ColumnStats.min/max are JSON-encoded strings, so parse them
-            if let (Some(min_n), Some(max_n)) = (stats.min_as_i64(), stats.max_as_i64()) {
-                return pk_num >= min_n && pk_num <= max_n;
-            }
-        }
-
-        // Fall back to string comparison
-        if let (Some(min_s), Some(max_s)) = (stats.min_as_str(), stats.max_as_str()) {
-            return pk_value >= min_s.as_str() && pk_value <= max_s.as_str();
-        }
-
-        // Can't compare, conservatively include
-        true
+        KeyRange::from_stats(stats).is_none_or(|bounds| bounds.may_contain(pk_value))
     }
 }
 

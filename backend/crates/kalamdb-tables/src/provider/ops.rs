@@ -567,6 +567,17 @@ impl KalamTableProvider {
         .await
     }
 
+    pub async fn can_reclaim_shared_archive(
+        &self,
+        expected_rows: u64,
+        expected_files: usize,
+    ) -> Result<bool, KalamDbError> {
+        self.as_shared()
+            .ok_or_else(not_shared)?
+            .can_reclaim_archive(expected_rows, expected_files)
+            .await
+    }
+
     pub async fn shared_has_live_row(&self) -> Result<bool, KalamDbError> {
         let rows = self
             .scan_with_version_resolution_to_kvs_async(

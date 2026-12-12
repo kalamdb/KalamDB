@@ -1,8 +1,17 @@
-use datafusion::{arrow::record_batch::RecordBatch, logical_expr::Expr};
+use datafusion::{
+    arrow::record_batch::RecordBatch,
+    logical_expr::{Expr, Operator},
+    scalar::ScalarValue,
+};
 use kalamdb_commons::{
     constants::SystemColumnNames,
-    models::{schemas::TableDefinition, UserId},
+    models::{
+        rows::{stored_scalar_cmp, StoredScalarValue},
+        schemas::TableDefinition,
+        UserId,
+    },
 };
+use kalamdb_system::Manifest;
 
 use crate::{
     error::KalamDbError,
@@ -10,7 +19,8 @@ use crate::{
     utils::{
         core::TableProviderCore,
         row_utils::{
-            extract_equality_predicates, extract_seq_bounds_from_filter, scalar_to_prune_string,
+            extract_equality_predicates, extract_seq_bounds_from_filter,
+            invert_comparison_operator, scalar_to_prune_string,
         },
     },
 };
@@ -133,6 +143,17 @@ async fn scan_parquet_files_internal_async(
                         },
                     }
                 });
+            } else if filter
+                .is_some_and(|expr| excludes_cold_rows(expr, core.table_def(), &entry.manifest))
+            {
+                let total_files = entry.manifest.segments.len();
+                return Ok(ParquetScanResult {
+                    read: crate::manifest::planner::ColdBatchRead::ready(ParquetScanStats {
+                        total_files,
+                        skipped_files: total_files,
+                        ..Default::default()
+                    }),
+                });
             } else {
                 manifest_entry = Some(entry.clone());
             }
@@ -204,6 +225,68 @@ async fn scan_parquet_files_internal_async(
     );
 
     Ok(ParquetScanResult { read })
+}
+
+/// Only reject a scan when direct, typed comparisons prove it empty.
+/// Casts, functions and mismatched column types stay with DataFusion.
+fn excludes_cold_rows(expr: &Expr, table: &TableDefinition, manifest: &Manifest) -> bool {
+    let excludes = |column: &Expr, op: Operator, literal: &Expr| {
+        let (Expr::Column(column), Expr::Literal(value, _)) = (column, literal) else {
+            return false;
+        };
+        // Floating-point extrema cannot exclude NaNs.
+        if matches!(value, ScalarValue::Float32(_) | ScalarValue::Float64(_)) {
+            return false;
+        }
+        let Some(stats) = table
+            .columns
+            .iter()
+            .find(|c| c.column_name == column.name)
+            .and_then(|c| manifest.column_stats.get(&c.column_id))
+        else {
+            return false;
+        };
+        let (Some(min), Some(max)) = (&stats.min, &stats.max) else {
+            return false;
+        };
+        let value = StoredScalarValue::from(value);
+        match op {
+            Operator::Eq => {
+                stored_scalar_cmp(min, &value).is_some_and(|c| c.is_gt())
+                    || stored_scalar_cmp(max, &value).is_some_and(|c| c.is_lt())
+            },
+            Operator::Gt => stored_scalar_cmp(max, &value).is_some_and(|c| c.is_le()),
+            Operator::GtEq => stored_scalar_cmp(max, &value).is_some_and(|c| c.is_lt()),
+            Operator::Lt => stored_scalar_cmp(min, &value).is_some_and(|c| c.is_ge()),
+            Operator::LtEq => stored_scalar_cmp(min, &value).is_some_and(|c| c.is_gt()),
+            _ => false,
+        }
+    };
+    match expr {
+        Expr::InList(list) if !list.negated => {
+            list.list.iter().all(|value| excludes(&list.expr, Operator::Eq, value))
+        },
+        Expr::Between(b) if !b.negated => {
+            excludes(&b.expr, Operator::GtEq, &b.low) || excludes(&b.expr, Operator::LtEq, &b.high)
+        },
+        Expr::BinaryExpr(b) => match b.op {
+            Operator::And => {
+                excludes_cold_rows(&b.left, table, manifest)
+                    || excludes_cold_rows(&b.right, table, manifest)
+            },
+            Operator::Or => {
+                excludes_cold_rows(&b.left, table, manifest)
+                    && excludes_cold_rows(&b.right, table, manifest)
+            },
+            Operator::Eq | Operator::Gt | Operator::GtEq | Operator::Lt | Operator::LtEq => {
+                excludes(&b.left, b.op, &b.right)
+                    || invert_comparison_operator(b.op)
+                        .is_some_and(|op| excludes(&b.right, op, &b.left))
+            },
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 fn cold_scan_pruning(

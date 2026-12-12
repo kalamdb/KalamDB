@@ -108,7 +108,6 @@ pub(crate) fn coerce_storage_columns(
 
 pub(crate) struct DecodedOrdinalInsert {
     pub columns: Vec<Vec<ScalarValue>>,
-    pub names: Vec<String>,
 }
 
 /// Decode ordinal payloads, coerce them to the Arrow schema, and check versions.
@@ -131,8 +130,7 @@ pub(crate) fn decode_ordinal_insert(
     }
     validate_encoded_not_null(&columns, storage, required)?;
     require_version_count(versions.len(), columns.len())?;
-    let names = storage.fields.iter().map(|field| field.name.clone()).collect();
-    Ok(DecodedOrdinalInsert { columns, names })
+    Ok(DecodedOrdinalInsert { columns })
 }
 
 pub(crate) fn validate_encoded_not_null(

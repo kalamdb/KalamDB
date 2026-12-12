@@ -172,12 +172,25 @@ where
         self.role
     }
 
+    fn primary_key_from_column(&self, key: &K, column: &str, value: Vec<u8>) -> Option<Vec<u8>> {
+        if self.role != IndexRole::PrimaryKey
+            || !matches!(self.columns.as_slice(), [name] if name == column)
+        {
+            return None;
+        }
+        Some(single_column_key(key, value))
+    }
+
     fn extract_key(&self, primary_key: &K, entity: &V) -> Option<Vec<u8>> {
         if self.role == IndexRole::SecondaryScalar && entity.prefix_index_is_tombstone() {
             return None;
         }
         if self.columns.is_empty() || self.columns.len() > MAX_INDEX_COLUMNS {
             return None;
+        }
+        if let [column] = self.columns.as_slice() {
+            let bytes = entity.prefix_index_field_bytes(column)?;
+            return Some(single_column_key(primary_key, bytes));
         }
         let mut column_bytes = Vec::with_capacity(self.columns.len());
         for column in &self.columns {
@@ -214,36 +227,40 @@ where
     }
 }
 
+fn single_column_key<K: PrefixIndexedKey>(key: &K, bytes: Vec<u8>) -> Vec<u8> {
+    let seq = key.prefix_index_seq();
+    match key.prefix_index_user_id() {
+        Some(user) => encode_key(&(user.as_str(), bytes, seq)),
+        None => encode_key(&(bytes, seq)),
+    }
+}
+
 pub(crate) fn encode_prefix_parts(user_id: Option<&str>, columns: &[Vec<u8>]) -> Vec<u8> {
     match (user_id, columns) {
         (None, []) => Vec::new(),
-        (None, [a]) => encode_prefix(&(a.clone(),)),
-        (None, [a, b]) => encode_prefix(&(a.clone(), b.clone())),
-        (None, [a, b, c]) => encode_prefix(&(a.clone(), b.clone(), c.clone())),
-        (None, [a, b, c, d]) => encode_prefix(&(a.clone(), b.clone(), c.clone(), d.clone())),
+        (None, [a]) => encode_prefix(&(a,)),
+        (None, [a, b]) => encode_prefix(&(a, b)),
+        (None, [a, b, c]) => encode_prefix(&(a, b, c)),
+        (None, [a, b, c, d]) => encode_prefix(&(a, b, c, d)),
         (Some(user_id), []) => encode_prefix(&(user_id,)),
-        (Some(user_id), [a]) => encode_prefix(&(user_id, a.clone())),
-        (Some(user_id), [a, b]) => encode_prefix(&(user_id, a.clone(), b.clone())),
-        (Some(user_id), [a, b, c]) => encode_prefix(&(user_id, a.clone(), b.clone(), c.clone())),
-        (Some(user_id), [a, b, c, d]) => {
-            encode_prefix(&(user_id, a.clone(), b.clone(), c.clone(), d.clone()))
-        },
+        (Some(user_id), [a]) => encode_prefix(&(user_id, a)),
+        (Some(user_id), [a, b]) => encode_prefix(&(user_id, a, b)),
+        (Some(user_id), [a, b, c]) => encode_prefix(&(user_id, a, b, c)),
+        (Some(user_id), [a, b, c, d]) => encode_prefix(&(user_id, a, b, c, d)),
         _ => encode_prefix_parts(user_id, &columns[..MAX_INDEX_COLUMNS.min(columns.len())]),
     }
 }
 
 pub(crate) fn encode_key_parts(user_id: Option<&str>, columns: &[Vec<u8>], seq: i64) -> Vec<u8> {
     match (user_id, columns) {
-        (None, [a]) => encode_key(&(a.clone(), seq)),
-        (None, [a, b]) => encode_key(&(a.clone(), b.clone(), seq)),
-        (None, [a, b, c]) => encode_key(&(a.clone(), b.clone(), c.clone(), seq)),
-        (None, [a, b, c, d]) => encode_key(&(a.clone(), b.clone(), c.clone(), d.clone(), seq)),
-        (Some(user_id), [a]) => encode_key(&(user_id, a.clone(), seq)),
-        (Some(user_id), [a, b]) => encode_key(&(user_id, a.clone(), b.clone(), seq)),
-        (Some(user_id), [a, b, c]) => encode_key(&(user_id, a.clone(), b.clone(), c.clone(), seq)),
-        (Some(user_id), [a, b, c, d]) => {
-            encode_key(&(user_id, a.clone(), b.clone(), c.clone(), d.clone(), seq))
-        },
+        (None, [a]) => encode_key(&(a, seq)),
+        (None, [a, b]) => encode_key(&(a, b, seq)),
+        (None, [a, b, c]) => encode_key(&(a, b, c, seq)),
+        (None, [a, b, c, d]) => encode_key(&(a, b, c, d, seq)),
+        (Some(user_id), [a]) => encode_key(&(user_id, a, seq)),
+        (Some(user_id), [a, b]) => encode_key(&(user_id, a, b, seq)),
+        (Some(user_id), [a, b, c]) => encode_key(&(user_id, a, b, c, seq)),
+        (Some(user_id), [a, b, c, d]) => encode_key(&(user_id, a, b, c, d, seq)),
         (None, []) => encode_key(&seq),
         (Some(user_id), []) => encode_key(&(user_id, seq)),
         _ => encode_key_parts(user_id, &columns[..MAX_INDEX_COLUMNS.min(columns.len())], seq),

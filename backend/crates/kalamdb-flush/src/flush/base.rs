@@ -273,8 +273,15 @@ pub mod helpers {
         scalar::ScalarValue,
     };
     use kalamdb_commons::{
-        constants::SystemColumnNames, conversions::arrow_json_conversion::json_rows_to_arrow_batch,
-        ids::VersionId, models::rows::Row, next_storage_key_bytes, pk_bucket_key_from_row,
+        constants::SystemColumnNames,
+        conversions::{
+            arrow_json_conversion::json_rows_to_arrow_batch,
+            schema_metadata::read_kalam_column_flags_metadata,
+        },
+        ids::VersionId,
+        models::rows::Row,
+        next_storage_key_bytes, pk_bucket_key_from_row,
+        schemas::FieldFlag,
         PkBucketKey,
     };
     use kalamdb_tables::{SharedTableRow, UserTableRow};
@@ -339,12 +346,16 @@ pub mod helpers {
 
     /// Extract primary key field name from Arrow schema
     ///
-    /// Returns the first non-system column (doesn't start with '_') or "id" as fallback.
+    /// Older schemas without flags use the first non-system column.
     pub fn extract_pk_field_name(schema: &SchemaRef) -> String {
         schema
             .fields()
             .iter()
-            .find(|f| !f.name().starts_with('_'))
+            .find(|f| {
+                read_kalam_column_flags_metadata(f)
+                    .is_some_and(|flags| flags.contains(&FieldFlag::PrimaryKey))
+            })
+            .or_else(|| schema.fields().iter().find(|f| !f.name().starts_with('_')))
             .map(|f| f.name().clone())
             .unwrap_or_else(|| "id".to_string())
     }

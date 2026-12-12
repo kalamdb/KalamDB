@@ -36,7 +36,7 @@ fn extract_i64_literal(expr: &Expr) -> Option<i64> {
     }
 }
 
-fn invert_comparison_operator(op: Operator) -> Option<Operator> {
+pub(super) fn invert_comparison_operator(op: Operator) -> Option<Operator> {
     match op {
         Operator::Eq => Some(Operator::Eq),
         Operator::Gt => Some(Operator::Lt),

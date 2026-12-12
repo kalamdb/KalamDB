@@ -17,9 +17,9 @@ use super::{
     group_commit::WalGroupCommit,
     init::{create_block_options_with_cache, new_block_cache},
     keyspace::{
-        decode_logical_partition_registry_key, logical_partition_registry_key,
+        decode_logical_partition_registry_key, encode_physical_key, logical_partition_registry_key,
         logical_partition_registry_prefix, next_prefix_bound, partition_key_prefix,
-        physical_cf_for_partition, physical_key, SYSTEM_META_CF,
+        partition_prefix_len, physical_cf_for_partition, physical_key, SYSTEM_META_CF,
     },
     restore::{mark_restore_staging_ready, restore_staging_path},
 };
@@ -115,7 +115,11 @@ pub struct RocksDBBackend {
     settings: RocksDbSettings,
     block_cache: Cache,
     write_buffer_manager: Option<WriteBufferManager>,
-    wal_group: Option<WalGroupCommit>,
+    wal_group: WalGroupCommit,
+    sync_writes: bool,
+    // Apply batches have an explicit sync boundary even when ordinary
+    // writes are asynchronous. Their WAL records must exist at that boundary.
+    apply_opts: WriteOptions,
     known_cf_names: std::sync::RwLock<Vec<String>>,
     logical_partition_names: std::sync::RwLock<Vec<String>>,
 }
@@ -139,7 +143,9 @@ impl RocksDBBackend {
             settings,
             block_cache,
             write_buffer_manager,
-            wal_group: group_wal.then(WalGroupCommit::new),
+            wal_group: WalGroupCommit::new(),
+            sync_writes: group_wal,
+            apply_opts: WriteOptions::default(),
             known_cf_names: std::sync::RwLock::new(Vec::new()),
             logical_partition_names: std::sync::RwLock::new(Vec::new()),
         };
@@ -332,13 +338,13 @@ impl RocksDBBackend {
     }
 
     fn durable_after_write(&self) -> Result<()> {
-        match &self.wal_group {
-            Some(group) => group.wait_durable(&self.db),
-            None => Ok(()),
+        if self.sync_writes {
+            self.wal_group.wait_durable(&self.db)?;
         }
+        Ok(())
     }
 
-    fn write_batch(&self, operations: Vec<Operation>, sync: bool) -> Result<()> {
+    fn write_batch(&self, operations: Vec<Operation>, opts: &WriteOptions) -> Result<()> {
         let _backend = kalamdb_observability::dml_stage::stage_guard(
             kalamdb_observability::dml_stage::DmlStage::BackendSubmit,
         );
@@ -368,14 +374,46 @@ impl RocksDBBackend {
             return Ok(());
         }
 
-        let mut batch = WriteBatch::default();
+        // Reserve a small initial buffer, capped for bulk imports.
+        let mut batch = WriteBatch::with_capacity_bytes(operations.len().min(1024) * 96);
+        // The common single-row put and PK put touch different families.
+        // Reuse one physical key buffer instead of building a partition cache.
+        if operations.len() <= 2 {
+            let mut buffer = Vec::with_capacity(96);
+            for operation in &operations {
+                match operation {
+                    Operation::Put {
+                        partition,
+                        key,
+                        value,
+                    } => {
+                        encode_physical_key(&mut buffer, partition.name(), key);
+                        batch.put_cf(&self.get_cf(partition)?, &buffer, value);
+                    },
+                    Operation::Delete { partition, key } => {
+                        encode_physical_key(&mut buffer, partition.name(), key);
+                        batch.delete_cf(&self.get_cf(partition)?, &buffer);
+                    },
+                }
+            }
+        } else {
+            self.append_batch_operations(&mut batch, &operations)?;
+        }
+        self.db.write_opt(batch, opts).map_err(|e| StorageError::IoError(e.to_string()))
+    }
+
+    fn append_batch_operations(
+        &self,
+        batch: &mut WriteBatch,
+        operations: &[Operation],
+    ) -> Result<()> {
         // Most write batches touch 1-4 partitions (row, pk index, raft log);
         // linear lookup over borrowed names avoids per-batch HashMap + String allocations.
         let mut partition_cache: Vec<(&str, Arc<BoundColumnFamily<'_>>, Vec<u8>)> =
             Vec::with_capacity(operations.len().min(4));
         let mut physical_key = Vec::with_capacity(64);
 
-        for op in &operations {
+        for op in operations {
             let (partition, key, value) = match op {
                 Operation::Put {
                     partition,
@@ -411,12 +449,6 @@ impl RocksDBBackend {
             }
         }
 
-        self.db
-            .write_opt(batch, &self.write_opts)
-            .map_err(|e| StorageError::IoError(e.to_string()))?;
-        if sync {
-            self.durable_after_write()?;
-        }
         Ok(())
     }
 
@@ -482,6 +514,114 @@ impl StorageBackend for RocksDBBackend {
                 })
             })
             .map_err(|e| StorageError::IoError(e.to_string()))
+    }
+
+    fn visit_latest_indexed(
+        &self,
+        index: &Partition,
+        rows: &Partition,
+        prefixes: &[&[u8]],
+        visit: &mut dyn FnMut(usize, &[u8], &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        if prefixes.is_empty() {
+            return Ok(());
+        }
+        let index_cf = match self.get_cf(index) {
+            Ok(cf) => cf,
+            Err(StorageError::PartitionNotFound(_)) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        // Pin both reads at the same sequence. A replacement between the
+        // seek and the get must not turn a live index hit into a false miss.
+        let snapshot = self.db.snapshot();
+        let index_options = |bound| {
+            let mut opts = rocksdb::ReadOptions::default();
+            opts.set_snapshot(&snapshot);
+            opts.set_total_order_seek(true);
+            opts.set_iterate_range(PrefixRange(bound));
+            opts
+        };
+
+        if prefixes.len() > 1 {
+            // Every possible hit sorts at or above the smallest encoded prefix,
+            // even for unsorted input and user-scoped keys. An append-only batch
+            // therefore needs just one forward seek past the old index entries.
+            let minimum = prefixes.iter().copied().min().expect("nonempty batch");
+            let opts = index_options(partition_key_prefix(index.name()));
+            let mut probe = self.db.raw_iterator_cf_opt(&index_cf, opts);
+            probe.seek(physical_key(index.name(), minimum));
+            if !probe.valid() {
+                // Only a clean end of range proves absence. A read error must
+                // abort the caller's uniqueness check.
+                return probe.status().map_err(|err| StorageError::IoError(err.to_string()));
+            }
+        }
+
+        let mut row_opts = rocksdb::ReadOptions::default();
+        row_opts.set_snapshot(&snapshot);
+        let index_start = partition_prefix_len(index.name());
+        let mut hits = Vec::new();
+        for (position, &prefix) in prefixes.iter().enumerate() {
+            // Bound both ends *inside* RocksDB. Checking starts_with after a
+            // partition-wide reverse seek lets each miss traverse all earlier
+            // deletion markers left behind by a hot-to-cold flush.
+            let opts = index_options(physical_key(index.name(), prefix));
+            let mut iter = self.db.raw_iterator_cf_opt(&index_cf, opts);
+            iter.seek_to_last();
+            let Some((entry, key)) = iter.item() else {
+                iter.status().map_err(|err| StorageError::IoError(err.to_string()))?;
+                continue;
+            };
+            if !entry.get(index_start..).is_some_and(|logical| logical.starts_with(prefix)) {
+                continue;
+            }
+            let body_key = physical_key(rows.name(), key);
+            if prefixes.len() > 1 {
+                hits.push((position, body_key));
+                continue;
+            }
+            // Keep the point lookup pinned. No copied index key or MultiGet.
+            let row_cf = self.get_cf(rows)?;
+            kalamdb_observability::dml_stage::add_count(
+                kalamdb_observability::dml_stage::DmlCount::BackendLookup,
+                1,
+            );
+            if let Some(body) = self
+                .db
+                .get_pinned_cf_opt(&row_cf, body_key, &row_opts)
+                .map_err(|err| StorageError::IoError(err.to_string()))?
+            {
+                kalamdb_observability::dml_stage::add_count(
+                    kalamdb_observability::dml_stage::DmlCount::FetchedBytes,
+                    body.len() as u64,
+                );
+                visit(position, key, &body)?;
+            }
+            return Ok(());
+        }
+        if hits.is_empty() {
+            return Ok(());
+        }
+        let row_cf = self.get_cf(rows)?;
+        let row_start = partition_prefix_len(rows.name());
+        kalamdb_observability::dml_stage::add_count(
+            kalamdb_observability::dml_stage::DmlCount::BackendLookup,
+            hits.len() as u64,
+        );
+        for chunk in hits.chunks(512) {
+            let keys = chunk.iter().map(|(_, key)| key.as_slice());
+            let values = self.db.batched_multi_get_cf_opt(&row_cf, keys, false, &row_opts);
+            for ((position, key), value) in chunk.iter().zip(values) {
+                if let Some(body) = value.map_err(|err| StorageError::IoError(err.to_string()))? {
+                    kalamdb_observability::dml_stage::add_count(
+                        kalamdb_observability::dml_stage::DmlCount::FetchedBytes,
+                        body.len() as u64,
+                    );
+                    visit(*position, &key[row_start..], &body)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn get_many(&self, partition: &Partition, keys: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>> {
@@ -555,15 +695,21 @@ impl StorageBackend for RocksDBBackend {
         else {
             return Ok(());
         };
-        self.write_batch(operations, true)
+        if operations.is_empty() {
+            return Ok(());
+        }
+        self.write_batch(operations, &self.write_opts)?;
+        self.durable_after_write()
     }
 
     fn batch_unsynced(&self, operations: Vec<Operation>) -> Result<()> {
-        self.write_batch(operations, false)
+        self.write_batch(operations, &self.apply_opts)
     }
 
     fn sync_wal(&self) -> Result<()> {
-        self.durable_after_write()
+        // Raft calls this once per group, before effects and acknowledgements.
+        // An explicit sync cannot depend on the ordinary write policy.
+        self.wal_group.wait_durable(&self.db)
     }
 
     fn scan(
