@@ -151,7 +151,27 @@ impl FlushWindow {
                 None
             };
             // Never remove hot versions before publication and the scope hook.
-            cleanup.into_inner().apply(store)?;
+            let mut cleanup = cleanup.into_inner();
+            if let Err(err) = cleanup.apply(store) {
+                log::error!("Flush cleanup failed: {err}");
+                let retry = cleanup.rewind().and_then(|()| cleanup.apply(store));
+                if let Err(retry_err) = retry {
+                    if result.is_some() {
+                        // The segment is already published. Keep that result and
+                        // leave remaining hot rows for a later cleanup attempt.
+                        log::error!(
+                            "Flush cleanup retry failed after the segment was committed: {retry_err}"
+                        );
+                        if let Err(mark_err) = writer.mark_pending(user_id) {
+                            log::error!(
+                                "Could not requeue pending cleanup after flush: {mark_err}"
+                            );
+                        }
+                    } else {
+                        return Err(retry_err);
+                    }
+                }
+            }
             if result.is_none() {
                 writer.note_retained_hot(user_id);
             } else if let Some(last) = last_version {

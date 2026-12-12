@@ -472,6 +472,28 @@ async fn dispatch_subscribe(
     }
 }
 
+struct AbortDiscovery(Option<tokio::task::JoinHandle<()>>);
+
+impl AbortDiscovery {
+    fn replace(&mut self, handle: tokio::task::JoinHandle<()>) {
+        if let Some(previous) = self.0.replace(handle) {
+            previous.abort();
+        }
+    }
+
+    fn abort(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+impl Drop for AbortDiscovery {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
+
 fn start_replay_pages_discovery(
     epoch: u64,
     http_client: reqwest::Client,
@@ -479,7 +501,7 @@ fn start_replay_pages_discovery(
     resolved_auth: Arc<RwLock<ResolvedAuth>>,
     auth_timeout: std::time::Duration,
     tx: mpsc::UnboundedSender<(u64, Result<bool>)>,
-) {
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut cached = None;
         let result = replay_pages_supported(
@@ -492,7 +514,7 @@ fn start_replay_pages_discovery(
         )
         .await;
         let _ = tx.send((epoch, result));
-    });
+    })
 }
 
 async fn resubscribe_all(
@@ -634,6 +656,7 @@ pub(super) async fn connection_task(
     let mut discovery_pending = false;
     let mut discovery_epoch = 0u64;
     let mut waiting_subscribes: Vec<PendingSubscribe> = Vec::new();
+    let mut discovery_task = AbortDiscovery(None);
 
     let keepalive_duration = if timeouts.keepalive_interval.is_zero() {
         FAR_FUTURE
@@ -811,14 +834,14 @@ pub(super) async fn connection_task(
                                 waiting_subscribes.push(pending);
                                 if !discovery_pending {
                                     discovery_pending = true;
-                                    start_replay_pages_discovery(
+                                    discovery_task.replace(start_replay_pages_discovery(
                                         discovery_epoch,
                                         http_client.clone(),
                                         base_url.clone(),
                                         Arc::clone(&resolved_auth),
                                         timeouts.auth_timeout,
                                         discovery_tx.clone(),
-                                    );
+                                    ));
                                 }
                             } else {
                                 let supported = replay_pages_capability.unwrap_or(false);
@@ -836,11 +859,16 @@ pub(super) async fn connection_task(
                             }
                         },
                         Some(ConnCmd::Unsubscribe { id, generation }) => {
-                            if let Some(index) =
-                                waiting_subscribes.iter().position(|pending| pending.id == id)
-                            {
-                                let old = waiting_subscribes.remove(index);
-                                let _ = old.result_tx.send(Err(KalamLinkError::Cancelled));
+                            // A generation-specific close belongs to an earlier
+                            // registered subscription. A queued replacement has
+                            // no generation yet and must stay in the wait list.
+                            if generation.is_none() {
+                                if let Some(index) =
+                                    waiting_subscribes.iter().position(|pending| pending.id == id)
+                                {
+                                    let old = waiting_subscribes.remove(index);
+                                    let _ = old.result_tx.send(Err(KalamLinkError::Cancelled));
+                                }
                             }
                             if let Some(mut entry) =
                                 remove_subscription_entry(
@@ -1034,6 +1062,7 @@ pub(super) async fn connection_task(
                 &mut waiting_subscribes,
                 "Capability discovery stopped because the WebSocket disconnected",
             );
+            discovery_task.abort();
             discovery_pending = false;
             discovery_epoch = discovery_epoch.wrapping_add(1);
             let Some(delay) = retry.next_delay(&connection_options) else {
@@ -1153,6 +1182,7 @@ pub(super) async fn connection_task(
             }
 
             replay_pages_capability = None;
+            discovery_task.abort();
             discovery_epoch = discovery_epoch.wrapping_add(1);
             discovery_pending = false;
             fail_pending_subscribes(

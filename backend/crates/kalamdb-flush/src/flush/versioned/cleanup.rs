@@ -1,4 +1,4 @@
-use std::io::Read;
+use std::io::Seek;
 
 use kalamdb_commons::{KSerializable, StorageKey};
 use kalamdb_filestore::spool::{FlushSpool, FlushSpoolReader};
@@ -42,8 +42,15 @@ impl Cleanup {
         Ok(())
     }
 
+    pub fn rewind(&mut self) -> Result<()> {
+        if let Some(reader) = self.prepared.as_mut() {
+            reader.rewind().map_err(kalamdb_filestore::FilestoreError::from)?;
+        }
+        Ok(())
+    }
+
     pub fn apply<K: StorageKey, V: KSerializable + 'static>(
-        mut self,
+        &mut self,
         store: &IndexedEntityStore<K, V>,
     ) -> Result<()> {
         if self.rows == 0 {
@@ -52,10 +59,11 @@ impl Cleanup {
         let partitions: Vec<_> = std::iter::once(store.partition())
             .chain(store.indexes().iter().map(|index| index.partition()))
             .collect();
-        let mut reader: Box<dyn Read> = match self.prepared.take() {
-            Some(reader) => Box::new(reader),
-            None => Box::new(self.keys.into_reader()?),
-        };
+        if self.prepared.is_none() {
+            let keys = std::mem::take(&mut self.keys);
+            self.prepared = Some(keys.into_reader()?);
+        }
+        let mut reader = self.prepared.as_mut().expect("cleanup spool is prepared");
         let mut operations = Vec::new();
         let mut bytes = 0;
         let mut rows = 0;

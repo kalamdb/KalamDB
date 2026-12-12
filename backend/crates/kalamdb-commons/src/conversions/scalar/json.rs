@@ -127,7 +127,13 @@ fn json_to_f64(value: &Value, data_type: &KalamDataType) -> Result<f64, String> 
     match value {
         Value::Number(number) => number.as_f64().ok_or_else(|| invalid_number(value, data_type)),
         Value::String(text) => {
-            text.trim().parse::<f64>().map_err(|_| invalid_number(value, data_type))
+            let parsed =
+                text.trim().parse::<f64>().map_err(|_| invalid_number(value, data_type))?;
+            if parsed.is_finite() {
+                Ok(parsed)
+            } else {
+                Err(invalid_number(value, data_type))
+            }
         },
         _ => Err(invalid_number(value, data_type)),
     }
@@ -592,5 +598,8 @@ mod tests {
             json_value_to_scalar_for_column(&json!("2.5"), &KalamDataType::Double).unwrap(),
             ScalarValue::Float64(Some(2.5))
         );
+        assert!(json_value_to_scalar_for_column(&json!("1e999"), &KalamDataType::Double).is_err());
+        assert!(json_value_to_scalar_for_column(&json!("NaN"), &KalamDataType::Double).is_err());
+        assert!(json_value_to_scalar_for_column(&json!("inf"), &KalamDataType::Float).is_err());
     }
 }

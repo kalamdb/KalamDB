@@ -577,7 +577,28 @@ impl StorageCached {
             .and_then(|store| store.path_to_filesystem(object))
             .map_err(|err| FilestoreError::Path(err.to_string()))?;
         let parent = path.parent().ok_or_else(|| FilestoreError::Path(object.to_string()))?;
+        let mut created = Vec::new();
+        let mut cursor = parent.to_path_buf();
+        while !cursor.as_os_str().is_empty() && !cursor.exists() {
+            created.push(cursor.clone());
+            let Some(next) = cursor.parent() else {
+                break;
+            };
+            if next.as_os_str().is_empty() {
+                break;
+            }
+            cursor = next.to_path_buf();
+        }
         std::fs::create_dir_all(parent)?;
+        // A new directory is durable only after its name is synced in the parent.
+        #[cfg(unix)]
+        for dir in created.iter().rev() {
+            if let Some(ancestor) = dir.parent() {
+                File::open(ancestor)?.sync_all()?;
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = created;
         if !parent.canonicalize()?.starts_with(base) {
             return Err(FilestoreError::PathTraversal(object.to_string()));
         }
@@ -754,7 +775,14 @@ impl StorageCached {
             }
             temp.as_file().sync_all()?;
             temp.persist(&target).map_err(|err| FilestoreError::Io(err.error))?;
-            return Self::sync_parent(&target);
+            if let Err(error) = Self::sync_parent(&target) {
+                // The manifest name is already replaced. Retry the directory sync
+                // once so a transient failure does not leave durability unknown.
+                if Self::sync_parent(&target).is_err() {
+                    return Err(error);
+                }
+            }
+            return Ok(());
         }
         // Use compact serialization — pretty-printing adds ~30% overhead
         // for manifests with many segments and provides no runtime benefit.

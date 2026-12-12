@@ -98,7 +98,16 @@ cleanup() {
 trap cleanup EXIT
 
 port_in_use() {
-    lsof -nP -iTCP:"$1" -sTCP:LISTEN >/dev/null 2>&1
+    local status=0
+    lsof -nP -iTCP:"$1" -sTCP:LISTEN >/dev/null 2>&1 || status=$?
+    if [[ "$status" -eq 0 ]]; then
+        return 0
+    fi
+    if [[ "$status" -eq 1 ]]; then
+        return 1
+    fi
+    echo "Could not inspect port $1 with lsof (exit $status)." >&2
+    exit 1
 }
 
 build_client() {
@@ -150,6 +159,10 @@ bootstrap_admin() {
 }
 
 start_kalam() {
+    if ! command -v lsof >/dev/null 2>&1; then
+        echo "lsof is required before the benchmark data directory can be reset." >&2
+        exit 1
+    fi
     if port_in_use "$KALAM_HTTP_PORT" || port_in_use "$KALAM_PG_PORT"; then
         echo "KalamDB port $KALAM_HTTP_PORT or $KALAM_PG_PORT is already in use." >&2
         exit 1
@@ -160,7 +173,8 @@ start_kalam() {
     (
         cd "$KALAM_SETUP"
         unset KALAMDB_SERVER_HOST KALAMDB_SERVER_PORT KALAMDB_ENABLE_PGWIRE \
-            KALAMDB_PGWIRE_HOST KALAMDB_PGWIRE_PORT KALAMDB_ROOT_PASSWORD
+            KALAMDB_PGWIRE_HOST KALAMDB_PGWIRE_PORT KALAMDB_ROOT_PASSWORD \
+            KALAMDB_DATA_DIR
         exec "$SERVER_BIN" "$KALAM_SETUP/server.toml"
     ) >"$LOGS/kalamdb-server.log" 2>&1 &
     KALAM_PID=$!
