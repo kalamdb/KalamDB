@@ -48,12 +48,12 @@ fn recoverable_parquet_name(name: &str) -> bool {
 }
 
 fn validate_manifest_structure(manifest: &Manifest) -> Result<(), StorageError> {
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::with_capacity(manifest.segments.len());
     for segment in &manifest.segments {
         if segment.path.is_empty() {
             return Err(StorageError::Other("manifest segment has an empty path".to_string()));
         }
-        if !seen.insert(segment.path.clone()) {
+        if !seen.insert(segment.path.as_str()) {
             return Err(StorageError::Other(format!(
                 "manifest contains duplicate segment path {}",
                 segment.path

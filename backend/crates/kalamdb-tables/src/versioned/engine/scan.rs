@@ -814,8 +814,8 @@ where
             }
             return Ok(Some(row_id));
         }
-        let found = base::find_rows_by_pks(self, actor, &[id_value.to_string()]).await?;
-        Ok(found.into_values().next().map(|(row_id, _)| row_id))
+        let found = base::find_row_by_pk(self, actor, id_value).await?;
+        Ok(found.map(|(row_id, _)| row_id))
     }
 
     async fn insert(

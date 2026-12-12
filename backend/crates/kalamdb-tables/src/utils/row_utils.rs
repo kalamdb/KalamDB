@@ -2,7 +2,7 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use datafusion::{
     arrow::{
-        datatypes::SchemaRef,
+        datatypes::{Schema, SchemaRef},
         record_batch::{RecordBatch, RecordBatchOptions},
     },
     catalog::Session,
@@ -219,13 +219,27 @@ pub fn inject_system_columns(
     version_value: i64,
     deleted_value: bool,
 ) {
-    if schema.field_with_name(SystemColumnNames::VERSION).is_ok() {
+    insert_system_values(
+        row,
+        schema
+            .field_with_name(SystemColumnNames::VERSION)
+            .is_ok()
+            .then_some(version_value),
+        schema
+            .field_with_name(SystemColumnNames::DELETED)
+            .is_ok()
+            .then_some(deleted_value),
+    );
+}
+
+fn insert_system_values(row: &mut Row, version: Option<i64>, deleted: Option<bool>) {
+    if let Some(version_value) = version {
         row.values.insert(
             SystemColumnNames::VERSION.to_string(),
             ScalarValue::Int64(Some(version_value)),
         );
     }
-    if schema.field_with_name(SystemColumnNames::DELETED).is_ok() {
+    if let Some(deleted_value) = deleted {
         row.values.insert(
             SystemColumnNames::DELETED.to_string(),
             ScalarValue::Boolean(Some(deleted_value)),
@@ -296,6 +310,14 @@ impl ScanRow for crate::StreamTableRow {
     }
 }
 
+fn projected_scan_schema(schema: &SchemaRef, projection: Option<&[usize]>) -> SchemaRef {
+    let Some(indices) = projection else {
+        return Arc::clone(schema);
+    };
+    let fields: Vec<_> = indices.iter().map(|&i| Arc::clone(&schema.fields()[i])).collect();
+    Arc::new(Schema::new(fields))
+}
+
 /// Convert resolved key-value rows into schema-aligned [`Row`] maps with system columns.
 pub fn materialize_scan_rows<K, R, F>(
     schema: &SchemaRef,
@@ -307,37 +329,36 @@ where
     R: ScanRow,
     F: FnMut(&mut Row, &R),
 {
-    let target_schema = if let Some(proj) = projection {
-        if proj.is_empty() {
-            return Ok((
-                Arc::new(datafusion::arrow::datatypes::Schema::new(Vec::<
-                    datafusion::arrow::datatypes::Field,
-                >::new())),
-                Vec::new(),
-            ));
-        }
-        let fields: Vec<datafusion::arrow::datatypes::Field> =
-            proj.iter().map(|i| schema.field(*i).clone()).collect();
-        Arc::new(datafusion::arrow::datatypes::Schema::new(fields))
-    } else {
-        schema.clone()
-    };
+    let target_schema = projected_scan_schema(schema, projection);
+    if projection.is_some_and(|indices| indices.is_empty()) {
+        return Ok((target_schema, Vec::new()));
+    }
+    let rows = materialize_chunk(&target_schema, kvs.into_iter(), &mut enrich_row);
+    Ok((target_schema, rows))
+}
 
+fn materialize_chunk<K, R: ScanRow>(
+    schema: &SchemaRef,
+    kvs: impl ExactSizeIterator<Item = (K, R)>,
+    enrich_row: &mut impl FnMut(&mut Row, &R),
+) -> Vec<Row> {
+    let include_version = schema.field_with_name(SystemColumnNames::VERSION).is_ok();
+    let include_deleted = schema.field_with_name(SystemColumnNames::DELETED).is_ok();
     let mut rows: Vec<Row> = Vec::with_capacity(kvs.len());
     for (_key, row) in kvs {
-        let version = row.version_value();
-        let deleted = row.deleted_flag();
+        let version = include_version.then(|| row.version_value());
+        let deleted = include_deleted.then(|| row.deleted_flag());
         let mut extra = Row::new(BTreeMap::new());
         enrich_row(&mut extra, &row);
         let mut materialized = row.into_row();
         if !extra.values.is_empty() {
             materialized.values.extend(extra.values);
         }
-        inject_system_columns(schema, &mut materialized, version, deleted);
+        insert_system_values(&mut materialized, version, deleted);
         rows.push(materialized);
     }
 
-    Ok((target_schema, rows))
+    rows
 }
 
 /// Convert resolved key-value rows into an Arrow RecordBatch with system columns injected
@@ -394,19 +415,16 @@ where
         return Ok(vec![batch]);
     }
 
-    let mut kvs = kvs;
-    let mut parts = Vec::new();
-    while kvs.len() > chunk_rows {
-        let start = kvs.len() - chunk_rows;
-        parts.push(kvs.split_off(start));
-    }
-    parts.push(kvs);
-    parts.reverse();
+    let target_schema = projected_scan_schema(schema, projection);
+    let mut kvs = kvs.into_iter();
     let mut enrich_row = enrich_row;
-    let mut batches = Vec::with_capacity(parts.len());
-    for part in parts {
-        let (target_schema, rows) =
-            materialize_scan_rows(schema, part, projection, &mut enrich_row)?;
+    let mut batches = Vec::with_capacity(row_count.div_ceil(chunk_rows));
+    // Preserve the initial short batch produced by splitting from the end.
+    // Only the current chunk needs a second allocation for materialized rows.
+    let mut take = (row_count - 1) % chunk_rows + 1;
+    while kvs.len() > 0 {
+        let rows = materialize_chunk(&target_schema, kvs.by_ref().take(take), &mut enrich_row);
+        take = chunk_rows;
         batches.push(
             json_rows_to_arrow_batch(&target_schema, rows)
                 .into_invalid_operation("Failed to build Arrow batch")?,

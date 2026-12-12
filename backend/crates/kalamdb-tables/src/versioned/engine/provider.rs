@@ -293,9 +293,23 @@ where
         Self: super::scan::ScopeScan<RowId = S::RowId, Row = S::Row, Context = S::ScanContext>
             + BaseTableProvider<S::RowId, S::Row>,
     {
-        let owned = [pk_value.to_string()];
-        let mut targets = self.load_mutation_targets(actor, &owned).await?;
-        Ok(targets.pop().unwrap_or(crate::versioned::MutationTarget::Missing))
+        let pk_scalar = crate::versioned::pk_text_to_scalar(
+            &self.core.schema_ref(),
+            self.primary_key_field_name(),
+            pk_value,
+        )?;
+        let lookup = self.hot_pk_lookup(actor, &pk_scalar).await?;
+        // A hot tombstone already answers the lookup, even if an older
+        // version of the same key is still present in Parquet.
+        let cold = if matches!(lookup, crate::versioned::HotPkLookup::Missing) {
+            base::find_row_by_pk(self, self.storage_user(actor)?, pk_value)
+                .await?
+                .map(|(_, row)| row)
+        } else {
+            None
+        };
+        kalamdb_observability::dml_stage::record_baseline_decode();
+        Ok(crate::versioned::mutation_target_from_hot(lookup, cold))
     }
 
     /// Hot prefix seeks for `pk_values`, then one multi-get, then one cold scan
@@ -303,7 +317,7 @@ where
     pub(crate) async fn load_mutation_targets(
         &self,
         actor: Option<&UserId>,
-        pk_values: &[String],
+        pk_values: &[impl AsRef<str> + Sync],
     ) -> Result<Vec<crate::versioned::MutationTarget<S::RowId, S::Row>>, KalamDbError>
     where
         Self: super::scan::ScopeScan<RowId = S::RowId, Row = S::Row, Context = S::ScanContext>
@@ -312,52 +326,45 @@ where
         if pk_values.is_empty() {
             return Ok(Vec::new());
         }
+        if let [pk] = pk_values {
+            return Ok(vec![self.load_mutation_target(actor, pk.as_ref()).await?]);
+        }
         let scope = self.storage_user(actor)?;
         let pk_name = self.primary_key_field_name();
         let schema = self.core.schema_ref();
         let mut prefixes = Vec::with_capacity(pk_values.len());
         for pk_value in pk_values {
-            let pk_scalar = crate::versioned::pk_text_to_scalar(&schema, pk_name, pk_value)?;
+            let pk_scalar =
+                crate::versioned::pk_text_to_scalar(&schema, pk_name, pk_value.as_ref())?;
             prefixes.push(S::pk_prefix(&self.pk_index, scope, &pk_scalar));
         }
         let store = Arc::clone(&self.store);
-        let hot = if prefixes.len() <= 1 {
-            store.get_latest_many_by_index_prefixes(0, &prefixes).map_err(|error| {
-                KalamDbError::InvalidOperation(format!("PK index scan failed: {error}"))
-            })?
-        } else {
-            tokio::task::spawn_blocking(move || {
-                store.get_latest_many_by_index_prefixes(0, &prefixes)
-            })
-            .await
-            .map_err(|error| {
-                KalamDbError::InvalidOperation(format!("PK index scan failed: {error}"))
-            })?
-            .map_err(|error| {
-                KalamDbError::InvalidOperation(format!("PK index scan failed: {error}"))
-            })?
-        };
-        let mut missing = Vec::new();
-        let mut lookups = Vec::with_capacity(hot.len());
-        for (index, entry) in hot.into_iter().enumerate() {
-            let lookup = crate::versioned::classify_hot_pk(entry, S::row_deleted);
-            if matches!(lookup, crate::versioned::HotPkLookup::Missing) {
-                missing.push(pk_values[index].clone());
-            }
-            lookups.push(lookup);
-        }
+        let hot = tokio::task::spawn_blocking(move || {
+            store.get_latest_many_by_index_prefixes(0, &prefixes)
+        })
+        .await
+        .map_err(|error| KalamDbError::InvalidOperation(format!("PK index scan failed: {error}")))?
+        .map_err(|error| {
+            KalamDbError::InvalidOperation(format!("PK index scan failed: {error}"))
+        })?;
+        let missing: Vec<&str> = pk_values
+            .iter()
+            .zip(&hot)
+            .filter_map(|(pk, entry)| entry.is_none().then_some(pk.as_ref()))
+            .collect();
         let mut cold = if missing.is_empty() {
             HashMap::new()
         } else {
             base::find_rows_by_pks(self, scope, &missing).await?
         };
-        let mut targets = Vec::with_capacity(lookups.len());
-        for (lookup, pk_value) in lookups.into_iter().zip(pk_values.iter()) {
-            let cold_row = if matches!(lookup, crate::versioned::HotPkLookup::Missing) {
-                cold.remove(pk_value).map(|(_, row)| row)
+        let mut targets = Vec::with_capacity(hot.len());
+        for (entry, pk_value) in hot.into_iter().zip(pk_values) {
+            let cold_row = if entry.is_none() {
+                cold.remove(pk_value.as_ref()).map(|(_, row)| row)
             } else {
                 None
             };
+            let lookup = crate::versioned::classify_hot_pk(entry, S::row_deleted);
             kalamdb_observability::dml_stage::record_baseline_decode();
             targets.push(crate::versioned::mutation_target_from_hot(lookup, cold_row));
         }
@@ -401,15 +408,14 @@ where
         }
     }
 
-    pub(super) async fn write_replaced_row(
+    pub(super) fn write_replaced_row(
         &self,
-        previous: Option<(S::RowId, S::Row)>,
-        row_key: S::RowId,
-        entity: S::Row,
+        previous: Option<(&S::RowId, &S::Row)>,
+        row_key: &S::RowId,
+        entity: &S::Row,
         error_context: &str,
     ) -> Result<(), KalamDbError> {
         crate::versioned::write_replaced_row(&self.store, previous, row_key, entity, error_context)
-            .await
     }
 
     pub async fn validate_insert_batch_rows<'a, I>(

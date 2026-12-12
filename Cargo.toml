@@ -118,7 +118,7 @@ rustls-webpki = { version = "0.103.17", default-features = false }
 ctor = "1.0.14"
 
 # Time handling
-croner = "5.0.1"
+croner = "5.0.2"
 chrono-tz = "0.10"
 chrono = { version = "0.4.46", features = ["serde"] }
 

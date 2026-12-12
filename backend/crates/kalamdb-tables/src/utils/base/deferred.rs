@@ -669,34 +669,33 @@ fn align_rows_to_output_schema(
     output_projection: Option<&[usize]>,
     rows: &mut [Row],
 ) {
-    let source_indices: Vec<usize> = if let Some(projection) = output_projection {
-        projection.to_vec()
-    } else if materialized_schema.fields().len() == output_schema.fields().len() {
-        (0..output_schema.fields().len()).collect()
-    } else {
-        output_schema
-            .fields()
-            .iter()
-            .map(|output_field| {
-                materialized_schema.index_of(output_field.name()).unwrap_or(usize::MAX)
-            })
-            .collect()
-    };
-
+    let fields = output_schema.fields();
+    let positional = materialized_schema.fields().len() == fields.len();
     for row in rows {
+        // A projected point read usually has exactly the requested keys.
+        // Check the stored keys too, so duplicate output names cannot leak
+        // unrequested columns. Bound the linear field searches on wide rows.
+        if fields.len() <= 8
+            && row.values.len() == fields.len()
+            && row.values.keys().all(|name| fields.iter().any(|field| field.name() == name))
+        {
+            continue;
+        }
         let mut aligned = Row::new(BTreeMap::new());
-        for (output_index, output_field) in output_schema.fields().iter().enumerate() {
-            let value = row.values.remove(output_field.name()).or_else(|| {
-                source_indices.get(output_index).and_then(|&source_index| {
-                    materialized_schema
-                        .fields()
-                        .get(source_index)
-                        .and_then(|source| row.values.remove(source.name()))
-                })
-            });
-            aligned
-                .values
-                .insert(output_field.name().clone(), value.unwrap_or(ScalarValue::Null));
+        for (index, field) in fields.iter().enumerate() {
+            if let Some((name, value)) = row.values.remove_entry(field.name()) {
+                aligned.values.insert(name, value);
+                continue;
+            }
+            let source = match output_projection {
+                Some(indices) => indices.get(index).copied(),
+                None => positional.then_some(index),
+            };
+            let value = source
+                .and_then(|i| materialized_schema.fields().get(i))
+                .and_then(|source| row.values.remove(source.name()))
+                .unwrap_or(ScalarValue::Null);
+            aligned.values.insert(field.name().clone(), value);
         }
         *row = aligned;
     }

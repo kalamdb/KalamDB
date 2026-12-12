@@ -122,15 +122,19 @@ fn json_to_i64(value: &Value, data_type: &KalamDataType) -> Result<i64, String> 
     }
 }
 
-/// Read a float from a JSON number or a numeric string.
+/// Read a finite float from a JSON number or a numeric string.
 fn json_to_f64(value: &Value, data_type: &KalamDataType) -> Result<f64, String> {
-    match value {
-        Value::Number(number) => number.as_f64().ok_or_else(|| invalid_number(value, data_type)),
+    let parsed = match value {
+        Value::Number(number) => number.as_f64().ok_or_else(|| invalid_number(value, data_type))?,
         Value::String(text) => {
-            text.trim().parse::<f64>().map_err(|_| invalid_number(value, data_type))
+            text.trim().parse::<f64>().map_err(|_| invalid_number(value, data_type))?
         },
-        _ => Err(invalid_number(value, data_type)),
+        _ => return Err(invalid_number(value, data_type)),
+    };
+    if !parsed.is_finite() {
+        return Err(out_of_range(value, data_type));
     }
+    Ok(parsed)
 }
 
 fn invalid_number(value: &Value, data_type: &KalamDataType) -> String {
@@ -504,7 +508,7 @@ mod tests {
         let value = json!("42");
         let scalar =
             json_value_to_scalar_for_column(&value, &KalamDataType::BigInt).expect("bigint parse");
-        assert!(matches!(scalar, ScalarValue::Int64(Some(0))));
+        assert!(matches!(scalar, ScalarValue::Int64(Some(42))));
     }
 
     #[test]
@@ -561,6 +565,9 @@ mod tests {
         assert!(json_value_to_scalar_for_column(&json!(u64::MAX), &KalamDataType::BigInt).is_err());
         assert!(json_value_to_scalar_for_column(&json!(i64::MAX), &KalamDataType::Date).is_err());
         assert!(json_value_to_scalar_for_column(&json!(1e300), &KalamDataType::Float).is_err());
+        assert!(json_value_to_scalar_for_column(&json!("1e400"), &KalamDataType::Double).is_err());
+        assert!(json_value_to_scalar_for_column(&json!("inf"), &KalamDataType::Float).is_err());
+        assert!(json_value_to_scalar_for_column(&json!("NaN"), &KalamDataType::Double).is_err());
     }
 
     #[test]

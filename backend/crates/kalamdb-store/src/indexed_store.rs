@@ -1801,6 +1801,24 @@ where
         run_blocking_result(move || store.replace_batch(&items)).await
     }
 
+    /// Return the original rows in write order for post-commit notifications.
+    /// The blocking worker only borrows the batch while encoding the write.
+    pub async fn replace_batch_returning_async(
+        &self,
+        items: Vec<ReplaceBatchItem<K, V>>,
+    ) -> Result<Vec<ReplaceBatchItem<K, V>>> {
+        if items.len() <= 1 {
+            self.replace_batch(&items)?;
+            return Ok(items);
+        }
+        let store = self.clone();
+        run_blocking_result(move || {
+            store.replace_batch(&items)?;
+            Ok(items)
+        })
+        .await
+    }
+
     /// Async version of `insert_batch()`.
     ///
     /// Single-row inserts run inline. Offloading one RocksDB put to

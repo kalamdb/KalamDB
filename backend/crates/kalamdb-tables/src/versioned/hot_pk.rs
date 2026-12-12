@@ -91,11 +91,11 @@ fn insert_tombstone<K: StorageKey, V: KSerializable + 'static>(
     }
 }
 
-pub(crate) async fn write_replaced_row<K, V>(
+pub(crate) fn write_replaced_row<K, V>(
     store: &IndexedEntityStore<K, V>,
-    previous: Option<(K, V)>,
-    row_key: K,
-    entity: V,
+    previous: Option<(&K, &V)>,
+    row_key: &K,
+    entity: &V,
     error_context: &str,
 ) -> Result<(), KalamDbError>
 where
@@ -103,9 +103,9 @@ where
     V: KSerializable + Clone + Send + Sync + 'static,
 {
     let written = if previous.is_some() {
-        store.replace_async(previous, row_key, entity).await
+        store.replace(previous, row_key, entity)
     } else {
-        store.insert_async(row_key, entity).await
+        store.insert(row_key, entity)
     };
     written.map_err(|error| KalamDbError::InvalidOperation(format!("{error_context}: {error}")))
 }

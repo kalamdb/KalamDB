@@ -95,8 +95,14 @@ async fn scan_parquet_files_internal_async(
                 entry.manifest.segments.len(),
                 entry.sync_state
             );
-            // Validate manifest using service
-            if let Err(e) = core.services.manifest_service.validate_manifest(&entry.manifest) {
+            // Shared manifests reuse an immutable cache entry. User-scoped
+            // manifests are loaded from RocksDB and still checked on each read.
+            let validation = if user_id.is_none() {
+                core.validate_cached_manifest(entry)
+            } else {
+                core.services.manifest_service.validate_manifest(&entry.manifest)
+            };
+            if let Err(e) = validation {
                 log::warn!(
                     "⚠️  [MANIFEST CORRUPTION] table={} {} error={} | Triggering rebuild",
                     table_id,

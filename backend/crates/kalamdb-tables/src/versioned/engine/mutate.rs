@@ -475,24 +475,24 @@ where
         let table_id = self.core.table_id().clone();
         let watched = crate::versioned::table_watch(&self.core, scope).any();
         let pk_column = self.primary_key_field_name().to_string();
-        let pk_values: Vec<String> = updates.iter().map(|(pk, _, _)| pk.clone()).collect();
+        let pk_values: Vec<_> = updates.iter().map(|(pk, _, _)| pk.as_str()).collect();
         let targets = self.load_mutation_targets(actor, &pk_values).await?;
         let mut items = Vec::with_capacity(updates.len());
         let mut applied = Vec::with_capacity(updates.len());
         for ((pk_value, update_row, version), target) in updates.iter().zip(targets) {
             let coerced = crate::versioned::coerce_update_row(update_row.clone(), &schema)?;
             let (hot_key, row) = crate::versioned::require_live_row(target, &pk_column, pk_value)?;
-            let prior = S::row_fields(&row).clone();
-            let old_notification = watched.then(|| Self::notification_row(&row));
-            let previous = hot_key.map(|key| (key, row));
             let Some(new_fields) = crate::versioned::changed_update_fields(
-                &prior,
+                S::row_fields(&row),
                 coerced,
                 self.core.non_null_columns(),
             )?
             else {
                 continue;
             };
+            let prior = S::row_fields(&row).clone();
+            let old_notification = watched.then(|| Self::notification_row(&row));
+            let previous = hot_key.map(|key| (key, row));
             let entity = S::make_row(scope, *version, false, new_fields);
             let row_key = S::make_row_id(scope, *version);
             let notification = crate::versioned::update_notification_when_watched(
@@ -555,8 +555,13 @@ where
             return Ok(());
         }
         let version = S::row_version(entity);
-        self.write_replaced_row(previous, row_key.clone(), entity.clone(), error_context)
-            .await?;
+        self.write_replaced_row(
+            previous.as_ref().map(|(key, row)| (key, row)),
+            row_key,
+            entity,
+            error_context,
+        )?;
+        drop(previous);
         self.stage_persist_effect(actor, scope, version, entity, effect).await;
         crate::versioned::mark_table_pending_write(&self.core, scope);
         Ok(())
@@ -564,9 +569,9 @@ where
 }
 
 enum DirectNotice<R> {
-    Insert(R),
-    Update { old: R, new: R },
-    Delete(R),
+    Insert,
+    Update { cold_old: Option<R> },
+    Delete,
 }
 
 enum PersistEffect<'a> {
@@ -655,8 +660,13 @@ where
             let entity = S::make_row(scope, version, false, row_data);
             let row_key = S::make_row_id(scope, version);
             let failed = format!("Failed to insert {} table row", S::LABEL);
-            self.write_replaced_row(predecessor, row_key.clone(), entity.clone(), &failed)
-                .await?;
+            self.write_replaced_row(
+                predecessor.as_ref().map(|(key, row)| (key, row)),
+                &row_key,
+                &entity,
+                &failed,
+            )?;
+            drop(predecessor);
             log::debug!("Inserted {} table row with _seq {}", S::LABEL, version.as_i64());
             if let Err(error) =
                 self.stage_vector_upsert(scope, version, S::row_fields(&entity)).await
@@ -696,18 +706,16 @@ where
         async move {
             let _guard = self.begin_guard();
             let scope = self.storage_user(Some(actor))?;
-            let pk_name = self.primary_key_field_name().to_string();
+            let pk_name = self.primary_key_field_name();
             let (hot_key, row) = crate::versioned::require_live_row(
                 self.load_mutation_target(Some(actor), pk_value).await?,
-                &pk_name,
+                pk_name,
                 pk_value,
             )?;
-            let old_notice = Self::notification_row(&row);
-            let latest_fields = S::row_fields(&row).clone();
-            let previous = hot_key.map(|key| (key, row));
             let coerced = crate::versioned::coerce_update_row(updates, &self.core.schema_ref())?;
-            let new_fields = crate::versioned::merge_row_updates(&latest_fields, coerced);
-            if new_fields == latest_fields {
+            let Some(new_fields) =
+                crate::versioned::merge_row_updates(S::row_fields(&row), coerced)
+            else {
                 if !S::USER_SCOPED_ROWS {
                     tracing::debug!(
                         table_id = %self.core.table_id(),
@@ -716,7 +724,7 @@ where
                     );
                 }
                 return Ok(None);
-            }
+            };
             if S::VALIDATE_DIRECT_NOT_NULL {
                 crate::utils::datafusion_dml::validate_not_null_with_set(
                     self.core.non_null_columns(),
@@ -726,15 +734,18 @@ where
             let entity = S::make_row(scope, version, false, new_fields);
             let row_key = S::make_row_id(scope, version);
             let failed = format!("Failed to update {} table row", S::LABEL);
-            self.write_replaced_row(previous, row_key.clone(), entity.clone(), &failed)
-                .await?;
+            self.write_replaced_row(
+                hot_key.as_ref().map(|key| (key, &row)),
+                &row_key,
+                &entity,
+                &failed,
+            )?;
             if let Err(error) =
                 self.stage_vector_upsert(scope, version, S::row_fields(&entity)).await
             {
                 crate::versioned::warn_vector_upsert(self.core.table_id(), scope, version, &error);
             }
             crate::versioned::mark_table_pending_write(&self.core, scope);
-            let pk_col = self.primary_key_field_name().to_string();
             crate::versioned::fanout_row_change(
                 &self.core,
                 scope,
@@ -742,7 +753,12 @@ where
                 kalamdb_commons::models::TopicOp::Update,
                 || Self::notification_row(&entity),
                 |table_id, new_row| {
-                    crate::versioned::update_notification(table_id, old_notice, new_row, pk_col)
+                    crate::versioned::update_notification(
+                        table_id,
+                        Self::notification_row(&row),
+                        new_row,
+                        pk_name.to_owned(),
+                    )
                 },
             )
             .await;
@@ -767,7 +783,7 @@ where
         async move {
             let _guard = self.begin_guard();
             let scope = self.storage_user(Some(actor))?;
-            let pk_name = self.primary_key_field_name().to_string();
+            let pk_name = self.primary_key_field_name();
             let Some((hot_key, row)) = crate::versioned::optional_live_row(
                 self.load_mutation_target(Some(actor), pk_value).await?,
             ) else {
@@ -779,9 +795,7 @@ where
                 );
                 return Ok(false);
             };
-            let values = S::row_fields(&row).values.clone();
-            let previous = hot_key.map(|key| (key, row));
-            let entity = S::make_row(scope, version, true, Row::new(values));
+            let entity = S::make_row(scope, version, true, S::row_fields(&row).clone());
             let row_key = S::make_row_id(scope, version);
             log::debug!(
                 "[{} DELETE_BY_PK] Writing tombstone: pk={}, _seq={}",
@@ -790,7 +804,13 @@ where
                 version.as_i64()
             );
             let failed = format!("Failed to delete {} table row", S::LABEL);
-            self.write_replaced_row(previous, row_key, entity.clone(), &failed).await?;
+            self.write_replaced_row(
+                hot_key.as_ref().map(|key| (key, &row)),
+                &row_key,
+                &entity,
+                &failed,
+            )?;
+            drop(row);
             if let Err(error) = self.stage_vector_delete(scope, version, pk_value).await {
                 crate::versioned::warn_vector_delete(
                     self.core.table_id(),
@@ -832,35 +852,40 @@ where
         let targets = self.load_mutation_targets(Some(actor), pk_values).await?;
         let mut items = Vec::new();
         let mut effects = Vec::new();
-        let mut deleted = Vec::new();
         for (pk_value, target) in pk_values.iter().zip(targets) {
             let Some((hot_key, row)) = crate::versioned::optional_live_row(target) else {
                 continue;
             };
             let version = crate::utils::base::next_statement_version(commit_seq, ordinal)?;
-            let fields = S::row_fields(&row).clone();
-            let previous = hot_key.map(|key| (key, row));
+            let (previous, fields) = match hot_key {
+                Some(key) => {
+                    let fields = S::row_fields(&row).clone();
+                    (Some((key, row)), fields)
+                },
+                None => (None, row.into_row()),
+            };
             let entity = S::make_row(scope, version, true, fields);
             let row_key = S::make_row_id(scope, version);
-            items.push((previous, row_key, entity.clone()));
-            effects.push(crate::versioned::PlannedScopeFinish::Delete {
-                version,
-                pk: pk_value.clone(),
-            });
-            deleted.push((pk_value.clone(), entity));
+            items.push((previous, row_key, entity));
+            if self.has_vector_columns() {
+                effects.push(crate::versioned::PlannedScopeFinish::Delete {
+                    version,
+                    pk: pk_value.clone(),
+                });
+            }
         }
-        let deleted_count = deleted.len() as u64;
         if items.is_empty() {
             return Ok(0);
         }
-        self.store.replace_batch_async(items).await.map_err(|error| {
+        let deleted = self.store.replace_batch_returning_async(items).await.map_err(|error| {
             KalamDbError::InvalidOperation(format!(
                 "Failed to delete {} table rows: {error}",
                 S::LABEL
             ))
         })?;
         self.finish_planned_scope(Some(actor), &effects).await;
-        for (_pk_value, entity) in deleted {
+        let deleted_count = deleted.len() as u64;
+        for (_, _, entity) in deleted {
             crate::versioned::fanout_row_change(
                 &self.core,
                 scope,
@@ -893,23 +918,17 @@ where
         let scope = self.storage_user(Some(actor))?;
         let pk_name = self.primary_key_field_name().to_string();
         let schema = self.core.schema_ref();
-        let mut load_keys = Vec::with_capacity(direct_moves.len() + direct_updates.len());
-        for (pk_value, _) in &direct_moves {
-            load_keys.push(pk_value.clone());
-        }
-        for (pk_value, _) in &direct_updates {
-            load_keys.push(pk_value.clone());
-        }
-        let mut loaded = self.load_mutation_targets(Some(actor), &load_keys).await?;
-        let update_targets = loaded.split_off(direct_moves.len());
-        let move_targets = loaded;
+        let load_keys: Vec<_> =
+            direct_moves.iter().chain(&direct_updates).map(|(pk, _)| pk.as_str()).collect();
+        let mut targets = self.load_mutation_targets(Some(actor), &load_keys).await?.into_iter();
+        drop(load_keys);
         let mut items = Vec::new();
         let mut effects = Vec::new();
         let mut notices = Vec::new();
         let mut claimed = HashSet::new();
         let mut reused = HashMap::new();
         let mut prepared = Vec::with_capacity(direct_moves.len());
-        for ((old_pk, inserted_row), target) in direct_moves.into_iter().zip(move_targets) {
+        for ((old_pk, inserted_row), target) in direct_moves.into_iter().zip(targets.by_ref()) {
             let new_pk = match crate::versioned::insert_pk_parts(
                 self.core.is_auto_increment_pk(),
                 &inserted_row,
@@ -973,12 +992,14 @@ where
             let delete_version = crate::utils::base::next_statement_version(commit_seq, ordinal)?;
             let tombstone = S::make_row(scope, delete_version, true, fields);
             let delete_key = S::make_row_id(scope, delete_version);
-            items.push((previous, delete_key, tombstone.clone()));
-            effects.push(crate::versioned::PlannedScopeFinish::Delete {
-                version: delete_version,
-                pk,
-            });
-            notices.push(DirectNotice::Delete(tombstone));
+            items.push((previous, delete_key, tombstone));
+            if self.has_vector_columns() {
+                effects.push(crate::versioned::PlannedScopeFinish::Delete {
+                    version: delete_version,
+                    pk,
+                });
+            }
+            notices.push(DirectNotice::Delete);
             Ok::<(), KalamDbError>(())
         };
         for (previous, fields, pk) in early_deletes {
@@ -988,27 +1009,33 @@ where
             let insert_version = crate::utils::base::next_statement_version(commit_seq, ordinal)?;
             let inserted = S::make_row(scope, insert_version, false, inserted_row);
             let insert_key = S::make_row_id(scope, insert_version);
-            items.push((predecessor, insert_key, inserted.clone()));
-            effects.push(crate::versioned::PlannedScopeFinish::Upsert {
-                version: insert_version,
-                row: S::row_fields(&inserted).clone(),
-            });
-            notices.push(DirectNotice::Insert(inserted));
+            if self.has_vector_columns() {
+                effects.push(crate::versioned::PlannedScopeFinish::Upsert {
+                    version: insert_version,
+                    row: S::row_fields(&inserted).clone(),
+                });
+            }
+            items.push((predecessor, insert_key, inserted));
+            notices.push(DirectNotice::Insert);
         }
         for (previous, fields, pk) in late_deletes {
             push_delete(&mut items, &mut effects, &mut notices, ordinal, previous, fields, pk)?;
         }
         let mut updated = 0u64;
-        for ((pk_value, updates), target) in direct_updates.into_iter().zip(update_targets) {
+        for ((pk_value, updates), target) in direct_updates.into_iter().zip(targets) {
             let (hot_key, row) = crate::versioned::require_live_row(target, &pk_name, &pk_value)?;
-            let latest_row = row.clone();
-            let previous = hot_key.map(|key| (key, row));
             let coerced = crate::versioned::coerce_update_row(updates, &schema)?;
-            let new_fields =
-                crate::versioned::merge_row_updates(S::row_fields(&latest_row), coerced);
-            if new_fields == *S::row_fields(&latest_row) {
+            let Some(new_fields) =
+                crate::versioned::merge_row_updates(S::row_fields(&row), coerced)
+            else {
                 continue;
-            }
+            };
+            // The batch already owns the hot predecessor. Only a cold
+            // baseline needs to travel separately for live notifications.
+            let (previous, cold_old) = match hot_key {
+                Some(key) => (Some((key, row)), None),
+                None => (None, Some(row)),
+            };
             if S::VALIDATE_DIRECT_NOT_NULL {
                 crate::utils::datafusion_dml::validate_not_null_with_set(
                     self.core.non_null_columns(),
@@ -1018,21 +1045,20 @@ where
             let version = crate::utils::base::next_statement_version(commit_seq, ordinal)?;
             let entity = S::make_row(scope, version, false, new_fields);
             let row_key = S::make_row_id(scope, version);
-            items.push((previous, row_key, entity.clone()));
-            effects.push(crate::versioned::PlannedScopeFinish::Upsert {
-                version,
-                row: S::row_fields(&entity).clone(),
-            });
-            notices.push(DirectNotice::Update {
-                old: latest_row,
-                new: entity,
-            });
+            if self.has_vector_columns() {
+                effects.push(crate::versioned::PlannedScopeFinish::Upsert {
+                    version,
+                    row: S::row_fields(&entity).clone(),
+                });
+            }
+            items.push((previous, row_key, entity));
+            notices.push(DirectNotice::Update { cold_old });
             updated += 1;
         }
         if items.is_empty() {
             return Ok(0);
         }
-        self.store.replace_batch_async(items).await.map_err(|error| {
+        let committed = self.store.replace_batch_returning_async(items).await.map_err(|error| {
             KalamDbError::InvalidOperation(format!(
                 "Failed to update {} table rows: {error}",
                 S::LABEL
@@ -1040,9 +1066,9 @@ where
         })?;
         self.finish_planned_scope(Some(actor), &effects).await;
         let pk_column = pk_name;
-        for notice in notices {
+        for (notice, (previous, _, entity)) in notices.into_iter().zip(committed) {
             match notice {
-                DirectNotice::Insert(entity) => {
+                DirectNotice::Insert => {
                     crate::versioned::fanout_row_change(
                         &self.core,
                         scope,
@@ -1055,17 +1081,22 @@ where
                     )
                     .await;
                 },
-                DirectNotice::Update { old, new } => {
+                DirectNotice::Update { cold_old } => {
                     crate::versioned::fanout_row_change(
                         &self.core,
                         scope,
                         Some(actor),
                         kalamdb_commons::models::TopicOp::Update,
-                        || Self::notification_row(&new),
+                        || Self::notification_row(&entity),
                         |table_id, new_row| {
+                            let old = previous
+                                .as_ref()
+                                .map(|(_, row)| row)
+                                .or(cold_old.as_ref())
+                                .expect("every update has a hot or cold baseline");
                             crate::versioned::update_notification(
                                 table_id,
-                                Self::notification_row(&old),
+                                Self::notification_row(old),
                                 new_row,
                                 pk_column.clone(),
                             )
@@ -1073,7 +1104,7 @@ where
                     )
                     .await;
                 },
-                DirectNotice::Delete(entity) => {
+                DirectNotice::Delete => {
                     crate::versioned::fanout_row_change(
                         &self.core,
                         scope,
