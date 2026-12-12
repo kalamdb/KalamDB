@@ -566,6 +566,7 @@ mod tests {
         assert!(json_value_to_scalar_for_column(&json!(i64::MAX), &KalamDataType::Date).is_err());
         assert!(json_value_to_scalar_for_column(&json!(1e300), &KalamDataType::Float).is_err());
         assert!(json_value_to_scalar_for_column(&json!("1e400"), &KalamDataType::Double).is_err());
+        assert!(json_value_to_scalar_for_column(&json!("1e999"), &KalamDataType::Double).is_err());
         assert!(json_value_to_scalar_for_column(&json!("inf"), &KalamDataType::Float).is_err());
         assert!(json_value_to_scalar_for_column(&json!("NaN"), &KalamDataType::Double).is_err());
     }

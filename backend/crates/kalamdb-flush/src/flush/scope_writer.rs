@@ -72,6 +72,7 @@ impl<'a> FlushScopeWriter<'a> {
         min_version: VersionId,
         max_version: VersionId,
         batches: impl Iterator<Item = Result<RecordBatch>>,
+        before_publish: impl FnOnce() -> Result<()>,
     ) -> Result<FlushScopeWriteResult> {
         if let Some(user_id) = user_id {
             let storage_path = self
@@ -154,6 +155,18 @@ impl<'a> FlushScopeWriter<'a> {
                 return Err(error);
             },
         };
+
+        if let Err(error) = before_publish() {
+            self.abandon_failed_upload(
+                user_id,
+                &temp_filename,
+                &batch_filename,
+                min_version,
+                max_version,
+                schema_version,
+            );
+            return Err(error);
+        }
 
         log::debug!("📝 [ATOMIC] Renaming {} -> {}", temp_path, destination_path);
         if let Err(error) = self

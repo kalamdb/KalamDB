@@ -528,6 +528,7 @@ impl StorageCached {
 
     /// Write a reserved temporary object. The caller publishes it via rename
     /// only after all batches and the Parquet footer have been written.
+    #[allow(clippy::too_many_arguments)]
     pub fn write_ordered_parquet_sync<E: From<FilestoreError>>(
         &self,
         table_type: TableType,
@@ -576,7 +577,28 @@ impl StorageCached {
             .and_then(|store| store.path_to_filesystem(object))
             .map_err(|err| FilestoreError::Path(err.to_string()))?;
         let parent = path.parent().ok_or_else(|| FilestoreError::Path(object.to_string()))?;
+        let mut created = Vec::new();
+        let mut cursor = parent.to_path_buf();
+        while !cursor.as_os_str().is_empty() && !cursor.exists() {
+            created.push(cursor.clone());
+            let Some(next) = cursor.parent() else {
+                break;
+            };
+            if next.as_os_str().is_empty() {
+                break;
+            }
+            cursor = next.to_path_buf();
+        }
         std::fs::create_dir_all(parent)?;
+        // A new directory is durable only after its name is synced in the parent.
+        #[cfg(unix)]
+        for dir in created.iter().rev() {
+            if let Some(ancestor) = dir.parent() {
+                File::open(ancestor)?.sync_all()?;
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = created;
         if !parent.canonicalize()?.starts_with(base) {
             return Err(FilestoreError::PathTraversal(object.to_string()));
         }
@@ -609,7 +631,15 @@ impl StorageCached {
         if let Err(error) = std::fs::remove_file(&source) {
             log::warn!("Could not unlink published Parquet temporary file: {error}");
         }
-        Self::sync_parent(&target)
+        if let Err(error) = Self::sync_parent(&target) {
+            // This attempt created the link. Leave a pre-existing destination alone:
+            // hard_link fails when the target already exists.
+            if let Err(cleanup) = std::fs::remove_file(&target) {
+                log::warn!("Could not remove unpublished Parquet file: {cleanup}");
+            }
+            return Err(error);
+        }
+        Ok(())
     }
 
     fn sync_parent(path: &Path) -> Result<()> {
@@ -745,7 +775,14 @@ impl StorageCached {
             }
             temp.as_file().sync_all()?;
             temp.persist(&target).map_err(|err| FilestoreError::Io(err.error))?;
-            return Self::sync_parent(&target);
+            if let Err(error) = Self::sync_parent(&target) {
+                // The manifest name is already replaced. Retry the directory sync
+                // once so a transient failure does not leave durability unknown.
+                if Self::sync_parent(&target).is_err() {
+                    return Err(error);
+                }
+            }
+            return Ok(());
         }
         // Use compact serialization — pretty-printing adds ~30% overhead
         // for manifests with many segments and provides no runtime benefit.

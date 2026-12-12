@@ -84,6 +84,8 @@ pub type StorageStats = BTreeMap<String, String>;
 /// - Return `PartitionNotFound` if partition doesn't exist
 /// - Return `IoError` for underlying storage failures
 /// - Return `Unsupported` for operations not supported by the backend
+pub type LatestIndexedVisitor<'a> = dyn FnMut(usize, &[u8], &[u8]) -> Result<()> + 'a;
+
 pub trait StorageBackend: Send + Sync {
     /// Retrieves a value by key from the specified partition.
     ///
@@ -107,7 +109,7 @@ pub trait StorageBackend: Send + Sync {
         index: &Partition,
         rows: &Partition,
         prefixes: &[&[u8]],
-        visit: &mut dyn FnMut(usize, &[u8], &[u8]) -> Result<()>,
+        visit: &mut LatestIndexedVisitor<'_>,
     ) -> Result<()> {
         let mut positions = Vec::new();
         let mut keys = Vec::new();

@@ -3,6 +3,9 @@
 
 use std::io::{BufReader, BufWriter, Read, Seek, Write};
 
+/// Reader over a finished flush spool.
+pub type FlushSpoolReader = BufReader<SpooledTempFile>;
+
 use tempfile::{spooled_tempfile, SpooledTempFile};
 
 use crate::{FilestoreError, Result};
@@ -24,7 +27,7 @@ impl FlushSpool {
         Ok(())
     }
 
-    pub fn into_reader(self) -> Result<impl Read> {
+    pub fn into_reader(self) -> Result<FlushSpoolReader> {
         let mut file = self.0.into_inner().map_err(|err| err.into_error())?;
         file.rewind()?;
         Ok(BufReader::new(file))

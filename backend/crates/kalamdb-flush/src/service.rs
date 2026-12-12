@@ -1470,9 +1470,22 @@ impl ManifestService {
         manifest: &Manifest,
     ) -> Result<(), StorageError> {
         let (table_type, storage_cached) = self.storage_cached_for_table(table_id)?;
-        storage_cached
-            .write_manifest_sync(table_type, table_id, user_id, manifest)
-            .map_err(|e| StorageError::IoError(e.to_string()))?;
+        if let Err(error) =
+            storage_cached.write_manifest_sync(table_type, table_id, user_id, manifest)
+        {
+            // Replacement can succeed before the parent directory sync fails.
+            // Reload the published manifest so the cache matches disk before retry.
+            if let Ok(Some(published)) = self.read_manifest_from_storage(table_id, user_id) {
+                let sync_state = self
+                    .cached_entry_snapshot(&Self::manifest_id(table_id, user_id))
+                    .ok()
+                    .flatten()
+                    .map(|entry| entry.sync_state)
+                    .unwrap_or(SyncState::InSync);
+                let _ = self.upsert_cache_entry(table_id, user_id, &published, None, sync_state);
+            }
+            return Err(StorageError::IoError(error.to_string()));
+        }
         kalamdb_observability::record_manifest_write();
         Ok(())
     }

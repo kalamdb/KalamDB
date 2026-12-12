@@ -1669,12 +1669,25 @@ impl<SM: KalamStateMachine + Send + Sync + 'static> KalamRaftStorage<SM> {
             }
         }
 
+        let mut sync_error = None;
         for b in &written_backends {
-            b.sync_wal()
-                .map_err(|error| StorageError::<KalamTypeConfig>::write(error_source(&error)))?;
+            if let Err(error) = b.sync_wal() {
+                // One retry covers a transient WAL flush failure.
+                if let Err(retry) = b.sync_wal() {
+                    sync_error = Some(retry);
+                    let _ = error;
+                }
+            }
         }
+        // The entries are already applied. Run deferred effects even when the
+        // WAL sync failed, so a durable marker cannot outlive those effects.
         for effects in pending_effects {
             effects.finish().await;
+        }
+        if let Some(error) = sync_error {
+            log::error!(
+                "WAL sync failed after Raft apply; deferred effects were still run: {error}"
+            );
         }
         Ok(results)
     }
