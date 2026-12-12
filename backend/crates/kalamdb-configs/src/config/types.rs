@@ -1577,7 +1577,7 @@ pub struct AuthLocalSettings {
 }
 
 /// Single OpenID Connect provider configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct AuthOidcSettings {
     /// Enable external OpenID Connect login.
     #[serde(default = "default_auth_oidc_enabled")]
@@ -1622,6 +1622,25 @@ pub struct AuthOidcSettings {
     /// Optional explicit audience override. Defaults to `client_id` when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audience: Option<String>,
+}
+
+impl fmt::Debug for AuthOidcSettings {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AuthOidcSettings")
+            .field("enabled", &self.enabled)
+            .field("display_name", &self.display_name)
+            .field("issuer", &self.issuer)
+            .field("client_id", &self.client_id)
+            .field("client_secret", &self.client_secret.as_ref().map(|_| "<redacted>"))
+            .field("scopes", &self.scopes)
+            .field("device_authorization_endpoint", &self.device_authorization_endpoint)
+            .field("broker_device_flow_enabled", &self.broker_device_flow_enabled)
+            .field("auto_provision", &self.auto_provision)
+            .field("default_role", &self.default_role)
+            .field("audience", &self.audience)
+            .finish()
+    }
 }
 
 impl AuthOidcSettings {
@@ -1676,13 +1695,13 @@ impl fmt::Debug for AuthSettings {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("AuthSettings")
-            .field("root_password", &self.root_password)
+            .field("root_password", &self.root_password.as_ref().map(|_| "<redacted>"))
             .field("jwt_secret", &"<redacted>")
             .field("jwt_trusted_issuers", &self.jwt_trusted_issuers)
             .field("jwt_expiry_hours", &self.jwt_expiry_hours)
             .field("cookie_secure", &self.cookie_secure)
             .field("allow_remote_setup", &self.allow_remote_setup)
-            .field("pg_auth_token", &self.pg_auth_token)
+            .field("pg_auth_token", &self.pg_auth_token.as_ref().map(|_| "<redacted>"))
             .field("local", &self.local)
             .field("oidc", &self.oidc)
             .finish()
