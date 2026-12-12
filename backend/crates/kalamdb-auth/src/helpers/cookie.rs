@@ -36,9 +36,11 @@ fn build_token_cookie<'a>(
 ) -> Cookie<'a> {
     let expiry = Utc::now() + expires_in;
 
-    // Always set Secure=true. Browsers treat localhost as a secure context, so
-    // local HTTP admin UI keeps working while production never emits cleartext
-    // cookies. `config.secure` remains for callers/tests that document intent.
+    // Always set Secure=true so session cookies are never sent over cleartext
+    // HTTP. Browsers treat localhost, 127.0.0.1, and ::1 as secure contexts, so
+    // local HTTP admin UI keeps working. Non-localhost HTTP origins cannot store
+    // or clear these cookies; those deployments must use HTTPS.
+    // `auth.cookie_secure = false` cannot disable the Secure flag.
     if !config.secure {
         log::debug!(
             "forcing Secure on auth cookie; auth.cookie_secure=false cannot disable HTTPS-only \

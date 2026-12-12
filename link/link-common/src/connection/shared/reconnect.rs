@@ -314,42 +314,51 @@ async fn server_supports_replay_pages(
     http_client: &reqwest::Client,
     base_url: &str,
     resolved_auth: &Arc<RwLock<ResolvedAuth>>,
-) -> bool {
-    let resolved = match resolved_auth.read() {
-        Ok(guard) => guard.clone(),
-        Err(_) => return false,
-    };
-    let Ok(provider) = resolved.resolve().await else {
-        return false;
-    };
+) -> Result<bool> {
+    let resolved = resolved_auth
+        .read()
+        .map_err(|_| {
+            KalamLinkError::WebSocketError(
+                "Capability discovery could not read resolved credentials".to_string(),
+            )
+        })?
+        .clone();
+    let provider = resolved.resolve().await?;
     let provider = match provider {
         AuthProvider::BasicAuth(user, password) => {
-            match exchange_login_credentials(http_client, base_url, &user, &password).await {
-                Ok(login) => AuthProvider::JwtToken(login.access_token),
-                Err(_) => return false,
-            }
+            let login = exchange_login_credentials(http_client, base_url, &user, &password).await?;
+            AuthProvider::JwtToken(login.access_token)
         },
         other => other,
     };
     let url = format!("{}/v1/api/capabilities", base_url.trim_end_matches('/'));
-    let Ok(request) = provider.apply_to_request(http_client.get(url)) else {
-        return false;
-    };
-    let Ok(response) = request.send().await else {
-        return false;
-    };
-    if !response.status().is_success() {
-        return false;
+    let request = provider.apply_to_request(http_client.get(url))?;
+    let response = request.send().await.map_err(|error| {
+        KalamLinkError::NetworkError(format!("Capability discovery request failed: {error}"))
+    })?;
+    let status = response.status();
+    // Released servers without this endpoint confirm that replay_pages is absent.
+    if status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::METHOD_NOT_ALLOWED
+    {
+        return Ok(false);
     }
-    let Ok(payload) = response.json::<serde_json::Value>().await else {
-        return false;
-    };
-    payload
+    if !status.is_success() {
+        return Err(KalamLinkError::ServerError {
+            status_code: status.as_u16(),
+            message: format!("Capability discovery returned HTTP {status}"),
+        });
+    }
+    let payload = response.json::<serde_json::Value>().await.map_err(|error| {
+        KalamLinkError::SerializationError(format!(
+            "Capability discovery returned invalid JSON: {error}"
+        ))
+    })?;
+    Ok(payload
         .get("features")
         .and_then(|features| features.as_array())
         .is_some_and(|features| {
             features.iter().any(|feature| feature.as_str() == Some("replay_pages"))
-        })
+        }))
 }
 
 async fn replay_pages_supported(
@@ -358,16 +367,38 @@ async fn replay_pages_supported(
     http_client: &reqwest::Client,
     base_url: &str,
     resolved_auth: &Arc<RwLock<ResolvedAuth>>,
-) -> bool {
+    auth_timeout: std::time::Duration,
+) -> Result<bool> {
     if !requested {
-        return cached.unwrap_or(false);
+        return Ok(cached.unwrap_or(false));
     }
     if let Some(supported) = *cached {
-        return supported;
+        return Ok(supported);
     }
-    let supported = server_supports_replay_pages(http_client, base_url, resolved_auth).await;
+    let discovery = async {
+        let mut last_error = None;
+        for _ in 0..2 {
+            match server_supports_replay_pages(http_client, base_url, resolved_auth).await {
+                Ok(supported) => return Ok(supported),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| {
+            KalamLinkError::NetworkError("Capability discovery failed".to_string())
+        }))
+    };
+    let supported = if KalamLinkTimeouts::is_no_timeout(auth_timeout) {
+        discovery.await?
+    } else {
+        tokio::time::timeout(auth_timeout, discovery).await.map_err(|_| {
+            KalamLinkError::TimeoutError(
+                "Capability discovery timed out before credentials or the probe completed"
+                    .to_string(),
+            )
+        })??
+    };
     *cached = Some(supported);
-    supported
+    Ok(supported)
 }
 
 fn requests_replay_pages(options: &SubscriptionOptions) -> bool {
@@ -634,14 +665,22 @@ pub(super) async fn connection_task(
                                 &send_options,
                             )
                             .then_some(send_options);
-                            let supported = replay_pages_supported(
+                            let supported = match replay_pages_supported(
                                 &mut replay_pages_capability,
                                 requested_replay_pages,
                                 &http_client,
                                 &base_url,
                                 &resolved_auth,
+                                timeouts.auth_timeout,
                             )
-                            .await;
+                            .await
+                            {
+                                Ok(supported) => supported,
+                                Err(error) => {
+                                    let _ = result_tx.send(Err(error));
+                                    continue;
+                                },
+                            };
                             let result = send_subscribe(
                                 ws,
                                 &id,
@@ -775,7 +814,7 @@ pub(super) async fn connection_task(
                         Some(Ok(frame @ (Message::Text(_) | Message::Binary(_)))) => {
                             let delivery = match decode_subscription_frame(&frame, negotiated_ser, &event_handlers) {
                                 Ok(Some(event)) => {
-                                    let supported = if subs
+                                    let discovered = if subs
                                         .values()
                                         .any(|entry| requests_replay_pages(&entry.options))
                                     {
@@ -785,21 +824,27 @@ pub(super) async fn connection_task(
                                             &http_client,
                                             &base_url,
                                             &resolved_auth,
+                                            timeouts.auth_timeout,
                                         )
                                         .await
                                     } else {
-                                        replay_pages_capability.unwrap_or(false)
+                                        Ok(replay_pages_capability.unwrap_or(false))
                                     };
-                                    route_event(
-                                        event,
-                                        ws,
-                                        &mut subs,
-                                        &resume_cache,
-                                        &timeouts,
-                                        negotiated_ser,
-                                        supported,
-                                    )
-                                    .await
+                                    match discovered {
+                                        Ok(supported) => {
+                                            route_event(
+                                                event,
+                                                ws,
+                                                &mut subs,
+                                                &resume_cache,
+                                                &timeouts,
+                                                negotiated_ser,
+                                                supported,
+                                            )
+                                            .await
+                                        },
+                                        Err(error) => Err(error),
+                                    }
                                 },
                                 Ok(None) => Ok(()),
                                 Err(error) => Err(error),
@@ -994,19 +1039,32 @@ pub(super) async fn connection_task(
                 Ok((mut stream, serialization)) => {
                     negotiated_ser = serialization;
                     replay_pages_capability = None;
-                    let supported =
-                        if subs.values().any(|entry| requests_replay_pages(&entry.options)) {
-                            replay_pages_supported(
-                                &mut replay_pages_capability,
-                                true,
-                                &http_client,
-                                &base_url,
-                                &resolved_auth,
-                            )
-                            .await
-                        } else {
-                            false
-                        };
+                    let supported = if subs
+                        .values()
+                        .any(|entry| requests_replay_pages(&entry.options))
+                    {
+                        match replay_pages_supported(
+                            &mut replay_pages_capability,
+                            true,
+                            &http_client,
+                            &base_url,
+                            &resolved_auth,
+                            timeouts.auth_timeout,
+                        )
+                        .await
+                        {
+                            Ok(supported) => supported,
+                            Err(error) => {
+                                event_handlers.emit_error(ConnectionError::new(
+                                    format!("Failed to discover replay_pages capability: {error}"),
+                                    true,
+                                ));
+                                continue;
+                            },
+                        }
+                    } else {
+                        false
+                    };
                     if let Err(error) =
                         resubscribe_all(&mut stream, &mut subs, &timeouts, serialization, supported)
                             .await
