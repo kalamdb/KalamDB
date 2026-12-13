@@ -7505,9 +7505,9 @@ dependencies = [
 
 [[package]]
 name = "pgrx-bench"
-version = "0.18.1"
+version = "0.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "424333df979dfc39c50bd727c7fbbf4741d69fc1f3d13a8789178627087e815b"
+checksum = "61d526b2225873e8d7a2096cc574e4980f157225aca3d2ea841844e464deb470"
 dependencies = [
  "criterion",
  "oorandom",

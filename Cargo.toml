@@ -309,7 +309,7 @@ kalamdb-configs = { path = "backend/crates/kalamdb-configs" }
 # embedded-ui through feature unification (Cargo ignores per-dep overrides).
 kalamdb-server = { path = "backend", default-features = false }
 pgrx = "=0.18.1"
-pgrx-bench = "=0.18.1"
+pgrx-bench = "=0.20.1"
 pgrx-tests = "=0.18.1"
 tokio-postgres = "0.7.19"
 
