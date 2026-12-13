@@ -110,7 +110,7 @@ jobs:
           echo "Using SDK test server release ${{ needs.resolve_versions.outputs.latest_server_release_tag }} (${{ needs.resolve_versions.outputs.selected_server_version }}, ${{ needs.resolve_versions.outputs.selected_server_selection_reason }}) for requested version ${{ needs.resolve_versions.outputs.root_version }}"
 
       - name: Upload SDK test server binary
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: sdk-test-server-linux-x86_64
           path: release-server/kalamdb-server
@@ -211,7 +211,7 @@ jobs:
 
       - name: Upload server log
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: ts-sdk-server-log-${{ matrix.slug }}
           path: ts-sdk-${{ matrix.slug }}-server.log
@@ -219,7 +219,7 @@ jobs:
 
       - name: Upload TypeScript SDK test output
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: ts-sdk-test-output-${{ matrix.slug }}
           path: ts-sdk-test-output-${{ matrix.slug }}.txt
