@@ -545,7 +545,7 @@ jobs:
           && hashFiles('target/nextest/ci/junit.xml') != ''
           && (github.event_name != 'pull_request'
               || github.event.pull_request.head.repo.full_name == github.repository)
-        uses: dorny/test-reporter@v1
+        uses: dorny/test-reporter@v3
         with:
           name: nextest
           path: target/nextest/ci/junit.xml
