@@ -18,19 +18,6 @@ fn destructive_diff(before: &str, after: &str) -> MigrationStatements {
     .expect("diff schemas")
 }
 
-fn starter_policy_diff(before: &str, after: &str) -> MigrationStatements {
-    diff_schema_sql_with_options(
-        before,
-        after,
-        &DiffOptions {
-            allow_destructive: true,
-            assume_starter_shared_table_policy: true,
-            ..DiffOptions::default()
-        },
-    )
-    .expect("diff schemas with starter policy assumption")
-}
-
 fn assert_contains(haystack: &str, needle: &str) {
     assert!(haystack.contains(needle), "expected to find:\n{needle}\n\nin:\n{haystack}");
 }
@@ -611,24 +598,7 @@ fn detect_starter_rls_policy_for_new_shared_table_without_policy() {
 }
 
 #[test]
-fn starter_policy_already_present_in_database_is_not_recreated() {
-    let before = "CREATE TABLE app.posts (id BIGINT PRIMARY KEY);";
-
-    let after = r#"
-        CREATE TABLE app.posts (id BIGINT PRIMARY KEY);
-
-        CREATE POLICY posts_all ON app.posts
-          FOR ALL TO PUBLIC USING (true) WITH CHECK (true);
-    "#;
-
-    let diff = starter_policy_diff(before, after);
-
-    assert_not_contains(&diff.up, "CREATE POLICY posts_all");
-    assert_contains(&diff.up, "No schema changes");
-}
-
-#[test]
-fn replacing_implicit_starter_policy_drops_it_before_creating_custom_policy() {
+fn existing_shared_table_without_baseline_policy_does_not_drop_starter() {
     let before = "CREATE TABLE app.posts (id BIGINT PRIMARY KEY);";
 
     let after = r#"
@@ -638,23 +608,109 @@ fn replacing_implicit_starter_policy_drops_it_before_creating_custom_policy() {
           FOR SELECT TO user USING (true);
     "#;
 
-    let diff = starter_policy_diff(before, after);
+    let diff = diff(before, after);
+
+    assert_not_contains(&diff.up, "DROP POLICY posts_all");
+    assert_contains(&diff.up, "CREATE POLICY posts_read ON app.posts");
+}
+
+#[test]
+fn replacing_explicit_starter_policy_drops_it_before_creating_custom_policy() {
+    let before = r#"
+        CREATE TABLE app.posts (id BIGINT PRIMARY KEY);
+
+        CREATE POLICY posts_all ON app.posts
+          FOR ALL TO PUBLIC USING (true) WITH CHECK (true);
+    "#;
+
+    let after = r#"
+        CREATE TABLE app.posts (id BIGINT PRIMARY KEY);
+
+        CREATE POLICY posts_read ON app.posts
+          FOR SELECT TO user USING (true);
+    "#;
+
+    let diff = destructive_diff(before, after);
 
     let drop_pos = diff
         .up
         .find("DROP POLICY posts_all ON app.posts;")
-        .expect("implicit starter policy should be dropped");
+        .expect("explicit starter policy should be dropped");
 
     let create_pos = diff
         .up
         .find("CREATE POLICY posts_read ON app.posts")
         .expect("custom policy should be created");
 
+    assert!(drop_pos < create_pos, "policy replacement order is wrong:\n{}", diff.up);
+}
+
+#[test]
+fn replacing_explicit_starter_policy_is_advisory_without_destructive_option() {
+    let before = r#"
+        CREATE TABLE app.posts (id BIGINT PRIMARY KEY);
+
+        CREATE POLICY posts_all ON app.posts
+          FOR ALL TO PUBLIC USING (true) WITH CHECK (true);
+    "#;
+
+    let after = r#"
+        CREATE TABLE app.posts (id BIGINT PRIMARY KEY);
+
+        CREATE POLICY posts_read ON app.posts
+          FOR SELECT TO user USING (true);
+    "#;
+
+    let diff = diff(before, after);
+
+    assert!(!diff.up.lines().any(|line| line.starts_with("CREATE POLICY posts_read ")));
+    assert_contains(&diff.up, "DROP POLICY posts_all");
+    assert_contains(&diff.up, "recommended replacement: CREATE POLICY posts_read");
+}
+
+#[test]
+fn unrelated_policy_addition_is_advisory_when_another_policy_is_removed() {
+    let before = r#"
+        CREATE TABLE app.posts (id BIGINT PRIMARY KEY);
+
+        CREATE POLICY posts_all ON app.posts
+          FOR ALL TO PUBLIC USING (true) WITH CHECK (true);
+
+        CREATE POLICY posts_write ON app.posts
+          FOR INSERT TO user WITH CHECK (true);
+    "#;
+
+    let after = r#"
+        CREATE TABLE app.posts (id BIGINT PRIMARY KEY);
+
+        CREATE POLICY posts_write ON app.posts
+          FOR INSERT TO user WITH CHECK (true);
+
+        CREATE POLICY posts_read ON app.posts
+          FOR SELECT TO user USING (true);
+    "#;
+
+    let diff = diff(before, after);
+
     assert!(
-        drop_pos < create_pos,
-        "starter policy must be dropped before custom policy is created:\n{}",
-        diff.up
+        !diff.up.lines().any(|line| line.starts_with("CREATE POLICY posts_read ")),
+        "new policy should remain advisory while another policy is removed"
     );
+    assert_contains(&diff.up, "recommended replacement: CREATE POLICY posts_read");
+}
+#[test]
+fn explicit_starter_policy_in_baseline_is_not_recreated() {
+    let schema = r#"
+        CREATE TABLE app.posts (id BIGINT PRIMARY KEY);
+
+        CREATE POLICY posts_all ON app.posts
+          FOR ALL TO PUBLIC USING (true) WITH CHECK (true);
+    "#;
+
+    let diff = diff(schema, schema);
+
+    assert_not_contains(&diff.up, "CREATE POLICY posts_all");
+    assert_contains(&diff.up, "No schema changes");
 }
 
 #[test]

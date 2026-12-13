@@ -24,10 +24,7 @@ use crate::{
         add_topic_source::emit_add_topic_source,
         alter_policy::emit_alter_policy,
         create_namespace::emit_create_namespace,
-        create_policy::{
-            emit_create_policy, emit_starter_shared_table_policy, policies_for_table,
-            starter_shared_table_policy,
-        },
+        create_policy::{emit_create_policy, emit_starter_shared_table_policy, policies_for_table},
         create_table::emit_create_table,
         create_topic::emit_create_topic,
         drop_policy::emit_drop_policy,
@@ -43,7 +40,6 @@ pub(crate) fn diff_schema_parts(
     current: &Schema,
     target: &Schema,
     allow_drop: bool,
-    assume_starter_shared_table_policy: bool,
 ) -> (Vec<String>, Vec<String>, Vec<String>) {
     let mut namespaces = Vec::new();
     let mut body = Vec::new();
@@ -53,19 +49,23 @@ pub(crate) fn diff_schema_parts(
         namespaces.push(emit_create_namespace(namespace));
     }
 
+    for (policy_key, current_policy) in &current.policies {
+        if target.policies.contains_key(policy_key) {
+            continue;
+        }
+
+        if !target.tables.contains_key(&current_policy.table_key) {
+            continue;
+        }
+
+        emit_drop_policy(current_policy, allow_drop, &mut body);
+        body.push(String::new());
+    }
     for (table_key, target_table) in &target.tables {
         match current.tables.get(table_key) {
             Some(current_table) => {
                 diff_existing_table(current_table, target_table, allow_drop, &mut body);
-                diff_existing_table_policies(
-                    current,
-                    target,
-                    table_key,
-                    current_table,
-                    allow_drop,
-                    assume_starter_shared_table_policy,
-                    &mut body,
-                );
+                diff_existing_table_policies(current, target, table_key, allow_drop, &mut body);
             },
             None => {
                 body.push(emit_create_table(target_table));
@@ -86,19 +86,6 @@ pub(crate) fn diff_schema_parts(
                 body.push(String::new());
             },
         }
-    }
-
-    for (policy_key, current_policy) in &current.policies {
-        if target.policies.contains_key(policy_key) {
-            continue;
-        }
-
-        if !target.tables.contains_key(&current_policy.table_key) {
-            continue;
-        }
-
-        emit_drop_policy(current_policy, allow_drop, &mut body);
-        body.push(String::new());
     }
 
     for (topic_key, target_topic) in &target.topics {
@@ -141,7 +128,7 @@ pub(crate) fn diff_schema(current: &Schema, target: &Schema, allow_drop: bool) -
         String::new(),
     ];
 
-    let (namespaces, body, drops) = diff_schema_parts(current, target, allow_drop, false);
+    let (namespaces, body, drops) = diff_schema_parts(current, target, allow_drop);
     if !namespaces.is_empty() {
         out.extend(namespaces);
         out.push(String::new());
@@ -160,48 +147,32 @@ fn diff_existing_table_policies(
     current: &Schema,
     target: &Schema,
     table_key: &str,
-    current_table: &crate::model::Table,
     allow_drop: bool,
-    assume_starter_shared_table_policy: bool,
     out: &mut Vec<String>,
 ) {
     let start_len = out.len();
     let current_policies = policies_for_table(&current.policies, table_key);
     let target_policies = policies_for_table(&target.policies, table_key);
-
-    let starter_policy = if assume_starter_shared_table_policy
-        && current_table.is_shared()
-        && current_policies.is_empty()
-    {
-        Some(starter_shared_table_policy(current_table))
-    } else {
-        None
-    };
-
-    let mut current_by_key = current_policies
+    let current_by_key = current_policies
         .iter()
         .map(|policy| (policy.key.as_str(), *policy))
         .collect::<std::collections::BTreeMap<_, _>>();
 
-    if let Some(starter) = starter_policy.as_ref() {
-        current_by_key.insert(starter.key.as_str(), starter);
-    }
-
-    let starter_removed = starter_policy.as_ref().is_some_and(|starter| {
-        !target_policies.is_empty()
-            && !target_policies.iter().any(|policy| policy.key == starter.key)
-    });
-
-    if starter_removed {
-        if let Some(starter) = starter_policy.as_ref() {
-            emit_drop_policy(starter, allow_drop, out);
-        }
-    }
+    // A pending removal may leave an old permissive policy active in the database.
+    // Keep additions advisory until destructive changes are explicitly allowed.
+    let has_removed_policies =
+        current_policies.iter().any(|policy| !target.policies.contains_key(&policy.key));
 
     for policy in target_policies {
         match current_by_key.get(policy.key.as_str()) {
             Some(current_policy) => {
                 emit_changed_policy(current_policy, policy, allow_drop, out);
+            },
+            None if has_removed_policies && !allow_drop => {
+                out.push(format!(
+                    "-- recommended replacement: {}",
+                    emit_create_policy(policy).trim_end_matches(';')
+                ));
             },
             None => {
                 out.push(emit_create_policy(policy));
