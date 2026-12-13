@@ -234,7 +234,8 @@ impl AlterStorageStatement {
 
         // For SET clauses, we need to find "SET KEYWORD" pattern
         let pattern = format!("SET {}", keyword.to_uppercase());
-        let sql_upper = sql.to_uppercase();
+        // ASCII uppercasing keeps byte offsets valid for slicing `sql`
+        let sql_upper = sql.to_ascii_uppercase();
 
         let start_pos =
             sql_upper.find(&pattern).ok_or_else(|| format!("SET {} not found", keyword))?;

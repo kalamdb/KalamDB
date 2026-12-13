@@ -739,7 +739,7 @@ pub fn extract_qualified_table(table_ref: &str) -> Result<(String, String), Stri
 
 /// Find whole-word match in a string (case-insensitive)
 ///
-/// Returns the starting position of the keyword if found as a complete word.
+/// Returns the starting byte offset of the keyword if found as a complete word.
 /// A complete word is surrounded by whitespace or start/end of string.
 fn find_whole_word(haystack: &str, needle: &str) -> Option<usize> {
     let mut search_pos = 0;
@@ -747,9 +747,11 @@ fn find_whole_word(haystack: &str, needle: &str) -> Option<usize> {
         let pos = haystack[search_pos..].find(needle)?;
         let absolute_pos = search_pos + pos;
         let is_word_start =
-            absolute_pos == 0 || haystack.chars().nth(absolute_pos - 1).unwrap().is_whitespace();
-        let is_word_end = absolute_pos + needle.len() >= haystack.len()
-            || haystack.chars().nth(absolute_pos + needle.len()).unwrap().is_whitespace();
+            haystack[..absolute_pos].chars().next_back().map_or(true, char::is_whitespace);
+        let is_word_end = haystack[absolute_pos + needle.len()..]
+            .chars()
+            .next()
+            .map_or(true, char::is_whitespace);
 
         if is_word_start && is_word_end {
             return Some(absolute_pos);
