@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { Timer } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -10,7 +11,9 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
+import { cn } from "@/lib/utils";
 import type { SlowQuery } from "@/services/systemTableService";
+import { ICON_CHIP, PANEL } from "./theme";
 
 interface SlowQueriesPanelProps {
   queries: SlowQuery[];
@@ -42,12 +45,12 @@ function priorityLabel(priority: SlowQueryPriority): string {
 
 function priorityClassName(priority: SlowQueryPriority): string {
   if (priority === "high") {
-    return "bg-red-100 text-red-800 hover:bg-red-100";
+    return "bg-destructive/10 text-destructive";
   }
   if (priority === "medium") {
-    return "bg-yellow-100 text-yellow-800 hover:bg-yellow-100";
+    return "bg-warning/20 text-foreground";
   }
-  return "bg-green-100 text-green-800 hover:bg-green-100";
+  return "bg-[var(--kdb-glow)] text-[var(--kdb-accent-strong)]";
 }
 
 function formatDuration(value: unknown): string {
@@ -100,11 +103,16 @@ export function SlowQueriesPanel({ queries, isLoading, pageSize = 10 }: SlowQuer
   const visibleQueries = sortedQueries.slice(pageStart, pageStart + pageSize);
 
   return (
-    <Card>
-      <CardHeader>
-        <CardTitle>Slow Queries</CardTitle>
+    <Card className={cn(PANEL, "gap-4 py-5 lg:col-span-2")}>
+      <CardHeader className="px-5">
+        <CardTitle className="flex items-center gap-2 text-sm font-semibold">
+          <span className={ICON_CHIP}>
+            <Timer className="size-4" />
+          </span>
+          Slow Queries
+        </CardTitle>
       </CardHeader>
-      <CardContent>
+      <CardContent className="px-5">
         {isLoading ? (
           <div className="flex h-36 items-center justify-center text-sm text-muted-foreground">
             Loading slow queries...

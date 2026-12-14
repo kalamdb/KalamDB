@@ -1,4 +1,5 @@
 import { Activity, CheckCircle2, Crown, Network, TriangleAlert } from "lucide-react";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardAction, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -28,7 +29,7 @@ function formatLabel(value: string): string {
 function statusToneClass(status: string): string {
   switch (status.toLowerCase()) {
     case "active":
-      return "bg-[var(--kdb-accent-soft)] text-[var(--kdb-accent-strong)]";
+      return "bg-[var(--kdb-glow)] text-[var(--kdb-accent-strong)]";
     case "offline":
       return "bg-destructive/10 text-destructive";
     default:
@@ -89,28 +90,22 @@ export function DashboardClusterOverview({
         </div>
       ) : (
         <div className="space-y-4">
-          <div
+          <Alert
+            role="status"
+            variant={isHealthy ? "default" : "destructive"}
             className={cn(
-              "flex items-center gap-3 rounded-lg px-3 py-2.5",
+              "items-center rounded-xl border-transparent px-3 py-2.5 has-[>svg]:gap-x-3 *:[svg]:translate-y-0",
               isHealthy
-                ? "bg-[var(--kdb-accent-soft)] text-[var(--kdb-accent-strong)]"
-                : "bg-destructive/10 text-destructive",
+                ? "bg-linear-to-r from-[var(--kdb-accent-soft)] to-[var(--kdb-glow)] text-[var(--kdb-accent-strong)]"
+                : "bg-destructive/10",
             )}
           >
-            {isHealthy ? (
-              <CheckCircle2 className="size-5 shrink-0" strokeWidth={2} />
-            ) : (
-              <TriangleAlert className="size-5 shrink-0" strokeWidth={2} />
-            )}
-            <div className="min-w-0">
-              <p className="text-sm font-semibold">{isHealthy ? "Healthy" : "Degraded"}</p>
-              <p className="truncate text-xs opacity-80">
-                {health.offlineNodes > 0
-                  ? `${health.offlineNodes} offline`
-                  : "All nodes responding"}
-              </p>
-            </div>
-          </div>
+            {isHealthy ? <CheckCircle2 className="size-5" /> : <TriangleAlert className="size-5" />}
+            <AlertTitle className="text-sm font-semibold">{isHealthy ? "Healthy" : "Degraded"}</AlertTitle>
+            <AlertDescription className="text-current opacity-80">
+              {health.offlineNodes > 0 ? `${health.offlineNodes} offline` : "All nodes responding"}
+            </AlertDescription>
+          </Alert>
 
           <div className="grid grid-cols-3 divide-x divide-border/70">
             <div className="px-2 text-center first:pl-0">
@@ -144,14 +139,9 @@ export function DashboardClusterOverview({
                     {node.api_addr || node.rpc_addr}
                   </span>
                 </div>
-                <span
-                  className={cn(
-                    "shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium",
-                    statusToneClass(node.status),
-                  )}
-                >
+                <Badge variant="secondary" className={statusToneClass(node.status)}>
                   {formatLabel(node.status)}
-                </span>
+                </Badge>
               </div>
             ))}
 

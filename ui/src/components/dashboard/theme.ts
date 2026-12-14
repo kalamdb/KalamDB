@@ -1,12 +1,14 @@
-export const ACCENT = "var(--kdb-accent)";
+export const ACCENT = "var(--kdb-chart)";
 export const ACCENT_STRONG = "var(--kdb-accent-strong)";
 export const CHART_GRID = "var(--kdb-grid)";
+export const AXIS_TICK = { fontSize: 11, fill: "var(--color-muted-foreground)" };
+export const AXIS_TICK_MONO = { ...AXIS_TICK, fontSize: 10, fontFamily: "var(--font-mono)" };
 export const SERIES_MEMORY = "var(--kdb-series-memory)";
 export const SERIES_FILES = "var(--kdb-series-files)";
 export const VIOLET = "var(--kdb-violet)";
 
 export const PANEL =
-  "kdb-panel bg-[var(--kdb-surface)] ring-1 ring-foreground/[0.06] shadow-[0_1px_2px_rgb(0_0_0_/_0.03),0_26px_52px_-34px_rgb(0_0_0_/_0.3)]";
+  "kdb-panel bg-[var(--kdb-surface)] ring-1 ring-foreground/[0.06] shadow-[0_1px_2px_rgb(0_0_0_/_0.05),0_18px_36px_-20px_rgb(16_60_40_/_0.28)]";
 
 /** Metric figures read as data, not prose: mono face, aligned columns. */
 export const NUMERIC = "font-mono tabular-nums tracking-tight";

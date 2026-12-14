@@ -5,7 +5,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/utils";
 import type { DashboardMetricSample } from "@/services/systemTableService";
-import { ACCENT, CHART_GRID, ICON_CHIP, PANEL, chartTooltipStyle } from "./theme";
+import { ACCENT, AXIS_TICK_MONO, CHART_GRID, ICON_CHIP, PANEL, chartTooltipStyle } from "./theme";
 import { timeLabelFormatters } from "./timeLabels";
 
 interface QueryActivityChartProps {
@@ -71,7 +71,7 @@ export function QueryActivityChart({ data, isLoading, className }: QueryActivity
           </div>
         ) : (
           <ResponsiveContainer width="100%" height="100%">
-            <AreaChart data={points} margin={{ top: 8, right: 8, left: -18, bottom: 0 }}>
+            <AreaChart data={points} margin={{ top: 8, right: 28, left: -18, bottom: 0 }}>
               <defs>
                 <linearGradient id="kdb-query-fill" x1="0" y1="0" x2="0" y2="1">
                   <stop offset="0%" stopColor={ACCENT} stopOpacity={0.32} />
@@ -84,13 +84,13 @@ export function QueryActivityChart({ data, isLoading, className }: QueryActivity
                 type="number"
                 domain={["dataMin", "dataMax"]}
                 tickFormatter={timeLabels.axis}
-                tick={{ fontSize: 11, fontFamily: "var(--font-mono)" }}
+                tick={AXIS_TICK_MONO}
                 tickMargin={8}
                 minTickGap={40}
                 stroke={CHART_GRID}
               />
               <YAxis
-                tick={{ fontSize: 11, fontFamily: "var(--font-mono)" }}
+                tick={AXIS_TICK_MONO}
                 tickFormatter={(value) => formatRate(Number(value))}
                 stroke={CHART_GRID}
                 width={52}

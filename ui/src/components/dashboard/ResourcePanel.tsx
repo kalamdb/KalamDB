@@ -7,6 +7,7 @@ import { cn } from "@/lib/utils";
 import type { DashboardMetricSample } from "@/services/systemTableService";
 import {
   ACCENT,
+  AXIS_TICK_MONO,
   CHART_GRID,
   ICON_CHIP,
   NUMERIC,
@@ -111,7 +112,7 @@ export function ResourcePanel({ samples, isLoading, className, index = 0 }: Reso
               </div>
             ) : (
               <ResponsiveContainer width="100%" height="100%">
-                <AreaChart data={points} margin={{ top: 12, right: 6, left: -16, bottom: 0 }}>
+                <AreaChart data={points} margin={{ top: 12, right: 26, left: -16, bottom: 0 }}>
                   <defs>
                     {SERIES.map((series) => (
                       <linearGradient key={series.key} id={`kdb-res-${series.key}`} x1="0" y1="0" x2="0" y2="1">
@@ -126,7 +127,7 @@ export function ResourcePanel({ samples, isLoading, className, index = 0 }: Reso
                     type="number"
                     domain={["dataMin", "dataMax"]}
                     tickFormatter={timeLabels.axis}
-                    tick={{ fontSize: 10, fontFamily: "var(--font-mono)" }}
+                    tick={AXIS_TICK_MONO}
                     minTickGap={44}
                     stroke={CHART_GRID}
                   />
@@ -135,7 +136,7 @@ export function ResourcePanel({ samples, isLoading, className, index = 0 }: Reso
                     domain={[0, 100]}
                     ticks={[0, 25, 50, 75, 100]}
                     tickFormatter={(value) => `${value}%`}
-                    tick={{ fontSize: 10, fontFamily: "var(--font-mono)" }}
+                    tick={AXIS_TICK_MONO}
                     stroke={CHART_GRID}
                     width={52}
                   />

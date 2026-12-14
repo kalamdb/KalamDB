@@ -65,7 +65,7 @@ export function StatGroupPanel({
           <TooltipProvider delayDuration={200}>
             <div className={cn("grid divide-x divide-border/70", columnsClass(items.length))}>
               {items.map((item) => (
-                <div key={item.label} className="min-w-0 px-3 text-center first:pl-0 last:pr-0">
+                <div key={item.label} className="min-w-0 px-1.5 text-center">
                   <Tooltip>
                     <TooltipTrigger asChild>
                       <p className={cn("truncate text-2xl font-semibold leading-none", NUMERIC)}>
@@ -74,7 +74,7 @@ export function StatGroupPanel({
                     </TooltipTrigger>
                     {item.exactValue ? <TooltipContent>{item.exactValue}</TooltipContent> : null}
                   </Tooltip>
-                  <p className="mt-2 truncate text-[11px] text-muted-foreground">{item.label}</p>
+                  <p className="mt-2 text-[11px] leading-tight text-balance text-muted-foreground">{item.label}</p>
                 </div>
               ))}
             </div>

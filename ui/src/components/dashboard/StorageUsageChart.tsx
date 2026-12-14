@@ -91,7 +91,7 @@ export function StorageUsageChart({
         <CardAction>
         <Select value={selectedStorageId} onValueChange={onStorageChange} disabled={storages.length === 0}>
           <SelectTrigger className="h-8 w-[150px] shrink-0 text-xs">
-            <SelectValue placeholder="Select storage" />
+            <SelectValue placeholder="Select storage">{selectedStorage?.storage_name}</SelectValue>
           </SelectTrigger>
           <SelectContent>
             {storages.map((storage) => (
@@ -163,7 +163,7 @@ export function StorageUsageChart({
           <dl className="min-w-0 flex-1 space-y-2 text-xs">
             <div className="flex items-center justify-between gap-3">
               <dt className="flex items-center gap-2 text-muted-foreground">
-                <span className="size-2.5 rounded-[3px] bg-[var(--kdb-accent)]" />
+                <span className="size-2.5 rounded-[3px] bg-[var(--kdb-chart)]" />
                 Used
               </dt>
               <dd className={cn("font-semibold", NUMERIC)}>{formatBytes(used)}</dd>

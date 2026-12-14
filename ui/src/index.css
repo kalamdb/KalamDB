@@ -177,11 +177,13 @@
     --kdb-accent-deep: oklch(38% 0.09 183);
     --kdb-grid: oklch(93% 0 0);
     --kdb-track: oklch(92% 0 0);
-    --kdb-page: oklch(99% 0.001 157);
+    --kdb-page: oklch(97% 0.005 157);
+    --kdb-chart: oklch(51% 0.13 155);
+    --kdb-glow: oklch(93% 0.05 157);
     --kdb-surface: oklch(100% 0 0);
     --kdb-strip: oklch(98.8% 0.004 157);
-    --kdb-series-memory: oklch(60% 0.16 300);
-    --kdb-series-files: oklch(62% 0.13 255);
+    --kdb-series-memory: oklch(50% 0.17 300);
+    --kdb-series-files: oklch(52% 0.14 255);
     --kdb-violet: oklch(58% 0.17 300);
     --kdb-violet-strong: oklch(50% 0.17 300);
     --kdb-violet-soft: oklch(96% 0.03 300);
@@ -196,6 +198,8 @@
     --kdb-grid: oklch(28% 0 0);
     --kdb-track: oklch(30% 0 0);
     --kdb-page: oklch(15.5% 0.008 157);
+    --kdb-chart: oklch(70% 0.14 155);
+    --kdb-glow: oklch(29% 0.045 157);
     --kdb-surface: oklch(19% 0.004 157);
     --kdb-strip: oklch(17% 0.006 157);
     --kdb-series-memory: oklch(72% 0.15 300);
@@ -281,7 +285,7 @@
 .kdb-panel {
   position: relative;
   border-radius: 20px;
-  background-image: linear-gradient(135deg, var(--kdb-accent-soft) 0%, transparent 42%);
+  background-image: radial-gradient(220px 130px at 0% 0%, var(--kdb-glow) 0%, transparent 100%);
 }
 
 /* Hero backdrop: two soft accent blooms plus a dot grid that fades out diagonally. */
