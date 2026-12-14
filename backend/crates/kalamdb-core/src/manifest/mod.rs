@@ -158,9 +158,7 @@ fn small_segment_compaction_context(
 
     let primary_key_field = cached
         .table
-        .columns
-        .iter()
-        .find(|column| column.is_primary_key)
+        .storage_key_column()
         .map(|column| column.column_name.clone())
         .ok_or_else(|| {
             KalamDbError::InvalidOperation(format!(

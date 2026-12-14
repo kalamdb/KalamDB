@@ -44,7 +44,7 @@ impl VersionedTable<SharedScope> {
         Ok(state)
     }
 
-    pub(super) async fn bind_authorization(
+    pub(crate) async fn bind_authorization(
         &self,
         policies: &BoundTablePolicies,
         snapshot_commit_seq: Option<VersionId>,
@@ -52,7 +52,7 @@ impl VersionedTable<SharedScope> {
         self.authorization.bind_authorization(self, policies, snapshot_commit_seq).await
     }
 
-    pub(super) fn bind_policies(
+    pub(crate) fn bind_policies(
         &self,
         user_id: &UserId,
         role: Role,

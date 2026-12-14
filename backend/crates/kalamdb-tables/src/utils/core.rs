@@ -160,7 +160,7 @@ impl TableProviderCore {
             .collect();
 
         // Find PK column (O(n) once at construction, then O(1) access for all derived values)
-        let pk_column = table_def.columns.iter().find(|c| c.is_primary_key);
+        let pk_column = table_def.storage_key_column();
 
         // Extract primary key column_id
         let primary_key_column_id = pk_column.map(|c| c.column_id).unwrap_or(0);
@@ -328,7 +328,19 @@ impl TableProviderCore {
         self.is_auto_increment_pk
     }
 
-    /// Primary key field name accessor (O(1))
+    /// Logical identity for live update and delete events.
+    pub(crate) fn notification_key_columns(&self) -> Vec<String> {
+        if self.table_def().has_composite_key() {
+            self.table_def()
+                .get_primary_key_columns()
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        } else {
+            vec![self.primary_key_field_name.clone()]
+        }
+    }
+
     pub fn primary_key_field_name(&self) -> &str {
         &self.primary_key_field_name
     }

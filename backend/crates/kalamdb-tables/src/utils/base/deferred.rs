@@ -15,8 +15,8 @@ use datafusion::{
     scalar::ScalarValue,
 };
 use kalamdb_commons::{
-    constants::SystemColumnNames, ids::VersionId, models::rows::Row, try_pk_bucket_key, StorageKey,
-    UserId,
+    constants::SystemColumnNames, ids::VersionId, models::rows::Row, schemas::TableDefinition,
+    try_pk_bucket_key, StorageKey, UserId,
 };
 use kalamdb_datafusion_sources::exec::{
     finalize_deferred_batches, flatten_deferred_output, prefers_version, DeferredBatchOutput,
@@ -212,7 +212,9 @@ where
 
         let mut unanswered_pk = None;
         if self.can_try_pk_fast_path(scan_context) {
-            if let Some(pk_scalar) = typed_pk_literal_from_filter(&schema, filter, pk_name) {
+            if let Some(pk_scalar) =
+                storage_key_literal(self.core().table_def(), &schema, filter, pk_name)
+            {
                 let storage_ordinals =
                     storage_ordinals_for_scan(self, scan_context, projection, filter);
                 if let Some(resolved) = resolve_pk_point_lookup(
@@ -364,7 +366,9 @@ where
 
         let mut unanswered_pk = None;
         if self.can_try_pk_fast_path(scan_context) {
-            if let Some(pk_scalar) = typed_pk_literal_from_filter(&schema, filter, pk_name) {
+            if let Some(pk_scalar) =
+                storage_key_literal(self.core().table_def(), &schema, filter, pk_name)
+            {
                 let storage_ordinals =
                     storage_ordinals_for_scan(self, scan_context, projection, filter);
                 if let Some(resolved) = resolve_pk_point_lookup(
@@ -748,6 +752,34 @@ pub fn extract_pk_equality_literal(filter: &Expr, pk_name: &str) -> Option<Scala
         },
         _ => None,
     }
+}
+
+/// Restrict a lookup only when every component is bound to a typed literal
+/// in a conjunction. DataFusion still evaluates the original predicates.
+fn storage_key_literal(
+    table: &TableDefinition,
+    schema: &SchemaRef,
+    filter: Option<&Expr>,
+    pk_name: &str,
+) -> Option<ScalarValue> {
+    let expr = filter?;
+    if let Some(key) = typed_pk_literal_from_filter(schema, filter, pk_name) {
+        return Some(key);
+    }
+    if pk_name != SystemColumnNames::ROW_ID || !table.has_composite_key() {
+        return None;
+    }
+    let mut row = Row::new(BTreeMap::new());
+    for field in table.columns.iter().filter(|column| column.is_primary_key) {
+        let name = &field.column_name;
+        let value = extract_pk_equality_literal(expr, name)?;
+        if value.is_null() || &value.data_type() != schema.field_with_name(name).ok()?.data_type() {
+            return None;
+        }
+        row.values.insert(name.clone(), value);
+    }
+    table.materialize_composite_keys(std::slice::from_mut(&mut row)).ok()?;
+    row.values.remove(pk_name)
 }
 
 pub fn typed_pk_literal_from_filter(

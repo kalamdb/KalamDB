@@ -38,9 +38,10 @@ pub use dml::{
     on_conflict_update_should_apply, on_conflict_values_insert, parameterize_literals,
     parse_on_conflict_action, parse_on_conflict_action_with_params, returning_describe_statement,
     single_values_insert_row, sql_value_to_scalar, strip_nested_expr,
-    validate_primary_key_conflict_target, values_insert_view, values_insert_view_from_statement,
-    values_rows_from_insert, values_to_rows, OnConflictUpdateAssignment, OnConflictUpdateValue,
-    ParsedOnConflictAction, ValuesInsertShapeOptions, ValuesInsertView,
+    validate_key_columns_conflict_target, validate_primary_key_conflict_target, values_insert_view,
+    values_insert_view_from_statement, values_rows_from_insert, values_to_rows,
+    OnConflictUpdateAssignment, OnConflictUpdateValue, ParsedOnConflictAction,
+    ValuesInsertShapeOptions, ValuesInsertView,
 };
 pub use explain::{
     rewrite_explain_for_datafusion, PostgresExplainFormat, RewrittenPostgresExplain,

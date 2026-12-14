@@ -20,7 +20,7 @@ pub struct PlannedInsertBatch<K, V> {
     pub applied: Vec<(K, Option<ChangeNotification>)>,
     pub entries: Vec<(K, V)>,
 }
-use kalamdb_rls::{AuthorizationCacheMetrics, BoundLiveAuthorization};
+use kalamdb_rls::{AuthorizationCacheMetrics, BoundAuthorization, BoundLiveAuthorization};
 
 use super::KalamTableProvider;
 use crate::{
@@ -485,6 +485,20 @@ impl KalamTableProvider {
         pk_value: &str,
     ) -> Result<Option<Row>, KalamDbError> {
         self.as_shared().ok_or_else(not_shared)?.row_by_pk_value(pk_value).await
+    }
+
+    /// Bind once for a statement that needs to check multiple row images.
+    pub async fn bind_shared_authorization(
+        &self,
+        user_id: &UserId,
+        role: Role,
+        command: PolicyCommand,
+        check: bool,
+        snapshot: Option<VersionId>,
+    ) -> Result<BoundAuthorization, KalamDbError> {
+        let shared = self.as_shared().ok_or_else(not_shared)?;
+        let policies = shared.bind_policies(user_id, role, command, check)?;
+        shared.bind_authorization(&policies, snapshot).await
     }
 
     pub async fn check_shared_rows_authorized(

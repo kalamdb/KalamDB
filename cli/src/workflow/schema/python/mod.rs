@@ -806,10 +806,8 @@ CREATE TABLE chat.plain (id BIGINT PRIMARY KEY);
 
     #[test]
     fn single_primary_keys_omit_the_ordinal() {
-        // The contract compiler rejects composite PRIMARY KEYs ("Composite
-        // PRIMARY KEYs are not supported yet"), so generated columns never
-        // need an ordinal. `Column.primary_key(ordinal)` in the runtime is
-        // ready for when they land.
+        // A single-column key omits the ordinal. Composite keys pass it
+        // through `Column.primary_key(ordinal)`.
         let source = generate("CREATE STREAM TABLE log (seq BIGINT PRIMARY KEY);");
         assert!(source
             .contains("    seq: Column[int] = _kalam.bigint(\"seq\").primary_key().not_null()"));

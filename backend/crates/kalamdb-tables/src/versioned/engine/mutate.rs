@@ -282,7 +282,7 @@ where
                     self.core.table_id().clone(),
                     old_row,
                     Self::notification_row(&entity),
-                    self.primary_key_field_name().to_string(),
+                    &self.core,
                 )
             });
             Ok(Some((row_key, entity, notification)))
@@ -500,7 +500,7 @@ where
                 table_id.clone(),
                 || old_notification.expect("notification row is built when a watcher is present"),
                 || Self::notification_row(&entity),
-                pk_column.clone(),
+                &self.core,
             );
             if let Err(error) =
                 self.stage_vector_upsert(scope, *version, S::row_fields(&entity)).await
@@ -757,7 +757,7 @@ where
                         table_id,
                         Self::notification_row(&row),
                         new_row,
-                        pk_name.to_owned(),
+                        &self.core,
                     )
                 },
             )
@@ -1065,7 +1065,6 @@ where
             ))
         })?;
         self.finish_planned_scope(Some(actor), &effects).await;
-        let pk_column = pk_name;
         for (notice, (previous, _, entity)) in notices.into_iter().zip(committed) {
             match notice {
                 DirectNotice::Insert => {
@@ -1098,7 +1097,7 @@ where
                                 table_id,
                                 Self::notification_row(old),
                                 new_row,
-                                pk_column.clone(),
+                                &self.core,
                             )
                         },
                     )

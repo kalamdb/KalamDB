@@ -620,14 +620,14 @@ pub(crate) fn insert_notification_when_watched(
     }
 }
 
-/// Live update notification. `pk_column` is the primary-key column included in the change.
+/// Live updates include the SQL-visible key components.
 pub(crate) fn update_notification(
     table_id: TableId,
     old_row: Row,
     new_row: Row,
-    pk_column: String,
+    core: &TableProviderCore,
 ) -> ChangeNotification {
-    ChangeNotification::update(table_id, old_row, new_row, vec![pk_column])
+    ChangeNotification::update(table_id, old_row, new_row, core.notification_key_columns())
 }
 
 /// Build an update notification only when a topic or live subscriber is watching.
@@ -636,7 +636,7 @@ pub(crate) fn update_notification_when_watched(
     table_id: TableId,
     old_row: impl FnOnce() -> Row,
     new_row: impl FnOnce() -> Row,
-    pk_column: String,
+    core: &TableProviderCore,
 ) -> Option<ChangeNotification> {
-    watched.then(|| update_notification(table_id, old_row(), new_row(), pk_column))
+    watched.then(|| update_notification(table_id, old_row(), new_row(), core))
 }

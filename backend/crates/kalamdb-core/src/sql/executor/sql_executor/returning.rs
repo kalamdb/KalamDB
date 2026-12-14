@@ -12,6 +12,7 @@ use datafusion::{
     scalar::ScalarValue,
 };
 use kalamdb_commons::{
+    constants::SystemColumnNames,
     conversions::arrow_json_conversion::{arrow_value_to_scalar, json_rows_to_arrow_batch},
     models::{rows::row::Row, TableId},
     quote_sql_identifier,
@@ -127,7 +128,17 @@ impl SqlExecutor {
         let cached_table = self.app_context.schema_registry().get(table_id).ok_or_else(|| {
             KalamDbError::InvalidOperation(format!("Table schema not found: {}", table_id))
         })?;
-        let table_schema = nullable_arrow_schema(&cached_table.arrow_schema()?);
+        let mut table_schema = nullable_arrow_schema(&cached_table.arrow_schema()?);
+        if cached_table.table.has_composite_key() {
+            let fields = table_schema
+                .fields()
+                .iter()
+                .filter(|field| field.name() != SystemColumnNames::ROW_ID)
+                .cloned()
+                .collect::<Vec<_>>();
+            table_schema =
+                Arc::new(Schema::new_with_metadata(fields, table_schema.metadata().clone()));
+        }
         let batch = json_rows_to_arrow_batch(&table_schema, returned_rows).map_err(|error| {
             KalamDbError::InvalidOperation(format!("Failed to build RETURNING rows: {}", error))
         })?;
@@ -294,7 +305,7 @@ impl SqlExecutor {
             Some(sel) => format!("SELECT * FROM {} WHERE {}", qualified_table, sel),
             None => format!("SELECT * FROM {}", qualified_table),
         };
-        let pre_rows =
+        let mut pre_rows =
             self.query_table_rows_for_returning(&pre_select_sql, params, exec_ctx).await?;
 
         if pre_rows.is_empty() {
@@ -316,11 +327,13 @@ impl SqlExecutor {
         let cached_table = self.app_context.schema_registry().get(table_id).ok_or_else(|| {
             KalamDbError::InvalidOperation(format!("Table schema not found: {}", table_id))
         })?;
+        cached_table
+            .table
+            .materialize_composite_keys(&mut pre_rows)
+            .map_err(KalamDbError::InvalidOperation)?;
         let pk_col = cached_table
             .table
-            .columns
-            .iter()
-            .find(|c| c.is_primary_key)
+            .storage_key_column()
             .map(|c| c.column_name.clone())
             .unwrap_or_else(|| "id".to_string());
 
@@ -368,9 +381,13 @@ impl SqlExecutor {
         } else {
             (format!("SELECT * FROM {}", qualified_table), Vec::new())
         };
-        let all_post_rows = self
+        let mut all_post_rows = self
             .query_table_rows_for_returning(&post_select_sql, &post_params, exec_ctx)
             .await?;
+        cached_table
+            .table
+            .materialize_composite_keys(&mut all_post_rows)
+            .map_err(KalamDbError::InvalidOperation)?;
         let mut post_by_pk = HashMap::with_capacity(all_post_rows.len());
         for row in all_post_rows {
             if let Some(pk_val) = row.values.get(&pk_col) {

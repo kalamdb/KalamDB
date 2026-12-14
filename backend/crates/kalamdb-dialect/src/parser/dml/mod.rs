@@ -24,6 +24,6 @@ pub use on_conflict::{
     build_on_conflict_update_assignments, build_on_conflict_update_assignments_with_params,
     conflict_target_is_primary_key, on_conflict_clause, on_conflict_update_should_apply,
     parse_on_conflict_action, parse_on_conflict_action_with_params,
-    validate_primary_key_conflict_target, OnConflictUpdateAssignment, OnConflictUpdateValue,
-    ParsedOnConflictAction,
+    validate_key_columns_conflict_target, validate_primary_key_conflict_target,
+    OnConflictUpdateAssignment, OnConflictUpdateValue, ParsedOnConflictAction,
 };

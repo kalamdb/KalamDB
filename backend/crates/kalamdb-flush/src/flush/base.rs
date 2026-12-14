@@ -348,6 +348,11 @@ pub mod helpers {
     ///
     /// Older schemas without flags use the first non-system column.
     pub fn extract_pk_field_name(schema: &SchemaRef) -> String {
+        // Composite tables flag each logical key column for SQL clients.
+        // Only the materialized tuple identifies a whole MVCC version chain.
+        if schema.field_with_name(SystemColumnNames::ROW_ID).is_ok() {
+            return SystemColumnNames::ROW_ID.to_owned();
+        }
         schema
             .fields()
             .iter()

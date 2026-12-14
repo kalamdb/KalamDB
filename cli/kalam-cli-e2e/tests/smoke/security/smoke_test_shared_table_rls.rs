@@ -295,7 +295,7 @@ fn smoke_shared_table_rls_on_conflict_rejected_for_subjects() {
         "User must see the row granted by WITH CHECK: {granted}"
     );
 
-    let error = execute_sql_via_client_as(
+    let updated = execute_sql_via_client_as(
         &user,
         password,
         &format!(
@@ -303,10 +303,57 @@ fn smoke_shared_table_rls_on_conflict_rejected_for_subjects() {
              UPDATE SET owner_id = EXCLUDED.owner_id"
         ),
     )
-    .expect_err("User ON CONFLICT must be rejected rather than bypassing RLS");
+    .expect("User ON CONFLICT that still satisfies the policy must succeed");
+    assert!(updated.contains('1'), "expected the owned row to be upserted: {updated}");
+
+    let check_denied = execute_sql_via_client_as(
+        &user,
+        password,
+        &format!(
+            "INSERT INTO {full} (id, owner_id) VALUES ('doc-a', 'other') ON CONFLICT (id) DO \
+             UPDATE SET owner_id = EXCLUDED.owner_id"
+        ),
+    )
+    .expect_err("User ON CONFLICT must not write a row that fails WITH CHECK");
     assert!(
-        error.to_string().contains("ON CONFLICT"),
-        "expected ON CONFLICT rejection, got {error}"
+        check_denied.to_string().contains("ON CONFLICT"),
+        "expected an ON CONFLICT denial, got {check_denied}"
+    );
+
+    execute_sql_as_root_via_client(&format!(
+        "INSERT INTO {full} (id, owner_id) VALUES ('doc-b', 'root')"
+    ))
+    .expect("root insert");
+    let using_denied = execute_sql_via_client_as(
+        &user,
+        password,
+        &format!(
+            "INSERT INTO {full} (id, owner_id) VALUES ('doc-b', '{user}') ON CONFLICT (id) DO \
+             UPDATE SET owner_id = EXCLUDED.owner_id"
+        ),
+    )
+    .expect_err("User ON CONFLICT must not update a row that fails USING");
+    assert!(
+        using_denied.to_string().contains("ON CONFLICT"),
+        "expected an ON CONFLICT denial, got {using_denied}"
+    );
+
+    let owned = execute_sql_via_client_as(
+        &user,
+        password,
+        &format!("SELECT id, owner_id FROM {full} ORDER BY id"),
+    )
+    .expect("user select after denied upserts");
+    assert!(
+        owned.contains("doc-a") && owned.contains(&user) && !owned.contains("other"),
+        "denied upsert must leave the owned row unchanged: {owned}"
+    );
+    let foreign =
+        execute_sql_as_root_via_client(&format!("SELECT owner_id FROM {full} WHERE id = 'doc-b'"))
+            .expect("root select of the other row");
+    assert!(
+        foreign.contains("root") && !foreign.contains(&user),
+        "denied upsert must not take ownership of another row: {foreign}"
     );
 
     let _ = execute_sql_as_root_via_client(&format!("DROP USER {user}"));

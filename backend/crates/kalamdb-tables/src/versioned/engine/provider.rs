@@ -375,11 +375,18 @@ where
         &self,
         actor: Option<&UserId>,
         pk_value: &ScalarValue,
-    ) -> Result<Option<(S::RowId, S::Row)>, KalamDbError> {
-        Ok(crate::versioned::live_indexed_row(
-            self.latest_hot_pk_entry(actor, pk_value).await?,
-            S::row_deleted,
-        ))
+    ) -> Result<Option<(S::RowId, S::Row)>, KalamDbError>
+    where
+        Self: super::scan::ScopeScan<RowId = S::RowId, Row = S::Row, Context = S::ScanContext>
+            + BaseTableProvider<S::RowId, S::Row>,
+    {
+        // ON CONFLICT must see a flushed row. A hot tombstone, however,
+        // shadows older Parquet versions and is a definitive miss.
+        let hot = self.latest_hot_pk_entry(actor, pk_value).await?;
+        if hot.is_some() {
+            return Ok(crate::versioned::live_indexed_row(hot, S::row_deleted));
+        }
+        base::find_row_by_pk(self, self.storage_user(actor)?, &pk_value.to_string()).await
     }
 
     pub(super) async fn insert_predecessor(
@@ -453,7 +460,11 @@ where
         let _guard = self.begin_guard();
         let scope = self.storage_user(actor)?;
         ensure_manifest_ready(&self.core, scope, S::PROVIDER_NAME)?;
-        let coerced_rows = crate::versioned::coerce_row_batch(rows, &self.core.schema_ref())?;
+        let mut coerced_rows = crate::versioned::coerce_row_batch(rows, &self.core.schema_ref())?;
+        self.core
+            .table_def()
+            .materialize_composite_keys(&mut coerced_rows)
+            .map_err(KalamDbError::InvalidOperation)?;
         crate::utils::datafusion_dml::validate_not_null_with_set(
             self.core.non_null_columns(),
             &coerced_rows,
@@ -547,7 +558,9 @@ where
         if payloads.is_empty() {
             return Ok(0);
         }
-        if crate::versioned::table_has_file_columns(self.core.table_def()) {
+        if self.core.table_def().has_composite_key()
+            || crate::versioned::table_has_file_columns(self.core.table_def())
+        {
             let rows = crate::versioned::rows_from_field_payloads(
                 payloads,
                 self.core.storage_schema().as_ref(),
@@ -695,8 +708,8 @@ where
     ) -> kalamdb_commons::websocket::ChangeNotification {
         let mut notification =
             kalamdb_commons::websocket::ChangeNotification::delete_soft(table_id, row);
-        if !S::USER_SCOPED_ROWS {
-            notification.pk_columns = vec![self.primary_key_field_name().to_string()];
+        if !S::USER_SCOPED_ROWS || self.core.table_def().has_composite_key() {
+            notification.pk_columns = self.core.notification_key_columns();
         }
         notification
     }

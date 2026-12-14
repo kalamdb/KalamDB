@@ -66,7 +66,7 @@ impl AlterTableHandler {
                 return Err(KalamDbError::InvalidOperation(format!(
                     "Column '{}' is not EMBEDDING",
                     column_name
-                )))
+                )));
             },
         };
 
@@ -124,7 +124,7 @@ impl AlterTableHandler {
             TableType::System | TableType::Stream => {
                 return Err(KalamDbError::InvalidOperation(
                     "Vector indexing is only supported for USER/SHARED tables".to_string(),
-                ))
+                ));
             },
         };
 
@@ -181,9 +181,7 @@ impl AlterTableHandler {
         table_def: &TableDefinition,
     ) -> Result<(), KalamDbError> {
         let pk_field = table_def
-            .columns
-            .iter()
-            .find(|column| column.is_primary_key)
+            .storage_key_column()
             .map(|column| column.column_name.as_str())
             .ok_or_else(|| {
                 KalamDbError::InvalidOperation(format!("table {} has no primary key", table_id))
@@ -1264,6 +1262,7 @@ fn apply_alter_operation(
     operation: &ColumnOperation,
     table_id: &TableId,
 ) -> Result<(String, bool), KalamDbError> {
+    let composite = table_def.has_composite_key();
     match operation {
         ColumnOperation::Add {
             column_name,
@@ -1378,6 +1377,11 @@ fn apply_alter_operation(
                         column_name
                     ))
                 })?;
+            if table_def.columns[idx].is_primary_key && composite {
+                return Err(KalamDbError::InvalidOperation(
+                    "Cannot drop a composite PRIMARY KEY column".into(),
+                ));
+            }
             let column_id = table_def.columns[idx].column_id;
             if let Some(index) = table_def
                 .scalar_indexes
@@ -1428,6 +1432,11 @@ fn apply_alter_operation(
                     ))
                 })?;
 
+            if col.is_primary_key && composite {
+                return Err(KalamDbError::InvalidOperation(
+                    "Cannot change the type of a composite PRIMARY KEY column".into(),
+                ));
+            }
             let prev_logical_type = col.logical_type.clone();
             let new_type = *new_data_type;
             col.set_data_type(new_type);
@@ -1689,9 +1698,9 @@ fn apply_alter_operation(
             }
         },
         ColumnOperation::SetPrimaryKey { columns } => {
-            if columns.len() != 1 {
+            if composite || columns.len() != 1 {
                 return Err(KalamDbError::InvalidOperation(
-                    "composite primary keys are not supported".to_string(),
+                    "Define composite PRIMARY KEYs at CREATE TABLE time".to_string(),
                 ));
             }
             let column_name = &columns[0];
@@ -2281,12 +2290,7 @@ fn table_has_live_rows(
     table_id: &TableId,
     table_def: &TableDefinition,
 ) -> Result<bool, KalamDbError> {
-    let Some(pk_col) = table_def
-        .columns
-        .iter()
-        .find(|c| c.is_primary_key)
-        .map(|c| c.column_name.as_str())
-    else {
+    let Some(pk_col) = table_def.storage_key_column().map(|c| c.column_name.as_str()) else {
         return Ok(false);
     };
     let stores = app_context.system_tables().catalog_stores();
@@ -2378,12 +2382,7 @@ async fn backfill_volatile_added_column(
         new_field,
         call,
     } = params;
-    let Some(pk_col) = prev_def
-        .columns
-        .iter()
-        .find(|c| c.is_primary_key)
-        .map(|c| c.column_name.as_str())
-    else {
+    let Some(pk_col) = prev_def.storage_key_column().map(|c| c.column_name.as_str()) else {
         return Ok(());
     };
     let stores = app_context.system_tables().catalog_stores();
@@ -2513,12 +2512,7 @@ fn rewrite_table_column_for_type_change(
     new_field: &datafusion::arrow::datatypes::Field,
     using_expr: Option<&str>,
 ) -> Result<(), KalamDbError> {
-    let Some(pk_col) = prev_def
-        .columns
-        .iter()
-        .find(|c| c.is_primary_key)
-        .map(|c| c.column_name.as_str())
-    else {
+    let Some(pk_col) = prev_def.storage_key_column().map(|c| c.column_name.as_str()) else {
         return Ok(());
     };
     let stores = app_context.system_tables().catalog_stores();
