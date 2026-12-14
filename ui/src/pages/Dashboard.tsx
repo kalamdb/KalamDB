@@ -372,6 +372,7 @@ export default function Dashboard() {
           <div className="flex flex-wrap items-center gap-2">
             <Button
               variant="outline"
+              size="lg"
               className="bg-[var(--kdb-surface)] shadow-xs"
               onClick={() => {
                 navigate("/sql", {
@@ -386,7 +387,7 @@ export default function Dashboard() {
               Open Stats SQL
             </Button>
             <Select value={timeRange} onValueChange={setTimeRange}>
-              <SelectTrigger className="w-32">
+              <SelectTrigger className="w-32 data-[size=default]:h-8">
                 <SelectValue placeholder="Time range" />
               </SelectTrigger>
               <SelectContent>
@@ -398,6 +399,7 @@ export default function Dashboard() {
             </Select>
             <Button
               variant="outline"
+              size="lg"
               className="bg-[var(--kdb-surface)] shadow-xs"
               onClick={() => void handleRefresh()}
               disabled={isLoading || isStorageHealthLoading}

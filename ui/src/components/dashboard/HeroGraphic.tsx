@@ -16,10 +16,10 @@ interface HeroLink {
 }
 
 const HERO_LINKS: HeroLink[] = [
-  { name: "SQL", href: "/sql", icon: SquareTerminal, position: "left-[68px] top-[98px]" },
-  { name: "Live updates", href: "/live-queries", icon: Radio, position: "left-[360px] top-[42px]" },
-  { name: "Table changes", href: "/streaming/topics", icon: Share2, position: "left-[360px] top-[98px]" },
-  { name: "Save result", href: "/functions", icon: Braces, position: "left-[360px] top-[154px]" },
+  { name: "SQL", href: "/sql", icon: SquareTerminal, position: "left-[68px] top-[104px]" },
+  { name: "Live updates", href: "/live-queries", icon: Radio, position: "left-[378px] top-[48px]" },
+  { name: "Table changes", href: "/streaming/topics", icon: Share2, position: "left-[378px] top-[104px]" },
+  { name: "Save result", href: "/functions", icon: Braces, position: "left-[378px] top-[180px]" },
 ];
 
 interface Arrow {
@@ -31,10 +31,10 @@ interface Arrow {
 }
 
 const ARROWS: Arrow[] = [
-  { y: 114, left: 12, right: 126, delay: 0 },
-  { y: 58, left: 276, right: 448, delay: 0.8 },
-  { y: 114, left: 276, right: 448, delay: 1.6 },
-  { y: 138, left: 276, right: 448, reverse: true, delay: 2.4 },
+  { y: 124, left: 10, right: 126, delay: 0 },
+  { y: 68, left: 286, right: 470, delay: 0.8 },
+  { y: 124, left: 286, right: 470, delay: 1.6 },
+  { y: 160, left: 286, right: 470, reverse: true, delay: 2.4 },
 ];
 
 function arrowPath({ y, left, right, reverse }: Arrow) {
@@ -100,9 +100,9 @@ export function HeroGraphic({ className }: { className?: string }) {
   const reduceMotion = useReducedMotion();
 
   return (
-    <div ref={containerRef} className={cn("relative h-[188px] w-[460px]", className)}>
+    <div ref={containerRef} className={cn("relative h-[224px] w-[480px]", className)}>
       <svg
-        viewBox="0 0 460 188"
+        viewBox="0 0 480 224"
         className="absolute inset-0 size-full"
         fill="none"
         stroke="var(--kdb-accent)"
@@ -124,7 +124,7 @@ export function HeroGraphic({ className }: { className?: string }) {
         alt="KalamDB serves SQL tables, live queries and durable topics from one engine"
         width={566}
         height={556}
-        className="absolute left-[98px] top-0 h-[200px] w-auto max-w-none"
+        className="absolute left-[99px] top-2 h-[208px] w-auto max-w-none"
       />
       {HERO_LINKS.map((link) => (
         <HeroLinkBadge

@@ -44,7 +44,7 @@ export function HeroMetricStrip({ metrics, isLoading }: HeroMetricStripProps) {
   return (
     <div className="relative grid gap-px border-t bg-border/60 sm:grid-cols-2 xl:grid-cols-4">
       {metrics.map((metric) => (
-        <div key={metric.label} className="bg-[var(--kdb-strip)] px-5 py-2">
+        <div key={metric.label} className="bg-[var(--kdb-strip)] px-5 py-3.5 lg:px-6">
           <div className="flex items-center gap-1.5">
             <metric.icon className="size-3.5 shrink-0 text-[var(--kdb-accent-strong)]" />
             <span className="shrink-0 text-xs font-medium text-muted-foreground">{metric.label}</span>
@@ -56,9 +56,9 @@ export function HeroMetricStrip({ metrics, isLoading }: HeroMetricStripProps) {
           </div>
 
           {isLoading ? (
-            <Skeleton className="mt-1 h-5 w-24" />
+            <Skeleton className="mt-2 h-5 w-24" />
           ) : (
-            <div className="mt-1 flex h-5 items-center gap-2">
+            <div className="mt-2 flex h-5 items-center gap-2">
               <p className={cn("shrink-0 text-lg font-semibold leading-none", NUMERIC)}>
                 {metric.ticker ? (
                   <>
