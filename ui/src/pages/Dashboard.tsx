@@ -364,7 +364,6 @@ export default function Dashboard() {
           <div className="flex flex-wrap items-center gap-2">
             <Button
               variant="outline"
-              size="sm"
               onClick={() => {
                 navigate("/sql", {
                   state: {
@@ -374,11 +373,11 @@ export default function Dashboard() {
                 });
               }}
             >
-              <DatabaseZap className="mr-1.5 h-4 w-4" />
+              <DatabaseZap data-icon="inline-start" />
               Open Stats SQL
             </Button>
             <Select value={timeRange} onValueChange={setTimeRange}>
-              <SelectTrigger className="h-9 w-[140px]">
+              <SelectTrigger className="w-32">
                 <SelectValue placeholder="Time range" />
               </SelectTrigger>
               <SelectContent>
@@ -390,11 +389,10 @@ export default function Dashboard() {
             </Select>
             <Button
               variant="outline"
-              size="sm"
               onClick={() => void handleRefresh()}
               disabled={isLoading || isStorageHealthLoading}
             >
-              <RefreshCw className={`mr-1.5 h-4 w-4 ${isLoading || isStorageHealthLoading ? "animate-spin" : ""}`} />
+              <RefreshCw data-icon="inline-start" className={isLoading || isStorageHealthLoading ? "animate-spin" : ""} />
               Refresh
             </Button>
           </div>

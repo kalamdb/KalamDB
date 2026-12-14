@@ -1,19 +1,10 @@
 import type { ReactNode } from "react";
 import { NavLink } from "react-router-dom";
-import {
-  BadgeCheck,
-  Braces,
-  Database,
-  LayoutGrid,
-  Radio,
-  Share2,
-  SquareTerminal,
-  Table2,
-  Users,
-} from "lucide-react";
-import { Card } from "@/components/ui/card";
-import { cn } from "@/lib/utils";
-import { HeroGraphic } from "./HeroGraphic";
+import { BadgeCheck, Database, Radio, SquareTerminal, Table2, Users } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent } from "@/components/ui/card";
+import { HeroGraphic, HeroLinks } from "./HeroGraphic";
 import { HeroMetricStrip, type HeroMetric } from "./HeroMetricStrip";
 
 interface DashboardHeroProps {
@@ -24,36 +15,11 @@ interface DashboardHeroProps {
   isMetricsLoading?: boolean;
 }
 
-interface QuickLink {
-  name: string;
-  href: string;
-  icon: typeof SquareTerminal;
-  side: "left" | "right";
-  /** Share of the graphic's height, so pills track the connectors as the art scales. */
-  top: string;
-}
-
-const QUICK_LINKS: QuickLink[] = [
-  { name: "SQL", href: "/sql", icon: SquareTerminal, side: "left", top: "61.5%" },
-  { name: "Live subscriptions", href: "/live-queries", icon: Radio, side: "right", top: "22.4%" },
-  { name: "Table changes", href: "/streaming/topics", icon: Share2, side: "right", top: "61.5%" },
-  { name: "Save & replay", href: "/functions", icon: Braces, side: "right", top: "78%" },
-];
-
 const CAPABILITIES = [
   { label: "PostgreSQL Compatible", icon: Database },
   { label: "Realtime (Pub/Sub)", icon: Radio },
   { label: "Per-tenant USER tables", icon: Users },
 ];
-
-const CHIP_CLASS =
-  "inline-flex items-center gap-2 rounded-full border px-3.5 py-2 text-sm font-medium text-foreground";
-
-const PILL_CLASS =
-  "absolute flex -translate-y-1/2 items-center gap-1.5 whitespace-nowrap rounded-full bg-[var(--kdb-accent-soft)] px-3 py-1.5 text-[11px] font-semibold text-[var(--kdb-accent-strong)] shadow-[0_6px_16px_-10px_rgb(0_0_0_/_0.35)] ring-1 ring-[var(--kdb-accent-line)] transition-[scale] duration-200 hover:scale-[1.04] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--kdb-accent)] active:scale-[0.98]";
-
-const CTA_BASE =
-  "inline-flex items-center gap-2 rounded-xl px-4 py-2.5 text-sm font-semibold transition-[scale,background-color] duration-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--kdb-accent)] focus-visible:ring-offset-2 active:scale-[0.98]";
 
 export function DashboardHero({
   username,
@@ -69,99 +35,64 @@ export function DashboardHero({
     : null;
 
   return (
-    <Card className="kdb-panel gap-0 overflow-hidden py-0">
-      <div className="relative grid lg:grid-cols-[minmax(0,1.02fr)_minmax(0,0.98fr)]">
+    <Card className="kdb-panel gap-0 py-0">
+      <CardContent className="relative grid px-0 xl:grid-cols-[minmax(0,1fr)_auto]">
         <div className="kdb-hero-wash pointer-events-none absolute inset-0" aria-hidden />
         <div className="kdb-hero-grid pointer-events-none absolute inset-0" aria-hidden />
 
-        <div className="relative px-5 pb-6 pt-6 lg:px-8 lg:pb-8">
-          <p className="flex items-center gap-2 text-[11px] font-semibold uppercase tracking-[0.18em] text-[var(--kdb-accent-strong)]">
-            <LayoutGrid className="size-4" strokeWidth={2} />
-            Dashboard
-          </p>
+        <div className="relative flex flex-col justify-center gap-3 px-5 py-4 lg:px-6">
+          <div>
+            <h1 className="text-2xl font-semibold leading-tight tracking-tight text-foreground lg:text-3xl">
+              KalamDB for <span className="text-[var(--kdb-accent-strong)]">AI Agents</span>
+            </h1>
+            <p className="mt-1 text-sm text-muted-foreground">
+              Welcome back, {username}. Manage, monitor, and operate your KalamDB instance in real time.
+            </p>
+          </div>
 
-          <h1 className="mt-4 text-[2.2rem] font-semibold leading-[1.05] tracking-tighter text-foreground lg:text-[2.75rem]">
-            KalamDB for <span className="text-[var(--kdb-accent-strong)]">AI Agents</span>
-          </h1>
-
-          <p className="mt-3 max-w-[52ch] text-[15px] text-muted-foreground">
-            Manage, monitor, and operate your KalamDB instance in real time.
-          </p>
-          <p className="mt-1 text-sm text-muted-foreground">Welcome back, {username}</p>
-
-          <div className="mt-5 flex flex-wrap items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-2">
             {version && (
-              <span
-                className={cn(
-                  CHIP_CLASS,
-                  "border-transparent bg-[var(--kdb-accent-soft)] text-[var(--kdb-accent-strong)]",
-                )}
+              <Badge
+                variant="secondary"
+                className="bg-[var(--kdb-accent-soft)] text-[var(--kdb-accent-strong)]"
               >
-                <BadgeCheck className="size-4" strokeWidth={2} />
+                <BadgeCheck data-icon="inline-start" />
                 {version}
-              </span>
+              </Badge>
             )}
             {CAPABILITIES.map((capability) => (
-              <span key={capability.label} className={CHIP_CLASS}>
-                <capability.icon
-                  className="size-4 text-[var(--kdb-accent-strong)]"
-                  strokeWidth={2}
-                />
+              <Badge key={capability.label} variant="outline">
+                <capability.icon data-icon="inline-start" />
                 {capability.label}
-              </span>
+              </Badge>
             ))}
           </div>
 
-          <div className="mt-6 flex flex-wrap items-center gap-3">
-            <NavLink
-              to="/sql"
-              className={cn(
-                CTA_BASE,
-                "bg-[var(--kdb-accent-strong)] text-white hover:bg-[var(--kdb-accent)]",
-              )}
-            >
-              <SquareTerminal className="size-4" strokeWidth={2} />
-              SQL Studio
-            </NavLink>
-            <NavLink to="/sql" className={cn(CTA_BASE, "border bg-[var(--kdb-surface)] hover:bg-accent/60")}>
-              <Table2 className="size-4" strokeWidth={2} />
-              Browse Tables
-            </NavLink>
-          </div>
+          <HeroLinks className="xl:hidden" />
 
-          <div className="mt-6 flex flex-wrap gap-2 lg:hidden">
-            {QUICK_LINKS.map((link) => (
-              <NavLink
-                key={link.name}
-                to={link.href}
-                className="inline-flex items-center gap-1.5 rounded-full bg-[var(--kdb-accent-soft)] px-3 py-1.5 text-[11px] font-semibold text-[var(--kdb-accent-strong)] ring-1 ring-[var(--kdb-accent-line)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--kdb-accent)]"
-              >
-                <link.icon className="size-3.5 shrink-0" strokeWidth={2} />
-                {link.name}
-              </NavLink>
-            ))}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Button asChild variant="brand">
+                <NavLink to="/sql">
+                  <SquareTerminal data-icon="inline-start" />
+                  SQL Studio
+                </NavLink>
+              </Button>
+              <Button asChild variant="outline">
+                <NavLink to="/sql">
+                  <Table2 data-icon="inline-start" />
+                  Browse Tables
+                </NavLink>
+              </Button>
+            </div>
+            {actions}
           </div>
         </div>
 
-        <div className="relative flex flex-col border-t px-5 pb-6 pt-5 lg:border-l lg:border-t-0 lg:px-6 lg:pb-8">
-          {actions && <div className="flex flex-wrap items-center justify-end gap-2">{actions}</div>}
-
-          <div className="relative mx-auto mt-4 hidden aspect-[600/330] w-full max-w-[600px] flex-1 lg:block">
-            <HeroGraphic />
-            {QUICK_LINKS.map((link) => (
-              <NavLink
-                key={link.name}
-                to={link.href}
-                className={PILL_CLASS}
-                style={{ [link.side]: 0, top: link.top }}
-              >
-                <link.icon className="size-3.5 shrink-0" strokeWidth={2} />
-                {link.name}
-              </NavLink>
-            ))}
-          </div>
+        <div className="relative hidden items-end overflow-hidden border-l px-4 xl:flex">
+          <HeroGraphic />
         </div>
-      </div>
+      </CardContent>
 
       <HeroMetricStrip metrics={metrics} isLoading={isMetricsLoading} />
     </Card>
