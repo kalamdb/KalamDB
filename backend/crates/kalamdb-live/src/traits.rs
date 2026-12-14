@@ -46,6 +46,9 @@ pub trait LiveSchemaLookup: Send + Sync {
 
 /// Synchronous subscription-bound evaluator used in the fan-out hot path.
 pub trait LiveAuthorization: std::fmt::Debug + Send + Sync {
+    fn is_current(&self) -> bool {
+        true
+    }
     fn authorizes(&self, row: &Row) -> bool;
 }
 

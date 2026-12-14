@@ -105,6 +105,13 @@ pub(crate) trait ScopeScan: Send + Sync {
         scope: Option<&'a UserId>,
         pk_name: &'a str,
     ) -> CountFuture<'a>;
+    async fn membership_pks(
+        &self,
+        _ctx: &Self::Context,
+    ) -> Result<Option<Vec<ScalarValue>>, KalamDbError> {
+        Ok(None)
+    }
+
     async fn pre_authorize(
         &self,
         _ctx: &Self::Context,
@@ -744,6 +751,31 @@ impl ScopeScan for VersionedTable<SharedScope> {
         })
     }
 
+    async fn membership_pks(
+        &self,
+        ctx: &Self::Context,
+    ) -> Result<Option<Vec<ScalarValue>>, KalamDbError> {
+        let Some((_, relation)) = ctx.policies.single_membership_policy() else {
+            return Ok(None);
+        };
+        let [key] = relation.protected_keys.as_slice() else {
+            return Ok(None);
+        };
+        let table = self.core.table_def();
+        if table.has_composite_key()
+            || !table.columns.iter().any(|col| {
+                col.column_id == *key && col.column_name == self.primary_key_field_name()
+            })
+        {
+            return Ok(None);
+        }
+        let auth = self
+            .authorization
+            .bind_authorization(self, &ctx.policies, ctx.snapshot_commit_seq)
+            .await?;
+        Ok(auth.bounded_membership_keys(128))
+    }
+
     async fn pre_authorize(
         &self,
         ctx: &Self::Context,
@@ -995,6 +1027,13 @@ where
             },
         )
         .await
+    }
+
+    async fn authorized_pk_candidates(
+        &self,
+        ctx: &Self::ScanContext,
+    ) -> Result<Option<Vec<ScalarValue>>, KalamDbError> {
+        self.membership_pks(ctx).await
     }
 
     fn requires_row_authorization(&self, scan_context: &Self::ScanContext) -> bool {

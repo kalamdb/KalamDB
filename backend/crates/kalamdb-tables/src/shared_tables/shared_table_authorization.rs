@@ -23,6 +23,7 @@ use kalamdb_rls::{
     AuthorizationSet, BoundAuthorization, BoundLiveAuthorization, BoundTablePolicies,
 };
 
+use super::live_memberships::LiveMemberships;
 use crate::versioned::engine::{SharedScanContext, SharedTableProvider};
 
 fn snapshot_as_u64(snapshot: Option<VersionId>) -> Option<u64> {
@@ -39,6 +40,7 @@ use crate::{
 #[derive(Clone)]
 pub(crate) struct SharedTableAuthorization {
     cache: Arc<AuthorizationCache>,
+    live: Arc<LiveMemberships>,
     data_generation: Arc<AtomicU64>,
     active_mutations: Arc<AtomicU64>,
 }
@@ -46,6 +48,7 @@ pub(crate) struct SharedTableAuthorization {
 impl SharedTableAuthorization {
     pub fn new() -> Self {
         Self {
+            live: Arc::default(),
             cache: Arc::new(AuthorizationCache::default()),
             data_generation: Arc::new(AtomicU64::new(0)),
             active_mutations: Arc::new(AtomicU64::new(0)),
@@ -60,7 +63,16 @@ impl SharedTableAuthorization {
         self.active_mutations.load(Ordering::Acquire) != 0
     }
 
-    pub fn begin_mutation(&self) -> AuthorizationMutationGuard {
+    pub fn begin_mutation<'a>(
+        &self,
+        rows: impl IntoIterator<Item = &'a Row>,
+    ) -> AuthorizationMutationGuard {
+        let guard = self.begin_commit();
+        self.live.invalidate(rows);
+        guard
+    }
+
+    pub(crate) fn begin_commit(&self) -> AuthorizationMutationGuard {
         AuthorizationMutationGuard::begin(
             Arc::clone(&self.data_generation),
             Arc::clone(&self.active_mutations),
@@ -119,6 +131,17 @@ impl SharedTableAuthorization {
         policies: &BoundTablePolicies,
         snapshot_commit_seq: Option<VersionId>,
     ) -> Result<BoundAuthorization, KalamDbError> {
+        self.bind_scoped(host, policies, snapshot_commit_seq, false).await
+    }
+
+    async fn bind_scoped(
+        &self,
+        host: &SharedTableProvider,
+        policies: &BoundTablePolicies,
+        snapshot_commit_seq: Option<VersionId>,
+        live: bool,
+    ) -> Result<BoundAuthorization, KalamDbError> {
+        let mut leases = Vec::new();
         let mut sets = HashMap::new();
         let mut dependencies = HashMap::new();
         for policy in policies.policies() {
@@ -133,6 +156,26 @@ impl SharedTableAuthorization {
                         Arc::new(relation_provider.clone()),
                     )
                 });
+            // Subscribe before reading the set. The global dependency below rejects
+            // any write racing registration or the snapshot, including cache hits.
+            if live {
+                let column = relation_provider
+                    .core
+                    .table_def()
+                    .columns
+                    .iter()
+                    .find(|c| c.column_id == relation.principal_column)
+                    .ok_or_else(|| {
+                        KalamDbError::InvalidOperation("Missing membership principal".into())
+                    })?;
+                leases.push(AuthorizationDependencyGuard::capture(
+                    relation.relation_table.clone(),
+                    relation_provider
+                        .authorization
+                        .live
+                        .watch(&column.column_name, policies.principal()),
+                ));
+            }
             let relation_generation = dependency.expected_generation();
             if !dependency.is_current() {
                 return Err(KalamDbError::InvalidOperation(format!(
@@ -188,7 +231,7 @@ impl SharedTableAuthorization {
             Arc::clone(host.core.table_def()),
             policies.clone(),
             sets,
-            dependencies,
+            if live { leases } else { dependencies },
         ))
     }
 
@@ -343,7 +386,7 @@ impl SharedTableAuthorization {
             .map_err(KalamDbError::InvalidOperation)?;
         let policies =
             self.bind_policies(host.core.as_ref(), user_id, role, PolicyCommand::Select, false)?;
-        let authorization = self.bind_authorization(host, &policies, None).await?;
+        let authorization = self.bind_scoped(host, &policies, None, true).await?;
         if policy_guard.as_ref().is_some_and(|guard| !guard.is_current()) {
             return Err(KalamDbError::InvalidOperation(
                 "RLS policy catalog changed while binding live authorization".to_string(),

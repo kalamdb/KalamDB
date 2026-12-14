@@ -588,12 +588,20 @@ extension DartChangeEventPatterns on DartChangeEvent {
             String subscriptionId,
             int totalRows,
             List<DartSchemaField> schema,
+            String? versionDomain,
+            PlatformInt64? lastSeqId,
             int batchNum,
             bool hasMore,
             String status)?
         ack,
-    TResult Function(String subscriptionId, List<String> rowsJson, int batchNum,
-            bool hasMore, String status)?
+    TResult Function(
+            String subscriptionId,
+            List<String> rowsJson,
+            String? versionDomain,
+            PlatformInt64? lastSeqId,
+            int batchNum,
+            bool hasMore,
+            String status)?
         initialDataBatch,
     TResult Function(String subscriptionId, List<String> rowsJson)? insert,
     TResult Function(String subscriptionId, List<String> rowsJson,
@@ -606,11 +614,24 @@ extension DartChangeEventPatterns on DartChangeEvent {
     final _that = this;
     switch (_that) {
       case DartChangeEvent_Ack() when ack != null:
-        return ack(_that.subscriptionId, _that.totalRows, _that.schema,
-            _that.batchNum, _that.hasMore, _that.status);
+        return ack(
+            _that.subscriptionId,
+            _that.totalRows,
+            _that.schema,
+            _that.versionDomain,
+            _that.lastSeqId,
+            _that.batchNum,
+            _that.hasMore,
+            _that.status);
       case DartChangeEvent_InitialDataBatch() when initialDataBatch != null:
-        return initialDataBatch(_that.subscriptionId, _that.rowsJson,
-            _that.batchNum, _that.hasMore, _that.status);
+        return initialDataBatch(
+            _that.subscriptionId,
+            _that.rowsJson,
+            _that.versionDomain,
+            _that.lastSeqId,
+            _that.batchNum,
+            _that.hasMore,
+            _that.status);
       case DartChangeEvent_Insert() when insert != null:
         return insert(_that.subscriptionId, _that.rowsJson);
       case DartChangeEvent_Update() when update != null:
@@ -643,12 +664,20 @@ extension DartChangeEventPatterns on DartChangeEvent {
             String subscriptionId,
             int totalRows,
             List<DartSchemaField> schema,
+            String? versionDomain,
+            PlatformInt64? lastSeqId,
             int batchNum,
             bool hasMore,
             String status)
         ack,
-    required TResult Function(String subscriptionId, List<String> rowsJson,
-            int batchNum, bool hasMore, String status)
+    required TResult Function(
+            String subscriptionId,
+            List<String> rowsJson,
+            String? versionDomain,
+            PlatformInt64? lastSeqId,
+            int batchNum,
+            bool hasMore,
+            String status)
         initialDataBatch,
     required TResult Function(String subscriptionId, List<String> rowsJson)
         insert,
@@ -664,11 +693,24 @@ extension DartChangeEventPatterns on DartChangeEvent {
     final _that = this;
     switch (_that) {
       case DartChangeEvent_Ack():
-        return ack(_that.subscriptionId, _that.totalRows, _that.schema,
-            _that.batchNum, _that.hasMore, _that.status);
+        return ack(
+            _that.subscriptionId,
+            _that.totalRows,
+            _that.schema,
+            _that.versionDomain,
+            _that.lastSeqId,
+            _that.batchNum,
+            _that.hasMore,
+            _that.status);
       case DartChangeEvent_InitialDataBatch():
-        return initialDataBatch(_that.subscriptionId, _that.rowsJson,
-            _that.batchNum, _that.hasMore, _that.status);
+        return initialDataBatch(
+            _that.subscriptionId,
+            _that.rowsJson,
+            _that.versionDomain,
+            _that.lastSeqId,
+            _that.batchNum,
+            _that.hasMore,
+            _that.status);
       case DartChangeEvent_Insert():
         return insert(_that.subscriptionId, _that.rowsJson);
       case DartChangeEvent_Update():
@@ -698,12 +740,20 @@ extension DartChangeEventPatterns on DartChangeEvent {
             String subscriptionId,
             int totalRows,
             List<DartSchemaField> schema,
+            String? versionDomain,
+            PlatformInt64? lastSeqId,
             int batchNum,
             bool hasMore,
             String status)?
         ack,
-    TResult? Function(String subscriptionId, List<String> rowsJson,
-            int batchNum, bool hasMore, String status)?
+    TResult? Function(
+            String subscriptionId,
+            List<String> rowsJson,
+            String? versionDomain,
+            PlatformInt64? lastSeqId,
+            int batchNum,
+            bool hasMore,
+            String status)?
         initialDataBatch,
     TResult? Function(String subscriptionId, List<String> rowsJson)? insert,
     TResult? Function(String subscriptionId, List<String> rowsJson,
@@ -716,11 +766,24 @@ extension DartChangeEventPatterns on DartChangeEvent {
     final _that = this;
     switch (_that) {
       case DartChangeEvent_Ack() when ack != null:
-        return ack(_that.subscriptionId, _that.totalRows, _that.schema,
-            _that.batchNum, _that.hasMore, _that.status);
+        return ack(
+            _that.subscriptionId,
+            _that.totalRows,
+            _that.schema,
+            _that.versionDomain,
+            _that.lastSeqId,
+            _that.batchNum,
+            _that.hasMore,
+            _that.status);
       case DartChangeEvent_InitialDataBatch() when initialDataBatch != null:
-        return initialDataBatch(_that.subscriptionId, _that.rowsJson,
-            _that.batchNum, _that.hasMore, _that.status);
+        return initialDataBatch(
+            _that.subscriptionId,
+            _that.rowsJson,
+            _that.versionDomain,
+            _that.lastSeqId,
+            _that.batchNum,
+            _that.hasMore,
+            _that.status);
       case DartChangeEvent_Insert() when insert != null:
         return insert(_that.subscriptionId, _that.rowsJson);
       case DartChangeEvent_Update() when update != null:
@@ -742,6 +805,8 @@ class DartChangeEvent_Ack extends DartChangeEvent {
       {required this.subscriptionId,
       required this.totalRows,
       required final List<DartSchemaField> schema,
+      this.versionDomain,
+      this.lastSeqId,
       required this.batchNum,
       required this.hasMore,
       required this.status})
@@ -758,6 +823,8 @@ class DartChangeEvent_Ack extends DartChangeEvent {
     return EqualUnmodifiableListView(_schema);
   }
 
+  final String? versionDomain;
+  final PlatformInt64? lastSeqId;
   final int batchNum;
   final bool hasMore;
   final String status;
@@ -780,6 +847,10 @@ class DartChangeEvent_Ack extends DartChangeEvent {
             (identical(other.totalRows, totalRows) ||
                 other.totalRows == totalRows) &&
             const DeepCollectionEquality().equals(other._schema, _schema) &&
+            (identical(other.versionDomain, versionDomain) ||
+                other.versionDomain == versionDomain) &&
+            (identical(other.lastSeqId, lastSeqId) ||
+                other.lastSeqId == lastSeqId) &&
             (identical(other.batchNum, batchNum) ||
                 other.batchNum == batchNum) &&
             (identical(other.hasMore, hasMore) || other.hasMore == hasMore) &&
@@ -787,12 +858,20 @@ class DartChangeEvent_Ack extends DartChangeEvent {
   }
 
   @override
-  int get hashCode => Object.hash(runtimeType, subscriptionId, totalRows,
-      const DeepCollectionEquality().hash(_schema), batchNum, hasMore, status);
+  int get hashCode => Object.hash(
+      runtimeType,
+      subscriptionId,
+      totalRows,
+      const DeepCollectionEquality().hash(_schema),
+      versionDomain,
+      lastSeqId,
+      batchNum,
+      hasMore,
+      status);
 
   @override
   String toString() {
-    return 'DartChangeEvent.ack(subscriptionId: $subscriptionId, totalRows: $totalRows, schema: $schema, batchNum: $batchNum, hasMore: $hasMore, status: $status)';
+    return 'DartChangeEvent.ack(subscriptionId: $subscriptionId, totalRows: $totalRows, schema: $schema, versionDomain: $versionDomain, lastSeqId: $lastSeqId, batchNum: $batchNum, hasMore: $hasMore, status: $status)';
   }
 }
 
@@ -808,6 +887,8 @@ abstract mixin class $DartChangeEvent_AckCopyWith<$Res>
       {String subscriptionId,
       int totalRows,
       List<DartSchemaField> schema,
+      String? versionDomain,
+      PlatformInt64? lastSeqId,
       int batchNum,
       bool hasMore,
       String status});
@@ -829,6 +910,8 @@ class _$DartChangeEvent_AckCopyWithImpl<$Res>
     Object? subscriptionId = null,
     Object? totalRows = null,
     Object? schema = null,
+    Object? versionDomain = freezed,
+    Object? lastSeqId = freezed,
     Object? batchNum = null,
     Object? hasMore = null,
     Object? status = null,
@@ -846,6 +929,14 @@ class _$DartChangeEvent_AckCopyWithImpl<$Res>
           ? _self._schema
           : schema // ignore: cast_nullable_to_non_nullable
               as List<DartSchemaField>,
+      versionDomain: freezed == versionDomain
+          ? _self.versionDomain
+          : versionDomain // ignore: cast_nullable_to_non_nullable
+              as String?,
+      lastSeqId: freezed == lastSeqId
+          ? _self.lastSeqId
+          : lastSeqId // ignore: cast_nullable_to_non_nullable
+              as PlatformInt64?,
       batchNum: null == batchNum
           ? _self.batchNum
           : batchNum // ignore: cast_nullable_to_non_nullable
@@ -868,6 +959,8 @@ class DartChangeEvent_InitialDataBatch extends DartChangeEvent {
   const DartChangeEvent_InitialDataBatch(
       {required this.subscriptionId,
       required final List<String> rowsJson,
+      this.versionDomain,
+      this.lastSeqId,
       required this.batchNum,
       required this.hasMore,
       required this.status})
@@ -887,6 +980,8 @@ class DartChangeEvent_InitialDataBatch extends DartChangeEvent {
     return EqualUnmodifiableListView(_rowsJson);
   }
 
+  final String? versionDomain;
+  final PlatformInt64? lastSeqId;
   final int batchNum;
   final bool hasMore;
   final String status;
@@ -908,6 +1003,10 @@ class DartChangeEvent_InitialDataBatch extends DartChangeEvent {
             (identical(other.subscriptionId, subscriptionId) ||
                 other.subscriptionId == subscriptionId) &&
             const DeepCollectionEquality().equals(other._rowsJson, _rowsJson) &&
+            (identical(other.versionDomain, versionDomain) ||
+                other.versionDomain == versionDomain) &&
+            (identical(other.lastSeqId, lastSeqId) ||
+                other.lastSeqId == lastSeqId) &&
             (identical(other.batchNum, batchNum) ||
                 other.batchNum == batchNum) &&
             (identical(other.hasMore, hasMore) || other.hasMore == hasMore) &&
@@ -919,13 +1018,15 @@ class DartChangeEvent_InitialDataBatch extends DartChangeEvent {
       runtimeType,
       subscriptionId,
       const DeepCollectionEquality().hash(_rowsJson),
+      versionDomain,
+      lastSeqId,
       batchNum,
       hasMore,
       status);
 
   @override
   String toString() {
-    return 'DartChangeEvent.initialDataBatch(subscriptionId: $subscriptionId, rowsJson: $rowsJson, batchNum: $batchNum, hasMore: $hasMore, status: $status)';
+    return 'DartChangeEvent.initialDataBatch(subscriptionId: $subscriptionId, rowsJson: $rowsJson, versionDomain: $versionDomain, lastSeqId: $lastSeqId, batchNum: $batchNum, hasMore: $hasMore, status: $status)';
   }
 }
 
@@ -941,6 +1042,8 @@ abstract mixin class $DartChangeEvent_InitialDataBatchCopyWith<$Res>
   $Res call(
       {String subscriptionId,
       List<String> rowsJson,
+      String? versionDomain,
+      PlatformInt64? lastSeqId,
       int batchNum,
       bool hasMore,
       String status});
@@ -961,6 +1064,8 @@ class _$DartChangeEvent_InitialDataBatchCopyWithImpl<$Res>
   $Res call({
     Object? subscriptionId = null,
     Object? rowsJson = null,
+    Object? versionDomain = freezed,
+    Object? lastSeqId = freezed,
     Object? batchNum = null,
     Object? hasMore = null,
     Object? status = null,
@@ -974,6 +1079,14 @@ class _$DartChangeEvent_InitialDataBatchCopyWithImpl<$Res>
           ? _self._rowsJson
           : rowsJson // ignore: cast_nullable_to_non_nullable
               as List<String>,
+      versionDomain: freezed == versionDomain
+          ? _self.versionDomain
+          : versionDomain // ignore: cast_nullable_to_non_nullable
+              as String?,
+      lastSeqId: freezed == lastSeqId
+          ? _self.lastSeqId
+          : lastSeqId // ignore: cast_nullable_to_non_nullable
+              as PlatformInt64?,
       batchNum: null == batchNum
           ? _self.batchNum
           : batchNum // ignore: cast_nullable_to_non_nullable

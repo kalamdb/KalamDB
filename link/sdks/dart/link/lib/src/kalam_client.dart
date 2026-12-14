@@ -339,6 +339,7 @@ class KalamClient {
       lastRows: lastRows,
       id: subscriptionId,
       from: from?.toInt(),
+      versionDomain: from?.versionDomain,
       explicitAck: explicitAck,
     );
   }
@@ -648,6 +649,8 @@ class KalamClient {
     final boundSql = bindSqlParams(sql, params);
     final logicalSubscriptionId =
         _ensureSubscriptionId(subscriptionId, prefix: 'events-ack');
+    // Acknowledgements establish scope. Later change frames can omit the domain.
+    var domain = from?.versionDomain;
     return runBridgeSubscriptionStream<bridge.DartLiveEventsSubscription,
         gen.DartChangeEvent, LiveEventDelivery>(
       description: 'acknowledged live events for: $boundSql',
@@ -671,15 +674,42 @@ class KalamClient {
       ),
       decode: (subscription, event) {
         final changeEvent = _fromBridgeChangeEvent(event, onError: onError);
-        final checkpoint = _checkpointFromChangeEvent(changeEvent);
+        if (event case gen.DartChangeEvent_Ack(:final versionDomain)) {
+          domain = versionDomain ?? domain;
+        }
+        var checkpoint = _checkpointFromChangeEvent(changeEvent);
+        if (event
+            case gen.DartChangeEvent_InitialDataBatch(
+              :final versionDomain,
+              :final lastSeqId,
+              :final hasMore,
+              :final status,
+              :final subscriptionId
+            )) {
+          domain = versionDomain ?? domain;
+          // A filtered replay may end with no matching rows. Snapshot
+          // checkpoints still come from actual delivered rows.
+          if (!hasMore && status == 'replay_ready' && lastSeqId != null && domain != null) {
+            checkpoint = LiveCheckpoint(
+                subscriptionId: subscriptionId,
+                lastVersionId: VersionId(lastSeqId));
+          }
+        }
+        final cursor = checkpoint == null || domain == null
+            ? checkpoint
+            : LiveCheckpoint(
+                subscriptionId: checkpoint.subscriptionId,
+                lastVersionId: VersionId(checkpoint.lastVersionId.toInt(),
+                    versionDomain: domain),
+              );
         return LiveEventDelivery(
           event: changeEvent,
-          checkpoint: checkpoint,
-          acknowledge: () => checkpoint == null
+          checkpoint: cursor,
+          acknowledge: () => cursor == null
               ? Future.value()
               : bridge.dartLiveEventsAck(
                   subscription: subscription,
-                  seqId: checkpoint.lastVersionId.toInt(),
+                  seqId: cursor.lastVersionId.toInt(),
                 ),
         );
       },

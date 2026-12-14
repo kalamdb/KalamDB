@@ -144,6 +144,11 @@ impl Default for CorsSettings {
 /// Security settings for CORS, WebSocket, and request limits
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SecuritySettings {
+    /// Namespace to protected table names. SQL writes require service, DBA or system role.
+    /// Unlisted user partitions keep the default client-write behavior.
+    #[serde(default)]
+    pub server_write_only: std::collections::BTreeMap<String, Vec<String>>,
+
     /// CORS configuration
     #[serde(default)]
     pub cors: CorsSettings,
@@ -165,6 +170,7 @@ pub struct SecuritySettings {
 impl Default for SecuritySettings {
     fn default() -> Self {
         Self {
+            server_write_only: Default::default(),
             cors: CorsSettings::default(),
             trusted_proxy_ranges: Vec::new(),
             max_ws_message_size: default_max_ws_message_size(),

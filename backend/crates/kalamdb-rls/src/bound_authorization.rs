@@ -3,6 +3,7 @@ use std::{
     sync::Arc,
 };
 
+use datafusion::scalar::ScalarValue;
 use kalamdb_commons::{
     conversions::parse_string_as_scalar,
     models::{datatypes::ToArrowType, rows::Row},
@@ -39,6 +40,13 @@ impl BoundAuthorization {
             sets,
             dependencies,
         }
+    }
+
+    /// Only a single positive membership policy can bound a whole scan this way.
+    /// Keys are candidates. Recheck the resolved rows before returning them.
+    pub fn bounded_membership_keys(&self, max: usize) -> Option<Vec<ScalarValue>> {
+        let (policy, _) = self.policies.single_membership_policy()?;
+        self.sets.get(&policy.policy_id)?.bounded_keys(max)
     }
 
     pub fn is_current(&self) -> bool {

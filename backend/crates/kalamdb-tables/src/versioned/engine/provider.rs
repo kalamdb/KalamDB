@@ -41,14 +41,14 @@ const INSERT_PLAN_CHUNK: usize = 1024;
 impl MutationGuard for VersionedTable<UserScope> {
     type Guard = ();
 
-    fn begin_guard(&self) {}
+    fn begin_guard<'a>(&self, _rows: impl IntoIterator<Item = &'a Row>) {}
 }
 
 impl MutationGuard for VersionedTable<SharedScope> {
     type Guard = kalamdb_rls::AuthorizationMutationGuard;
 
-    fn begin_guard(&self) -> Self::Guard {
-        self.authorization.begin_mutation()
+    fn begin_guard<'a>(&self, rows: impl IntoIterator<Item = &'a Row>) -> Self::Guard {
+        self.authorization.begin_mutation(rows)
     }
 }
 
@@ -457,7 +457,6 @@ where
         if rows.is_empty() {
             return Ok((Vec::new(), Vec::new(), Vec::new()));
         }
-        let _guard = self.begin_guard();
         let scope = self.storage_user(actor)?;
         ensure_manifest_ready(&self.core, scope, S::PROVIDER_NAME)?;
         let mut coerced_rows = crate::versioned::coerce_row_batch(rows, &self.core.schema_ref())?;
@@ -515,6 +514,7 @@ where
         keep_rows: bool,
     ) -> Result<(Vec<S::RowId>, Vec<(S::RowId, S::Row)>), KalamDbError> {
         let scope = self.storage_user(actor)?;
+        let _guard = self.begin_guard(&rows);
         let retain_rows = keep_rows
             || self.has_vector_columns()
             || crate::versioned::table_watch(&self.core, scope).any();
@@ -616,7 +616,7 @@ where
                     KalamDbError::InvalidOperation(format!("ordinal insert encode failed: {error}"))
                 })
         };
-        let _guard = self.begin_guard();
+        let _guard = self.begin_guard(std::iter::empty());
         let mut encoded_values = Vec::new();
         if replaced_tombstones.is_empty() {
             if let ([columns], Some(ordinal)) = (decoded_columns.as_slice(), pk_ordinal) {

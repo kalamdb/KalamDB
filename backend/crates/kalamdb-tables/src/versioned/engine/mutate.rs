@@ -106,6 +106,7 @@ where
         ),
         KalamDbError,
     > {
+        let _guard = self.begin_guard(&rows);
         let (_row_ids, entries, operations) =
             self.collect_insert_batch_rows(actor, rows, versions, false, true).await?;
         let table_id = self.core.table_id().clone();
@@ -153,13 +154,13 @@ where
             deferred_side_effects = true
         );
         async move {
-            let _guard = self.begin_guard();
             let scope = self.storage_user(actor)?;
             ensure_manifest_ready(&self.core, scope, S::PROVIDER_NAME)?;
             crate::utils::datafusion_dml::validate_not_null_with_set(
                 self.core.non_null_columns(),
                 std::slice::from_ref(&row_data),
             )?;
+            let _guard = self.begin_guard([&row_data]);
             let entity = S::make_row(scope, version, false, row_data);
             let row_key = S::make_row_id(scope, version);
             let failed = format!("Failed to insert {} table row", S::LABEL);
@@ -222,7 +223,6 @@ where
             deferred_side_effects = true
         );
         async move {
-            let _guard = self.begin_guard();
             let scope = self.storage_user(actor)?;
             let schema = self.core.schema_ref();
             let updates = crate::versioned::coerce_update_row(updates, &schema)?;
@@ -262,6 +262,7 @@ where
             };
             let watched = crate::versioned::table_watch(&self.core, scope).any();
             let old_notification = watched.then(|| Self::notification_row(&row));
+            let _guard = self.begin_guard([S::row_fields(&row), &new_fields]);
             let previous = hot_key.map(|key| (key, row));
             let entity = S::make_row(scope, version, false, new_fields);
             let row_key = S::make_row_id(scope, version);
@@ -354,7 +355,6 @@ where
             deferred_side_effects = true
         );
         async move {
-            let _guard = self.begin_guard();
             let scope = self.storage_user(actor)?;
             let loaded = match known {
                 Some(baseline) => crate::versioned::take_delete_baseline(baseline, S::row_deleted),
@@ -375,6 +375,7 @@ where
                 },
                 crate::versioned::LoadedBaseline::Cold(row) => (None, row.into_row()),
             };
+            let _guard = self.begin_guard([&fields]);
             let entity = S::make_row(scope, version, true, fields);
             let row_key = S::make_row_id(scope, version);
             let failed = format!("Failed to delete {} table row", S::LABEL);
@@ -451,6 +452,12 @@ where
         if items.is_empty() {
             return Ok(applied);
         }
+        let _guard = self.begin_guard(
+            applied
+                .iter()
+                .map(|m| &m.prior)
+                .chain(items.iter().map(|(_, _, entity)| S::row_fields(entity))),
+        );
         self.store.replace_batch_async(items).await.map_err(|error| {
             KalamDbError::InvalidOperation(format!(
                 "Failed to delete {} table rows: {}",
@@ -518,6 +525,12 @@ where
         if items.is_empty() {
             return Ok(applied);
         }
+        let _guard = self.begin_guard(
+            applied
+                .iter()
+                .map(|m| &m.prior)
+                .chain(items.iter().map(|(_, _, entity)| S::row_fields(entity))),
+        );
         self.store.replace_batch_async(items).await.map_err(|error| {
             KalamDbError::InvalidOperation(format!(
                 "Failed to update {} table rows: {}",
@@ -649,7 +662,6 @@ where
             column_count = row_data.values.len()
         );
         async move {
-            let _guard = self.begin_guard();
             let scope = self.storage_user(Some(actor))?;
             ensure_manifest_ready(&self.core, scope, S::PROVIDER_NAME)?;
             crate::utils::datafusion_dml::validate_not_null_with_set(
@@ -657,6 +669,7 @@ where
                 std::slice::from_ref(&row_data),
             )?;
             let predecessor = self.insert_predecessor(Some(actor), &row_data).await?;
+            let _guard = self.begin_guard([&row_data]);
             let entity = S::make_row(scope, version, false, row_data);
             let row_key = S::make_row_id(scope, version);
             let failed = format!("Failed to insert {} table row", S::LABEL);
@@ -704,7 +717,6 @@ where
             update_columns = updates.values.len()
         );
         async move {
-            let _guard = self.begin_guard();
             let scope = self.storage_user(Some(actor))?;
             let pk_name = self.primary_key_field_name();
             let (hot_key, row) = crate::versioned::require_live_row(
@@ -731,6 +743,7 @@ where
                     std::slice::from_ref(&new_fields),
                 )?;
             }
+            let _guard = self.begin_guard([S::row_fields(&row), &new_fields]);
             let entity = S::make_row(scope, version, false, new_fields);
             let row_key = S::make_row_id(scope, version);
             let failed = format!("Failed to update {} table row", S::LABEL);
@@ -781,7 +794,6 @@ where
             pk = pk_value
         );
         async move {
-            let _guard = self.begin_guard();
             let scope = self.storage_user(Some(actor))?;
             let pk_name = self.primary_key_field_name();
             let Some((hot_key, row)) = crate::versioned::optional_live_row(
@@ -795,6 +807,7 @@ where
                 );
                 return Ok(false);
             };
+            let _guard = self.begin_guard([S::row_fields(&row)]);
             let entity = S::make_row(scope, version, true, S::row_fields(&row).clone());
             let row_key = S::make_row_id(scope, version);
             log::debug!(
@@ -847,7 +860,6 @@ where
         if pk_values.is_empty() {
             return Ok(0);
         }
-        let _guard = self.begin_guard();
         let scope = self.storage_user(Some(actor))?;
         let targets = self.load_mutation_targets(Some(actor), pk_values).await?;
         let mut items = Vec::new();
@@ -877,6 +889,7 @@ where
         if items.is_empty() {
             return Ok(0);
         }
+        let _guard = self.begin_guard(items.iter().map(|(_, _, entity)| S::row_fields(entity)));
         let deleted = self.store.replace_batch_returning_async(items).await.map_err(|error| {
             KalamDbError::InvalidOperation(format!(
                 "Failed to delete {} table rows: {error}",
@@ -914,7 +927,6 @@ where
         if direct_moves.is_empty() && direct_updates.is_empty() {
             return Ok(0);
         }
-        let _guard = self.begin_guard();
         let scope = self.storage_user(Some(actor))?;
         let pk_name = self.primary_key_field_name().to_string();
         let schema = self.core.schema_ref();
@@ -1058,6 +1070,19 @@ where
         if items.is_empty() {
             return Ok(0);
         }
+        let _guard = self.begin_guard(
+            items
+                .iter()
+                .flat_map(|(old, _, entity)| {
+                    old.iter().map(|(_, r)| S::row_fields(r)).chain([S::row_fields(entity)])
+                })
+                .chain(notices.iter().filter_map(|notice| match notice {
+                    DirectNotice::Update {
+                        cold_old: Some(row),
+                    } => Some(S::row_fields(row)),
+                    _ => None,
+                })),
+        );
         let committed = self.store.replace_batch_returning_async(items).await.map_err(|error| {
             KalamDbError::InvalidOperation(format!(
                 "Failed to update {} table rows: {error}",

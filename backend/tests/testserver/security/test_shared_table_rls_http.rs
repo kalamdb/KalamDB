@@ -656,9 +656,11 @@ async fn test_rls_unrelated_membership_mutation_fails_closed_without_leak() -> a
         ))
         .await?;
     assert_query_success(&alice_after, "alice post-mutation insert");
-    // Fail-closed is acceptable today (table-wide membership generation). Leaking Bob's row is not.
-    let _ = wait_for_insert_body(&mut alice_sub, "alice-after-mutation", Duration::from_secs(2))
-        .await?;
+    assert!(
+        wait_for_insert_body(&mut alice_sub, "alice-after-mutation", Duration::from_secs(2))
+            .await?,
+        "unrelated roster changes must preserve authorized delivery"
+    );
 
     let _clients = alice_client;
     let _ = server.execute_sql(&format!("DROP SCHEMA IF EXISTS {ns} CASCADE")).await;

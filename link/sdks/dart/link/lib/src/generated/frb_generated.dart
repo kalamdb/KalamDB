@@ -1495,17 +1495,21 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           subscriptionId: dco_decode_String(raw[1]),
           totalRows: dco_decode_i_32(raw[2]),
           schema: dco_decode_list_dart_schema_field(raw[3]),
-          batchNum: dco_decode_i_32(raw[4]),
-          hasMore: dco_decode_bool(raw[5]),
-          status: dco_decode_String(raw[6]),
+          versionDomain: dco_decode_opt_String(raw[4]),
+          lastSeqId: dco_decode_opt_box_autoadd_i_64(raw[5]),
+          batchNum: dco_decode_i_32(raw[6]),
+          hasMore: dco_decode_bool(raw[7]),
+          status: dco_decode_String(raw[8]),
         );
       case 1:
         return DartChangeEvent_InitialDataBatch(
           subscriptionId: dco_decode_String(raw[1]),
           rowsJson: dco_decode_list_String(raw[2]),
-          batchNum: dco_decode_i_32(raw[3]),
-          hasMore: dco_decode_bool(raw[4]),
-          status: dco_decode_String(raw[5]),
+          versionDomain: dco_decode_opt_String(raw[3]),
+          lastSeqId: dco_decode_opt_box_autoadd_i_64(raw[4]),
+          batchNum: dco_decode_i_32(raw[5]),
+          hasMore: dco_decode_bool(raw[6]),
+          status: dco_decode_String(raw[7]),
         );
       case 2:
         return DartChangeEvent_Insert(
@@ -1759,15 +1763,16 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   DartSubscriptionConfig dco_decode_dart_subscription_config(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 6)
-      throw Exception('unexpected arr length: expect 6 but see ${arr.length}');
+    if (arr.length != 7)
+      throw Exception('unexpected arr length: expect 7 but see ${arr.length}');
     return DartSubscriptionConfig(
       sql: dco_decode_String(arr[0]),
       id: dco_decode_opt_String(arr[1]),
       batchSize: dco_decode_opt_box_autoadd_i_32(arr[2]),
       lastRows: dco_decode_opt_box_autoadd_i_32(arr[3]),
       from: dco_decode_opt_box_autoadd_i_64(arr[4]),
-      explicitAck: dco_decode_bool(arr[5]),
+      versionDomain: dco_decode_opt_String(arr[5]),
+      explicitAck: dco_decode_bool(arr[6]),
     );
   }
 
@@ -2227,6 +2232,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         var var_subscriptionId = sse_decode_String(deserializer);
         var var_totalRows = sse_decode_i_32(deserializer);
         var var_schema = sse_decode_list_dart_schema_field(deserializer);
+        var var_versionDomain = sse_decode_opt_String(deserializer);
+        var var_lastSeqId = sse_decode_opt_box_autoadd_i_64(deserializer);
         var var_batchNum = sse_decode_i_32(deserializer);
         var var_hasMore = sse_decode_bool(deserializer);
         var var_status = sse_decode_String(deserializer);
@@ -2234,18 +2241,24 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             subscriptionId: var_subscriptionId,
             totalRows: var_totalRows,
             schema: var_schema,
+            versionDomain: var_versionDomain,
+            lastSeqId: var_lastSeqId,
             batchNum: var_batchNum,
             hasMore: var_hasMore,
             status: var_status);
       case 1:
         var var_subscriptionId = sse_decode_String(deserializer);
         var var_rowsJson = sse_decode_list_String(deserializer);
+        var var_versionDomain = sse_decode_opt_String(deserializer);
+        var var_lastSeqId = sse_decode_opt_box_autoadd_i_64(deserializer);
         var var_batchNum = sse_decode_i_32(deserializer);
         var var_hasMore = sse_decode_bool(deserializer);
         var var_status = sse_decode_String(deserializer);
         return DartChangeEvent_InitialDataBatch(
             subscriptionId: var_subscriptionId,
             rowsJson: var_rowsJson,
+            versionDomain: var_versionDomain,
+            lastSeqId: var_lastSeqId,
             batchNum: var_batchNum,
             hasMore: var_hasMore,
             status: var_status);
@@ -2517,6 +2530,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_batchSize = sse_decode_opt_box_autoadd_i_32(deserializer);
     var var_lastRows = sse_decode_opt_box_autoadd_i_32(deserializer);
     var var_from = sse_decode_opt_box_autoadd_i_64(deserializer);
+    var var_versionDomain = sse_decode_opt_String(deserializer);
     var var_explicitAck = sse_decode_bool(deserializer);
     return DartSubscriptionConfig(
         sql: var_sql,
@@ -2524,6 +2538,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         batchSize: var_batchSize,
         lastRows: var_lastRows,
         from: var_from,
+        versionDomain: var_versionDomain,
         explicitAck: var_explicitAck);
   }
 
@@ -3114,6 +3129,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           subscriptionId: final subscriptionId,
           totalRows: final totalRows,
           schema: final schema,
+          versionDomain: final versionDomain,
+          lastSeqId: final lastSeqId,
           batchNum: final batchNum,
           hasMore: final hasMore,
           status: final status
@@ -3122,12 +3139,16 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         sse_encode_String(subscriptionId, serializer);
         sse_encode_i_32(totalRows, serializer);
         sse_encode_list_dart_schema_field(schema, serializer);
+        sse_encode_opt_String(versionDomain, serializer);
+        sse_encode_opt_box_autoadd_i_64(lastSeqId, serializer);
         sse_encode_i_32(batchNum, serializer);
         sse_encode_bool(hasMore, serializer);
         sse_encode_String(status, serializer);
       case DartChangeEvent_InitialDataBatch(
           subscriptionId: final subscriptionId,
           rowsJson: final rowsJson,
+          versionDomain: final versionDomain,
+          lastSeqId: final lastSeqId,
           batchNum: final batchNum,
           hasMore: final hasMore,
           status: final status
@@ -3135,6 +3156,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         sse_encode_i_32(1, serializer);
         sse_encode_String(subscriptionId, serializer);
         sse_encode_list_String(rowsJson, serializer);
+        sse_encode_opt_String(versionDomain, serializer);
+        sse_encode_opt_box_autoadd_i_64(lastSeqId, serializer);
         sse_encode_i_32(batchNum, serializer);
         sse_encode_bool(hasMore, serializer);
         sse_encode_String(status, serializer);
@@ -3354,6 +3377,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_opt_box_autoadd_i_32(self.batchSize, serializer);
     sse_encode_opt_box_autoadd_i_32(self.lastRows, serializer);
     sse_encode_opt_box_autoadd_i_64(self.from, serializer);
+    sse_encode_opt_String(self.versionDomain, serializer);
     sse_encode_bool(self.explicitAck, serializer);
   }
 

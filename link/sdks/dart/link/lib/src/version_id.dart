@@ -16,10 +16,29 @@ class VersionId implements Comparable<VersionId> {
   // --------------------------------------------------------------------
 
   /// Create a [VersionId] from a raw [int] value.
-  const VersionId(this.value);
+  const VersionId(this.value, {this.versionDomain});
+
+  /// Opaque history identity for acknowledged subscription cursors.
+  /// Numeric row versions continue to serialize as decimal strings.
+  final String? versionDomain;
+
+  /// Persist both parts atomically. Numeric-only legacy checkpoints remain readable.
+  String encodeCheckpoint() =>
+      versionDomain == null ? toString() : '$value:$versionDomain';
+
+  factory VersionId.parseCheckpoint(String stored) {
+    final separator = stored.indexOf(':');
+    if (separator < 0) return VersionId.parse(stored);
+    final domain = stored.substring(separator + 1);
+    if (domain.isEmpty) throw const FormatException('Missing version domain');
+    return VersionId(int.parse(stored.substring(0, separator)),
+        versionDomain: domain);
+  }
 
   /// Create a [VersionId] with value zero (useful for "start from beginning").
-  const VersionId.zero() : value = 0;
+  const VersionId.zero()
+      : value = 0,
+        versionDomain = null;
 
   /// Parse a [VersionId] from a decimal string, [int], [BigInt], or [double].
   ///

@@ -43,6 +43,11 @@ fn not_shared() -> KalamDbError {
 }
 
 impl KalamTableProvider {
+    /// Keep new RLS binds outside the gap between planning and committing shared writes.
+    pub fn shared_commit_fence(&self) -> Option<kalamdb_rls::AuthorizationMutationGuard> {
+        self.as_shared().map(|provider| provider.authorization.begin_commit())
+    }
+
     pub fn user(core: Arc<TableProviderCore>, store: Arc<UserTableIndexedStore>) -> Self {
         Self::from_user(UserTableProvider::new(core, store))
     }

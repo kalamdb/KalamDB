@@ -2025,6 +2025,8 @@ impl SseDecode for crate::models::DartChangeEvent {
                 let mut var_totalRows = <i32>::sse_decode(deserializer);
                 let mut var_schema =
                     <Vec<crate::models::DartSchemaField>>::sse_decode(deserializer);
+                let mut var_versionDomain = <Option<String>>::sse_decode(deserializer);
+                let mut var_lastSeqId = <Option<i64>>::sse_decode(deserializer);
                 let mut var_batchNum = <i32>::sse_decode(deserializer);
                 let mut var_hasMore = <bool>::sse_decode(deserializer);
                 let mut var_status = <String>::sse_decode(deserializer);
@@ -2032,6 +2034,8 @@ impl SseDecode for crate::models::DartChangeEvent {
                     subscription_id: var_subscriptionId,
                     total_rows: var_totalRows,
                     schema: var_schema,
+                    version_domain: var_versionDomain,
+                    last_seq_id: var_lastSeqId,
                     batch_num: var_batchNum,
                     has_more: var_hasMore,
                     status: var_status,
@@ -2040,12 +2044,16 @@ impl SseDecode for crate::models::DartChangeEvent {
             1 => {
                 let mut var_subscriptionId = <String>::sse_decode(deserializer);
                 let mut var_rowsJson = <Vec<String>>::sse_decode(deserializer);
+                let mut var_versionDomain = <Option<String>>::sse_decode(deserializer);
+                let mut var_lastSeqId = <Option<i64>>::sse_decode(deserializer);
                 let mut var_batchNum = <i32>::sse_decode(deserializer);
                 let mut var_hasMore = <bool>::sse_decode(deserializer);
                 let mut var_status = <String>::sse_decode(deserializer);
                 return crate::models::DartChangeEvent::InitialDataBatch {
                     subscription_id: var_subscriptionId,
                     rows_json: var_rowsJson,
+                    version_domain: var_versionDomain,
+                    last_seq_id: var_lastSeqId,
                     batch_num: var_batchNum,
                     has_more: var_hasMore,
                     status: var_status,
@@ -2375,6 +2383,7 @@ impl SseDecode for crate::models::DartSubscriptionConfig {
         let mut var_batchSize = <Option<i32>>::sse_decode(deserializer);
         let mut var_lastRows = <Option<i32>>::sse_decode(deserializer);
         let mut var_from = <Option<i64>>::sse_decode(deserializer);
+        let mut var_versionDomain = <Option<String>>::sse_decode(deserializer);
         let mut var_explicitAck = <bool>::sse_decode(deserializer);
         return crate::models::DartSubscriptionConfig {
             sql: var_sql,
@@ -2382,6 +2391,7 @@ impl SseDecode for crate::models::DartSubscriptionConfig {
             batch_size: var_batchSize,
             last_rows: var_lastRows,
             from: var_from,
+            version_domain: var_versionDomain,
             explicit_ack: var_explicitAck,
         };
     }
@@ -2867,6 +2877,8 @@ impl flutter_rust_bridge::IntoDart for crate::models::DartChangeEvent {
                 subscription_id,
                 total_rows,
                 schema,
+                version_domain,
+                last_seq_id,
                 batch_num,
                 has_more,
                 status,
@@ -2875,6 +2887,8 @@ impl flutter_rust_bridge::IntoDart for crate::models::DartChangeEvent {
                 subscription_id.into_into_dart().into_dart(),
                 total_rows.into_into_dart().into_dart(),
                 schema.into_into_dart().into_dart(),
+                version_domain.into_into_dart().into_dart(),
+                last_seq_id.into_into_dart().into_dart(),
                 batch_num.into_into_dart().into_dart(),
                 has_more.into_into_dart().into_dart(),
                 status.into_into_dart().into_dart(),
@@ -2883,6 +2897,8 @@ impl flutter_rust_bridge::IntoDart for crate::models::DartChangeEvent {
             crate::models::DartChangeEvent::InitialDataBatch {
                 subscription_id,
                 rows_json,
+                version_domain,
+                last_seq_id,
                 batch_num,
                 has_more,
                 status,
@@ -2890,6 +2906,8 @@ impl flutter_rust_bridge::IntoDart for crate::models::DartChangeEvent {
                 1.into_dart(),
                 subscription_id.into_into_dart().into_dart(),
                 rows_json.into_into_dart().into_dart(),
+                version_domain.into_into_dart().into_dart(),
+                last_seq_id.into_into_dart().into_dart(),
                 batch_num.into_into_dart().into_dart(),
                 has_more.into_into_dart().into_dart(),
                 status.into_into_dart().into_dart(),
@@ -3324,6 +3342,7 @@ impl flutter_rust_bridge::IntoDart for crate::models::DartSubscriptionConfig {
             self.batch_size.into_into_dart().into_dart(),
             self.last_rows.into_into_dart().into_dart(),
             self.from.into_into_dart().into_dart(),
+            self.version_domain.into_into_dart().into_dart(),
             self.explicit_ack.into_into_dart().into_dart(),
         ]
         .into_dart()
@@ -3493,6 +3512,8 @@ impl SseEncode for crate::models::DartChangeEvent {
                 subscription_id,
                 total_rows,
                 schema,
+                version_domain,
+                last_seq_id,
                 batch_num,
                 has_more,
                 status,
@@ -3501,6 +3522,8 @@ impl SseEncode for crate::models::DartChangeEvent {
                 <String>::sse_encode(subscription_id, serializer);
                 <i32>::sse_encode(total_rows, serializer);
                 <Vec<crate::models::DartSchemaField>>::sse_encode(schema, serializer);
+                <Option<String>>::sse_encode(version_domain, serializer);
+                <Option<i64>>::sse_encode(last_seq_id, serializer);
                 <i32>::sse_encode(batch_num, serializer);
                 <bool>::sse_encode(has_more, serializer);
                 <String>::sse_encode(status, serializer);
@@ -3508,6 +3531,8 @@ impl SseEncode for crate::models::DartChangeEvent {
             crate::models::DartChangeEvent::InitialDataBatch {
                 subscription_id,
                 rows_json,
+                version_domain,
+                last_seq_id,
                 batch_num,
                 has_more,
                 status,
@@ -3515,6 +3540,8 @@ impl SseEncode for crate::models::DartChangeEvent {
                 <i32>::sse_encode(1, serializer);
                 <String>::sse_encode(subscription_id, serializer);
                 <Vec<String>>::sse_encode(rows_json, serializer);
+                <Option<String>>::sse_encode(version_domain, serializer);
+                <Option<i64>>::sse_encode(last_seq_id, serializer);
                 <i32>::sse_encode(batch_num, serializer);
                 <bool>::sse_encode(has_more, serializer);
                 <String>::sse_encode(status, serializer);
@@ -3769,6 +3796,7 @@ impl SseEncode for crate::models::DartSubscriptionConfig {
         <Option<i32>>::sse_encode(self.batch_size, serializer);
         <Option<i32>>::sse_encode(self.last_rows, serializer);
         <Option<i64>>::sse_encode(self.from, serializer);
+        <Option<String>>::sse_encode(self.version_domain, serializer);
         <bool>::sse_encode(self.explicit_ack, serializer);
     }
 }

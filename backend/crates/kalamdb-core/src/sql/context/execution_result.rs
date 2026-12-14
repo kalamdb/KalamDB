@@ -1,9 +1,6 @@
-use std::sync::Arc;
-
 use arrow::{array::RecordBatch, datatypes::SchemaRef};
 use kalamdb_commons::{
-    conversions::arrow_json_conversion::json_rows_to_arrow_batch, models::rows::Row, MemoryClass,
-    MemoryLedger, Reservation,
+    conversions::arrow_json_conversion::json_rows_to_arrow_batch, models::rows::Row,
 };
 
 use super::query_stream::QueryBatchStream;
@@ -140,11 +137,6 @@ impl ExecutionResult {
         matches!(self, ExecutionResult::ScalarRows { .. })
     }
 
-    /// True when wire or HTTP should pull batches from a live stream.
-    pub fn is_streaming_rows(&self) -> bool {
-        matches!(self, ExecutionResult::StreamingRows { .. })
-    }
-
     /// Drain [`ExecutionResult::StreamingRows`] into [`ExecutionResult::Rows`].
     pub async fn into_materialized_rows(self) -> Result<Self, String> {
         match self {
@@ -157,31 +149,6 @@ impl ExecutionResult {
                 })
             },
             other => Ok(other),
-        }
-    }
-
-    /// Like [`Self::into_materialized_rows`], charging [`MemoryClass::ScanBatch`].
-    ///
-    /// Drop the reservation after the caller finishes with the batches so
-    /// logical live bytes return to baseline.
-    pub async fn into_materialized_rows_accounted(
-        self,
-        ledger: &Arc<MemoryLedger>,
-    ) -> Result<(Self, Reservation), String> {
-        match self {
-            ExecutionResult::StreamingRows { stream } => {
-                let (batches, schema, reservation) = stream.collect_accounted(ledger).await?;
-                let row_count = batches.iter().map(RecordBatch::num_rows).sum();
-                Ok((
-                    ExecutionResult::Rows {
-                        batches,
-                        row_count,
-                        schema: Some(schema),
-                    },
-                    reservation,
-                ))
-            },
-            other => Ok((other, Reservation::adopt(ledger, MemoryClass::ScanBatch, 0))),
         }
     }
 

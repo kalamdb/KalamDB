@@ -435,7 +435,7 @@ final class KalamSyncStore {
     return KalamCheckpoint(
       accountKey: stored.accountKey,
       subscriptionId: stored.subscriptionId,
-      seq: VersionId.parse(stored.seq),
+      seq: VersionId.parseCheckpoint(stored.seq),
       updatedAt: stored.updatedAt.toUtc(),
     );
   }
@@ -469,6 +469,13 @@ final class KalamSyncStore {
         accountKey: accountKey,
         subscriptionId: subscriptionId,
       );
+      if (current != null &&
+          current.seq.versionDomain != null &&
+          current.seq.versionDomain != seq.versionDomain) {
+        throw StateError(
+          'Checkpoint domain changed. Reconcile the replica before resuming.',
+        );
+      }
       if (current != null && current.seq >= seq) return false;
 
       await apply(current);
@@ -479,7 +486,7 @@ final class KalamSyncStore {
             KalamCheckpointsCompanion.insert(
               accountKey: accountKey,
               subscriptionId: subscriptionId,
-              seq: seq.toString(),
+              seq: seq.encodeCheckpoint(),
               updatedAt: now,
             ),
           );
@@ -505,7 +512,7 @@ final class KalamSyncStore {
             KalamCheckpointsCompanion.insert(
               accountKey: accountKey,
               subscriptionId: subscriptionId,
-              seq: seq.toString(),
+              seq: seq.encodeCheckpoint(),
               updatedAt: _clock(),
             ),
           );

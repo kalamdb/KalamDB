@@ -765,7 +765,7 @@ pub async fn dart_live_events_subscribe(
     config: Option<DartSubscriptionConfig>,
 ) -> anyhow::Result<DartLiveEventsSubscription> {
     let sub = if let Some(cfg) = config {
-        let mut native_cfg = cfg.into_native();
+        let mut native_cfg = cfg.into_native()?;
         native_cfg.sql = sql;
         client.inner.live_events_with_config(native_cfg).await?
     } else {
@@ -833,7 +833,7 @@ pub async fn dart_live_subscribe(
         })
         .into_native();
     let sub = if let Some(cfg) = config {
-        let mut native_cfg = cfg.into_native();
+        let mut native_cfg = cfg.into_native()?;
         native_cfg.sql = sql;
         client.inner.live_with_config(native_cfg, native_live_config).await?
     } else {

@@ -45,7 +45,7 @@ pub(crate) struct SharedScanContext {
 
 pub(crate) trait MutationGuard {
     type Guard: Send;
-    fn begin_guard(&self) -> Self::Guard;
+    fn begin_guard<'a>(&self, rows: impl IntoIterator<Item = &'a Row>) -> Self::Guard;
 }
 
 pub(crate) trait TableScope: Clone + Send + Sync + 'static {

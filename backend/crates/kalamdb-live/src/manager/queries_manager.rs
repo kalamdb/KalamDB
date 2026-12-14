@@ -294,7 +294,7 @@ impl LiveQueryManager {
                 )
             })?;
             let (authorization, live_route) = binder.bind(&table_id, &user_id, user_role).await?;
-            (Some(authorization), live_route)
+            (Some(authorization), live_route.filtered(filter_expr.as_ref()))
         } else {
             (None, LiveRoute::Broadcast)
         };

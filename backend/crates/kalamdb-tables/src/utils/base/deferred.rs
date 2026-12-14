@@ -94,6 +94,48 @@ where
         Ok(true)
     }
 
+    async fn authorized_pk_candidates(
+        &self,
+        _ctx: &Self::ScanContext,
+    ) -> Result<Option<Vec<ScalarValue>>, KalamDbError> {
+        Ok(None)
+    }
+
+    /// Fetch bounded membership keys directly from hot storage. If any winner
+    /// needs a cold read or an older snapshot, use the normal MVCC plan for all keys.
+    async fn try_membership_rows(
+        &self,
+        ctx: &Self::ScanContext,
+        filter: Option<&Expr>,
+    ) -> Result<Option<Vec<(K, V)>>, KalamDbError> {
+        if !self.requires_row_authorization(ctx)
+            || filter.is_some_and(|e| {
+                filter_uses_deleted_column(e) || extract_seq_bounds_from_filter(e).0.is_some()
+            })
+        {
+            return Ok(None);
+        }
+        let Some(keys) = self.authorized_pk_candidates(ctx).await? else {
+            return Ok(None);
+        };
+        let snapshot = self.scan_snapshot_commit_seq(ctx);
+        let mut rows = Vec::with_capacity(keys.len());
+        for key in keys {
+            let Some((id, row)) = self.scan_latest_hot_pk_entry(ctx, &key, None).await? else {
+                return Ok(None);
+            };
+            if snapshot.is_some_and(|bound| {
+                VersionId::try_from_i64(row.version_value()).map_or(true, |v| v > bound)
+            }) {
+                return Ok(None);
+            }
+            if !row.deleted_flag() {
+                rows.push((id, row));
+            }
+        }
+        self.authorize_resolved_rows(ctx, rows).await.map(Some)
+    }
+
     /// When false, resolved MVCC winners are returned without per-row RLS work.
     fn requires_row_authorization(&self, _scan_context: &Self::ScanContext) -> bool {
         true
@@ -247,6 +289,16 @@ where
         {
             let count = self.count_rows_with_context(scan_context).await?;
             return Ok(DeferredBatchOutput::new(build_count_only_batch(count)?));
+        }
+
+        if unanswered_pk.is_none()
+            && !include_diagnostics
+            && self.can_try_pk_fast_path(scan_context)
+        {
+            if let Some(rows) = self.try_membership_rows(scan_context, filter).await? {
+                let batch = rows_to_arrow_batch(&schema, rows, projection, |_, _| {})?;
+                return Ok(DeferredBatchOutput::new(batch));
+            }
         }
 
         let (since_seq, _until_seq) = if let Some(expr) = filter {
@@ -407,6 +459,15 @@ where
             && is_count_only_projection(projection, filter)
         {
             return Ok(None);
+        }
+
+        if unanswered_pk.is_none()
+            && !include_diagnostics
+            && self.can_try_pk_fast_path(scan_context)
+        {
+            if let Some(rows) = self.try_membership_rows(scan_context, filter).await? {
+                return materialize_scan_rows(&schema, rows, projection, |_, _| {}).map(Some);
+            }
         }
 
         let (since_seq, _until_seq) = if let Some(expr) = filter {
