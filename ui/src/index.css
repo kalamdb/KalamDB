@@ -202,6 +202,7 @@
     --kdb-violet: oklch(72% 0.15 300);
     --kdb-violet-strong: oklch(80% 0.13 300);
     --kdb-violet-soft: oklch(27% 0.04 300);
+  }
 
   /* Pins the light palette on a subtree even when the root is dark. The auth
      screens use it because their artwork is drawn for a light canvas; keeping
