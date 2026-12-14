@@ -141,6 +141,11 @@ function buildDecimalMetricItem(
   };
 }
 
+function buildTicker(value: string | undefined, decimals: number, suffix = ""): HeroMetric["ticker"] {
+  const numeric = parseNumber(value);
+  return Math.abs(numeric) < 1000 ? { value: numeric, decimals, suffix } : undefined;
+}
+
 function compactDashboardSamples(samples: DashboardMetricSample[]): DashboardMetricSample[] {
   const now = Date.now();
   const buckets = new Map<string, DashboardMetricSample>();
@@ -332,6 +337,7 @@ export default function Dashboard() {
     {
       label: "Avg Latency",
       icon: Timer,
+      ticker: buildTicker(currentStats.avg_query_latency_ms, 2, " ms"),
       value: buildDecimalMetricItem("", currentStats.avg_query_latency_ms, 2, " ms").value,
       detail: "Mean SQL duration",
       delta: percentDelta(latencySeries),
@@ -340,6 +346,7 @@ export default function Dashboard() {
     {
       label: "Throughput",
       icon: Gauge,
+      ticker: buildTicker(currentStats.queries_per_second, 2, " QPS"),
       value: `${buildDecimalMetricItem("", currentStats.queries_per_second).value} QPS`,
       detail: "Queries per second",
       delta: percentDelta(throughputSeries),
@@ -347,6 +354,7 @@ export default function Dashboard() {
     {
       label: "Active Connections",
       icon: Plug,
+      ticker: buildTicker(currentStats.active_connections, 0),
       value: connections.toLocaleString(),
       denominator: `/ ${peakConnections.toLocaleString()}`,
       progress: { percent: connectionPercent, label: `${Math.round(connectionPercent)}%` },
@@ -364,6 +372,7 @@ export default function Dashboard() {
           <div className="flex flex-wrap items-center gap-2">
             <Button
               variant="outline"
+              className="bg-[var(--kdb-surface)] shadow-xs"
               onClick={() => {
                 navigate("/sql", {
                   state: {
@@ -389,6 +398,7 @@ export default function Dashboard() {
             </Select>
             <Button
               variant="outline"
+              className="bg-[var(--kdb-surface)] shadow-xs"
               onClick={() => void handleRefresh()}
               disabled={isLoading || isStorageHealthLoading}
             >

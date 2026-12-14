@@ -1,5 +1,6 @@
 import { ArrowDown, ArrowUp, type LucideIcon } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
+import { NumberTicker } from "@/components/ui/number-ticker";
 import { Progress } from "@/components/ui/progress";
 import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/utils";
@@ -9,6 +10,7 @@ export interface HeroMetric {
   label: string;
   value: string;
   icon: LucideIcon;
+  ticker?: { value: number; decimals: number; suffix: string };
   detail?: string;
   denominator?: string;
   delta?: number | null;
@@ -58,7 +60,18 @@ export function HeroMetricStrip({ metrics, isLoading }: HeroMetricStripProps) {
           ) : (
             <div className="mt-1 flex h-5 items-center gap-2">
               <p className={cn("shrink-0 text-lg font-semibold leading-none", NUMERIC)}>
-                {metric.value}
+                {metric.ticker ? (
+                  <>
+                    <NumberTicker
+                      value={metric.ticker.value}
+                      decimalPlaces={metric.ticker.decimals}
+                      className="tracking-tight text-foreground dark:text-foreground"
+                    />
+                    {metric.ticker.suffix}
+                  </>
+                ) : (
+                  metric.value
+                )}
                 {metric.denominator && (
                   <span className="ml-1 text-xs font-medium text-muted-foreground">
                     {metric.denominator}

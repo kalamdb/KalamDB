@@ -169,6 +169,7 @@
   
   /* Accent tokens scoped to the dashboard surface only. */
   [data-dashboard] {
+    --radius-md: 0.375rem;
     --kdb-accent: oklch(62% 0.13 157);
     --kdb-accent-strong: oklch(52% 0.13 157);
     --kdb-accent-soft: oklch(96.5% 0.025 157);
@@ -176,7 +177,7 @@
     --kdb-accent-deep: oklch(38% 0.09 183);
     --kdb-grid: oklch(93% 0 0);
     --kdb-track: oklch(92% 0 0);
-    --kdb-page: oklch(98.4% 0.006 157);
+    --kdb-page: oklch(99% 0.001 157);
     --kdb-surface: oklch(100% 0 0);
     --kdb-strip: oklch(98.8% 0.004 157);
     --kdb-series-memory: oklch(60% 0.16 300);

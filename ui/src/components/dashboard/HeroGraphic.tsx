@@ -1,5 +1,8 @@
+import { useRef, type RefObject } from "react";
+import { useReducedMotion } from "motion/react";
 import { Radio, Share2, SquareTerminal, Braces, type LucideIcon } from "lucide-react";
 import { NavLink } from "react-router-dom";
+import { AnimatedBeam } from "@/components/ui/animated-beam";
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
 
@@ -19,12 +22,50 @@ const HERO_LINKS: HeroLink[] = [
   { name: "Save result", href: "/functions", icon: Braces, position: "left-[360px] top-[154px]" },
 ];
 
-const ARROWS = [
-  "M12,114 H126 M120,109 L126,114 L120,119",
-  "M276,58 H448 M442,53 L448,58 L442,63",
-  "M276,114 H448 M442,109 L448,114 L442,119",
-  "M448,138 H276 M282,133 L276,138 L282,143",
+interface Arrow {
+  y: number;
+  left: number;
+  right: number;
+  reverse?: boolean;
+  delay: number;
+}
+
+const ARROWS: Arrow[] = [
+  { y: 114, left: 12, right: 126, delay: 0 },
+  { y: 58, left: 276, right: 448, delay: 0.8 },
+  { y: 114, left: 276, right: 448, delay: 1.6 },
+  { y: 138, left: 276, right: 448, reverse: true, delay: 2.4 },
 ];
+
+function arrowPath({ y, left, right, reverse }: Arrow) {
+  return reverse
+    ? `M${right},${y} H${left} M${left + 6},${y - 5} L${left},${y} L${left + 6},${y + 5}`
+    : `M${left},${y} H${right} M${right - 6},${y - 5} L${right},${y} L${right - 6},${y + 5}`;
+}
+
+function ArrowBeam({ arrow, containerRef }: { arrow: Arrow; containerRef: RefObject<HTMLDivElement | null> }) {
+  const fromRef = useRef<HTMLSpanElement>(null);
+  const toRef = useRef<HTMLSpanElement>(null);
+
+  return (
+    <>
+      <span ref={fromRef} className="absolute size-0" style={{ left: arrow.left, top: arrow.y }} />
+      <span ref={toRef} className="absolute size-0" style={{ left: arrow.right, top: arrow.y }} />
+      <AnimatedBeam
+        containerRef={containerRef}
+        fromRef={fromRef}
+        toRef={toRef}
+        reverse={arrow.reverse}
+        delay={arrow.delay}
+        duration={4}
+        pathWidth={2.5}
+        pathOpacity={0}
+        gradientStartColor="var(--color-brand-accent)"
+        gradientStopColor="var(--color-brand-accent)"
+      />
+    </>
+  );
+}
 
 function HeroLinkBadge({ link, className }: { link: HeroLink; className?: string }) {
   return (
@@ -55,8 +96,11 @@ export function HeroLinks({ className }: { className?: string }) {
 }
 
 export function HeroGraphic({ className }: { className?: string }) {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const reduceMotion = useReducedMotion();
+
   return (
-    <div className={cn("relative h-[188px] w-[460px]", className)}>
+    <div ref={containerRef} className={cn("relative h-[188px] w-[460px]", className)}>
       <svg
         viewBox="0 0 460 188"
         className="absolute inset-0 size-full"
@@ -67,10 +111,14 @@ export function HeroGraphic({ className }: { className?: string }) {
         strokeLinejoin="round"
         aria-hidden
       >
-        {ARROWS.map((path) => (
-          <path key={path} d={path} />
+        {ARROWS.map((arrow) => (
+          <path key={`${arrow.left}-${arrow.y}`} d={arrowPath(arrow)} />
         ))}
       </svg>
+      {!reduceMotion &&
+        ARROWS.map((arrow) => (
+          <ArrowBeam key={`${arrow.left}-${arrow.y}`} arrow={arrow} containerRef={containerRef} />
+        ))}
       <img
         src={stackUrl}
         alt="KalamDB serves SQL tables, live queries and durable topics from one engine"

@@ -54,7 +54,7 @@ export function DashboardHero({
             {version && (
               <Badge
                 variant="secondary"
-                className="bg-[var(--kdb-accent-soft)] text-[var(--kdb-accent-strong)]"
+                className="border-[var(--kdb-accent-line)] bg-[var(--kdb-accent-soft)] text-[var(--kdb-accent-strong)]"
               >
                 <BadgeCheck data-icon="inline-start" />
                 {version}
@@ -78,7 +78,7 @@ export function DashboardHero({
                   SQL Studio
                 </NavLink>
               </Button>
-              <Button asChild variant="outline">
+              <Button asChild variant="outline" className="bg-[var(--kdb-surface)] shadow-xs">
                 <NavLink to="/sql">
                   <Table2 data-icon="inline-start" />
                   Browse Tables
