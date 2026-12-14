@@ -2045,11 +2045,12 @@ async fn apply_alter_data_migrations(
                             )
                             .map_err(KalamDbError::InvalidOperation)?
                         {
+                            reject_null_default_for_not_null(&domain_default, new_field)?;
                             let json_val = kalamdb_commons::conversions::scalar_to_json_for_column(
                                 &domain_default,
                                 &new_def.columns[col_idx].data_type(),
                             )
-                            .unwrap_or(serde_json::Value::Null);
+                            .map_err(KalamDbError::InvalidOperation)?;
                             new_def.columns[col_idx].missing_default =
                                 Some(ColumnDefault::Literal(json_val));
                         } else if table_has_live_rows(app_context, table_id, prev_def)? {
@@ -2063,9 +2064,10 @@ async fn apply_alter_data_migrations(
                 },
                 ColumnDefault::Literal(json_val) => {
                     let scalar = kalamdb_commons::conversions::json_value_to_scalar(json_val);
-                    let _coerced =
+                    let coerced =
                         kalamdb_commons::conversions::coerce_scalar_to_field(scalar, new_field)
                             .map_err(KalamDbError::InvalidOperation)?;
+                    reject_null_default_for_not_null(&coerced, new_field)?;
                     new_def.columns[col_idx].missing_default =
                         Some(ColumnDefault::Literal(json_val.clone()));
                 },
@@ -2077,6 +2079,7 @@ async fn apply_alter_data_migrations(
                         let coerced =
                             kalamdb_commons::conversions::coerce_scalar_to_field(scalar, new_field)
                                 .map_err(KalamDbError::InvalidOperation)?;
+                        reject_null_default_for_not_null(&coerced, new_field)?;
                         let json_val = kalamdb_commons::conversions::scalar_to_json_for_column(
                             &coerced,
                             &new_def.columns[col_idx].data_type(),
@@ -2183,6 +2186,21 @@ async fn apply_alter_data_migrations(
         _ => {},
     }
 
+    Ok(())
+}
+
+/// Existing rows read an added column through its stored default, so a null
+/// default would surface nulls in a NOT NULL column.
+fn reject_null_default_for_not_null(
+    default: &ScalarValue,
+    field: &datafusion::arrow::datatypes::Field,
+) -> Result<(), KalamDbError> {
+    if default.is_null() && !field.is_nullable() {
+        return Err(KalamDbError::InvalidOperation(format!(
+            "column \"{}\" is NOT NULL but its default is null",
+            field.name()
+        )));
+    }
     Ok(())
 }
 
