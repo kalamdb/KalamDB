@@ -111,7 +111,12 @@ pub(crate) fn load_tls_acceptor(
         ));
     }
     let key = PrivateKeyDer::from_pem_file(key_path).map_err(invalid_tls_config)?;
-    let mut server_config = rustls::ServerConfig::builder()
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+    let mut server_config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("rustls default protocol versions must be supported")
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .map_err(invalid_tls_config)?;

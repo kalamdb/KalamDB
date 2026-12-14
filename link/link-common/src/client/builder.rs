@@ -65,7 +65,12 @@ pub(crate) fn shared_rustls_client_config() -> rustls::ClientConfig {
                     log::info!("[CLIENT] Loaded {added} Android system CA certificates");
                 }
             }
-            let mut config = rustls::ClientConfig::builder()
+            let provider = rustls::crypto::CryptoProvider::get_default()
+                .cloned()
+                .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+            let mut config = rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .expect("rustls default protocol versions must be supported")
                 .with_root_certificates(roots)
                 .with_no_client_auth();
             // reqwest does not set ALPN when TLS is preconfigured.
