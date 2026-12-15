@@ -468,6 +468,13 @@ fn build_shared_table_definition(table_id: &TableId) -> Arc<TableDefinition> {
 }
 
 fn build_stream_table_definition(table_id: &TableId) -> Arc<TableDefinition> {
+    build_stream_table_definition_with_pk(table_id, KalamDataType::Text)
+}
+
+fn build_stream_table_definition_with_pk(
+    table_id: &TableId,
+    pk_type: KalamDataType,
+) -> Arc<TableDefinition> {
     Arc::new(
         TableDefinition::new(
             table_id.namespace_id().clone(),
@@ -478,7 +485,7 @@ fn build_stream_table_definition(table_id: &TableId) -> Arc<TableDefinition> {
                     1,
                     "event_id".to_string(),
                     1,
-                    KalamDataType::Text,
+                    pk_type,
                     false,
                     true,
                     false,
@@ -598,6 +605,92 @@ async fn stream_provider_scan_uses_deferred_batch_exec_and_returns_rows() {
         "stream hot-only scan",
     )
     .await;
+}
+
+#[tokio::test]
+async fn stream_provider_delete_matches_every_primary_key_type() {
+    let uuid = |byte: u8| ScalarValue::FixedSizeBinary(16, Some(vec![byte; 16]));
+    let text = |value: &str| ScalarValue::Utf8(Some(value.to_string()));
+    let cases = [
+        (KalamDataType::Text, text("a"), text("b")),
+        (KalamDataType::BigInt, ScalarValue::Int64(Some(1)), ScalarValue::Int64(Some(2))),
+        (KalamDataType::Int, ScalarValue::Int32(Some(1)), ScalarValue::Int32(Some(2))),
+        (
+            KalamDataType::SmallInt,
+            ScalarValue::Int16(Some(1)),
+            ScalarValue::Int16(Some(2)),
+        ),
+        (
+            KalamDataType::Boolean,
+            ScalarValue::Boolean(Some(true)),
+            ScalarValue::Boolean(Some(false)),
+        ),
+        (KalamDataType::Uuid, uuid(1), uuid(2)),
+    ];
+
+    for storage_mode in [StreamTableStorageMode::Memory, StreamTableStorageMode::File] {
+        for (pk_type, dropped_pk, kept_pk) in cases.clone() {
+            let case = format!("{pk_type:?} in {storage_mode:?} mode");
+            let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+            let table_id = TableId::new(SchemaId::new("app"), TableName::new("events_delete"));
+            let table_def = build_stream_table_definition_with_pk(&table_id, pk_type);
+            let services = build_services(Arc::clone(&table_def), backend);
+            let store = Arc::new(new_stream_table_store(
+                &table_id,
+                StreamTableStoreConfig {
+                    base_dir: services._temp_dir.path().join("streams").join("events_delete"),
+                    max_rows_per_user: 64,
+                    shard_router: ShardRouter::default_config(),
+                    ttl_seconds: Some(3_600),
+                    storage_mode,
+                },
+                storage_schema_for_table(&table_def).expect("stream storage schema"),
+            ));
+            let provider = StreamTableEngine::new(
+                Arc::new(TableProviderCore::new(
+                    table_def,
+                    Arc::clone(&services.services),
+                    "event_id".to_string(),
+                    Arc::clone(&services.schema),
+                    HashMap::new(),
+                )),
+                store,
+                Some(3_600),
+            );
+
+            let user_id = UserId::new("stream-owner");
+            provider
+                .insert_batch(
+                    &user_id,
+                    vec![
+                        row(vec![("event_id", dropped_pk), ("payload", text("drop"))]),
+                        row(vec![("event_id", kept_pk), ("payload", text("keep"))]),
+                    ],
+                    &[VersionId::from(1_i64), VersionId::from(2_i64)],
+                )
+                .await
+                .unwrap_or_else(|error| panic!("seed {case}: {error}"));
+
+            let state = session_with_user(&user_id).state();
+            let delete = provider
+                .delete_from(&state, vec![col("payload").eq(lit("drop"))])
+                .await
+                .unwrap_or_else(|error| panic!("delete {case}: {error}"));
+            collect(delete, state.task_ctx()).await.expect("collect delete result");
+
+            let plan = provider.scan(&state, None, &[], None).await.expect("build stream scan");
+            let batches = collect(plan, state.task_ctx()).await.expect("collect stream rows");
+            let payloads: Vec<String> = batches
+                .iter()
+                .flat_map(|batch| {
+                    let column = batch.column_by_name("payload").expect("payload column");
+                    let values = column.as_any().downcast_ref::<StringArray>().expect("utf8");
+                    values.iter().flatten().map(str::to_string).collect::<Vec<_>>()
+                })
+                .collect();
+            assert_eq!(payloads, ["keep"], "{case}");
+        }
+    }
 }
 
 #[tokio::test]

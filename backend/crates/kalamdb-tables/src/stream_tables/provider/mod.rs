@@ -30,6 +30,7 @@ use datafusion::{
 // Arrow <-> JSON helpers
 use kalamdb_commons::models::rows::Row;
 use kalamdb_commons::{
+    conversions::{arrow_json_conversion::coerce_scalar_for_arrow_field, scalar_to_pk_string},
     ids::{StreamTableRowId, VersionId},
     models::UserId,
     websocket::ChangeNotification,

@@ -304,16 +304,21 @@ impl BaseTableProvider<StreamTableRowId, StreamTableRow> for StreamTableEngine {
         })?;
 
         let pk_name = self.primary_key_field_name();
+        let pk_field = self
+            .core
+            .schema()
+            .field_with_name(pk_name)
+            .into_invalid_operation("Failed to resolve stream primary key")?;
         let mut deleted_count = 0;
 
         for (key, entity) in rows {
             // Check if PK column matches the target value
             if let Some(row_pk_value) = entity.fields.get(pk_name) {
-                let row_pk_str = match row_pk_value {
-                    ScalarValue::Utf8(Some(s)) => s.clone(),
-                    ScalarValue::Int64(Some(i)) => i.to_string(),
-                    ScalarValue::Int32(Some(i)) => i.to_string(),
-                    _ => continue,
+                // File-backed rows decode UUIDs as plain Binary, so restore the column type first
+                let Ok(row_pk_str) = coerce_scalar_for_arrow_field(row_pk_value.clone(), pk_field)
+                    .and_then(|value| scalar_to_pk_string(&value))
+                else {
+                    continue;
                 };
 
                 if row_pk_str == pk_value {
