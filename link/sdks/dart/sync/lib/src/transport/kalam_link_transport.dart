@@ -138,6 +138,7 @@ final class KalamLinkTransport implements KalamSyncTransport, KalamNetworkAwareT
     List<Object?>? params,
   }) async* {
     final client = await ensureClient();
+    final seenSeqs = <int>{};
     yield* client
         .liveEventsWithAck(
           sql,
@@ -148,8 +149,35 @@ final class KalamLinkTransport implements KalamSyncTransport, KalamNetworkAwareT
         )
         .map((delivery) {
           _emitConnection(KalamTransportConnection.connected);
-          return decodeDelivery(delivery);
+          final batch = decodeDelivery(delivery);
+          final changes = omitRepeatedSeqs(batch.changes, seenSeqs);
+          if (identical(changes, batch.changes)) return batch;
+          return KalamRemoteBatch(
+            changes: changes,
+            checkpoint: batch.checkpoint,
+            acknowledge: batch.acknowledge,
+            snapshotComplete: batch.snapshotComplete,
+            replayComplete: batch.replayComplete,
+          );
         });
+  }
+
+  /// A version identifies one change. Resume can redeliver the cursor row.
+  static List<KalamRemoteChange> omitRepeatedSeqs(
+    List<KalamRemoteChange> changes,
+    Set<int> seenSeqs,
+  ) {
+    if (changes.isEmpty) return changes;
+    List<KalamRemoteChange>? kept;
+    for (var index = 0; index < changes.length; index++) {
+      final change = changes[index];
+      if (seenSeqs.add(change.seq.value)) {
+        kept?.add(change);
+        continue;
+      }
+      kept ??= changes.sublist(0, index);
+    }
+    return kept ?? changes;
   }
 
   /// Preserve the snapshot boundary even when the batch has no rows.
