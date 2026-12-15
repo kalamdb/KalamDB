@@ -8,7 +8,8 @@ import 'kalam_remote_change.dart';
 import 'kalam_sync_transport.dart';
 
 /// Adapts the existing shared `kalam_link` socket to the sync engine.
-final class KalamLinkTransport implements KalamSyncTransport, KalamNetworkAwareTransport {
+final class KalamLinkTransport
+    implements KalamSyncTransport, KalamNetworkAwareTransport {
   KalamLinkTransport._({
     required String url,
     required AuthProvider authProvider,
@@ -144,27 +145,62 @@ final class KalamLinkTransport implements KalamSyncTransport, KalamNetworkAwareT
     final seenSeqs = from == null
         ? (_deliveredSeqs[subscriptionId] = <int>{})
         : _deliveredSeqs.putIfAbsent(subscriptionId, () => <int>{});
-    yield* client
-        .liveEventsWithAck(
-          sql,
-          subscriptionId: subscriptionId,
-          from: from,
-          batchSize: batchSize,
-          params: params,
-        )
-        .map((delivery) {
-          _emitConnection(KalamTransportConnection.connected);
-          final batch = decodeDelivery(delivery);
-          final changes = omitRepeatedSeqs(batch.changes, seenSeqs);
-          if (identical(changes, batch.changes)) return batch;
-          return KalamRemoteBatch(
-            changes: changes,
-            checkpoint: batch.checkpoint,
-            acknowledge: batch.acknowledge,
-            snapshotComplete: batch.snapshotComplete,
-            replayComplete: batch.replayComplete,
-          );
-        });
+    await for (final delivery in client.liveEventsWithAck(
+      sql,
+      subscriptionId: subscriptionId,
+      from: from,
+      batchSize: batchSize,
+      params: params,
+    )) {
+      _emitConnection(KalamTransportConnection.connected);
+      final batch = decodeDelivery(delivery);
+      final presented = presentOnce(batch, seenSeqs);
+      if (presented == null) {
+        // The page is only a cursor this consumer already applied. Ack it
+        // so the server sends the next page. Yielding it would be an empty
+        // checkpoint, which the applier rejects.
+        await batch.acknowledge();
+        continue;
+      }
+      yield presented;
+    }
+  }
+
+  /// Presents each version once. Returns null when the page has already been
+  /// applied; the caller acknowledges that page and does not yield it.
+  static KalamRemoteBatch? presentOnce(
+    KalamRemoteBatch batch,
+    Set<int> seenSeqs,
+  ) {
+    final changes = omitRepeatedSeqs(batch.changes, seenSeqs);
+    if (identical(changes, batch.changes)) return batch;
+    if (changes.isNotEmpty && batch.checkpoint == changes.last.seq) {
+      return KalamRemoteBatch(
+        changes: changes,
+        checkpoint: batch.checkpoint,
+        acknowledge: batch.acknowledge,
+        snapshotComplete: batch.snapshotComplete,
+        replayComplete: batch.replayComplete,
+      );
+    }
+    if (changes.isNotEmpty) {
+      // The watermark row was already presented. Keep it so the checkpoint
+      // still matches the last row.
+      return batch;
+    }
+    final checkpoint = batch.checkpoint;
+    final keepCheckpoint =
+        checkpoint != null &&
+        batch.replayComplete &&
+        checkpoint.versionDomain != null;
+    if (checkpoint != null && !keepCheckpoint) return null;
+    return KalamRemoteBatch(
+      changes: const [],
+      checkpoint: keepCheckpoint ? checkpoint : null,
+      acknowledge: batch.acknowledge,
+      snapshotComplete: batch.snapshotComplete,
+      replayComplete: batch.replayComplete,
+    );
   }
 
   /// A version identifies one change. Resume can redeliver the cursor row.
