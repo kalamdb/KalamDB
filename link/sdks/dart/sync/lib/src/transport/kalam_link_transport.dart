@@ -30,6 +30,7 @@ final class KalamLinkTransport implements KalamSyncTransport, KalamNetworkAwareT
   Future<KalamClient>? _connecting;
   final StreamController<KalamTransportConnection> _connections;
   KalamTransportConnection _connection;
+  final Map<String, Set<int>> _deliveredSeqs = {};
   var _disposed = false;
   var _connectCount = 0;
 
@@ -138,7 +139,11 @@ final class KalamLinkTransport implements KalamSyncTransport, KalamNetworkAwareT
     List<Object?>? params,
   }) async* {
     final client = await ensureClient();
-    final seenSeqs = <int>{};
+    // Resume opens a new socket subscription. Keep versions already handed to
+    // this consumer so a cursor replay is not presented as a new change.
+    final seenSeqs = from == null
+        ? (_deliveredSeqs[subscriptionId] = <int>{})
+        : _deliveredSeqs.putIfAbsent(subscriptionId, () => <int>{});
     yield* client
         .liveEventsWithAck(
           sql,
@@ -241,6 +246,7 @@ final class KalamLinkTransport implements KalamSyncTransport, KalamNetworkAwareT
   Future<void> dispose() async {
     if (_disposed) return;
     _disposed = true;
+    _deliveredSeqs.clear();
     try {
       await _client?.dispose();
     } finally {
