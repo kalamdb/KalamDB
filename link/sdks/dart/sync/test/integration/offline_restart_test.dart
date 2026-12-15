@@ -22,7 +22,7 @@ void main() {
         accountKey: 'a',
         subscriptionId: 'group',
         seq: cursor,
-        apply: () {},
+        apply: () => null,
       );
       await db.close();
       db = KalamSyncDatabase(NativeDatabase(file));
