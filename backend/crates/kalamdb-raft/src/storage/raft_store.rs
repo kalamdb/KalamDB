@@ -1621,6 +1621,7 @@ impl<SM: KalamStateMachine + Send + Sync + 'static> KalamRaftStorage<SM> {
         let mut results = Vec::with_capacity(entries.len());
         let mut written_backends: Vec<Arc<dyn StorageBackend>> = Vec::with_capacity(1);
         let mut pending_effects: Vec<PendingEffects> = Vec::with_capacity(entries.len());
+        let mut apply_error = None;
 
         for entry in entries {
             let prior_index = self.state_machine.last_applied_index();
@@ -1662,10 +1663,10 @@ impl<SM: KalamStateMachine + Send + Sync + 'static> KalamRaftStorage<SM> {
                 {
                     self.rewind_unpersisted_apply(prior_index, prior_term, prior_applied);
                 }
-                for b in &written_backends {
-                    let _ = b.sync_wal();
-                }
-                return Err(error);
+                // Earlier entries have already been written. Finish their WAL
+                // barrier and deferred effects before returning this failure.
+                apply_error = Some(error);
+                break;
             }
         }
 
@@ -1689,6 +1690,9 @@ impl<SM: KalamStateMachine + Send + Sync + 'static> KalamRaftStorage<SM> {
                 "WAL sync failed after Raft apply; deferred effects were still run: {error}"
             );
             return Err(StorageError::<KalamTypeConfig>::write(error_source(&error)));
+        }
+        if let Some(error) = apply_error {
+            return Err(error);
         }
         Ok(results)
     }
@@ -2259,6 +2263,7 @@ mod tests {
     #[derive(Debug)]
     struct TestStateMachine {
         state: std::sync::Arc<AtomicU64>,
+        deferred_effects: Arc<AtomicU64>,
         last_applied_index: AtomicU64,
         last_applied_term: AtomicU64,
     }
@@ -2267,6 +2272,7 @@ mod tests {
         fn new(state: std::sync::Arc<AtomicU64>) -> Self {
             Self {
                 state,
+                deferred_effects: Arc::new(AtomicU64::new(0)),
                 last_applied_index: AtomicU64::new(0),
                 last_applied_term: AtomicU64::new(0),
             }
@@ -2298,6 +2304,10 @@ mod tests {
             let delta = u64::from_le_bytes(bytes);
 
             self.state.fetch_add(delta, Ordering::Relaxed);
+            let effects = Arc::clone(&self.deferred_effects);
+            kalamdb_store::defer_after_persist(move || {
+                effects.fetch_add(1, Ordering::Relaxed);
+            });
             self.last_applied_index.store(index, Ordering::Release);
             self.last_applied_term.store(term, Ordering::Release);
 
@@ -2510,6 +2520,31 @@ mod tests {
         let (last_applied, _) = storage.last_applied_state().await.unwrap();
         assert!(last_applied.is_none());
         assert_eq!(storage.state_machine().last_applied_index(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_apply_failure_finishes_deferred_effects_for_written_prefix() {
+        let state = Arc::new(AtomicU64::new(0));
+        let sm = TestStateMachine::new(state.clone());
+        let effects = Arc::clone(&sm.deferred_effects);
+        let storage = Arc::new(KalamRaftStorage::new(GroupId::Meta, sm));
+        let entries = vec![
+            Entry {
+                log_id: LogId::new(openraft::vote::leader_id_std::CommittedLeaderId::new(1), 1),
+                payload: EntryPayload::Normal(crate::storage::RaftCommandBytes::new(
+                    1u64.to_le_bytes().to_vec(),
+                )),
+            },
+            Entry {
+                log_id: LogId::new(openraft::vote::leader_id_std::CommittedLeaderId::new(1), 2),
+                payload: EntryPayload::Normal(crate::storage::RaftCommandBytes::new(vec![1, 2, 3])),
+            },
+        ];
+
+        assert!(storage.apply_to_state_machine(&entries).await.is_err());
+        assert_eq!(storage.last_applied_state().await.unwrap().0, Some(entries[0].log_id));
+        assert_eq!(state.load(Ordering::Acquire), 1);
+        assert_eq!(effects.load(Ordering::Acquire), 1);
     }
 
     // ========================================================================
