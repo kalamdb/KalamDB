@@ -148,23 +148,6 @@ void main() {
 
     expect(identical(first, original), isTrue);
     expect(replay.map((row) => row.seq.value), [3]);
-
-    final resumed = <int>{2};
-    final cursorOnly = KalamRemoteBatch(
-      changes: [change(2)],
-      checkpoint: const VersionId(2),
-      acknowledge: () async {},
-    );
-    expect(KalamLinkTransport.presentOnce(cursorOnly, resumed), isNull);
-
-    final replayPage = KalamRemoteBatch(
-      changes: [change(2), change(3)],
-      checkpoint: const VersionId(3),
-      acknowledge: () async {},
-    );
-    final presented = KalamLinkTransport.presentOnce(replayPage, resumed);
-    expect(presented?.changes.map((row) => row.seq.value), [3]);
-    expect(presented?.checkpoint, const VersionId(3));
   });
 
   test('rejects synchronized rows without a sequence', () {

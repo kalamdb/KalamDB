@@ -31,7 +31,6 @@ final class KalamLinkTransport
   Future<KalamClient>? _connecting;
   final StreamController<KalamTransportConnection> _connections;
   KalamTransportConnection _connection;
-  final Map<String, Set<int>> _deliveredSeqs = {};
   var _disposed = false;
   var _connectCount = 0;
 
@@ -140,67 +139,34 @@ final class KalamLinkTransport
     List<Object?>? params,
   }) async* {
     final client = await ensureClient();
-    // Resume opens a new socket subscription. Keep versions already handed to
-    // this consumer so a cursor replay is not presented as a new change.
-    final seenSeqs = from == null
-        ? (_deliveredSeqs[subscriptionId] = <int>{})
-        : _deliveredSeqs.putIfAbsent(subscriptionId, () => <int>{});
-    await for (final delivery in client.liveEventsWithAck(
-      sql,
-      subscriptionId: subscriptionId,
-      from: from,
-      batchSize: batchSize,
-      params: params,
-    )) {
-      _emitConnection(KalamTransportConnection.connected);
-      final batch = decodeDelivery(delivery);
-      final presented = presentOnce(batch, seenSeqs);
-      if (presented == null) {
-        // The page is only a cursor this consumer already applied. Ack it
-        // so the server sends the next page. Yielding it would be an empty
-        // checkpoint, which the applier rejects.
-        await batch.acknowledge();
-        continue;
-      }
-      yield presented;
-    }
-  }
-
-  /// Presents each version once. Returns null when the page has already been
-  /// applied; the caller acknowledges that page and does not yield it.
-  static KalamRemoteBatch? presentOnce(
-    KalamRemoteBatch batch,
-    Set<int> seenSeqs,
-  ) {
-    final changes = omitRepeatedSeqs(batch.changes, seenSeqs);
-    if (identical(changes, batch.changes)) return batch;
-    if (changes.isNotEmpty && batch.checkpoint == changes.last.seq) {
-      return KalamRemoteBatch(
-        changes: changes,
-        checkpoint: batch.checkpoint,
-        acknowledge: batch.acknowledge,
-        snapshotComplete: batch.snapshotComplete,
-        replayComplete: batch.replayComplete,
-      );
-    }
-    if (changes.isNotEmpty) {
-      // The watermark row was already presented. Keep it so the checkpoint
-      // still matches the last row.
-      return batch;
-    }
-    final checkpoint = batch.checkpoint;
-    final keepCheckpoint =
-        checkpoint != null &&
-        batch.replayComplete &&
-        checkpoint.versionDomain != null;
-    if (checkpoint != null && !keepCheckpoint) return null;
-    return KalamRemoteBatch(
-      changes: const [],
-      checkpoint: keepCheckpoint ? checkpoint : null,
-      acknowledge: batch.acknowledge,
-      snapshotComplete: batch.snapshotComplete,
-      replayComplete: batch.replayComplete,
-    );
+    final seenSeqs = <int>{};
+    yield* client
+        .liveEventsWithAck(
+          sql,
+          subscriptionId: subscriptionId,
+          from: from,
+          batchSize: batchSize,
+          params: params,
+        )
+        .map((delivery) {
+          _emitConnection(KalamTransportConnection.connected);
+          final batch = decodeDelivery(delivery);
+          final changes = omitRepeatedSeqs(batch.changes, seenSeqs);
+          if (identical(changes, batch.changes)) return batch;
+          // An empty page, or a page whose watermark row was the repeat,
+          // cannot be rewritten. The applier rejects a checkpoint that is
+          // not the last row. The caller skips a version it already applied.
+          if (changes.isEmpty || batch.checkpoint != changes.last.seq) {
+            return batch;
+          }
+          return KalamRemoteBatch(
+            changes: changes,
+            checkpoint: batch.checkpoint,
+            acknowledge: batch.acknowledge,
+            snapshotComplete: batch.snapshotComplete,
+            replayComplete: batch.replayComplete,
+          );
+        });
   }
 
   /// A version identifies one change. Resume can redeliver the cursor row.
@@ -282,7 +248,6 @@ final class KalamLinkTransport
   Future<void> dispose() async {
     if (_disposed) return;
     _disposed = true;
-    _deliveredSeqs.clear();
     try {
       await _client?.dispose();
     } finally {
