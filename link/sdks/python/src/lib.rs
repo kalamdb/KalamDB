@@ -1,11 +1,10 @@
 use std::sync::Arc;
 
 use kalam_client::{
-    client::NetworkNotifier,
-    query::models::query_param::from_json_value, AuthProvider, AutoOffsetReset, FileDownload,
-    FileRef, FileUpload, KalamLinkClient, KalamLinkError, LiveRowsConfig, LiveRowsEvent,
-    LiveRowsSubscription, QueryParam, SubscriptionConfig, SubscriptionManager, SubscriptionOptions,
-    TopicConsumer, VersionId,
+    client::NetworkNotifier, query::models::query_param::from_json_value, AuthProvider,
+    AutoOffsetReset, FileDownload, FileRef, FileUpload, KalamLinkClient, KalamLinkError,
+    LiveRowsConfig, LiveRowsEvent, LiveRowsSubscription, QueryParam, SubscriptionConfig,
+    SubscriptionManager, SubscriptionOptions, TopicConsumer, VersionId,
 };
 use pyo3::{
     create_exception,
