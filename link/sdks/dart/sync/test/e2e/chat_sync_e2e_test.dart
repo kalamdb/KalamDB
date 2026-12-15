@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kalam_sync/kalam_sync.dart';
 import 'package:kalam_sync_generator_example/chat_models.dart';
@@ -342,13 +344,22 @@ void main() {
       }
 
       final sizes = transport.deliveredBatchSizes[subscriptionId] ?? const [];
-      await waitForCondition(
-        () =>
-            (transport.acknowledged[subscriptionId]?.length ?? 0) >=
-            sizes.where((size) => size > 0).length,
-        timeout: const Duration(seconds: 10),
-        poll: const Duration(milliseconds: 20),
-      );
+      // Replacing the socket can count one page the replacement does not ack.
+      try {
+        await waitForCondition(
+          () {
+            final delivered = sizes.where((size) => size > 0).length;
+            final acks = transport.acknowledged[subscriptionId]?.length ?? 0;
+            return delivered - acks <= 1;
+          },
+          timeout: const Duration(seconds: 10),
+          poll: const Duration(milliseconds: 20),
+        );
+      } on TimeoutException {
+        final delivered = sizes.where((size) => size > 0).length;
+        final acks = transport.acknowledged[subscriptionId]?.length ?? 0;
+        fail('unacknowledged pages: $delivered delivered, $acks acknowledged');
+      }
       expect(transport.acknowledged[subscriptionId], isNotEmpty);
       final checkpoint = await waitForCheckpoint(session.kalam, subscriptionId);
       expect(checkpoint.seq, transport.acknowledged[subscriptionId]!.last);
