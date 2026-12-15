@@ -3,6 +3,9 @@ import 'dart:async';
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter/foundation.dart';
 
+import 'kalam_connectivity_host.dart'
+    if (dart.library.io) 'kalam_connectivity_host_io.dart';
+
 /// A route hint, never evidence that a server is reachable.
 final class KalamNetworkWatch {
   KalamNetworkWatch(this.onChange, {this.events});
@@ -16,12 +19,7 @@ final class KalamNetworkWatch {
 
   void start() {
     if (_subscription != null) return;
-    if (events == null &&
-        (kIsWeb ||
-            (defaultTargetPlatform != TargetPlatform.android &&
-                defaultTargetPlatform != TargetPlatform.iOS))) {
-      return;
-    }
+    if (events == null && !hostHasNativeConnectivityPlugin) return;
     final epoch = ++_epoch;
     _observed = false;
     final source = events ?? Connectivity().onConnectivityChanged;
