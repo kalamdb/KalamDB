@@ -108,10 +108,12 @@ where
         ctx: &Self::ScanContext,
         filter: Option<&Expr>,
     ) -> Result<Option<Vec<(K, V)>>, KalamDbError> {
+        // Snapshot SQL includes _deleted = false. Checking only for the column
+        // disabled the bounded lookup on every ordinary live subscription.
+        // Keep incremental scans on the MVCC path and leave the full physical
+        // predicate intact for current rows.
         if !self.requires_row_authorization(ctx)
-            || filter.is_some_and(|e| {
-                filter_uses_deleted_column(e) || extract_seq_bounds_from_filter(e).0.is_some()
-            })
+            || filter.is_some_and(|e| extract_seq_bounds_from_filter(e).0.is_some())
         {
             return Ok(None);
         }
@@ -129,9 +131,14 @@ where
             }) {
                 return Ok(None);
             }
-            if !row.deleted_flag() {
-                rows.push((id, row));
+            if row.deleted_flag() {
+                // Explicit tombstone reads must retain the normal MVCC semantics.
+                if filter.is_some_and(filter_uses_deleted_column) {
+                    return Ok(None);
+                }
+                continue;
             }
+            rows.push((id, row));
         }
         self.authorize_resolved_rows(ctx, rows).await.map(Some)
     }

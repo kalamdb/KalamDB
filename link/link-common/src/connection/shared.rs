@@ -16,6 +16,7 @@ use tokio::{
 
 use crate::{
     auth::ResolvedAuth,
+    client::network::Network,
     error::{KalamLinkError, Result},
     event_handlers::EventHandlers,
     models::{ConnectionOptions, SubscriptionAckMode, SubscriptionInfo, SubscriptionOptions},
@@ -93,7 +94,7 @@ impl SharedSubscriptionControl {
 impl SharedConnection {
     pub async fn connect(
         base_url: String,
-        http_client: reqwest::Client,
+        network: Network,
         resolved_auth: Arc<RwLock<ResolvedAuth>>,
         timeouts: KalamLinkTimeouts,
         connection_options: ConnectionOptions,
@@ -110,7 +111,7 @@ impl SharedConnection {
             connection_task(
                 cmd_rx,
                 base_url,
-                http_client,
+                network,
                 resolved_auth,
                 timeouts,
                 connection_options,

@@ -8,7 +8,7 @@ import 'kalam_remote_change.dart';
 import 'kalam_sync_transport.dart';
 
 /// Adapts the existing shared `kalam_link` socket to the sync engine.
-final class KalamLinkTransport implements KalamSyncTransport {
+final class KalamLinkTransport implements KalamSyncTransport, KalamNetworkAwareTransport {
   KalamLinkTransport._({
     required String url,
     required AuthProvider authProvider,
@@ -176,6 +176,12 @@ final class KalamLinkTransport implements KalamSyncTransport {
     if (await client.isConnected) {
       _emitConnection(KalamTransportConnection.connected);
     }
+  }
+
+  @override
+  Future<void> notifyNetworkChange(List<String>? interfaces) async {
+    final client = await ensureClient();
+    if (!_disposed) await client.notifyNetworkChange(interfaces);
   }
 
   @override

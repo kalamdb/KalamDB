@@ -1,11 +1,20 @@
 import 'dart:async';
 
+import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kalam_sync/drift.dart' hide isNotNull, isNull;
 import 'package:kalam_sync/kalam_sync.dart';
 
-final class FakeTransport implements KalamSyncTransport {
+final class FakeTransport
+    implements KalamSyncTransport, KalamNetworkAwareTransport {
+  final paths = <List<String>?>[];
+
+  @override
+  Future<void> notifyNetworkChange(List<String>? interfaces) async {
+    paths.add(interfaces);
+  }
+
   final connections = StreamController<KalamTransportConnection>.broadcast();
   final streams = <String, StreamController<KalamRemoteBatch>>{};
   final calls =
@@ -20,6 +29,7 @@ final class FakeTransport implements KalamSyncTransport {
       >[];
   var pauseCount = 0;
   var resumeCount = 0;
+  var failResume = false;
   var ensureConnectedCount = 0;
   KalamRemoteBatch? emitOnSubscribe;
 
@@ -66,6 +76,7 @@ final class FakeTransport implements KalamSyncTransport {
   @override
   Future<void> resume() async {
     resumeCount++;
+    if (failResume) throw StateError('Handshake failed');
     // Match KalamLinkTransport: resume always emits connected so the
     // coordinator flushes the outbox even when already marked connected.
     connections.add(KalamTransportConnection.connected);
@@ -762,6 +773,155 @@ void main() {
       );
     },
   );
+
+  test(
+    'disconnect detaches both feeds before waiting for slow cancellation',
+    () async {
+      final started = Completer<void>();
+      final release = Completer<void>();
+      transport.streams['list'] = StreamController<KalamRemoteBatch>(
+        onCancel: () {
+          started.complete();
+          return release.future;
+        },
+      );
+      final subscriptions = <KalamSyncSubscription>[];
+      for (final id in ['list', 'thread']) {
+        subscriptions.add(
+          await coordinator.subscribe(
+            KalamEventConsumer(
+              id: id,
+              sql: 'SELECT * FROM app.$id',
+              apply: (_) {},
+            ),
+          ),
+        );
+      }
+      final offline = coordinator.states.firstWhere(
+        (s) => s.phase == KalamSyncPhase.offline,
+      );
+      transport.connections.add(KalamTransportConnection.disconnected);
+      await started.future;
+      try {
+        expect(transport.streams['thread']!.hasListener, isFalse);
+        // Closing the thread during the disconnect must not change a live iterator.
+        await subscriptions.last.cancel();
+      } finally {
+        release.complete();
+      }
+      await offline;
+      await subscriptions.first.cancel();
+      expect(coordinator.state.error, isNull);
+    },
+  );
+
+  test(
+    'foreground retry after a failed handshake reopens each feed once',
+    () async {
+      for (final id in ['list', 'thread']) {
+        await coordinator.subscribe(
+          KalamEventConsumer(
+            id: id,
+            sql: 'SELECT * FROM app.$id',
+            apply: (_) {},
+          ),
+        );
+      }
+      await coordinator.pause();
+      transport.failResume = true;
+      await expectLater(coordinator.resume(), throwsStateError);
+      transport.failResume = false;
+      await coordinator.resume();
+      expect(transport.resumeCount, 2);
+      expect(transport.calls.map((c) => c.id), [
+        'list',
+        'thread',
+        'list',
+        'thread',
+      ]);
+    },
+  );
+
+  group('network handoff', () {
+    late StreamController<List<ConnectivityResult>> routes;
+
+    setUp(() async {
+      await coordinator.dispose();
+      routes = StreamController<List<ConnectivityResult>>.broadcast(sync: true);
+      addTearDown(routes.close);
+      coordinator = KalamSyncCoordinator(
+        accountKey: 'server/user-a',
+        store: store,
+        transport: transport,
+        actions: KalamActionRunner(
+          accountKey: 'server/user-a',
+          store: store,
+          registry: KalamActionRegistry([]),
+        ),
+        networkChanges: routes.stream,
+      );
+    });
+
+    Future<KalamSyncSubscription> watch(String id) => coordinator.subscribe(
+      KalamEventConsumer(id: id, sql: 'SELECT * FROM app.$id', apply: (_) {}),
+    );
+
+    test(
+      'two feeds share one OS listener and keep both subscriptions',
+      () async {
+        expect(routes.hasListener, isFalse);
+        final inbox = await watch('list');
+        final thread = await watch('thread');
+        routes.add([ConnectivityResult.wifi, ConnectivityResult.vpn]);
+        routes.add([ConnectivityResult.vpn, ConnectivityResult.wifi]);
+        routes.add([ConnectivityResult.mobile]);
+        await _eventually(() => transport.paths.length == 3);
+        expect(transport.paths, [
+          ['wifi', 'vpn'],
+          ['vpn', 'wifi'],
+          ['mobile'],
+        ]);
+        expect(transport.calls, hasLength(2));
+        expect(transport.pauseCount, 0);
+        expect(transport.resumeCount, 0);
+        await thread.cancel();
+        expect(routes.hasListener, isTrue);
+        await inbox.cancel();
+        expect(routes.hasListener, isFalse);
+      },
+    );
+
+    test('distinguishes offline from observer failure and recovery', () async {
+      await watch('list');
+      routes.add([ConnectivityResult.none]);
+      routes.addError(StateError('Platform listener stopped'));
+      routes.add([ConnectivityResult.mobile]);
+      await _eventually(() => transport.paths.length == 3);
+      expect(transport.paths, [
+        <String>[],
+        null,
+        ['mobile'],
+      ]);
+    });
+
+    test(
+      'pause and disposal remove the route listener without waking the session',
+      () async {
+        await watch('list');
+        routes.add([ConnectivityResult.wifi]);
+        await coordinator.pause();
+        expect(routes.hasListener, isFalse);
+        routes.add([ConnectivityResult.mobile]);
+        expect(transport.resumeCount, 0);
+        await coordinator.resume();
+        routes.add([ConnectivityResult.mobile]);
+        await Future<void>.delayed(Duration.zero);
+        expect(transport.resumeCount, 1);
+        await coordinator.dispose();
+        expect(routes.hasListener, isFalse);
+      },
+    );
+  });
 
   test('resume opens each consumer once', () async {
     await coordinator.subscribe(

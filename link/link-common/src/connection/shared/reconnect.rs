@@ -23,6 +23,7 @@ use super::{
 };
 use crate::{
     auth::{exchange_login_credentials, AuthProvider, ResolvedAuth},
+    client::network::{Network, NetworkState},
     connection::{
         apply_ws_auth_headers, authenticate_ws, connect_with_optional_local_bind,
         decode_ws_payload, jitter_keepalive_interval, parse_message, parse_message_domain,
@@ -325,6 +326,7 @@ async fn server_supports_replay_pages(
     http_client: &reqwest::Client,
     base_url: &str,
     resolved_auth: &Arc<RwLock<ResolvedAuth>>,
+    probe_timeout: Option<std::time::Duration>,
 ) -> Result<bool> {
     let http_base = http_base_url(base_url);
     let resolved = resolved_auth
@@ -345,7 +347,10 @@ async fn server_supports_replay_pages(
         other => other,
     };
     let url = format!("{http_base}/v1/api/capabilities");
-    let request = provider.apply_to_request(http_client.get(url))?;
+    let mut request = provider.apply_to_request(http_client.get(url))?;
+    if let Some(timeout) = probe_timeout {
+        request = request.timeout(timeout);
+    }
     let response = request.send().await.map_err(|error| {
         KalamLinkError::NetworkError(format!("Capability discovery request failed: {error}"))
     })?;
@@ -390,8 +395,14 @@ async fn replay_pages_supported(
     }
     let discovery = async {
         let mut last_error = None;
-        for _ in 0..2 {
-            match server_supports_replay_pages(http_client, base_url, resolved_auth).await {
+        // After a network change the pooled HTTP socket can be half-open.
+        // Leave time for a fresh GET within the existing overall deadline.
+        // Keep credential resolution under the original auth timeout.
+        let first_probe = (!KalamLinkTimeouts::is_no_timeout(auth_timeout))
+            .then(|| (auth_timeout / 2).min(std::time::Duration::from_secs(1)));
+        for timeout in [first_probe, None] {
+            match server_supports_replay_pages(http_client, base_url, resolved_auth, timeout).await
+            {
                 Ok(supported) => return Ok(supported),
                 Err(error) => last_error = Some(error),
             }
@@ -428,6 +439,30 @@ struct PendingSubscribe {
     result_tx: oneshot::Sender<super::registry::SubscriptionReady>,
 }
 
+impl PendingSubscribe {
+    fn register(
+        self,
+        subs: &mut HashMap<String, SubEntry>,
+        resume_cache: &ResumeCache,
+        next_generation: &mut u64,
+        timeouts: &KalamLinkTimeouts,
+    ) {
+        register_subscription_entry(
+            subs,
+            resume_cache,
+            next_generation,
+            timeouts,
+            self.id,
+            self.sql,
+            self.options,
+            self.request_initial_data,
+            self.ack_mode,
+            self.event_tx,
+            self.result_tx,
+        );
+    }
+}
+
 fn fail_pending_subscribes(waiting: &mut Vec<PendingSubscribe>, message: &str) {
     for pending in waiting.drain(..) {
         let _ = pending.result_tx.send(Err(KalamLinkError::WebSocketError(message.to_string())));
@@ -454,19 +489,7 @@ async fn dispatch_subscribe(
     let result =
         send_subscribe(ws, &pending.id, &pending.sql, wire_options, serialization, supported).await;
     if result.is_ok() {
-        register_subscription_entry(
-            subs,
-            resume_cache,
-            next_generation,
-            timeouts,
-            pending.id,
-            pending.sql,
-            pending.options,
-            pending.request_initial_data,
-            pending.ack_mode,
-            pending.event_tx,
-            pending.result_tx,
-        );
+        pending.register(subs, resume_cache, next_generation, timeouts);
     } else {
         let _ = pending.result_tx.send(result.map(|()| (*next_generation, effective_from)));
     }
@@ -631,11 +654,18 @@ async fn handle_startup_timeouts(
     true
 }
 
+// Leave the latest observation unread until the connection loop applies it.
+// The task owns a Network sender for its entire lifetime.
+async fn route_changed(routes: &mut watch::Receiver<NetworkState>) {
+    routes.changed().await.expect("connection owns the network sender");
+    routes.mark_changed();
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn connection_task(
     mut cmd_rx: mpsc::Receiver<ConnCmd>,
     base_url: String,
-    http_client: reqwest::Client,
+    network: Network,
     resolved_auth: Arc<RwLock<ResolvedAuth>>,
     timeouts: KalamLinkTimeouts,
     connection_options: ConnectionOptions,
@@ -671,9 +701,16 @@ pub(super) async fn connection_task(
     let mut awaiting_pong = false;
     let mut pong_deadline = TokioInstant::now() + FAR_FUTURE;
 
+    let mut routes = network.subscribe();
+    let mut offline = routes.borrow().offline();
+    let mut http_client = network.http();
+    let mut immediate = false;
+
     let initial = tokio::select! {
         biased;
         _ = ready_tx.closed() => return,
+        _ = std::future::ready(()), if offline => Err(KalamLinkError::WebSocketError("Network offline".into())),
+        _ = route_changed(&mut routes) => Err(KalamLinkError::WebSocketError("Network changed during connection".into())),
         result = establish_ws(
             &base_url, &http_client, &resolved_auth, &timeouts, &connection_options, &event_handlers,
         ) => result,
@@ -691,7 +728,7 @@ pub(super) async fn connection_task(
         },
     }
 
-    loop {
+    'connection: loop {
         if shutdown_requested {
             if let Some(ref mut ws) = ws_stream {
                 for id in subs.keys() {
@@ -709,6 +746,26 @@ pub(super) async fn connection_task(
             return;
         }
 
+        if routes.has_changed().unwrap_or(false) {
+            offline = routes.borrow_and_update().offline();
+            http_client = network.http();
+            // A socket on a lost path may never complete a graceful close.
+            // Keep the registry, including explicit delivery progress, intact.
+            ws_stream = None;
+            // A subscription can still be waiting for the old HTTP capability
+            // probe. Carry its original result channel into the next handshake.
+            for pending in waiting_subscribes.drain(..) {
+                pending.register(&mut subs, &resume_cache, &mut next_generation, &timeouts);
+            }
+            retry.reset();
+            immediate = !offline;
+            mark_disconnected(
+                &connected,
+                &event_handlers,
+                DisconnectReason::new("Network path changed"),
+            );
+        }
+
         if let Some(ref mut ws) = ws_stream {
             let ping_sleep = tokio::time::sleep_until(ping_deadline);
             tokio::pin!(ping_sleep);
@@ -722,6 +779,7 @@ pub(super) async fn connection_task(
             tokio::select! {
                 biased;
 
+                _ = route_changed(&mut routes) => continue,
                 _ = &mut startup_sleep => {
                     if handle_startup_timeouts(
                         &mut subs,
@@ -1065,7 +1123,13 @@ pub(super) async fn connection_task(
             discovery_task.abort();
             discovery_pending = false;
             discovery_epoch = discovery_epoch.wrapping_add(1);
-            let Some(delay) = retry.next_delay(&connection_options) else {
+            // Keep draining commands offline, without timers or retry charges.
+            let delay = if offline && connection_options.auto_reconnect {
+                Some(std::time::Duration::ZERO)
+            } else {
+                retry.next_delay(&connection_options)
+            };
+            let Some(mut delay) = delay else {
                 cmd_rx.close();
                 let message = if connection_options.auto_reconnect {
                     "Max reconnection attempts reached"
@@ -1088,7 +1152,12 @@ pub(super) async fn connection_task(
             };
 
             let attempt = retry.attempts();
-            log::info!("Attempting reconnection in {:?} (attempt {})", delay, attempt);
+            if std::mem::take(&mut immediate) {
+                delay = std::time::Duration::ZERO;
+            }
+            if !offline {
+                log::info!("Attempting reconnection in {:?} (attempt {})", delay, attempt);
+            }
             let sleep_future = tokio::time::sleep(delay);
             tokio::pin!(sleep_future);
 
@@ -1096,6 +1165,7 @@ pub(super) async fn connection_task(
             loop {
                 tokio::select! {
                     biased;
+                    _ = route_changed(&mut routes) => continue 'connection,
                     cmd = cmd_rx.recv() => {
                         match cmd {
                             Some(ConnCmd::Subscribe { id, sql, options, request_initial_data, ack_mode, event_tx, result_tx }) => {
@@ -1172,7 +1242,7 @@ pub(super) async fn connection_task(
                             },
                         }
                     }
-                    _ = &mut sleep_future => { break; }
+                    _ = &mut sleep_future, if !offline => { break; }
                 }
             }
 
@@ -1190,16 +1260,19 @@ pub(super) async fn connection_task(
                 "Capability discovery stopped because the WebSocket disconnected",
             );
             let supported = if subs.values().any(|entry| requests_replay_pages(&entry.options)) {
-                match replay_pages_supported(
+                let probe = replay_pages_supported(
                     &mut replay_pages_capability,
                     true,
                     &http_client,
                     &base_url,
                     &resolved_auth,
                     timeouts.auth_timeout,
-                )
-                .await
-                {
+                );
+                match tokio::select! {
+                    biased;
+                    _ = route_changed(&mut routes) => continue,
+                    result = probe => result,
+                } {
                     Ok(supported) => supported,
                     Err(error) => {
                         event_handlers.emit_error(ConnectionError::new(
@@ -1213,22 +1286,26 @@ pub(super) async fn connection_task(
                 false
             };
 
-            match establish_ws(
+            let dial = establish_ws(
                 &base_url,
                 &http_client,
                 &resolved_auth,
                 &timeouts,
                 &connection_options,
                 &event_handlers,
-            )
-            .await
-            {
+            );
+            match tokio::select! {
+                biased;
+                _ = route_changed(&mut routes) => continue,
+                result = dial => result,
+            } {
                 Ok((mut stream, serialization)) => {
                     negotiated_ser = serialization;
-                    if let Err(error) =
-                        resubscribe_all(&mut stream, &mut subs, &timeouts, serialization, supported)
-                            .await
-                    {
+                    if let Err(error) = tokio::select! {
+                        biased;
+                        _ = route_changed(&mut routes) => continue,
+                        result = resubscribe_all(&mut stream, &mut subs, &timeouts, serialization, supported) => result,
+                    } {
                         event_handlers.emit_error(ConnectionError::new(
                             format!("Failed to resume WebSocket subscriptions: {error}"),
                             true,

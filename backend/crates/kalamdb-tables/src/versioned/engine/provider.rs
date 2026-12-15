@@ -41,11 +41,20 @@ const INSERT_PLAN_CHUNK: usize = 1024;
 impl MutationGuard for VersionedTable<UserScope> {
     type Guard = ();
 
+    fn begin_ordinal_guard(&self, _rows: &[Vec<ScalarValue>]) {}
+
     fn begin_guard<'a>(&self, _rows: impl IntoIterator<Item = &'a Row>) {}
 }
 
 impl MutationGuard for VersionedTable<SharedScope> {
     type Guard = kalamdb_rls::AuthorizationMutationGuard;
+
+    fn begin_ordinal_guard(&self, rows: &[Vec<ScalarValue>]) -> Self::Guard {
+        let storage = self.core.storage_schema();
+        self.authorization.begin_ordinal_mutation(rows, |column| {
+            storage.fields.iter().position(|field| field.name == column)
+        })
+    }
 
     fn begin_guard<'a>(&self, rows: impl IntoIterator<Item = &'a Row>) -> Self::Guard {
         self.authorization.begin_mutation(rows)
@@ -616,7 +625,7 @@ where
                     KalamDbError::InvalidOperation(format!("ordinal insert encode failed: {error}"))
                 })
         };
-        let _guard = self.begin_guard(std::iter::empty());
+        let _guard = self.begin_ordinal_guard(&decoded_columns);
         let mut encoded_values = Vec::new();
         if replaced_tombstones.is_empty() {
             if let ([columns], Some(ordinal)) = (decoded_columns.as_slice(), pk_ordinal) {

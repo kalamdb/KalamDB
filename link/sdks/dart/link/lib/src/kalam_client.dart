@@ -855,6 +855,12 @@ class KalamClient {
   /// Whether the shared WebSocket and its resumed subscriptions are ready.
   Future<bool> get isConnected async => bridge.dartIsConnected(client: _handle);
 
+  /// Forward active OS interface names to native Link. The first online
+  /// report sets a baseline. Use [] for offline and null for observer loss.
+  /// Returns whether Link published a transition, before recovery completes.
+  Future<bool> notifyNetworkChange(List<String>? interfaces) =>
+      bridge.dartNotifyNetworkChange(client: _handle, interfaces: interfaces);
+
   /// Disconnect the shared WebSocket connection.
   ///
   /// This ends active subscriptions. Open new subscriptions after

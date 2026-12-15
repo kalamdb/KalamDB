@@ -38,7 +38,7 @@ impl KalamLinkClient {
         let url = format!("{}/v1/api/healthcheck", self.base_url);
         log::debug!("[HEALTH_CHECK] Fetching from url={}", url);
         let start = std::time::Instant::now();
-        let response = self.http_client.get(&url).send().await?;
+        let response = self.http_client().get(&url).send().await?;
         log::debug!(
             "[HEALTH_CHECK] HTTP response received in {:?}, status={}",
             start.elapsed(),
@@ -71,7 +71,7 @@ impl KalamLinkClient {
     #[cfg(feature = "cluster")]
     pub async fn cluster_health_check(&self) -> Result<ClusterHealthResponse> {
         let url = format!("{}/v1/api/cluster/health", self.base_url);
-        let response = self.http_client.get(&url).send().await?;
+        let response = self.http_client().get(&url).send().await?;
         let status = response.status();
         if !status.is_success() {
             let body = response.text().await.unwrap_or_default();
@@ -101,7 +101,7 @@ impl KalamLinkClient {
         };
 
         let start = std::time::Instant::now();
-        let response = self.http_client.post(&url).json(&login_request).send().await?;
+        let response = self.http_client().post(&url).json(&login_request).send().await?;
 
         let status = response.status();
         log::debug!("[LOGIN] HTTP response received in {:?}, status={}", start.elapsed(), status);
@@ -148,7 +148,7 @@ impl KalamLinkClient {
 
         let start = std::time::Instant::now();
         let response = self
-            .http_client
+            .http_client()
             .post(&url)
             .header("Authorization", format!("Bearer {}", refresh_token))
             .send()
@@ -181,7 +181,7 @@ impl KalamLinkClient {
 
         let start = std::time::Instant::now();
         let response = self
-            .http_client
+            .http_client()
             .post(&url)
             .json(&serde_json::json!({ "token": token }))
             .send()
@@ -211,7 +211,7 @@ impl KalamLinkClient {
         log::debug!("[SETUP] Checking setup status at url={}", url);
 
         let start = std::time::Instant::now();
-        let response = self.http_client.get(&url).send().await?;
+        let response = self.http_client().get(&url).send().await?;
 
         let status = response.status();
         log::debug!("[SETUP] Status check response in {:?}, status={}", start.elapsed(), status);
@@ -237,7 +237,7 @@ impl KalamLinkClient {
         log::debug!("[SETUP] Performing server setup at url={}", url);
 
         let start = std::time::Instant::now();
-        let response = self.http_client.post(&url).json(&request).send().await?;
+        let response = self.http_client().post(&url).json(&request).send().await?;
 
         let status = response.status();
         log::debug!("[SETUP] Setup response in {:?}, status={}", start.elapsed(), status);

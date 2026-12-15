@@ -120,6 +120,10 @@ class KalamClient:
         """
         ...
 
+    def notify_network_change(self, interfaces: Optional[list[str]]) -> bool:
+        """Publish a network hint. Use [] for offline and None for observer loss."""
+        ...
+
     async def disconnect(self) -> None:
         """Disconnect the client."""
         ...

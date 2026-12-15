@@ -227,6 +227,12 @@ bool dartConnectionEventsEnabled({required DartKalamClient client}) =>
 Future<void> dartConnect({required DartKalamClient client}) =>
     RustLib.instance.api.crateApiDartConnect(client: client);
 
+/// Forward OS network observations to the shared Link recovery loop.
+Future<bool> dartNotifyNetworkChange(
+        {required DartKalamClient client, List<String>? interfaces}) =>
+    RustLib.instance.api.crateApiDartNotifyNetworkChange(
+        client: client, interfaces: interfaces);
+
 /// Disconnect the shared WebSocket connection.
 ///
 /// All active subscriptions will be unsubscribed and the background

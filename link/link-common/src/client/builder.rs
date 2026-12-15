@@ -11,7 +11,10 @@ use tokio::sync::Mutex;
 
 #[cfg(feature = "healthcheck")]
 use super::HealthCheckCache;
-use super::{KalamLinkClient, KalamLinkClientBuilder};
+use super::{
+    network::{Network, PoolSettings},
+    KalamLinkClient, KalamLinkClientBuilder,
+};
 use crate::{
     auth::{AuthProvider, ResolvedAuth},
     error::{KalamLinkError, Result},
@@ -122,6 +125,43 @@ fn load_pem_cert_dir(roots: &mut rustls::RootCertStore, dir: &Path) -> usize {
     added
 }
 
+pub(super) fn build_http_client(settings: &PoolSettings) -> Result<reqwest::Client> {
+    let mut client_builder = reqwest::Client::builder()
+        .timeout(settings.timeout)
+        .connect_timeout(settings.connect_timeout)
+        .pool_max_idle_per_host(settings.max_idle)
+        .pool_idle_timeout(Duration::from_secs(90))
+        .use_preconfigured_tls(shared_rustls_client_config());
+
+    client_builder = match settings.version {
+        HttpVersion::Http1 => {
+            log::debug!("[CLIENT] Using HTTP/1.1 only");
+            client_builder.http1_only()
+        },
+        #[cfg(feature = "http2")]
+        HttpVersion::Http2 => {
+            log::debug!("[CLIENT] Using HTTP/2 with prior knowledge");
+            client_builder.http2_prior_knowledge()
+        },
+        #[cfg(not(feature = "http2"))]
+        HttpVersion::Http2 => {
+            log::warn!(
+                "[CLIENT] HTTP/2 requested but 'http2' feature is not enabled; falling back \
+                     to HTTP/1.1"
+            );
+            client_builder.http1_only()
+        },
+        HttpVersion::Auto => {
+            log::debug!("[CLIENT] Using automatic HTTP version negotiation");
+            client_builder
+        },
+    };
+
+    client_builder
+        .build()
+        .map_err(|error| KalamLinkError::ConfigurationError(error.to_string()))
+}
+
 impl KalamLinkClientBuilder {
     pub(crate) fn new() -> Self {
         Self {
@@ -223,44 +263,16 @@ impl KalamLinkClientBuilder {
             ResolvedAuth::Dynamic(_) => AuthProvider::none(),
         };
 
-        let mut client_builder = reqwest::Client::builder()
-            .timeout(self.timeout)
-            .connect_timeout(self.timeouts.connection_timeout)
-            .pool_max_idle_per_host(self.http_pool_max_idle_per_host)
-            .pool_idle_timeout(Duration::from_secs(90))
-            .use_preconfigured_tls(shared_rustls_client_config());
-
-        client_builder = match self.connection_options.http_version {
-            HttpVersion::Http1 => {
-                log::debug!("[CLIENT] Using HTTP/1.1 only");
-                client_builder.http1_only()
-            },
-            #[cfg(feature = "http2")]
-            HttpVersion::Http2 => {
-                log::debug!("[CLIENT] Using HTTP/2 with prior knowledge");
-                client_builder.http2_prior_knowledge()
-            },
-            #[cfg(not(feature = "http2"))]
-            HttpVersion::Http2 => {
-                log::warn!(
-                    "[CLIENT] HTTP/2 requested but 'http2' feature is not enabled; falling back \
-                     to HTTP/1.1"
-                );
-                client_builder.http1_only()
-            },
-            HttpVersion::Auto => {
-                log::debug!("[CLIENT] Using automatic HTTP version negotiation");
-                client_builder
-            },
-        };
-
-        let http_client = client_builder
-            .build()
-            .map_err(|error| KalamLinkError::ConfigurationError(error.to_string()))?;
+        let network = Network::new(PoolSettings {
+            timeout: self.timeout,
+            connect_timeout: self.timeouts.connection_timeout,
+            max_idle: self.http_pool_max_idle_per_host,
+            version: self.connection_options.http_version,
+        })?;
 
         let mut query_executor = crate::query::QueryExecutor::new(
             base_url.clone(),
-            http_client.clone(),
+            network.clone(),
             static_auth.clone(),
             self.max_retries,
         );
@@ -270,12 +282,12 @@ impl KalamLinkClientBuilder {
         } else {
             let shared_auth = Arc::new(RwLock::new(self.resolved_auth.clone()));
             let login_url = format!("{}/v1/api/auth/login", base_url);
-            let login_client = http_client.clone();
+            let login_client = network.clone();
 
             let default_refresher: AuthRefreshCallback = Arc::new(move || {
                 let shared = Arc::clone(&shared_auth);
                 let url = login_url.clone();
-                let client = login_client.clone();
+                let client = login_client.http();
                 Box::pin(async move {
                     let resolved = { shared.read().unwrap().clone() };
                     let auth = resolved.resolve().await?;
@@ -315,7 +327,7 @@ impl KalamLinkClientBuilder {
 
         Ok(KalamLinkClient {
             base_url,
-            http_client,
+            network,
             resolved_auth: self.resolved_auth.clone(),
             auth: static_auth,
             query_executor,

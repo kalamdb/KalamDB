@@ -11,6 +11,7 @@ use std::{
 use datafusion::{
     error::{DataFusionError, Result as DataFusionResult},
     logical_expr::{col, lit, Expr},
+    scalar::ScalarValue,
 };
 use kalamdb_commons::{
     ids::{SharedTableRowId, VersionId},
@@ -69,6 +70,16 @@ impl SharedTableAuthorization {
     ) -> AuthorizationMutationGuard {
         let guard = self.begin_commit();
         self.live.invalidate(rows);
+        guard
+    }
+
+    pub(crate) fn begin_ordinal_mutation(
+        &self,
+        rows: &[Vec<ScalarValue>],
+        ordinal: impl Fn(&str) -> Option<usize>,
+    ) -> AuthorizationMutationGuard {
+        let guard = self.begin_commit();
+        self.live.invalidate_by(rows, |row, column| row.get(ordinal(column)?));
         guard
     }
 

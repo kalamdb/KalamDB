@@ -45,6 +45,7 @@ pub(crate) struct SharedScanContext {
 
 pub(crate) trait MutationGuard {
     type Guard: Send;
+    fn begin_ordinal_guard(&self, rows: &[Vec<ScalarValue>]) -> Self::Guard;
     fn begin_guard<'a>(&self, rows: impl IntoIterator<Item = &'a Row>) -> Self::Guard;
 }
 

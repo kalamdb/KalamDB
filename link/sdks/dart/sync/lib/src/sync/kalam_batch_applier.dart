@@ -23,13 +23,15 @@ Future<int> applyKalamBatch({
     // can discard changes that the server has not delivered yet.
     if (checkpoint != null) {
       if (!batch.replayComplete || checkpoint.versionDomain == null) {
-        throw StateError('An empty sync delivery cannot advance its checkpoint');
+        throw StateError(
+          'An empty sync delivery cannot advance its checkpoint',
+        );
       }
       await store.applyAndCheckpoint(
         accountKey: accountKey,
         subscriptionId: consumer.id,
         seq: checkpoint,
-        apply: () {},
+        apply: () => null,
       );
     }
     if (shouldAcknowledge?.call(0) ?? true) await batch.acknowledge();

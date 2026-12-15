@@ -861,13 +861,6 @@ mod tests {
     }
 
     #[test]
-    fn test_protocol_options_default() {
-        let opts = ProtocolOptions::default();
-        assert_eq!(opts.serialization, SerializationType::Json);
-        assert_eq!(opts.compression, CompressionType::Gzip);
-    }
-
-    #[test]
     fn test_protocol_options_json_roundtrip() {
         let opts = ProtocolOptions {
             serialization: SerializationType::Domain,

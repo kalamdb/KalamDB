@@ -71,6 +71,14 @@ impl LiveMemberships {
 
     /// Caller holds the global write fence. Empty input means the mutation scope is unknown.
     pub(super) fn invalidate<'a>(&self, rows: impl IntoIterator<Item = &'a Row>) {
+        self.invalidate_by(rows, |row, column| row.values.get(column));
+    }
+
+    pub(super) fn invalidate_by<'a, T: 'a>(
+        &self,
+        rows: impl IntoIterator<Item = &'a T>,
+        value: impl Fn(&'a T, &str) -> Option<&'a ScalarValue>,
+    ) {
         let mut retired = Vec::new();
         let mut columns = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if columns.is_empty() {
@@ -80,7 +88,7 @@ impl LiveMemberships {
         for row in rows {
             known = true;
             for (column, users) in columns.iter_mut() {
-                match row.values.get(column) {
+                match value(row, column) {
                     Some(ScalarValue::Utf8(Some(id)) | ScalarValue::LargeUtf8(Some(id))) => {
                         if let Some(lease) = users.remove(id).and_then(|w| w.upgrade()) {
                             retired.push(lease);
@@ -107,6 +115,20 @@ impl LiveMemberships {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn ordinal_insert_invalidates_only_matching_principal() {
+        let registry = Arc::new(LiveMemberships::default());
+        let alice = registry.watch("member", &UserId::new("alice"));
+        let bob = registry.watch("member", &UserId::new("bob"));
+        let rows = [vec![ScalarValue::from("room"), ScalarValue::from("bob")]];
+        registry.invalidate_by(&rows, |row, column| {
+            assert_eq!(column, "member");
+            row.get(1)
+        });
+        assert!(!alice.has_active_authorization_mutations());
+        assert!(bob.has_active_authorization_mutations());
+    }
 
     #[test]
     fn changing_principal_retires_both_leases_and_releases_idle_entries() {
