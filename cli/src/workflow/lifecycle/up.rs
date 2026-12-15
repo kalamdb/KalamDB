@@ -76,14 +76,17 @@ pub async fn start_database(
             ("User", "root".into()),
         ]);
         output.fields(&fields);
-        output.bootstrap_password(
-            details
-                .bootstrap_password
-                .as_deref()
-                .unwrap_or("(not configured; use the server's initial login instructions)"),
-        );
-        output
-            .detail("Initial login credentials; an existing database keeps its current password.");
+        if let Some(password) = details.bootstrap_password.as_deref() {
+            output.bootstrap_password(password);
+            output.detail(
+                "Initial login credentials; an existing database keeps its current password.",
+            );
+        } else {
+            output.detail(
+                "Password not configured; use the server's initial login instructions. An \
+                 existing database keeps its current password.",
+            );
+        }
         let scope = if selector.global { " -g" } else { "" };
         output.detail(format!("View logs: kalam logs{scope} --follow"));
         output.detail(format!("Stop server: kalam down{scope}"));

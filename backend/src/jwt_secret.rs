@@ -39,7 +39,7 @@ static STAGING_NONCE: AtomicU64 = AtomicU64::new(1);
 
 /// Where the effective signing secret came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum JwtSecretSource {
+pub(crate) enum JwtKeySource {
     Configured,
     Persisted { path: PathBuf },
     Generated { path: PathBuf },
@@ -72,10 +72,10 @@ pub(crate) fn validate_retired_jwt_secret(secret: &str) -> Result<()> {
 ///
 /// Call this before [`crate::startup::configure_auth_runtime`]. Environment
 /// overrides are already applied by the time process startup reaches here.
-pub(crate) fn resolve_jwt_secret(config: &mut ServerConfig) -> Result<JwtSecretSource> {
+pub(crate) fn resolve_jwt_secret(config: &mut ServerConfig) -> Result<JwtKeySource> {
     if !requests_automatic_secret(&config.auth.jwt_secret) {
         validate_explicit_jwt_secret(&config.auth.jwt_secret)?;
-        return Ok(JwtSecretSource::Configured);
+        return Ok(JwtKeySource::Configured);
     }
     if is_clustered(config) {
         return Err(cluster_requires_shared_secret());
@@ -83,7 +83,7 @@ pub(crate) fn resolve_jwt_secret(config: &mut ServerConfig) -> Result<JwtSecretS
     adopt_stored_secret(config)
 }
 
-fn adopt_stored_secret(config: &mut ServerConfig) -> Result<JwtSecretSource> {
+fn adopt_stored_secret(config: &mut ServerConfig) -> Result<JwtKeySource> {
     let path = jwt_key_path(config);
     match load_or_create(&path) {
         Ok(stored) => {
@@ -101,35 +101,35 @@ fn ephemeral_or_refuse(
     config: &mut ServerConfig,
     path: &Path,
     reason: &str,
-) -> Result<JwtSecretSource> {
+) -> Result<JwtKeySource> {
     if !is_loopback_bind(&config.server.host) {
         return Err(unwritable_secret(path, reason));
     }
     config.auth.jwt_secret = generate_jwt_secret()?;
-    Ok(JwtSecretSource::Ephemeral {
+    Ok(JwtKeySource::Ephemeral {
         reason: format!("{}: {reason}", path.display()),
     })
 }
 
-pub(crate) fn jwt_secret_startup_message(source: &JwtSecretSource) -> Option<String> {
+pub(crate) fn jwt_key_startup_message(source: &JwtKeySource) -> Option<String> {
     match source {
-        JwtSecretSource::Configured => None,
-        JwtSecretSource::Persisted { path } => {
-            Some(format!("Using persisted JWT signing secret at {}", path.display()))
+        JwtKeySource::Configured => None,
+        JwtKeySource::Persisted { path } => {
+            Some(format!("Using persisted JWT signing key at {}", path.display()))
         },
-        JwtSecretSource::Generated { path } => {
-            Some(format!("Generated a JWT signing secret at {}", path.display()))
+        JwtKeySource::Generated { path } => {
+            Some(format!("Generated a JWT signing key at {}", path.display()))
         },
-        JwtSecretSource::Ephemeral { reason } => Some(format!(
-            "⚠️  JWT secret persistence is unavailable ({reason}). Using an ephemeral signing \
-             secret for this standalone development process. Existing sessions will be invalid \
-             after restart."
+        JwtKeySource::Ephemeral { reason } => Some(format!(
+            "⚠️  JWT signing key persistence is unavailable ({reason}). Using an ephemeral \
+             signing key for this standalone development process. Existing sessions will be \
+             invalid after restart."
         )),
     }
 }
 
-pub(crate) fn report_jwt_secret(source: &JwtSecretSource) {
-    if let Some(message) = jwt_secret_startup_message(source) {
+pub(crate) fn report_jwt_key_source(source: &JwtKeySource) {
+    if let Some(message) = jwt_key_startup_message(source) {
         eprintln!("{message}");
     }
 }
@@ -193,7 +193,7 @@ fn jwt_key_path(config: &ServerConfig) -> PathBuf {
 
 struct StoredSecret {
     value: String,
-    source: JwtSecretSource,
+    source: JwtKeySource,
 }
 
 fn load_or_create(path: &Path) -> Result<StoredSecret, ResolveFailure> {
@@ -210,7 +210,7 @@ fn load_or_create(path: &Path) -> Result<StoredSecret, ResolveFailure> {
 fn reuse_existing(path: &Path) -> Result<Option<StoredSecret>, ResolveFailure> {
     Ok(read_persisted(path)?.map(|value| StoredSecret {
         value,
-        source: JwtSecretSource::Persisted {
+        source: JwtKeySource::Persisted {
             path: path.to_path_buf(),
         },
     }))
@@ -221,7 +221,7 @@ fn write_new_secret(path: &Path) -> Result<StoredSecret, ResolveFailure> {
     match publish_new_secret(path, &secret)? {
         PublishOutcome::Created => Ok(StoredSecret {
             value: secret,
-            source: JwtSecretSource::Generated {
+            source: JwtKeySource::Generated {
                 path: path.to_path_buf(),
             },
         }),
@@ -704,18 +704,18 @@ mod tests {
         let created = resolve_jwt_secret(&mut config).expect("first start");
         let secret = config.auth.jwt_secret.clone();
         assert_generated_secret(&secret);
-        assert!(matches!(created, JwtSecretSource::Generated { .. }));
+        assert!(matches!(created, JwtKeySource::Generated { .. }));
         let path = temp.path().join("secrets").join("jwt.key");
         assert_eq!(fs::read_to_string(&path).expect("key file").trim(), secret);
 
         let mut restarted = test_config(temp.path(), "127.0.0.1", "auto");
         let loaded = resolve_jwt_secret(&mut restarted).expect("restart");
         assert_eq!(restarted.auth.jwt_secret, secret);
-        assert!(matches!(loaded, JwtSecretSource::Persisted { .. }));
+        assert!(matches!(loaded, JwtKeySource::Persisted { .. }));
 
-        let message = jwt_secret_startup_message(&created).expect("startup message");
+        let message = jwt_key_startup_message(&created).expect("startup message");
         assert!(!message.contains(&secret));
-        assert!(message.contains("Generated a JWT signing secret"));
+        assert!(message.contains("Generated a JWT signing key"));
     }
 
     #[test]
@@ -762,13 +762,13 @@ mod tests {
         let explicit = "operator-generated-unique-jwt-secret-32plus";
         let mut config = test_config(temp.path(), "0.0.0.0", explicit);
         let source = resolve_jwt_secret(&mut config).expect("explicit");
-        assert_eq!(source, JwtSecretSource::Configured);
+        assert_eq!(source, JwtKeySource::Configured);
         assert_eq!(config.auth.jwt_secret, explicit);
         assert_eq!(
             fs::read_to_string(temp.path().join("secrets/jwt.key")).expect("unchanged"),
             persisted
         );
-        assert!(jwt_secret_startup_message(&source).is_none());
+        assert!(jwt_key_startup_message(&source).is_none());
     }
 
     #[test]
@@ -820,7 +820,7 @@ mod tests {
             test_config(temp.path(), "0.0.0.0", "cluster-shared-jwt-secret-at-least-32-characters");
         clustered(&mut config);
         let source = resolve_jwt_secret(&mut config).expect("shared secret");
-        assert_eq!(source, JwtSecretSource::Configured);
+        assert_eq!(source, JwtKeySource::Configured);
         assert!(!temp.path().join("secrets/jwt.key").exists());
     }
 
@@ -861,9 +861,9 @@ mod tests {
 
         let mut local = test_config(&blocked, "127.0.0.1", "auto");
         let source = resolve_jwt_secret(&mut local).expect("ephemeral");
-        assert!(matches!(source, JwtSecretSource::Ephemeral { .. }));
+        assert!(matches!(source, JwtKeySource::Ephemeral { .. }));
         assert_generated_secret(&local.auth.jwt_secret);
-        let message = jwt_secret_startup_message(&source).expect("warning");
+        let message = jwt_key_startup_message(&source).expect("warning");
         assert!(message.contains("invalid after restart"));
         assert!(!message.contains(&local.auth.jwt_secret));
 
@@ -900,7 +900,7 @@ mod tests {
 
         let mut config = test_config(&data, "localhost", "auto");
         let source = resolve_jwt_secret(&mut config).expect("read-only localhost");
-        assert!(matches!(source, JwtSecretSource::Ephemeral { .. }));
+        assert!(matches!(source, JwtKeySource::Ephemeral { .. }));
         assert!(!data.join("secrets/jwt.key").exists());
     }
 
@@ -959,8 +959,14 @@ mod tests {
         let mut config = test_config(temp.path(), "127.0.0.1", "auto");
         let source = resolve_jwt_secret(&mut config).expect("resolve");
         let rendered =
-            format!("{config:?}{}", jwt_secret_startup_message(&source).unwrap_or_default());
+            format!("{config:?}{}", jwt_key_startup_message(&source).unwrap_or_default());
         assert!(!rendered.contains(&config.auth.jwt_secret));
         assert!(rendered.contains("<redacted>"));
+        config.auth.root_password = Some("should-not-appear-in-debug".into());
+        config.auth.pg_auth_token = Some("should-not-appear-in-debug-token".into());
+        config.auth.oidc.client_secret = Some("should-not-appear-in-debug-oidc".into());
+        let auth_debug = format!("{:?}", config.auth);
+        assert!(!auth_debug.contains("should-not-appear-in-debug"));
+        assert!(auth_debug.contains("<redacted>"));
     }
 }

@@ -13,7 +13,7 @@ use kalamdb_commons::{
     PkBucketKey, TableId, UserId,
 };
 use kalamdb_store::StorageError;
-use kalamdb_system::{ColumnStats, Manifest, ManifestCacheEntry, SegmentMetadata};
+use kalamdb_system::{ColumnStats, Manifest, ManifestCacheEntry, SegmentMetadata, SegmentStatus};
 use kalamdb_tables::manifest::ManifestAccessPlanner;
 
 use super::ManifestService;
@@ -87,15 +87,20 @@ impl FlushManifestHelper {
         table_id: &TableId,
         user_id: Option<&UserId>,
     ) -> Result<u64, FlushError> {
-        if let Ok(Some(entry)) = self.manifest_service.get_or_load(table_id, user_id) {
-            return Ok(if entry.manifest.segments.is_empty() {
-                0
-            } else {
-                entry.manifest.last_sequence_number + 1
-            });
+        let Some(entry) = self.manifest_service.get_or_load(table_id, user_id)? else {
+            return Ok(0);
+        };
+        if entry.manifest.segments.is_empty() {
+            return Ok(0);
         }
+        entry.manifest.last_sequence_number.checked_add(1).ok_or_else(|| {
+            FlushError::InvalidOperation(format!("batch number exhausted for {table_id}"))
+        })
+    }
 
-        Ok(0)
+    pub(crate) fn mark_pending(&self, table: &TableId, user: Option<&UserId>) -> crate::Result<()> {
+        self.manifest_service.mark_pending_write(table, user)?;
+        Ok(())
     }
 
     /// Decide which hot tombstones still mask a cold segment.
@@ -346,6 +351,10 @@ impl TombstoneColdMask {
     }
 
     fn from_manifest(column_id: u64, entry: Arc<ManifestCacheEntry>) -> Self {
+        // A concurrent upload has no trustworthy PK bounds yet.
+        if entry.manifest.segments.iter().any(|s| s.status == SegmentStatus::InProgress) {
+            return Self::preserve_all();
+        }
         Self {
             column_id: Some(column_id),
             manifest: Some(entry),

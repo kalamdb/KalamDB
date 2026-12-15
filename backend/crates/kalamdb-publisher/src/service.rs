@@ -426,6 +426,29 @@ impl TopicPublisherService {
         self.visibility_timeout
     }
 
+    /// Backdate claims that start before `start_before` so expiry tests do not
+    /// depend on wall-clock sleeps.
+    #[cfg(test)]
+    pub(crate) fn age_claims_starting_before_for_test(
+        &self,
+        topic_id: &TopicId,
+        group_id: &ConsumerGroupId,
+        partition_id: u32,
+        start_before: u64,
+        age: Duration,
+    ) {
+        let key = GroupPartitionKey::new(topic_id, group_id, partition_id);
+        let Some(mut state) = self.group_claim_state.get_mut(&key) else {
+            return;
+        };
+        let claimed_at = Instant::now().checked_sub(age).unwrap_or_else(Instant::now);
+        for claim in &mut state.pending {
+            if claim.start < start_before {
+                claim.claimed_at = claimed_at;
+            }
+        }
+    }
+
     pub fn cache_stats(&self) -> TopicCacheStats {
         let consumer_group_count = self
             .group_claim_state

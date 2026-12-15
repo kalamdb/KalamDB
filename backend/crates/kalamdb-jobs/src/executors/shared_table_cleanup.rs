@@ -18,14 +18,24 @@ pub(crate) async fn cleanup_empty_shared_scope_if_needed<T: JobParams>(
         )));
     }
 
-    if provider.shared_has_live_row().await? {
+    let manifest_service = ctx.app_ctx.manifest_service();
+    let Some(expected) = manifest_service.get_or_load_async(table_id, None).await? else {
+        return Ok(());
+    };
+    let segments = &expected.manifest.segments;
+    if segments.is_empty() || segments.iter().any(|s| !s.is_readable()) {
+        return Ok(());
+    }
+    let Some(rows) = segments.iter().try_fold(0u64, |n, s| n.checked_add(s.row_count)) else {
+        return Ok(());
+    };
+    if !provider.can_reclaim_shared_archive(rows, segments.len()).await? {
         return Ok(());
     }
 
-    let manifest_service = ctx.app_ctx.manifest_service();
     let cleanup_table_id = table_id.clone();
     let deleted_files = tokio::task::spawn_blocking(move || {
-        manifest_service.clear_segments_and_delete_files(&cleanup_table_id, None)
+        manifest_service.clear_shared_segments_if_unchanged(&cleanup_table_id, &expected.manifest)
     })
     .await
     .map_err(|e| {

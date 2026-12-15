@@ -48,12 +48,12 @@ fn recoverable_parquet_name(name: &str) -> bool {
 }
 
 fn validate_manifest_structure(manifest: &Manifest) -> Result<(), StorageError> {
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::with_capacity(manifest.segments.len());
     for segment in &manifest.segments {
         if segment.path.is_empty() {
             return Err(StorageError::Other("manifest segment has an empty path".to_string()));
         }
-        if !seen.insert(segment.path.clone()) {
+        if !seen.insert(segment.path.as_str()) {
             return Err(StorageError::Other(format!(
                 "manifest contains duplicate segment path {}",
                 segment.path
@@ -163,23 +163,17 @@ impl Drop for ScopeInflight<'_> {
 
 impl<'a> ScopeInflight<'a> {
     fn acquire(locks: &'a DashMap<ManifestId, Arc<ScopeMutex>>, manifest_id: ManifestId) -> Self {
-        let lock = loop {
-            let candidate = {
-                let entry = locks.entry(manifest_id.clone()).or_insert_with(|| {
-                    Arc::new(ScopeMutex {
-                        mutex: Mutex::new(()),
-                        inflight: AtomicUsize::new(0),
-                    })
-                });
-                Arc::clone(entry.value())
-            };
-            candidate.inflight.fetch_add(1, Ordering::AcqRel);
-            match locks.get(&manifest_id) {
-                Some(current) if Arc::ptr_eq(current.value(), &candidate) => break candidate,
-                _ => {
-                    candidate.inflight.fetch_sub(1, Ordering::AcqRel);
-                },
-            }
+        // Count this holder while the map entry is still guarded. remove_if
+        // cannot unlink the mutex between lookup and increment.
+        let lock = {
+            let entry = locks.entry(manifest_id.clone()).or_insert_with(|| {
+                Arc::new(ScopeMutex {
+                    mutex: Mutex::new(()),
+                    inflight: AtomicUsize::new(0),
+                })
+            });
+            entry.inflight.fetch_add(1, Ordering::AcqRel);
+            Arc::clone(entry.value())
         };
         Self {
             locks,
@@ -612,6 +606,17 @@ impl ManifestService {
     ) -> Result<(), StorageError> {
         let rocksdb_key = Self::manifest_id(table_id, user_id);
 
+        // A shared table stays pending between flushes. Do not reinsert
+        // its unchanged entry, prune the cache or count every shard per row.
+        // This read must remain under the same state lock as mark_syncing.
+        if self
+            .memory_cache
+            .get(&rocksdb_key)
+            .is_some_and(|entry| entry.sync_state == SyncState::PendingWrite)
+        {
+            return Ok(());
+        }
+
         if !self.should_cache_in_memory(&rocksdb_key)
             && self
                 .provider
@@ -905,6 +910,34 @@ impl ManifestService {
         self.upsert_cache_entry(table_id, user_id, manifest, None, SyncState::InSync)
     }
 
+    /// Recheck the generation under the publication lock. A reservation,
+    /// compaction or flush during the asynchronous probe invalidates its result.
+    pub fn clear_shared_segments_if_unchanged(
+        &self,
+        table_id: &TableId,
+        expected: &Manifest,
+    ) -> Result<usize, StorageError> {
+        self.with_flush_scope_lock(table_id, None, || {
+            let Some(current) = self.get_or_load(table_id, None)? else {
+                return Ok(0);
+            };
+            let manifest = &current.manifest;
+            if manifest.version != expected.version
+                || manifest.created_at != expected.created_at
+                || manifest.updated_at != expected.updated_at
+                || manifest.segments.iter().any(|s| !s.is_readable())
+                || manifest
+                    .segments
+                    .iter()
+                    .map(|s| &s.path)
+                    .ne(expected.segments.iter().map(|s| &s.path))
+            {
+                return Ok(0);
+            }
+            self.clear_segments_and_delete_files(table_id, None)
+        })
+    }
+
     /// Clear all manifest segments for a table scope and delete their associated Parquet files.
     ///
     /// This is the first step of cold-storage compaction cleanup for scopes that
@@ -925,12 +958,19 @@ impl ManifestService {
         let segment_paths =
             manifest.segments.iter().map(|segment| segment.path.clone()).collect::<Vec<_>>();
 
-        manifest.segments.clear();
+        manifest.truncate_segments(0);
         manifest.last_sequence_number = 0;
         manifest.updated_at = chrono::Utc::now().timestamp_millis();
         manifest.version += 1;
 
-        self.persist_manifest(table_id, user_id, &manifest)?;
+        self.write_manifest_to_storage(table_id, user_id, &manifest)?;
+        self.with_manifest_state_lock(table_id, user_id, || {
+            let state = self
+                .cached_entry_snapshot(&Self::manifest_id(table_id, user_id))?
+                .filter(|entry| entry.sync_state == SyncState::PendingWrite)
+                .map_or(SyncState::InSync, |_| SyncState::PendingWrite);
+            self.upsert_cache_entry(table_id, user_id, &manifest, None, state)
+        })?;
 
         let mut deleted_files = 0;
         for path in segment_paths {
@@ -1221,7 +1261,7 @@ impl ManifestService {
             }
         }
 
-        manifest.segments.truncate(start);
+        manifest.truncate_segments(start);
         if let Some(replacement) = replacement {
             manifest.add_segment(replacement);
         }
@@ -1430,9 +1470,24 @@ impl ManifestService {
         manifest: &Manifest,
     ) -> Result<(), StorageError> {
         let (table_type, storage_cached) = self.storage_cached_for_table(table_id)?;
-        storage_cached
-            .write_manifest_sync(table_type, table_id, user_id, manifest)
-            .map_err(|e| StorageError::IoError(e.to_string()))?;
+        if let Err(error) =
+            storage_cached.write_manifest_sync(table_type, table_id, user_id, manifest)
+        {
+            // Replacement can succeed before the parent directory sync fails.
+            // Reload the published manifest so the cache matches disk before retry.
+            if let Ok(Some(published)) = self.read_manifest_from_storage(table_id, user_id) {
+                let _ = self.with_manifest_state_lock(table_id, user_id, || {
+                    let sync_state = self
+                        .cached_entry_snapshot(&Self::manifest_id(table_id, user_id))
+                        .ok()
+                        .flatten()
+                        .map(|entry| entry.sync_state)
+                        .unwrap_or(SyncState::InSync);
+                    self.upsert_cache_entry(table_id, user_id, &published, None, sync_state)
+                });
+            }
+            return Err(StorageError::IoError(error.to_string()));
+        }
         kalamdb_observability::record_manifest_write();
         Ok(())
     }

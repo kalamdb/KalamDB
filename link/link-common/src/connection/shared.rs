@@ -16,6 +16,7 @@ use tokio::{
 
 use crate::{
     auth::ResolvedAuth,
+    client::network::Network,
     error::{KalamLinkError, Result},
     event_handlers::EventHandlers,
     models::{ConnectionOptions, SubscriptionAckMode, SubscriptionInfo, SubscriptionOptions},
@@ -93,7 +94,7 @@ impl SharedSubscriptionControl {
 impl SharedConnection {
     pub async fn connect(
         base_url: String,
-        http_client: reqwest::Client,
+        network: Network,
         resolved_auth: Arc<RwLock<ResolvedAuth>>,
         timeouts: KalamLinkTimeouts,
         connection_options: ConnectionOptions,
@@ -110,7 +111,7 @@ impl SharedConnection {
             connection_task(
                 cmd_rx,
                 base_url,
-                http_client,
+                network,
                 resolved_auth,
                 timeouts,
                 connection_options,
@@ -607,6 +608,7 @@ mod tests {
                 &cache,
                 &timeouts,
                 SerializationType::Json,
+                false,
             )
             .await
             .unwrap();
@@ -663,6 +665,7 @@ mod tests {
                 &ResumeCache::default(),
                 &KalamLinkTimeouts::default(),
                 SerializationType::Json,
+                false,
             ),
         )
         .await
@@ -703,6 +706,7 @@ mod tests {
             &ResumeCache::default(),
             &KalamLinkTimeouts::default(),
             SerializationType::Json,
+            false,
         )
         .await
         .expect("snapshot recovery");
@@ -737,6 +741,7 @@ mod tests {
             &ResumeCache::default(),
             &KalamLinkTimeouts::default(),
             SerializationType::Json,
+            false,
         )
         .await
         .expect("filtered snapshot page");
@@ -774,6 +779,7 @@ mod tests {
             &ResumeCache::default(),
             &KalamLinkTimeouts::default(),
             SerializationType::Json,
+            false,
         )
         .await
         .expect("expiry delivered");
@@ -812,6 +818,7 @@ mod tests {
             &ResumeCache::default(),
             &KalamLinkTimeouts::default(),
             SerializationType::Json,
+            false,
         )
         .await;
         assert!(result.is_err(), "full queue reconnects to deliver the error");

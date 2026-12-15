@@ -5,12 +5,14 @@
 use std::sync::Arc;
 
 use kalamdb_commons::{
-    ids::{ScopedRowKey, SharedTableRowId, UserTableRowId},
+    ids::{ScopedRowKey, SharedTableRowId, UserTableRowId, VersionId},
     models::rows::{SharedTableRow, UserTableRow, VersionedTableRow},
+    pk_bucket_key_from_scalar, PkBucketKey,
 };
 use kalamdb_serialization::{
     decode_row_metadata, decode_shared_row, decode_shared_row_selected, decode_user_row,
-    decode_user_row_selected, encode_shared_row, encode_user_row, StorageSchema,
+    decode_user_row_selected, encode_shared_row, encode_user_row, project_row_fields,
+    StorageSchema,
 };
 use kalamdb_store::{storage_trait::Result as StoreResult, EntityCodec, StorageError};
 
@@ -26,6 +28,24 @@ pub(crate) struct VersionedRowCodec {
 impl VersionedRowCodec {
     pub(crate) fn new(schema: Arc<StorageSchema>) -> Self {
         Self { schema }
+    }
+
+    fn project_identity(
+        &self,
+        bytes: &[u8],
+        pk: &str,
+        version: VersionId,
+    ) -> StoreResult<Option<(PkBucketKey, bool)>> {
+        let Some(ordinal) = self.schema.fields.iter().position(|field| field.name == pk) else {
+            return Ok(None);
+        };
+        let mut key = PkBucketKey::Version(version.as_i64());
+        let deleted = project_row_fields(bytes, &self.schema, &[ordinal], |_, value| {
+            key = pk_bucket_key_from_scalar(&value, version);
+            Ok(())
+        })
+        .map_err(map_ser)?;
+        Ok(Some((key, deleted)))
     }
 
     pub(crate) fn encode(
@@ -148,6 +168,15 @@ impl EntityCodec<UserTableRowId, UserTableRow> for VersionedRowCodec {
             .map_err(map_ser)
     }
 
+    fn row_identity(
+        &self,
+        bytes: &[u8],
+        pk: &str,
+        version: VersionId,
+    ) -> StoreResult<Option<(PkBucketKey, bool)>> {
+        self.project_identity(bytes, pk, version)
+    }
+
     fn row_deleted_flag(&self, bytes: &[u8]) -> StoreResult<Option<bool>> {
         decode_row_metadata(bytes).map(|meta| Some(meta.deleted)).map_err(map_ser)
     }
@@ -171,6 +200,15 @@ impl EntityCodec<SharedTableRowId, SharedTableRow> for VersionedRowCodec {
         ordinals: &[usize],
     ) -> StoreResult<SharedTableRow> {
         decode_shared_row_selected(bytes, &self.schema, *key, ordinals).map_err(map_ser)
+    }
+
+    fn row_identity(
+        &self,
+        bytes: &[u8],
+        pk: &str,
+        version: VersionId,
+    ) -> StoreResult<Option<(PkBucketKey, bool)>> {
+        self.project_identity(bytes, pk, version)
     }
 
     fn row_deleted_flag(&self, bytes: &[u8]) -> StoreResult<Option<bool>> {

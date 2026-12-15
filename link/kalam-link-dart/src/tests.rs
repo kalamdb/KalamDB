@@ -261,6 +261,7 @@ fn change_event_ack_converts() {
             batch_num,
             has_more,
             status,
+            ..
         } => {
             assert_eq!(subscription_id, "sub-1");
             assert_eq!(total_rows, 100);
@@ -291,6 +292,7 @@ fn change_event_initial_data_batch_converts() {
             batch_num,
             has_more,
             status,
+            ..
         } => {
             assert_eq!(subscription_id, "sub-2");
             assert_eq!(rows_json.len(), 1);
@@ -428,9 +430,10 @@ fn subscription_config_minimal() {
         batch_size: None,
         last_rows: None,
         from: None,
+        version_domain: None,
         explicit_ack: false,
     };
-    let native = cfg.into_native();
+    let native = cfg.into_native().unwrap();
     assert_eq!(native.sql, "SELECT * FROM t");
     assert!(native.id.starts_with("dart-sub-"));
     assert!(native.options.as_ref().unwrap().from.is_none());
@@ -444,9 +447,10 @@ fn subscription_config_with_all_options() {
         batch_size: Some(500),
         last_rows: Some(10),
         from: Some(42),
+        version_domain: None,
         explicit_ack: false,
     };
-    let native = cfg.into_native();
+    let native = cfg.into_native().unwrap();
     assert_eq!(native.id, "my-sub-1");
     assert_eq!(native.sql, "SELECT * FROM t");
     let opts = native.options.unwrap();
@@ -463,9 +467,10 @@ fn subscription_config_with_from_only() {
         batch_size: None,
         last_rows: None,
         from: Some(12345),
+        version_domain: None,
         explicit_ack: false,
     };
-    let native = cfg.into_native();
+    let native = cfg.into_native().unwrap();
     assert_eq!(native.sql, "SELECT * FROM events");
     let opts = native.options.unwrap();
     assert!(opts.batch_size.is_none());
@@ -481,13 +486,20 @@ fn subscription_config_enables_explicit_acknowledgement() {
         batch_size: Some(250),
         last_rows: None,
         from: Some(41),
+        version_domain: None,
         explicit_ack: true,
     };
 
-    let native = cfg.into_native();
+    let native = cfg.into_native().unwrap();
 
     assert_eq!(native.ack_mode, kalam_client::SubscriptionAckMode::Explicit);
-    assert_eq!(native.options.unwrap().from.unwrap().as_i64(), 41);
+    let options = native.options.unwrap();
+    assert_eq!(options.from.unwrap().as_i64(), 41);
+    assert_eq!(
+        options.replay_pages,
+        Some(true),
+        "explicit ack requests bounded replay; the connection omits slot 6 on older servers"
+    );
 }
 
 // -----------------------------------------------------------------------

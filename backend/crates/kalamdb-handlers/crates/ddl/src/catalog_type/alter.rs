@@ -444,12 +444,7 @@ fn rewrite_stored_enum_values(
         if matching_cols.is_empty() {
             continue;
         }
-        let Some(pk_col) = table_def
-            .columns
-            .iter()
-            .find(|c| c.is_primary_key)
-            .map(|c| c.column_name.as_str())
-        else {
+        let Some(pk_col) = table_def.storage_key_column().map(|c| c.column_name.as_str()) else {
             continue;
         };
         let table_id = TableId::new(table_def.namespace_id.clone(), table_def.table_name.clone());

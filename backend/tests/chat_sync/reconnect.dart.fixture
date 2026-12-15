@@ -1,0 +1,206 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:connectivity_plus/connectivity_plus.dart';
+import 'package:drift/native.dart';
+import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:kalam_link/src/generated/frb_generated.dart';
+import 'package:kalam_sync/drift.dart' show KalamSyncDatabase;
+import 'package:kalam_sync/kalam_sync.dart';
+
+void main() {
+  test('one shared inbox and one open thread recover together', () async {
+    final env = Platform.environment;
+    await RustLib.init(externalLibrary: ExternalLibrary.open(env['BRIDGE']!));
+    final db = KalamSyncDatabase(NativeDatabase(File(env['SAVE']!)));
+    addTearDown(db.close);
+    await db.customStatement(
+      'CREATE TABLE seen (feed TEXT, room TEXT, revision INTEGER, PRIMARY KEY(feed,room,revision))',
+    );
+    final store = KalamSyncStore(db);
+    final transport = KalamLinkTransport.deferred(
+      url: env['API']!,
+      authProvider: () async => Auth.jwt(env['TOKEN']!),
+    );
+    addTearDown(transport.dispose);
+    const account = 'alice';
+    final routes = StreamController<List<ConnectivityResult>>.broadcast(
+      sync: true,
+    );
+    addTearDown(routes.close);
+    final coordinator = KalamSyncCoordinator(
+      networkChanges: routes.stream,
+      accountKey: account,
+      store: store,
+      transport: transport,
+      actions: KalamActionRunner(
+        accountKey: account,
+        store: store,
+        registry: KalamActionRegistry([]),
+      ),
+    );
+    addTearDown(coordinator.dispose);
+    final errors = <String>[];
+    final states = coordinator.states.listen((state) {
+      if (state.error != null) {
+        errors.add(state.error!);
+        print('sync error ${state.errorCode} ${state.error}');
+      }
+    });
+    addTearDown(states.cancel);
+    final control = HttpClient();
+    addTearDown(() => control.close(force: true));
+    final large = env['TEST_LARGE_LIST'] == '1';
+    var round = 1;
+    var expected = <String>{};
+    var ready = Completer<void>();
+    void begin() {
+      expected = {'list/direct', 'list/group1', 'open/group1'};
+      if (large) {
+        if (round == 1) {
+          expected.addAll(List.generate(500, (i) => 'list/chat$i'));
+        } else {
+          expected.addAll(['list/chat0', 'list/chat499']);
+        }
+      }
+      ready = Completer<void>();
+    }
+
+    Future<void> verify({bool silent = false}) async {
+      await ready.future.timeout(
+        Duration(seconds: silent ? 35 : 6),
+        onTimeout: () => fail(
+          'round $round missing $expected, state ${coordinator.state.phase} errors $errors',
+        ),
+      );
+      for (final id in ['list', 'open']) {
+        final cp = await store.readCheckpoint(
+          accountKey: account,
+          subscriptionId: id,
+        );
+        expect(cp?.seq.versionDomain, isNotNull);
+      }
+      final count = await db
+          .customSelect('SELECT count(*) AS n FROM seen')
+          .getSingle();
+      expect(
+        count.read<int>('n'),
+        3 * round + (large ? 500 + (round - 1) * 2 : 0),
+      );
+      expect(errors, isEmpty);
+    }
+
+    final attachClock = Stopwatch()..start();
+    begin();
+    for (final feed in {
+      'list': 'SELECT * FROM masky.shared_conversations',
+      'open': env['QUERY']!,
+    }.entries) {
+      await coordinator.subscribe(
+        KalamEventConsumer(
+          id: feed.key,
+          sql: feed.value,
+          batchSize: large ? 64 : null,
+          apply: (change) async {
+            if (round > 1) expect(change.initial, isFalse);
+            final room = change.row['conversation_id'];
+            final revision = int.parse(
+              change.row['message_revision'].toString(),
+            );
+            expect(revision, round);
+            expect(expected.remove('${feed.key}/$room'), isTrue);
+            await db.customStatement('INSERT INTO seen VALUES (?,?,?)', [
+              feed.key,
+              room,
+              revision,
+            ]);
+            if (expected.isEmpty) ready.complete();
+          },
+        ),
+      );
+    }
+    await verify();
+    routes.add([ConnectivityResult.wifi]);
+    print(
+      'attached ${large ? 502 : 2} summaries and one thread in ${attachClock.elapsedMilliseconds} ms',
+    );
+    Future<void> send(String mode) async {
+      final req = await control.postUrl(Uri.parse('${env["CONTROL"]}/$mode'));
+      req.headers.set('authorization', env['KEY']!);
+      final response = await req.close();
+      expect(await utf8.decoder.bind(response).join(), round.toString());
+    }
+
+    Future<VersionId> cursor(String id) async => (await store.readCheckpoint(
+      accountKey: account,
+      subscriptionId: id,
+    ))!.seq;
+    Future<void> filteredReplay() async {
+      await coordinator.pause();
+      final original = {
+        for (final id in ['list', 'open']) id: await cursor(id),
+      };
+      await send('filtered');
+      await coordinator.resume();
+      routes.add([ConnectivityResult.wifi]);
+      for (final entry in original.entries) {
+        final deadline = Stopwatch()..start();
+        while (await cursor(entry.key) <= entry.value) {
+          if (errors.isNotEmpty ||
+              deadline.elapsed > const Duration(seconds: 5)) {
+            fail('No filtered replay progress for ${entry.key}: $errors');
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 5));
+        }
+      }
+      await verify();
+    }
+
+    final times = <String, List<int>>{};
+    final silent = env['TEST_SILENT_LOSS'] == '1';
+    final handoffs = silent || env['TEST_HANDOFF'] == '1' ? 6 : 0;
+    var switches = 0;
+    for (final mode in [
+      'live',
+      for (int i = 0; i < 10; i++) ...['pause', 'drop', 'live'],
+      'filtered',
+      'live',
+      'outage',
+      'live',
+      if (silent) ...['silent', 'live'],
+      for (int i = 0; i < handoffs; i++) ...['hint', 'live'],
+    ]) {
+      if (mode == 'filtered') {
+        await filteredReplay();
+        continue;
+      }
+      round++;
+      begin();
+      if (mode == 'pause') await coordinator.pause();
+      final clock = Stopwatch()..start();
+      await send(mode);
+      if (mode == 'pause') {
+        clock.reset();
+        await coordinator.resume();
+        routes.add([ConnectivityResult.wifi]);
+      }
+      if (mode == 'hint') {
+        // All packets on the old route are still discarded. No pause/resume.
+        final route = ++switches % 2 == 1
+            ? ConnectivityResult.mobile
+            : ConnectivityResult.wifi;
+        clock.reset();
+        routes.add([route]);
+        routes.add([route]);
+      }
+      await verify(silent: mode == 'silent');
+      times.putIfAbsent(mode, () => []).add(clock.elapsedMicroseconds);
+      print('round $round $mode ${clock.elapsedMicroseconds} us');
+    }
+    expect(switches, handoffs);
+    expect(transport.connectCount, 1);
+    print('timings_us ${jsonEncode(times)}');
+  }, timeout: const Timeout(Duration(seconds: 60)));
+}

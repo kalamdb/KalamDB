@@ -23,7 +23,7 @@ pub struct CreateTableStatement {
     pub column_type_refs: HashMap<String, TypeReference>,
     /// Column default values (column_name -> default_spec)
     pub column_defaults: HashMap<String, ColumnDefault>,
-    /// PRIMARY KEY column name (if detected)
+    /// Single-column key, if any. Use primary_key_columns() for the complete key.
     pub primary_key_column: Option<String>,
     /// Storage ID - References system.storages (defaults to 'local')
     pub storage_id: Option<StorageId>,
@@ -43,4 +43,27 @@ pub struct CreateTableStatement {
     pub max_stream_size_bytes: Option<u64>,
     /// If true, don't error if table already exists
     pub if_not_exists: bool,
+}
+
+impl CreateTableStatement {
+    // Bind composite ordinals to the parsed fields so a single-column consumer
+    // can never mistake the first component for a unique key.
+    pub(super) const KEY_POSITION: &'static str = "kalam.primary_key_position";
+
+    pub fn primary_key_columns(&self) -> Vec<&str> {
+        if let Some(name) = &self.primary_key_column {
+            return vec![name.as_str()];
+        }
+        let mut keys = self
+            .schema
+            .fields()
+            .iter()
+            .filter_map(|field| {
+                let position = field.metadata().get(Self::KEY_POSITION)?.parse::<usize>().ok()?;
+                Some((position, field.name().as_str()))
+            })
+            .collect::<Vec<_>>();
+        keys.sort_unstable_by_key(|(position, _)| *position);
+        keys.into_iter().map(|(_, name)| name).collect()
+    }
 }

@@ -309,3 +309,32 @@ Other limits that must be resolved before claiming uninterrupted recovery:
 
 See [the interruption review](SYNC_RELIABILITY_REVIEW.md) for the failure matrix,
 required recovery protocol, and verification limits.
+
+## Foreground reconnect
+
+Keep a single account session for the inbox and open thread. Give each consumer
+a stable ID scoped to the account, query and grant. Use `KalamScope` for lifecycle
+management or await `pause()` and `resume()` in the owning lifecycle handler.
+
+On Android and iOS the standard `KalamLinkTransport` session listens to
+`connectivity_plus` while foregrounded with active consumers or pending actions.
+Flutter forwards the initial state and OS events through
+`KalamClient.notifyNetworkChange`. Shared Rust Link replaces the stale socket
+and HTTP pool, resolves auth and reopens the existing subscriptions from
+acknowledged progress. Dart commits to SQLite before acknowledging a delivery.
+Keep one client across a handoff. No app reconnect loop is needed.
+
+Duplicate or reordered interface reports do not trigger another reconnect.
+While the OS reports no interfaces, sync waits for a route. Pausing, removing
+the last consumer with no pending actions, or disposing the session removes
+the listener. Headless catch-up remains bounded and independent.
+
+An interface report does not prove internet access. A detected socket drop gets
+one immediate native retry, then backoff from 200 ms to two seconds. When packets
+stop without a route event or socket close, heartbeat detection still applies.
+`Kalam.open(keepaliveInterval: ...)` configures ping frequency. The watcher
+does not shorten that interval or poll for network access.
+
+A failed foreground resume can be retried. An empty final replay marker can
+advance a filtered feed after earlier changes commit. An expired cursor still
+requires explicit reconciliation of the authorized replica, including absent rows.

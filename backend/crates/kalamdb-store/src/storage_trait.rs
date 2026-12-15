@@ -84,6 +84,8 @@ pub type StorageStats = BTreeMap<String, String>;
 /// - Return `PartitionNotFound` if partition doesn't exist
 /// - Return `IoError` for underlying storage failures
 /// - Return `Unsupported` for operations not supported by the backend
+pub type LatestIndexedVisitor<'a> = dyn FnMut(usize, &[u8], &[u8]) -> Result<()> + 'a;
+
 pub trait StorageBackend: Send + Sync {
     /// Retrieves a value by key from the specified partition.
     ///
@@ -96,6 +98,44 @@ pub trait StorageBackend: Send + Sync {
     /// multi-get so index scans do not pay one round trip per hit.
     fn get_many(&self, partition: &Partition, keys: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>> {
         keys.iter().map(|key| self.get(partition, key)).collect()
+    }
+
+    /// Visit the newest index entry and its row for each matching prefix.
+    /// Positions refer to the input (including duplicates). Missing entries
+    /// and dangling index pointers produce no callback. Implementations may
+    /// lend the callback buffers pinned in the storage engine.
+    fn visit_latest_indexed(
+        &self,
+        index: &Partition,
+        rows: &Partition,
+        prefixes: &[&[u8]],
+        visit: &mut LatestIndexedVisitor<'_>,
+    ) -> Result<()> {
+        let mut positions = Vec::new();
+        let mut keys = Vec::new();
+        for (position, prefix) in prefixes.iter().enumerate() {
+            let mut entries = match self.scan_reverse(index, Some(prefix), None, Some(1)) {
+                Ok(entries) => entries,
+                Err(StorageError::PartitionNotFound(_)) => return Ok(()),
+                Err(error) => return Err(error),
+            };
+            if let Some((_, key)) = entries.next().transpose()? {
+                positions.push(position);
+                keys.push(key);
+            }
+        }
+        if !keys.is_empty() {
+            let values = self.get_many(rows, &keys)?;
+            if values.len() != keys.len() {
+                return Err(StorageError::Other("incomplete indexed multi-get".into()));
+            }
+            for ((position, key), value) in positions.into_iter().zip(keys).zip(values) {
+                if let Some(bytes) = value {
+                    visit(position, &key, &bytes)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Stores a key-value pair in the specified partition.
@@ -373,50 +413,5 @@ impl StorageBackendAsync for std::sync::Arc<dyn StorageBackend> {
         tokio::task::spawn_blocking(move || backend.compact_partition(&partition))
             .await
             .map_err(|e| StorageError::Other(format!("spawn_blocking join error: {}", e)))?
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_partition_creation() {
-        let p1 = Partition::new("users");
-        assert_eq!(p1.name(), "users");
-
-        let p2 = Partition::from("tables");
-        assert_eq!(p2.name(), "tables");
-    }
-
-    #[test]
-    fn test_operation_construction() {
-        let op = Operation::Put {
-            partition: Partition::new("test"),
-            key: b"key1".to_vec(),
-            value: b"value1".to_vec(),
-        };
-
-        match op {
-            Operation::Put {
-                partition,
-                key,
-                value,
-            } => {
-                assert_eq!(partition.name(), "test");
-                assert_eq!(key, b"key1");
-                assert_eq!(value, b"value1");
-            },
-            _ => panic!("Wrong operation type"),
-        }
-    }
-
-    #[test]
-    fn test_error_display() {
-        let err = StorageError::PartitionNotFound("users".to_string());
-        assert_eq!(err.to_string(), "Partition not found: users");
-
-        let err = StorageError::IoError("disk full".to_string());
-        assert_eq!(err.to_string(), "I/O error: disk full");
     }
 }

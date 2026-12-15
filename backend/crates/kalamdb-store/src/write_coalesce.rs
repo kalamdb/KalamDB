@@ -124,6 +124,19 @@ impl ApplyBatch {
             )
         };
 
+        // Single-store apply is the common case. Keep the original operation
+        // buffer intact through submission instead of flattening and splitting it.
+        if legs_map.len() == 1 {
+            let (token, ops) = legs_map.into_iter().next().expect("one backend");
+            let len = ops.len();
+            return CoalescedBatch {
+                ops,
+                legs: vec![(token, 0..len)],
+                owner: self.owner.load(Ordering::Relaxed),
+                after_persist,
+                async_hooks,
+            };
+        }
         let mut legs: Vec<(usize, Vec<Operation>)> = legs_map.into_iter().collect();
         legs.sort_by_key(|(token, _)| *token);
         let mut ops = Vec::new();
@@ -189,6 +202,11 @@ impl PendingEffects {
 impl CoalescedBatch {
     fn take_ordered_pieces(&mut self) -> Vec<(usize, Vec<Operation>)> {
         let ops = std::mem::take(&mut self.ops);
+        if let [(token, range)] = self.legs.as_slice() {
+            if range.start == 0 && range.end == ops.len() {
+                return vec![(*token, ops)];
+            }
+        }
         let mut remaining = ops;
         let mut pieces = Vec::with_capacity(self.legs.len());
         for (token, range) in std::mem::take(&mut self.legs) {
@@ -414,7 +432,12 @@ pub fn buffer_operations(
             if !state.active {
                 return false;
             }
-            state.pending.entry(backend_ptr).or_default().append(&mut operations);
+            let pending = state.pending.entry(backend_ptr).or_default();
+            if pending.is_empty() {
+                *pending = std::mem::take(&mut operations);
+            } else {
+                pending.append(&mut operations);
+            }
             true
         })
         .unwrap_or(false);

@@ -1163,10 +1163,6 @@ impl AppContext {
         self.job_manager.get().is_some()
     }
 
-    pub fn job_capability(&self) -> &Arc<dyn JobCapability> {
-        self.job_manager.get().expect("job capability is not registered")
-    }
-
     /// Install the typed job capability and its waker.
     ///
     /// Called once from `kalamdb-jobs` during startup. Both values are the same

@@ -68,7 +68,8 @@ pub struct ConnectionOptions {
 
     /// Initial delay in milliseconds between reconnection attempts
     /// Default: 1000ms (1 second)
-    /// Uses exponential backoff up to max_reconnect_delay_ms
+    /// Uses exponential backoff up to max_reconnect_delay_ms.
+    /// Zero tries once immediately, then backs off from 200 ms.
     #[serde(default = "default_reconnect_delay_ms")]
     pub reconnect_delay_ms: u64,
 

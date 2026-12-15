@@ -267,6 +267,9 @@ fn build_shared_payload(
 fn row_is_visible(handle: &SubscriptionHandle, row: &Row) -> bool {
     if let Some(authorization) = &handle.authorization {
         if !authorization.authorizes(row) {
+            if !authorization.is_current() {
+                signal_lapse(handle);
+            }
             return false;
         }
     }

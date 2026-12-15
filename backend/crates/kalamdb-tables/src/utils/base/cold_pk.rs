@@ -5,11 +5,14 @@ use std::{
     sync::Arc,
 };
 
-use datafusion::{arrow::datatypes::DataType, logical_expr::Expr, scalar::ScalarValue};
-use kalamdb_commons::{
-    conversions::parse_string_as_scalar, models::rows::Row, try_pk_bucket_key, StorageKey, UserId,
+use datafusion::{
+    arrow::datatypes::DataType, logical_expr::Expr, prelude::col, scalar::ScalarValue,
 };
-use kalamdb_datafusion_sources::exec::prefers_version;
+use kalamdb_commons::{
+    conversions::parse_string_as_scalar, models::rows::Row, try_pk_bucket_key_from_array,
+    PkBucketKey, StorageKey, UserId,
+};
+use kalamdb_datafusion_sources::exec::{prefers_version, ParquetBatchDecoder, ParquetRowData};
 use kalamdb_filestore::registry::{ListResult, StorageCached};
 use kalamdb_system::Manifest;
 
@@ -41,29 +44,24 @@ where
     P: BaseTableProvider<K, V>,
     K: StorageKey,
 {
-    let mut found =
-        find_rows_by_pks(provider, scope, std::slice::from_ref(&pk_value.to_string())).await?;
+    let mut found = find_rows_by_pks(provider, scope, &[pk_value]).await?;
     Ok(found.remove(pk_value))
 }
 
 /// Latest cold row for each primary key.
 ///
 /// The winning version is chosen across every matching segment, including
-/// tombstones. A newer delete hides an older live row. Full fields are built
-/// only for a live winner.
+/// tombstones. Decode fields only for live matches that improve the best
+/// version seen so far, without retaining whole Arrow batches.
 pub(crate) async fn find_rows_by_pks<P, K, V>(
     provider: &P,
     scope: Option<&UserId>,
-    pk_values: &[String],
+    pk_values: &[&str],
 ) -> Result<HashMap<String, (K, V)>, KalamDbError>
 where
     P: BaseTableProvider<K, V>,
     K: StorageKey,
 {
-    use datafusion::prelude::col;
-
-    use crate::utils::version_resolution::{parquet_batch_to_rows, ParquetRowData};
-
     if pk_values.is_empty() {
         return Ok(HashMap::new());
     }
@@ -77,9 +75,9 @@ where
         .map(|field| field.data_type().clone())
         .unwrap_or(DataType::Utf8);
     let mut literals = Vec::with_capacity(pk_values.len());
-    for pk_value in pk_values {
+    for &pk_value in pk_values {
         let pk_scalar = parse_string_as_scalar(pk_value, &pk_type)
-            .unwrap_or_else(|_| ScalarValue::Utf8(Some(pk_value.clone())));
+            .unwrap_or_else(|_| ScalarValue::Utf8(Some(pk_value.to_owned())));
         literals.push(Expr::Literal(pk_scalar, None));
     }
     let filter = if literals.len() == 1 {
@@ -88,7 +86,7 @@ where
         col(pk_name).in_list(literals, false)
     };
 
-    let wanted: HashSet<&str> = pk_values.iter().map(String::as_str).collect();
+    let wanted: HashSet<&str> = pk_values.iter().copied().collect();
     let mut read = scan_provider_parquet_result(core, scope, Some(&filter), None).await?;
     let mut latest: HashMap<String, ParquetRowData> = HashMap::with_capacity(pk_values.len());
     while let Some(batch) = read.next_batch().await {
@@ -96,23 +94,39 @@ where
         if batch.num_rows() == 0 {
             continue;
         }
-        for row_data in parquet_batch_to_rows(&batch)? {
-            let Some(row_pk) = row_data.fields.values.get(pk_name) else {
+        let decoder = ParquetBatchDecoder::new(&batch, None)
+            .map_err(|error| KalamDbError::Other(error.to_string()))?;
+        let pk_column = batch.column_by_name(pk_name);
+        for index in 0..batch.num_rows() {
+            let metadata = decoder
+                .metadata_at(index)
+                .map_err(|error| KalamDbError::Other(error.to_string()))?;
+            let Some(pk) =
+                pk_column.and_then(|array| try_pk_bucket_key_from_array(array.as_ref(), index))
+            else {
                 continue;
             };
-            let Ok(row_pk_key) = try_pk_bucket_key(row_pk) else {
-                continue;
+            let display = match pk {
+                PkBucketKey::Text(text) => text,
+                other => other.to_string(),
             };
-            let display = row_pk_key.to_string();
-            if !wanted.contains(display.as_str()) {
+            if !wanted.contains(display.as_str())
+                || latest
+                    .get(&display)
+                    .is_some_and(|current| !prefers_version(metadata.version, current.version))
+            {
                 continue;
             }
-            match latest.get(&display) {
-                Some(current) if !prefers_version(row_data.version, current.version) => {},
-                _ => {
-                    latest.insert(display, row_data);
-                },
-            }
+            let candidate = if metadata.deleted {
+                ParquetRowData {
+                    version: metadata.version,
+                    deleted: true,
+                    fields: Row::new(Default::default()),
+                }
+            } else {
+                decoder.row_at(index).map_err(|error| KalamDbError::Other(error.to_string()))?
+            };
+            latest.insert(display, candidate);
         }
     }
     let _stats = read.stats().await;
@@ -414,8 +428,9 @@ pub async fn pk_exists_in_cold(
 
 /// Batch check if any PK values exist in cold storage (Parquet files) (async).
 ///
-/// **OPTIMIZED for batch INSERT**: Checks multiple PK values in a single pass through cold storage.
-/// This is O(files) instead of O(files × N) where N is the number of PK values.
+/// For disjoint batches, checking the incoming keys against the cached bounds
+/// takes O(keys) regardless of file count. Overlap falls back to segment pruning
+/// and version resolution across candidate files.
 ///
 /// # Arguments
 /// * `core` - Table identity, primary key, and manifest access

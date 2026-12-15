@@ -39,7 +39,7 @@ use crate::{
     websocket_auth::WebSocketAuth,
 };
 
-const DART_INITIAL_RECONNECT_DELAY_MS: u64 = 200;
+const DART_INITIAL_RECONNECT_DELAY_MS: u64 = 0;
 const DART_MAX_RECONNECT_DELAY_MS: u64 = 2_000;
 const DART_CONNECTION_EVENT_QUEUE_CAPACITY: usize = 256;
 
@@ -254,8 +254,7 @@ fn build_dart_connection_options(
 
     // Favor the smaller binary wire format for Dart subscriptions by default.
     conn_opts.protocol.serialization = kalam_client::models::SerializationType::Domain;
-    // Mobile apps resume and reconnect frequently. Favor a faster first retry
-    // than the generic SDK defaults while keeping exponential backoff.
+    // Try immediately after a drop. Subsequent failures back off from 200 ms.
     conn_opts.reconnect_delay_ms = DART_INITIAL_RECONNECT_DELAY_MS;
     conn_opts.max_reconnect_delay_ms = DART_MAX_RECONNECT_DELAY_MS;
 
@@ -716,6 +715,14 @@ pub async fn dart_connect(client: &DartKalamClient) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Forward OS network observations to the shared Link recovery loop.
+pub async fn dart_notify_network_change(
+    client: &DartKalamClient,
+    interfaces: Option<Vec<String>>,
+) -> anyhow::Result<bool> {
+    Ok(client.inner.notify_network_change(interfaces)?)
+}
+
 /// Disconnect the shared WebSocket connection.
 ///
 /// All active subscriptions will be unsubscribed and the background
@@ -765,7 +772,7 @@ pub async fn dart_live_events_subscribe(
     config: Option<DartSubscriptionConfig>,
 ) -> anyhow::Result<DartLiveEventsSubscription> {
     let sub = if let Some(cfg) = config {
-        let mut native_cfg = cfg.into_native();
+        let mut native_cfg = cfg.into_native()?;
         native_cfg.sql = sql;
         client.inner.live_events_with_config(native_cfg).await?
     } else {
@@ -833,7 +840,7 @@ pub async fn dart_live_subscribe(
         })
         .into_native();
     let sub = if let Some(cfg) = config {
-        let mut native_cfg = cfg.into_native();
+        let mut native_cfg = cfg.into_native()?;
         native_cfg.sql = sql;
         client.inner.live_with_config(native_cfg, native_live_config).await?
     } else {

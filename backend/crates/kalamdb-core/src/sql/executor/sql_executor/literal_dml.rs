@@ -4,14 +4,15 @@ use std::{collections::HashMap, sync::Arc};
 
 use datafusion::scalar::ScalarValue;
 use kalamdb_commons::{
-    models::{rows::row::Row, TableId, TransactionId, UserId},
+    models::{rows::row::Row, OperationKind, TableId, TransactionId, UserId},
     schemas::TableType,
     try_pk_bucket_key, PkBucketKey, Role,
 };
-use kalamdb_tables::KalamTableProvider;
+use kalamdb_tables::{utils::base::transaction_snapshot_bound, KalamTableProvider};
 use sqlparser::ast::Statement;
 use uuid::Uuid;
 
+use super::shared_upsert::SharedUpsertAuthorization;
 use crate::{
     error::KalamDbError,
     sql::{
@@ -361,12 +362,10 @@ impl SqlExecutor {
         on_conflict_rows: crate::sql::executor::transaction_batch_insert::LiteralOnConflictUpdateRows,
     ) -> Result<ExecutionResult, KalamDbError> {
         if on_conflict_rows.table_type == TableType::Shared
-            && matches!(exec_ctx.user_role(), Role::User | Role::Service)
+            && matches!(exec_ctx.user_role(), Role::Anonymous | Role::Service)
         {
-            return Err(KalamDbError::InvalidOperation(
-                "ON CONFLICT on RLS-protected shared tables is not supported until both conflict \
-                 branches can be policy-checked"
-                    .to_string(),
+            return Err(KalamDbError::PermissionDenied(
+                "ON CONFLICT on shared tables is unavailable for this role".into(),
             ));
         }
         crate::sql::executor::transaction_batch_insert::reject_system_table_dml(
@@ -448,6 +447,26 @@ impl SqlExecutor {
             TableType::System => unreachable!("system tables rejected above"),
         };
 
+        let authorization = if provider_arc.is_shared() && exec_ctx.user_role() == Role::User {
+            let snapshot = self
+                .app_context
+                .transaction_coordinator()
+                .get_handle(transaction_id)
+                .and_then(|handle| handle.snapshot_commit_seq())
+                .and_then(transaction_snapshot_bound);
+            Some(
+                SharedUpsertAuthorization::bind(
+                    &provider_arc,
+                    exec_ctx,
+                    snapshot,
+                    on_conflict_rows,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+
         let mut mutations = Vec::with_capacity(on_conflict_rows.rows.len());
         let mut returned_rows = Vec::with_capacity(on_conflict_rows.rows.len());
         let mut row_state_by_pk: HashMap<PkBucketKey, OnConflictExistingRow> =
@@ -485,7 +504,7 @@ impl SqlExecutor {
                 .or_else(|| user_ids.default_mutation_user_id.clone());
             let existing_row_ref = existing_row.map(|existing| &existing.row);
 
-            let Some(staged) =
+            let Some(mut staged) =
                 crate::sql::executor::transaction_batch_insert::build_on_conflict_staged_mutation_for_action(
                     &on_conflict_rows.action,
                     transaction_id,
@@ -500,6 +519,9 @@ impl SqlExecutor {
                 continue;
             };
 
+            if let (Some(auth), Some(old)) = (&authorization, existing_row_ref) {
+                auth.check_update(old, &mut staged)?;
+            }
             let returned_row = staged.returned_row.clone();
             let mutation_user_id = staged.mutation.user_id.clone();
             mutations.push(staged.mutation);
@@ -513,6 +535,9 @@ impl SqlExecutor {
             );
         }
 
+        if let Some(auth) = authorization {
+            auth.finish(&returned_rows)?;
+        }
         self.app_context
             .transaction_coordinator()
             .stage_batch(transaction_id, mutations)?;
@@ -533,6 +558,7 @@ impl SqlExecutor {
         table_provider: &OnConflictTableProvider<'_>,
     ) -> Result<Option<OnConflictExistingRow>, KalamDbError> {
         let primary_key_str = primary_key.to_string();
+        let mut shared_updates = None;
         if let Some(overlay) =
             self.app_context.transaction_coordinator().get_overlay(transaction_id)
         {
@@ -554,14 +580,20 @@ impl SqlExecutor {
                 },
             };
             if let Some(entry) = overlay_entry {
-                return if entry.is_deleted() {
-                    Ok(None)
+                if entry.is_deleted() {
+                    return Ok(None);
+                }
+                if table_type == TableType::Shared && entry.operation_kind == OperationKind::Update
+                {
+                    // An UPDATE overlay is a patch. Policies must also see the
+                    // unchanged fields from the stored row (e.g. its owner).
+                    shared_updates = Some(entry.payload.clone());
                 } else {
-                    Ok(Some(OnConflictExistingRow {
+                    return Ok(Some(OnConflictExistingRow {
                         row: entry.payload.clone(),
                         mutation_user_id: entry.user_id.clone(),
-                    }))
-                };
+                    }));
+                }
             }
         }
 
@@ -580,8 +612,21 @@ impl SqlExecutor {
                 }))
             },
             (TableType::Shared, OnConflictTableProvider::Shared(provider)) => {
-                Ok(provider.find_by_pk(primary_key).await?.map(|(_, row)| OnConflictExistingRow {
-                    row: row.fields,
+                let mut existing =
+                    provider.find_by_pk(primary_key).await?.map(|(_, row)| row.fields);
+                if let Some(patch) = shared_updates {
+                    existing
+                        .as_mut()
+                        .ok_or_else(|| {
+                            KalamDbError::InvalidOperation(
+                                "ON CONFLICT update target no longer exists".into(),
+                            )
+                        })?
+                        .values
+                        .extend(patch.values);
+                }
+                Ok(existing.map(|row| OnConflictExistingRow {
+                    row,
                     mutation_user_id: None,
                 }))
             },

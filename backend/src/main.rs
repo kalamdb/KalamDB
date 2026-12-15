@@ -78,9 +78,15 @@ mod tests {
     #[test]
     fn aws_lc_rs_provider_allows_rustls_server_config_builder() {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        // With both ring and aws_lc_rs linked, ServerConfig::builder() panics
+        // With both ring and aws_lc_rs linked, building a server config panics
         // unless a process default provider is installed (pgwire TLS path).
-        let _ = rustls::ServerConfig::builder().with_no_client_auth();
+        let provider = rustls::crypto::CryptoProvider::get_default()
+            .cloned()
+            .expect("process default rustls provider");
+        let _ = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("rustls default protocol versions must be supported")
+            .with_no_client_auth();
     }
 
     #[cfg(unix)]

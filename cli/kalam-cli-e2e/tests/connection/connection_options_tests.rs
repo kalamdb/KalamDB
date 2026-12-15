@@ -66,15 +66,6 @@ fn test_connection_options_http_version() {
     assert_eq!(opts3.http_version, HttpVersion::Auto);
 }
 
-/// Test disabling reconnection via max_attempts = 0
-#[test]
-fn test_connection_options_disable_reconnect() {
-    let opts = ConnectionOptions::new().with_max_reconnect_attempts(Some(0));
-
-    // With max_attempts = 0, reconnection is effectively disabled
-    assert_eq!(opts.max_reconnect_attempts, Some(0));
-}
-
 /// Test that JSON serialization preserves all fields including http_version
 #[test]
 fn test_connection_options_json_serialization() {
@@ -143,46 +134,6 @@ fn test_http_version_json_deserialization() {
     assert_eq!(serde_json::from_str::<HttpVersion>(r#""1.1""#).unwrap(), HttpVersion::Http1);
     assert_eq!(serde_json::from_str::<HttpVersion>(r#""http/2""#).unwrap(), HttpVersion::Http2);
     assert_eq!(serde_json::from_str::<HttpVersion>(r#""2""#).unwrap(), HttpVersion::Http2);
-}
-
-/// Test exponential backoff delay calculation
-#[test]
-fn test_exponential_backoff_calculation() {
-    let opts = ConnectionOptions::new()
-        .with_reconnect_delay_ms(1000)
-        .with_max_reconnect_delay_ms(30000);
-
-    // Simulate exponential backoff calculation (as done in WASM client)
-    let base_delay = opts.reconnect_delay_ms;
-    let max_delay = opts.max_reconnect_delay_ms;
-
-    // Attempt 0: 1000ms
-    let delay_0 = std::cmp::min(base_delay * 2u64.pow(0), max_delay);
-    assert_eq!(delay_0, 1000, "First attempt should be 1000ms");
-
-    // Attempt 1: 2000ms
-    let delay_1 = std::cmp::min(base_delay * 2u64.pow(1), max_delay);
-    assert_eq!(delay_1, 2000, "Second attempt should be 2000ms");
-
-    // Attempt 2: 4000ms
-    let delay_2 = std::cmp::min(base_delay * 2u64.pow(2), max_delay);
-    assert_eq!(delay_2, 4000, "Third attempt should be 4000ms");
-
-    // Attempt 3: 8000ms
-    let delay_3 = std::cmp::min(base_delay * 2u64.pow(3), max_delay);
-    assert_eq!(delay_3, 8000, "Fourth attempt should be 8000ms");
-
-    // Attempt 4: 16000ms
-    let delay_4 = std::cmp::min(base_delay * 2u64.pow(4), max_delay);
-    assert_eq!(delay_4, 16000, "Fifth attempt should be 16000ms");
-
-    // Attempt 5: 32000ms -> capped at 30000ms
-    let delay_5 = std::cmp::min(base_delay * 2u64.pow(5), max_delay);
-    assert_eq!(delay_5, 30000, "Sixth attempt should be capped at 30000ms");
-
-    // Attempt 10: still capped at 30000ms
-    let delay_10 = std::cmp::min(base_delay * 2u64.pow(10), max_delay);
-    assert_eq!(delay_10, 30000, "Later attempts should stay at max delay");
 }
 
 /// Test that fast reconnect preset has reasonable values

@@ -20,9 +20,9 @@ pub fn ensure_manifest_ready(
     log_label: &str,
 ) -> Result<(), KalamDbError> {
     let table_id = core.table_id();
-    let namespace = table_id.namespace_id().clone();
-    let table = table_id.table_name().clone();
-    let manifest_service = core.services.manifest_service.clone();
+    let namespace = table_id.namespace_id();
+    let table = table_id.table_name();
+    let manifest_service = &core.services.manifest_service;
 
     match manifest_service.get_or_load(table_id, user_id) {
         Ok(Some(_)) => return Ok(()),

@@ -69,6 +69,9 @@ struct TableLiveAuthorization {
 }
 
 impl LiveAuthorization for TableLiveAuthorization {
+    fn is_current(&self) -> bool {
+        self.bound.is_current()
+    }
     fn authorizes(&self, row: &kalamdb_commons::models::rows::Row) -> bool {
         self.bound.authorizes(row)
     }

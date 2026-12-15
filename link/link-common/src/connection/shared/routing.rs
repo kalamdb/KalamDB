@@ -65,6 +65,7 @@ async fn recover_lapsed_subscription(
     serialization: SerializationType,
     recovery: SubscriptionRecovery,
     awaiting_resume: bool,
+    replay_pages_supported: bool,
 ) -> Result<()> {
     send_unsubscribe(ws, id, serialization).await?;
     let Some(entry) = subs.get_mut(id) else {
@@ -92,7 +93,7 @@ async fn recover_lapsed_subscription(
     let send_options =
         should_send_subscription_options(request_initial_data, &options).then_some(options);
     log::info!("[kalam-sdk] Resubscribing '{id}' after a live delivery gap");
-    send_subscribe(ws, id, &sql, send_options, serialization).await
+    send_subscribe(ws, id, &sql, send_options, serialization, replay_pages_supported).await
 }
 
 pub(super) async fn send_subscribe(
@@ -101,7 +102,14 @@ pub(super) async fn send_subscribe(
     sql: &str,
     options: Option<SubscriptionOptions>,
     serialization: SerializationType,
+    replay_pages_supported: bool,
 ) -> Result<()> {
+    let options = options.map(|mut options| {
+        if !replay_pages_supported {
+            options.replay_pages = None;
+        }
+        options
+    });
     let message = ClientMessage::Subscribe {
         subscription: SubscriptionRequest {
             id: id.to_string(),
@@ -130,6 +138,7 @@ pub(super) async fn route_event(
     resume_cache: &ResumeCache,
     timeouts: &KalamLinkTimeouts,
     serialization: SerializationType,
+    replay_pages_supported: bool,
 ) -> Result<()> {
     let incoming_sub_id = match event.subscription_id() {
         Some(id) => id.to_string(),
@@ -346,6 +355,7 @@ pub(super) async fn route_event(
                 serialization,
                 recovery,
                 awaiting_resume,
+                replay_pages_supported,
             )
             .await?;
         }

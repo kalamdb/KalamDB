@@ -54,10 +54,15 @@ impl IndexedSubscriberRelation {
             },
             LiveRoute::Deny => {},
             LiveRoute::Keyed(keys) => {
-                let columns = self.keyed.entry(table_id).or_default().clone();
+                let columns = self.keyed.entry(table_id).or_default();
                 for (column, value) in keys.iter() {
-                    let values = columns.entry(Arc::clone(column)).or_default().clone();
-                    let subscriptions = values.entry(value.clone()).or_default().clone();
+                    let values = columns.entry(Arc::clone(column)).or_default();
+                    // Most chat buckets contain only a few sessions. Avoid the default
+                    // per-CPU shard array for every conversation and hold the entry
+                    // through insertion so concurrent unindex cannot detach it.
+                    let subscriptions = values
+                        .entry(value.clone())
+                        .or_insert_with(|| Arc::new(DashMap::with_shard_amount(4)));
                     subscriptions.insert(live_id.clone(), ());
                 }
             },
@@ -145,6 +150,28 @@ impl IndexedSubscriberRelation {
             return self.broadcast_handles(table_id);
         };
 
+        // A single unchanged route key needs neither deduplication nor a copy
+        // of every LiveQueryId. All candidates still pass the normal RLS gate.
+        if columns.len() == 1 && !self.broadcast.contains_key(table_id) {
+            if let Some(column) = columns.iter().next() {
+                if let Some(value) = new_row.values.get(column.key().as_ref()) {
+                    if !value.is_null()
+                        && old_row
+                            .is_none_or(|old| old.values.get(column.key().as_ref()) == Some(value))
+                    {
+                        if let Some(bucket) = column.value().get(value) {
+                            return bucket
+                                .iter()
+                                .filter_map(|id| {
+                                    self.subscribers.get(id.key()).map(|entry| entry.handle.clone())
+                                })
+                                .collect();
+                        }
+                        return Vec::new();
+                    }
+                }
+            }
+        }
         let mut candidates = HashSet::new();
         if let Some(bucket) = self.broadcast.get(table_id) {
             extend_candidates(&mut candidates, bucket.value());

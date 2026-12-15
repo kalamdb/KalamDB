@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
 use kalam_client::{
-    query::models::query_param::from_json_value, AuthProvider, AutoOffsetReset, FileDownload,
-    FileRef, FileUpload, KalamLinkClient, KalamLinkError, LiveRowsConfig, LiveRowsEvent,
-    LiveRowsSubscription, QueryParam, SubscriptionConfig, SubscriptionManager, SubscriptionOptions,
-    TopicConsumer, VersionId,
+    client::NetworkNotifier, query::models::query_param::from_json_value, AuthProvider,
+    AutoOffsetReset, FileDownload, FileRef, FileUpload, KalamLinkClient, KalamLinkError,
+    LiveRowsConfig, LiveRowsEvent, LiveRowsSubscription, QueryParam, SubscriptionConfig,
+    SubscriptionManager, SubscriptionOptions, TopicConsumer, VersionId,
 };
 use pyo3::{
     create_exception,
@@ -501,6 +501,7 @@ struct ClientState {
 ///     await client.disconnect()
 #[pyclass]
 struct KalamClient {
+    network: NetworkNotifier,
     state: Arc<Mutex<ClientState>>,
     url: String,
 }
@@ -590,6 +591,7 @@ impl KalamClient {
         };
 
         Ok(Self {
+            network: client.network_notifier(),
             state: Arc::new(Mutex::new(ClientState {
                 client,
                 original_auth: provider,
@@ -899,6 +901,13 @@ impl KalamClient {
             execute_with_auth_retry(&state, &sql, None, Some(params)).await?;
             Ok(Python::attach(|py| py.None()))
         })
+    }
+
+    /// Feed an OS route event to Rust even when a pending live query holds
+    /// the async client lock. Use [] for offline or None for observer loss.
+    #[pyo3(signature = (interfaces))]
+    fn notify_network_change(&self, interfaces: Option<Vec<String>>) -> PyResult<bool> {
+        self.network.update(interfaces).map_err(to_py_err)
     }
 
     /// Disconnect the client.

@@ -7,6 +7,47 @@ import 'package:kalam_sync/kalam_sync.dart';
 
 void main() {
   test(
+    'a scoped shared checkpoint survives a fresh SQLite connection',
+    () async {
+      final directory = await Directory.systemTemp.createTemp('kalam_cursor_');
+      addTearDown(() => directory.delete(recursive: true));
+      final file = File('${directory.path}/sync.sqlite');
+      var db = KalamSyncDatabase(NativeDatabase(file));
+      var store = KalamSyncStore(db);
+      const cursor = VersionId(
+        123,
+        versionDomain: '{"history_incarnation":"one:two","scope_id":10}',
+      );
+      await store.applyAndCheckpoint(
+        accountKey: 'a',
+        subscriptionId: 'group',
+        seq: cursor,
+        apply: () {},
+      );
+      await db.close();
+      db = KalamSyncDatabase(NativeDatabase(file));
+      addTearDown(db.close);
+      store = KalamSyncStore(db);
+      final restored = await store.readCheckpoint(
+        accountKey: 'a',
+        subscriptionId: 'group',
+      );
+      expect(restored!.seq.versionDomain, cursor.versionDomain);
+      expect(restored.seq.toString(), '123');
+      expect(VersionId.parseCheckpoint('42').value, 42);
+      await expectLater(
+        store.applyAndCheckpoint(
+          accountKey: 'a',
+          subscriptionId: 'group',
+          seq: const VersionId(124, versionDomain: 'different'),
+          apply: () => fail('wrong domain applied'),
+        ),
+        throwsStateError,
+      );
+    },
+  );
+
+  test(
     'offline action survives restart with the same idempotency key',
     () async {
       final directory = await Directory.systemTemp.createTemp(

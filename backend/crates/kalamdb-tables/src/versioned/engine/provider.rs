@@ -4,6 +4,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use datafusion::{error::DataFusionError, scalar::ScalarValue};
 use kalamdb_commons::{
+    conversions::scalar_value_to_bytes,
     ids::{SeqId, VersionId},
     models::{rows::Row, UserId},
 };
@@ -40,14 +41,23 @@ const INSERT_PLAN_CHUNK: usize = 1024;
 impl MutationGuard for VersionedTable<UserScope> {
     type Guard = ();
 
-    fn begin_guard(&self) {}
+    fn begin_ordinal_guard(&self, _rows: &[Vec<ScalarValue>]) {}
+
+    fn begin_guard<'a>(&self, _rows: impl IntoIterator<Item = &'a Row>) {}
 }
 
 impl MutationGuard for VersionedTable<SharedScope> {
     type Guard = kalamdb_rls::AuthorizationMutationGuard;
 
-    fn begin_guard(&self) -> Self::Guard {
-        self.authorization.begin_mutation()
+    fn begin_ordinal_guard(&self, rows: &[Vec<ScalarValue>]) -> Self::Guard {
+        let storage = self.core.storage_schema();
+        self.authorization.begin_ordinal_mutation(rows, |column| {
+            storage.fields.iter().position(|field| field.name == column)
+        })
+    }
+
+    fn begin_guard<'a>(&self, rows: impl IntoIterator<Item = &'a Row>) -> Self::Guard {
+        self.authorization.begin_mutation(rows)
     }
 }
 
@@ -292,9 +302,23 @@ where
         Self: super::scan::ScopeScan<RowId = S::RowId, Row = S::Row, Context = S::ScanContext>
             + BaseTableProvider<S::RowId, S::Row>,
     {
-        let owned = [pk_value.to_string()];
-        let mut targets = self.load_mutation_targets(actor, &owned).await?;
-        Ok(targets.pop().unwrap_or(crate::versioned::MutationTarget::Missing))
+        let pk_scalar = crate::versioned::pk_text_to_scalar(
+            &self.core.schema_ref(),
+            self.primary_key_field_name(),
+            pk_value,
+        )?;
+        let lookup = self.hot_pk_lookup(actor, &pk_scalar).await?;
+        // A hot tombstone already answers the lookup, even if an older
+        // version of the same key is still present in Parquet.
+        let cold = if matches!(lookup, crate::versioned::HotPkLookup::Missing) {
+            base::find_row_by_pk(self, self.storage_user(actor)?, pk_value)
+                .await?
+                .map(|(_, row)| row)
+        } else {
+            None
+        };
+        kalamdb_observability::dml_stage::record_baseline_decode();
+        Ok(crate::versioned::mutation_target_from_hot(lookup, cold))
     }
 
     /// Hot prefix seeks for `pk_values`, then one multi-get, then one cold scan
@@ -302,7 +326,7 @@ where
     pub(crate) async fn load_mutation_targets(
         &self,
         actor: Option<&UserId>,
-        pk_values: &[String],
+        pk_values: &[impl AsRef<str> + Sync],
     ) -> Result<Vec<crate::versioned::MutationTarget<S::RowId, S::Row>>, KalamDbError>
     where
         Self: super::scan::ScopeScan<RowId = S::RowId, Row = S::Row, Context = S::ScanContext>
@@ -311,52 +335,45 @@ where
         if pk_values.is_empty() {
             return Ok(Vec::new());
         }
+        if let [pk] = pk_values {
+            return Ok(vec![self.load_mutation_target(actor, pk.as_ref()).await?]);
+        }
         let scope = self.storage_user(actor)?;
         let pk_name = self.primary_key_field_name();
         let schema = self.core.schema_ref();
         let mut prefixes = Vec::with_capacity(pk_values.len());
         for pk_value in pk_values {
-            let pk_scalar = crate::versioned::pk_text_to_scalar(&schema, pk_name, pk_value)?;
+            let pk_scalar =
+                crate::versioned::pk_text_to_scalar(&schema, pk_name, pk_value.as_ref())?;
             prefixes.push(S::pk_prefix(&self.pk_index, scope, &pk_scalar));
         }
         let store = Arc::clone(&self.store);
-        let hot = if prefixes.len() <= 1 {
-            store.get_latest_many_by_index_prefixes(0, &prefixes).map_err(|error| {
-                KalamDbError::InvalidOperation(format!("PK index scan failed: {error}"))
-            })?
-        } else {
-            tokio::task::spawn_blocking(move || {
-                store.get_latest_many_by_index_prefixes(0, &prefixes)
-            })
-            .await
-            .map_err(|error| {
-                KalamDbError::InvalidOperation(format!("PK index scan failed: {error}"))
-            })?
-            .map_err(|error| {
-                KalamDbError::InvalidOperation(format!("PK index scan failed: {error}"))
-            })?
-        };
-        let mut missing = Vec::new();
-        let mut lookups = Vec::with_capacity(hot.len());
-        for (index, entry) in hot.into_iter().enumerate() {
-            let lookup = crate::versioned::classify_hot_pk(entry, S::row_deleted);
-            if matches!(lookup, crate::versioned::HotPkLookup::Missing) {
-                missing.push(pk_values[index].clone());
-            }
-            lookups.push(lookup);
-        }
+        let hot = tokio::task::spawn_blocking(move || {
+            store.get_latest_many_by_index_prefixes(0, &prefixes)
+        })
+        .await
+        .map_err(|error| KalamDbError::InvalidOperation(format!("PK index scan failed: {error}")))?
+        .map_err(|error| {
+            KalamDbError::InvalidOperation(format!("PK index scan failed: {error}"))
+        })?;
+        let missing: Vec<&str> = pk_values
+            .iter()
+            .zip(&hot)
+            .filter_map(|(pk, entry)| entry.is_none().then_some(pk.as_ref()))
+            .collect();
         let mut cold = if missing.is_empty() {
             HashMap::new()
         } else {
             base::find_rows_by_pks(self, scope, &missing).await?
         };
-        let mut targets = Vec::with_capacity(lookups.len());
-        for (lookup, pk_value) in lookups.into_iter().zip(pk_values.iter()) {
-            let cold_row = if matches!(lookup, crate::versioned::HotPkLookup::Missing) {
-                cold.remove(pk_value).map(|(_, row)| row)
+        let mut targets = Vec::with_capacity(hot.len());
+        for (entry, pk_value) in hot.into_iter().zip(pk_values) {
+            let cold_row = if entry.is_none() {
+                cold.remove(pk_value.as_ref()).map(|(_, row)| row)
             } else {
                 None
             };
+            let lookup = crate::versioned::classify_hot_pk(entry, S::row_deleted);
             kalamdb_observability::dml_stage::record_baseline_decode();
             targets.push(crate::versioned::mutation_target_from_hot(lookup, cold_row));
         }
@@ -367,11 +384,18 @@ where
         &self,
         actor: Option<&UserId>,
         pk_value: &ScalarValue,
-    ) -> Result<Option<(S::RowId, S::Row)>, KalamDbError> {
-        Ok(crate::versioned::live_indexed_row(
-            self.latest_hot_pk_entry(actor, pk_value).await?,
-            S::row_deleted,
-        ))
+    ) -> Result<Option<(S::RowId, S::Row)>, KalamDbError>
+    where
+        Self: super::scan::ScopeScan<RowId = S::RowId, Row = S::Row, Context = S::ScanContext>
+            + BaseTableProvider<S::RowId, S::Row>,
+    {
+        // ON CONFLICT must see a flushed row. A hot tombstone, however,
+        // shadows older Parquet versions and is a definitive miss.
+        let hot = self.latest_hot_pk_entry(actor, pk_value).await?;
+        if hot.is_some() {
+            return Ok(crate::versioned::live_indexed_row(hot, S::row_deleted));
+        }
+        base::find_row_by_pk(self, self.storage_user(actor)?, &pk_value.to_string()).await
     }
 
     pub(super) async fn insert_predecessor(
@@ -400,15 +424,14 @@ where
         }
     }
 
-    pub(super) async fn write_replaced_row(
+    pub(super) fn write_replaced_row(
         &self,
-        previous: Option<(S::RowId, S::Row)>,
-        row_key: S::RowId,
-        entity: S::Row,
+        previous: Option<(&S::RowId, &S::Row)>,
+        row_key: &S::RowId,
+        entity: &S::Row,
         error_context: &str,
     ) -> Result<(), KalamDbError> {
         crate::versioned::write_replaced_row(&self.store, previous, row_key, entity, error_context)
-            .await
     }
 
     pub async fn validate_insert_batch_rows<'a, I>(
@@ -421,24 +444,12 @@ where
     {
         let scope = self.storage_user(actor)?;
         let pk_name = self.primary_key_field_name();
-        let pk_values = crate::versioned::batch_primary_keys(pk_name, rows)?;
-        if pk_values.is_empty() {
-            return Ok(HashMap::new());
-        }
-        let prefixes = pk_values
-            .iter()
-            .map(|(pk_str, pk_value)| {
-                (pk_str.clone(), S::pk_prefix(&self.pk_index, scope, pk_value))
-            })
-            .collect();
-        crate::versioned::tombstones_replacing_insert_keys(
-            Arc::clone(&self.store),
+        crate::versioned::validate_insert_keys(
+            &self.store,
             &self.core,
             scope,
-            pk_name,
-            prefixes,
-            Some("hot"),
-            Some("cold"),
+            rows.into_iter().filter_map(|row| row.get(pk_name)),
+            |pk| S::pk_prefix(&self.pk_index, scope, pk),
         )
         .await
     }
@@ -455,10 +466,13 @@ where
         if rows.is_empty() {
             return Ok((Vec::new(), Vec::new(), Vec::new()));
         }
-        let _guard = self.begin_guard();
         let scope = self.storage_user(actor)?;
         ensure_manifest_ready(&self.core, scope, S::PROVIDER_NAME)?;
         let mut coerced_rows = crate::versioned::coerce_row_batch(rows, &self.core.schema_ref())?;
+        self.core
+            .table_def()
+            .materialize_composite_keys(&mut coerced_rows)
+            .map_err(KalamDbError::InvalidOperation)?;
         crate::utils::datafusion_dml::validate_not_null_with_set(
             self.core.non_null_columns(),
             &coerced_rows,
@@ -473,14 +487,12 @@ where
         let mut row_ids = Vec::with_capacity(row_count);
         let mut retained = Vec::new();
         let mut operations = Vec::new();
-        let mut offset = 0usize;
-        while !coerced_rows.is_empty() {
-            let count = INSERT_PLAN_CHUNK.min(coerced_rows.len());
-            let chunk: Vec<Row> = coerced_rows.drain(..count).collect();
-            let mut entries = Vec::with_capacity(count);
-            for row_data in chunk {
-                let version = versions[offset];
-                offset += 1;
+        // Drain from the iterator, not the front of a Vec. Each row
+        // moves once even when an import spans many planning chunks.
+        let mut input = coerced_rows.into_iter().zip(versions.iter().copied());
+        let mut entries = Vec::with_capacity(INSERT_PLAN_CHUNK.min(row_count));
+        while input.len() != 0 {
+            for (row_data, version) in input.by_ref().take(INSERT_PLAN_CHUNK) {
                 let row_id = S::make_row_id(scope, version);
                 row_ids.push(row_id.clone());
                 entries.push((row_id, S::make_row(scope, version, false, row_data)));
@@ -494,7 +506,9 @@ where
                 &mut operations,
             )?;
             if retain_rows {
-                retained.extend(entries);
+                retained.append(&mut entries);
+            } else {
+                entries.clear();
             }
         }
         Ok((row_ids, retained, operations))
@@ -509,6 +523,7 @@ where
         keep_rows: bool,
     ) -> Result<(Vec<S::RowId>, Vec<(S::RowId, S::Row)>), KalamDbError> {
         let scope = self.storage_user(actor)?;
+        let _guard = self.begin_guard(&rows);
         let retain_rows = keep_rows
             || self.has_vector_columns()
             || crate::versioned::table_watch(&self.core, scope).any();
@@ -552,7 +567,9 @@ where
         if payloads.is_empty() {
             return Ok(0);
         }
-        if crate::versioned::table_has_file_columns(self.core.table_def()) {
+        if self.core.table_def().has_composite_key()
+            || crate::versioned::table_has_file_columns(self.core.table_def())
+        {
             let rows = crate::versioned::rows_from_field_payloads(
                 payloads,
                 self.core.storage_schema().as_ref(),
@@ -560,6 +577,10 @@ where
             return Ok(self.insert_batch_with_versions(actor, rows, versions).await?.len());
         }
         let entries = self.persist_encoded_field_rows(actor, payloads, versions).await?;
+        if entries.is_empty() {
+            // An unwatched single insert only materializes its index and body.
+            return Ok(payloads.len());
+        }
         let row_count = entries.len();
         let scope = self.storage_user(actor)?;
         crate::versioned::fanout_insert_notifications(&self.core, scope, actor, || {
@@ -586,54 +607,102 @@ where
             self.core.non_null_columns(),
             versions,
         )?;
-        let names = decoded.names;
         let decoded_columns = decoded.columns;
         let pk_name = self.primary_key_field_name();
         let pk_ordinal = storage.fields.iter().position(|field| field.name == pk_name);
-        let pk_rows: Vec<Row> = decoded_columns
-            .iter()
-            .map(|columns| {
-                let mut values = std::collections::BTreeMap::new();
-                if let Some(ordinal) = pk_ordinal {
-                    if let Some(value) = columns.get(ordinal) {
-                        values.insert(pk_name.to_string(), value.clone());
+        let mut replaced_tombstones = crate::versioned::validate_insert_keys(
+            &self.store,
+            &self.core,
+            scope,
+            decoded_columns.iter().filter_map(|cols| pk_ordinal.and_then(|i| cols.get(i))),
+            |pk| S::pk_prefix(&self.pk_index, scope, pk),
+        )
+        .await?;
+        let encode = |columns: &[ScalarValue]| {
+            kalamdb_serialization::encode_user_row_from_columns(false, columns, storage.as_ref())
+                .map(|encoded| encoded.into_bytes())
+                .map_err(|error| {
+                    KalamDbError::InvalidOperation(format!("ordinal insert encode failed: {error}"))
+                })
+        };
+        let _guard = self.begin_ordinal_guard(&decoded_columns);
+        let mut encoded_values = Vec::new();
+        if replaced_tombstones.is_empty() {
+            if let ([columns], Some(ordinal)) = (decoded_columns.as_slice(), pk_ordinal) {
+                if let Some(pk) = columns.get(ordinal).filter(|pk| !pk.is_null()) {
+                    if self.store.indexes().len() == 1 && !self.has_vector_columns() {
+                        let mut body = encode(columns)?;
+                        let key = S::make_row_id(scope, versions[0]);
+                        if self.store.try_insert_preencoded_pk(
+                            &key,
+                            pk_name,
+                            scalar_value_to_bytes(pk),
+                            &mut body,
+                        )? {
+                            crate::versioned::mark_table_pending_write(&self.core, scope);
+                            // Check watchers after the write so a subscriber that
+                            // registered before this point either sees the row in
+                            // its snapshot or receives the insert notification.
+                            if !crate::versioned::table_watch(&self.core, scope).any() {
+                                return Ok(Vec::new());
+                            }
+                            let names: Vec<_> =
+                                storage.fields.iter().map(|field| field.name.clone()).collect();
+                            let entries = decoded_columns
+                                .into_iter()
+                                .zip(versions.iter().copied())
+                                .map(|(columns, version)| {
+                                    (
+                                        S::make_row_id(scope, version),
+                                        S::make_row(
+                                            scope,
+                                            version,
+                                            false,
+                                            Row::from_aligned(&names, columns),
+                                        ),
+                                    )
+                                })
+                                .collect();
+                            return Ok(entries);
+                        }
+                        encoded_values.push(body);
                     }
                 }
-                Row::new(values)
+            }
+            if encoded_values.is_empty() {
+                encoded_values = decoded_columns
+                    .iter()
+                    .map(|columns| encode(columns))
+                    .collect::<Result<_, _>>()?;
+            }
+        }
+        let names: Vec<_> = storage.fields.iter().map(|field| field.name.clone()).collect();
+        let entries: Vec<_> = decoded_columns
+            .into_iter()
+            .zip(versions.iter().copied())
+            .map(|(columns, version)| {
+                (
+                    S::make_row_id(scope, version),
+                    S::make_row(scope, version, false, Row::from_aligned(&names, columns)),
+                )
             })
             .collect();
-        let replaced_tombstones = self.validate_insert_batch_rows(actor, pk_rows.iter()).await?;
-        if !replaced_tombstones.is_empty() {
-            let rows = decoded_columns
-                .into_iter()
-                .map(|columns| Row::from_aligned(&names, columns))
-                .collect();
-            return self
-                .persist_insert_batch_rows(actor, rows, versions, false, true)
-                .await
-                .map(|(_row_ids, rows)| rows);
+        if replaced_tombstones.is_empty() {
+            self.store.insert_batch_preencoded(&entries, encoded_values)?;
+        } else {
+            // Keep the validated predecessors so old tombstone index keys and
+            // their replacements are committed in the very same WriteBatch.
+            let mut operations = Vec::new();
+            crate::versioned::append_insert_batch_ops(
+                &self.store,
+                &entries,
+                &mut replaced_tombstones,
+                pk_name,
+                S::row_fields,
+                &mut operations,
+            )?;
+            self.store.commit_operations(operations)?;
         }
-        let mut entries = Vec::with_capacity(decoded_columns.len());
-        let mut encoded_values = Vec::with_capacity(decoded_columns.len());
-        for (columns, version) in decoded_columns.into_iter().zip(versions.iter().copied()) {
-            let bytes = kalamdb_serialization::encode_user_row_from_columns(
-                false,
-                &columns,
-                storage.as_ref(),
-            )
-            .map_err(|error| {
-                KalamDbError::InvalidOperation(format!("ordinal insert encode failed: {error}"))
-            })?
-            .into_bytes();
-            encoded_values.push(bytes);
-            entries.push((
-                S::make_row_id(scope, version),
-                S::make_row(scope, version, false, Row::from_aligned(&names, columns)),
-            ));
-        }
-        self.store.insert_batch_preencoded(&entries, encoded_values).map_err(|error| {
-            KalamDbError::InvalidOperation(format!("Failed to batch insert table rows: {error}"))
-        })?;
         if let Err(error) = self.stage_vector_upsert_batch(scope, &entries).await {
             crate::versioned::warn_vector_upsert_batch(self.core.table_id(), scope, &error);
         }
@@ -648,8 +717,8 @@ where
     ) -> kalamdb_commons::websocket::ChangeNotification {
         let mut notification =
             kalamdb_commons::websocket::ChangeNotification::delete_soft(table_id, row);
-        if !S::USER_SCOPED_ROWS {
-            notification.pk_columns = vec![self.primary_key_field_name().to_string()];
+        if !S::USER_SCOPED_ROWS || self.core.table_def().has_composite_key() {
+            notification.pk_columns = self.core.notification_key_columns();
         }
         notification
     }
