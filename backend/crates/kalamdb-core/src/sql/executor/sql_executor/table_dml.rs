@@ -69,7 +69,7 @@ impl SqlExecutor {
     ) -> Result<(), KalamDbError> {
         let restricted = &self.app_context.config().security.server_write_only;
         if !restricted.is_empty()
-            && !matches!(exec_ctx.user_role(), Role::Service | Role::System | Role::Dba)
+            && !matches!(exec_ctx.authenticated_role(), Role::Service | Role::System | Role::Dba)
         {
             let id = table_id.ok_or_else(|| {
                 KalamDbError::PermissionDenied(

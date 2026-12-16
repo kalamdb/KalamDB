@@ -19,15 +19,23 @@ use kalamdb_commons::{
     conversions::estimate_scalar_value_size,
     ids::{VersionDomain, VersionId},
     models::{rows::Row, TableId, UserId},
-    websocket::ChangeNotification,
+    websocket::{ChangeNotification, ChangeType},
 };
 use parking_lot::Mutex;
+
+use crate::models::SyncReceipt;
 
 /// Changes retained for one table scope. Shared by all of its subscribers.
 const MAX_EVENTS_PER_SCOPE: usize = 16_384;
 
 /// Table scopes that keep a resume log. Idle scopes are evicted first.
 const MAX_SCOPES: usize = 64;
+
+/// One budget across tables and devices. Eviction only costs a fresh snapshot.
+const MAX_SYNC_RECEIPTS: usize = 1024;
+// A single valid query can be several MiB. Bound retained SQL across all
+// receipts independently of their count, including disconnected clients.
+const MAX_SYNC_QUERY_BYTES: usize = 4 * 1024 * 1024;
 
 /// Bound the allocations made for a replay delivery, even for a large request.
 const MAX_REPLAY_PAGE_EVENTS: usize = 128;
@@ -63,6 +71,15 @@ fn estimated_event_bytes(event: &ChangeNotification) -> usize {
 struct ScopeKey {
     user_id: Option<UserId>,
     table_id: TableId,
+}
+
+impl ScopeKey {
+    fn new(user_id: Option<&UserId>, table_id: &TableId) -> Self {
+        Self {
+            user_id: user_id.cloned(),
+            table_id: table_id.clone(),
+        }
+    }
 }
 
 struct ReplayEvent {
@@ -208,15 +225,19 @@ impl ScopeLog {
     }
 
     fn changes_after(&self, from: VersionId) -> Vec<Arc<ChangeNotification>> {
+        let start = self.events.partition_point(|event| event.version <= from);
         self.events
             .iter()
-            .filter(|event| event.version > from)
+            .skip(start)
             .map(|event| Arc::clone(&event.notification))
             .collect()
     }
 }
 
 struct ReplayState {
+    receipts: HashMap<ScopeKey, HashMap<Arc<str>, SyncReceipt>>,
+    receipt_order: VecDeque<(ScopeKey, Arc<str>, usize)>,
+    receipt_query_bytes: usize,
     scopes: HashMap<ScopeKey, ScopeLog>,
     lru: VecDeque<ScopeKey>,
 }
@@ -224,6 +245,9 @@ struct ReplayState {
 impl ReplayState {
     fn new() -> Self {
         Self {
+            receipts: HashMap::new(),
+            receipt_order: VecDeque::new(),
+            receipt_query_bytes: 0,
             scopes: HashMap::new(),
             lru: VecDeque::new(),
         }
@@ -273,10 +297,7 @@ impl ReplayLog {
         domain: Option<&VersionDomain>,
     ) {
         let mut inner = self.inner.lock();
-        let key = ScopeKey {
-            user_id: user_id.cloned(),
-            table_id: table_id.clone(),
-        };
+        let key = ScopeKey::new(user_id, table_id);
         inner.begin(key.clone());
         let scope = inner.scopes.get_mut(&key).expect("scope initialized");
         if scope.domain.as_ref() != domain {
@@ -285,12 +306,87 @@ impl ReplayLog {
         }
     }
 
+    /// Sync scopes track invalidations only. No event buffer is allocated.
+    /// Publish the new receipt before the snapshot read so a concurrent
+    /// removal invalidates it too. Do not call RLS code under the log lock.
+    pub(crate) fn begin_sync(
+        &self,
+        user_id: Option<&UserId>,
+        table_id: &TableId,
+        previous_token: Option<&str>,
+        from: Option<VersionId>,
+        receipt: SyncReceipt,
+    ) -> bool {
+        let query_bytes = receipt.query.len();
+        if query_bytes > MAX_SYNC_QUERY_BYTES {
+            return false;
+        }
+        let key = ScopeKey::new(user_id, table_id);
+        let prior = {
+            let mut inner = self.inner.lock();
+            let prior = previous_token
+                .and_then(|token| inner.receipts.get(&key)?.get(token))
+                .filter(|r| r.checkpoint.is_some() && r.checkpoint == from && r.matches(&receipt))
+                .map(|r| r.authorization.clone());
+
+            // Charge invalidated receipts until their FIFO entry is retired.
+            // This keeps writes independent of other users' checkpoints.
+            while inner.receipt_order.len() >= MAX_SYNC_RECEIPTS
+                || inner.receipt_query_bytes + query_bytes > MAX_SYNC_QUERY_BYTES
+            {
+                let (scope, token, bytes) = inner.receipt_order.pop_front().expect("nonempty FIFO");
+                inner.receipt_query_bytes -= bytes;
+                if let Some(entries) = inner.receipts.get_mut(&scope) {
+                    entries.remove(&token);
+                    if entries.is_empty() {
+                        inner.receipts.remove(&scope);
+                    }
+                }
+            }
+            inner.receipt_query_bytes += query_bytes;
+            inner.receipt_order.push_back((key.clone(), receipt.token.clone(), query_bytes));
+            inner.receipts.entry(key).or_default().insert(receipt.token.clone(), receipt);
+            prior
+        };
+        prior.is_some_and(|auth| auth.is_none_or(|binding| binding.is_current()))
+    }
+
+    /// Do not accept an acknowledgement or a partially consumed page as
+    /// a durable client checkpoint. Never recreate an invalidated receipt.
+    pub(crate) fn complete_sync(
+        &self,
+        user_id: Option<&UserId>,
+        table_id: &TableId,
+        token: &str,
+        checkpoint: Option<VersionId>,
+    ) {
+        let key = ScopeKey::new(user_id, table_id);
+        let mut inner = self.inner.lock();
+        if let Some(entries) = inner.receipts.get_mut(&key) {
+            if let Some(entry) = entries.get_mut(token) {
+                entry.checkpoint = checkpoint;
+            }
+        }
+    }
+
+    pub(crate) fn sync_current(
+        &self,
+        user_id: Option<&UserId>,
+        table_id: &TableId,
+        token: &str,
+    ) -> bool {
+        let key = ScopeKey::new(user_id, table_id);
+        self.inner
+            .lock()
+            .receipts
+            .get(&key)
+            .is_some_and(|entries| entries.contains_key(token))
+    }
+
     pub(crate) fn tracking(&self, user_id: Option<&UserId>, table_id: &TableId) -> bool {
         let inner = self.inner.lock();
-        inner.scopes.contains_key(&ScopeKey {
-            user_id: user_id.cloned(),
-            table_id: table_id.clone(),
-        })
+        let key = ScopeKey::new(user_id, table_id);
+        inner.scopes.contains_key(&key) || inner.receipts.contains_key(&key)
     }
 
     pub(crate) fn note_snapshot(
@@ -300,10 +396,7 @@ impl ReplayLog {
         snapshot: VersionId,
     ) {
         let mut inner = self.inner.lock();
-        let key = ScopeKey {
-            user_id: user_id.cloned(),
-            table_id: table_id.clone(),
-        };
+        let key = ScopeKey::new(user_id, table_id);
         inner.begin(key.clone());
         if let Some(scope) = inner.scopes.get_mut(&key) {
             scope.note_snapshot(snapshot);
@@ -312,10 +405,7 @@ impl ReplayLog {
 
     pub(crate) fn note_empty(&self, user_id: Option<&UserId>, table_id: &TableId) {
         let mut inner = self.inner.lock();
-        let key = ScopeKey {
-            user_id: user_id.cloned(),
-            table_id: table_id.clone(),
-        };
+        let key = ScopeKey::new(user_id, table_id);
         inner.begin(key.clone());
         if let Some(scope) = inner.scopes.get_mut(&key) {
             scope.note_empty();
@@ -328,15 +418,26 @@ impl ReplayLog {
         table_id: &TableId,
         notification: Arc<ChangeNotification>,
     ) {
+        let key = ScopeKey::new(user_id, table_id);
+        let version = version_of(notification.as_ref());
         let mut inner = self.inner.lock();
-        let key = ScopeKey {
-            user_id: user_id.cloned(),
-            table_id: table_id.clone(),
-        };
+        // A delete can disappear at flush. An update can leave a filter
+        // or an RLS policy. In those cases require a fresh authorized set.
+        if version.is_none() || notification.change_type == ChangeType::Delete {
+            inner.receipts.remove(&key);
+        } else if notification.change_type == ChangeType::Update || notification.old_data.is_some()
+        {
+            if let Some(entries) = inner.receipts.get_mut(&key) {
+                entries.retain(|_, r| !r.filtered && r.authorization.is_none());
+                if entries.is_empty() {
+                    inner.receipts.remove(&key);
+                }
+            }
+        }
         let Some(scope) = inner.scopes.get_mut(&key) else {
             return;
         };
-        let Some(version) = version_of(notification.as_ref()) else {
+        let Some(version) = version else {
             scope.invalidate();
             return;
         };
@@ -354,10 +455,7 @@ impl ReplayLog {
         let inner = self.inner.lock();
         inner
             .scopes
-            .get(&ScopeKey {
-                user_id: user_id.cloned(),
-                table_id: table_id.clone(),
-            })
+            .get(&ScopeKey::new(user_id, table_id))
             .is_some_and(|scope| scope.covers(from))
     }
 
@@ -372,10 +470,7 @@ impl ReplayLog {
         let inner = self.inner.lock();
         inner
             .scopes
-            .get(&ScopeKey {
-                user_id: user_id.cloned(),
-                table_id: table_id.clone(),
-            })?
+            .get(&ScopeKey::new(user_id, table_id))?
             .page_after(from, through, limit)
     }
 
@@ -388,10 +483,7 @@ impl ReplayLog {
         // Return `None` for an expired prefix, distinct from a valid empty
         // replay. Validate coverage while capturing the events under this lock.
         let inner = self.inner.lock();
-        let scope = inner.scopes.get(&ScopeKey {
-            user_id: user_id.cloned(),
-            table_id: table_id.clone(),
-        })?;
+        let scope = inner.scopes.get(&ScopeKey::new(user_id, table_id))?;
         if !scope.covers(from) {
             return None;
         }
@@ -399,7 +491,7 @@ impl ReplayLog {
     }
 }
 
-fn version_of(notification: &ChangeNotification) -> Option<VersionId> {
+pub(crate) fn version_of(notification: &ChangeNotification) -> Option<VersionId> {
     notification
         .row_data
         .values

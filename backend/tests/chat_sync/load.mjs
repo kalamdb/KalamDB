@@ -14,6 +14,7 @@ if (
   samples > 200
 )
   throw Error('Use --load 256 16 50 [index]');
+const command = process.env.KALAMDB_LOAD_SYNC === '1' ? 'sync' : 'subscribe';
 const indexed = process.argv[7] === 'index';
 const unrelated = Number(process.argv[8] ?? 0);
 const selected = process.argv[9] ?? 'wide';
@@ -137,6 +138,11 @@ async function attach(n) {
           if (batch?.type !== 'initial_data_batch' || batch.subscription_id !== id) return;
           c.socket.removeEventListener('message', listener);
           clearTimeout(timeout);
+          if (command === 'sync' && !c.events.some(e => e.subscription_id === id &&
+            e.type === 'subscription_ack' && e.sync_mode === 'replace' && e.sync_token)) {
+            fail(Error('missing initial sync acknowledgement ' + name));
+            return;
+          }
           const got = batch.rows
             .map((row) => row.conversation_id)
             .sort()
@@ -146,7 +152,7 @@ async function attach(n) {
           else ok();
         }
         c.socket.addEventListener('message', listener);
-        c.send({ type: 'subscribe', subscription: { id, sql: query, options: { batch_size: 128 } } });
+        c.send({ type: command, subscription: { id, sql: query, options: { batch_size: 128 } } });
       });
     }
     lat.push(performance.now() - begin);
@@ -216,10 +222,15 @@ async function measure(pid, id, room, burst = false) {
 }
 await isolated(async ({ pid }) => {
   await prepare();
-  console.log('baseline', usage(pid));
+  const baseline = usage(pid);
+  console.log('baseline', { command, ...baseline });
   for (const n of mode === 'serial' ? [...new Set([8, Math.min(count, 64), count])] : [count]) {
     await attach(n);
     await sleep(300);
+    const resident = usage(pid).mb;
+    console.log('attached', JSON.stringify({
+      command, clients: n, subscriptions: n * 2, rssMiB: resident, deltaMiB: resident - baseline.mb,
+    }));
     if (mode === 'rooms') {
       // Warm every room. Then issue eight independent writes per wave.
       for (const room of activeRooms) await update('open', room, true);

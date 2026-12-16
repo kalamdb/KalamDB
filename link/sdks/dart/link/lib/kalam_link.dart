@@ -37,3 +37,6 @@ export 'src/models.dart';
 export 'src/version_id.dart';
 export 'src/sql_params.dart';
 export 'src/table/kalam_remote_table.dart';
+export 'src/sync_checkpoint.dart';
+export 'src/sync_event.dart';
+export 'src/sync_mode.dart';

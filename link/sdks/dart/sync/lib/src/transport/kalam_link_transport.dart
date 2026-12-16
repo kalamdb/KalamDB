@@ -3,11 +3,12 @@ import 'dart:async';
 import 'package:kalam_link/kalam_link.dart';
 
 import '../models/kalam_change.dart';
+import '../sync/kalam_result_stage.dart';
 import 'kalam_remote_batch.dart';
 import 'kalam_remote_change.dart';
 import 'kalam_sync_transport.dart';
 
-/// Adapts the existing shared `kalam_link` socket to the sync engine.
+/// Routes SQL result projections and event subscriptions through Kalam Link.
 final class KalamLinkTransport
     implements KalamSyncTransport, KalamNetworkAwareTransport {
   KalamLinkTransport._({
@@ -185,6 +186,49 @@ final class KalamLinkTransport
       kept ??= changes.sublist(0, index);
     }
     return kept ?? changes;
+  }
+
+  Stream<KalamRemoteBatch> sync(
+    KalamResultStage stage, {
+    int? batchSize,
+  }) async* {
+    final client = await ensureClient();
+    final consumer = stage.consumer;
+    String? liveToken;
+    yield* client
+        .sync(
+          consumer.sql,
+          subscriptionId: consumer.id,
+          checkpoint: stage.saved?.result,
+          batchSize: batchSize ?? 1000,
+          params: consumer.params,
+        )
+        .map((event) {
+          if (event.checkpoint != null) liveToken = event.checkpoint!.token;
+          if (event.mode != null) {
+            return KalamRemoteBatch(
+              changes: const [],
+              checkpoint: null,
+              result: (page: event, stage: stage),
+              snapshotComplete: event.checkpoint != null,
+              acknowledge: () async {
+                if (event.checkpoint != null) {
+                  _emitConnection(KalamTransportConnection.connected);
+                }
+              },
+            );
+          }
+          final kind = KalamChangeKind.values.byName(event.changeType!);
+          final changes = [
+            for (final row in event.rows) KalamResultStage.decode(row, kind),
+          ]..sort((a, b) => a.seq.compareTo(b.seq));
+          return KalamRemoteBatch(
+            changes: changes,
+            checkpoint: changes.lastOrNull?.seq,
+            syncToken: liveToken,
+            acknowledge: () async {},
+          );
+        });
   }
 
   /// Preserve the snapshot boundary even when the batch has no rows.

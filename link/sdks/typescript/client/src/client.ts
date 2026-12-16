@@ -12,6 +12,7 @@ import init, {
   KalamClient as WasmClient,
 } from '../wasm/kalam_client.js';
 
+import { syncResult, type SyncEvent, type SyncOptions } from './sync.js';
 import type { AuthCredentials, AuthProvider } from './auth.js';
 import { buildAuthHeader } from './auth.js';
 import {
@@ -1367,6 +1368,14 @@ export class KalamDBClient {
   /* ---------------------------------------------------------------- */
   /*  Live Streams                                                    */
   /* ---------------------------------------------------------------- */
+
+  /** Stage pages by primary key and persist the checkpoint on the ready page. */
+  async *sync(sql: string, options: SyncOptions = {}): AsyncGenerator<SyncEvent> {
+    if (options.signal?.aborted) return;
+    await this.ensureConnected();
+    if (!this.wasmClient) throw Error('WASM client not initialized');
+    yield* syncResult(this.wasmClient, sql, options);
+  }
 
   /**
   * Open a SQL query and receive every low-level live event.

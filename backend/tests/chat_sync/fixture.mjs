@@ -20,7 +20,7 @@ portPicker.close();
 const password = 'Local-' + randomBytes(20).toString('hex');
 // Synthetic accounts on a private loopback server share a single source IP.
 const loadSettings =
-  ['--load', '--reconnect'].includes(process.argv[3])
+  ['--load', '--reconnect', '--storage-sync'].includes(process.argv[3])
     ? `
 [auth.local]
 bcrypt_cost = 4
@@ -52,17 +52,23 @@ allowed_origins = ["${api}"]
 ${loadSettings}
 `,
 );
-const server = spawn(resolve(binary), ['server.toml'], {
-  cwd: scratch,
-  stdio: 'ignore',
-  env: {
-    PATH: process.env.PATH,
-    HOME: scratch,
-    KALAMDB_ROOT_PASSWORD: password,
-    KALAMDB_JWT_SECRET: randomBytes(48).toString('hex'),
-  },
-});
-const exited = once(server, 'exit').catch(() => null);
+const secret = randomBytes(48).toString('hex');
+let server;
+let exited;
+function launch() {
+  server = spawn(resolve(binary), ['server.toml'], {
+    cwd: scratch,
+    stdio: 'ignore',
+    env: {
+      PATH: process.env.PATH,
+      HOME: scratch,
+      KALAMDB_ROOT_PASSWORD: password,
+      KALAMDB_JWT_SECRET: secret,
+    },
+  });
+  exited = once(server, 'exit').catch(() => null);
+}
+launch();
 const tokens = new Map();
 const sockets = new Set();
 const debug = (...args) => {
@@ -188,30 +194,42 @@ async function publish(id, n) {
     preview='body-${id}-${n}', message_revision=${n} WHERE conversation_id='${id}'`);
 }
 
+async function ready() {
+  for (let i = 0; i < 300; i++) {
+    if (!server.pid || server.exitCode !== null || server.signalCode !== null)
+      throw Error('Server exited during startup. Check your binary and configuration.');
+    if (await fetch(api + '/v1/api/healthcheck').then((r) => r.ok).catch(() => false)) return;
+    await sleep(100);
+  }
+  throw Error('Server failed health check');
+}
+
+async function stop() {
+  for (const socket of sockets) socket.close();
+  const child = server;
+  if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
+  const force = setTimeout(() => child.kill('SIGKILL'), 15000);
+  await exited;
+  clearTimeout(force);
+}
+
+async function restart() {
+  await stop();
+  if (server.signalCode === 'SIGKILL') throw Error('Graceful restart timed out');
+  launch();
+  await ready();
+  for (const user of tokens.keys()) await login(user);
+}
+
 export async function isolated(verify) {
   try {
-    for (let i = 0; i < 200; i++) {
-      if (!server.pid || server.exitCode !== null)
-        throw Error('Server exited during startup. Check your binary and configuration.');
-      if (
-        await fetch(api + '/v1/api/healthcheck')
-          .then((r) => r.ok)
-          .catch(() => false)
-      )
-        break;
-      await sleep(100);
-    }
-    if (!server.pid || server.exitCode !== null) throw Error('No server');
+    await ready();
     await seed();
-    await verify({ api, scratch, token: tokens.get('alice'), pid: server.pid });
+    await verify({ api, scratch, token: tokens.get('alice'), pid: server.pid, restart });
     if ([...sockets].some((s) => s.readyState === WebSocket.CONNECTING))
       throw Error('Subscription startup unfinished');
   } finally {
-    for (const socket of sockets) socket.close();
-    if (server.exitCode === null) server.kill('SIGTERM');
-    const force = setTimeout(() => server.kill('SIGKILL'), 5000);
-    await exited;
-    clearTimeout(force);
+    await stop();
     await rm(scratch, { recursive: true, force: true });
   }
 }

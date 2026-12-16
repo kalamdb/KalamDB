@@ -19,6 +19,7 @@ use super::{
         unsubscribe::handle_unsubscribe,
     },
     models::WsErrorCode,
+    pending_sync::PendingSync,
 };
 use crate::limiter::RateLimiter;
 
@@ -34,7 +35,7 @@ pub(super) async fn handle_text_message(
     user_repo: &Arc<dyn UserRepository>,
     compression_enabled: bool,
 ) -> Result<(), String> {
-    let msg: ClientMessage = kalamdb_serialization::decode_bounded_json_as(
+    let msg = kalamdb_serialization::decode_bounded_json_as(
         text.as_bytes(),
         kalamdb_serialization::DomainDecodeBudget::default(),
     )
@@ -42,6 +43,7 @@ pub(super) async fn handle_text_message(
 
     handle_client_message(
         msg,
+        SerializationType::Json,
         connection_state,
         client_ip,
         session,
@@ -82,6 +84,7 @@ pub(super) async fn handle_binary_message(
 
             handle_client_message(
                 client_msg,
+                SerializationType::Domain,
                 connection_state,
                 client_ip,
                 session,
@@ -110,6 +113,7 @@ pub(super) async fn handle_binary_message(
 #[allow(clippy::too_many_arguments)]
 async fn handle_client_message(
     msg: ClientMessage,
+    encoding: SerializationType,
     connection_state: &SharedConnectionState,
     client_ip: &ConnectionInfo,
     session: &mut Session,
@@ -119,7 +123,7 @@ async fn handle_client_message(
     user_repo: &Arc<dyn UserRepository>,
     compression_enabled: bool,
 ) -> Result<(), String> {
-    match msg {
+    let (subscription, sync) = match msg {
         ClientMessage::Authenticate {
             credentials,
             protocol,
@@ -130,7 +134,7 @@ async fn handle_client_message(
             }
 
             connection_state.mark_auth_started();
-            handle_authenticate(crate::ws::events::auth::HandleAuthenticateParams {
+            return handle_authenticate(crate::ws::events::auth::HandleAuthenticateParams {
                 connection_state,
                 client_ip,
                 credentials,
@@ -141,31 +145,13 @@ async fn handle_client_message(
                 user_repo,
                 compression: compression_enabled,
             })
-            .await
+            .await;
         },
-        ClientMessage::Subscribe { subscription } => {
-            if !connection_state.is_authenticated() {
-                let _ = send_error(
-                    session,
-                    "subscribe",
-                    WsErrorCode::AuthRequired,
-                    "Authentication required before subscribing",
-                    compression_enabled,
-                )
-                .await;
-                return Ok(());
-            }
-
-            handle_subscribe(
-                connection_state,
-                subscription,
-                session,
-                rate_limiter,
-                live_query_manager,
-                compression_enabled,
-            )
-            .await
-        },
+        ClientMessage::Subscribe { subscription } => (subscription, None),
+        ClientMessage::Sync {
+            subscription,
+            sync_token,
+        } => (subscription, Some(PendingSync::new(sync_token, encoding))),
         ClientMessage::NextBatch {
             subscription_id,
             last_seq_id,
@@ -174,24 +160,51 @@ async fn handle_client_message(
                 return Ok(());
             }
 
-            handle_next_batch(
+            return handle_next_batch(
                 connection_state,
                 &subscription_id,
                 last_seq_id,
                 session,
+                rate_limiter,
                 live_query_manager,
                 compression_enabled,
             )
-            .await
+            .await;
         },
         ClientMessage::Unsubscribe { subscription_id } => {
             if !connection_state.is_authenticated() {
                 return Ok(());
             }
 
-            handle_unsubscribe(connection_state, &subscription_id, rate_limiter, live_query_manager)
-                .await
+            return handle_unsubscribe(
+                connection_state,
+                &subscription_id,
+                rate_limiter,
+                live_query_manager,
+            )
+            .await;
         },
-        ClientMessage::Ping => Ok(()),
+        ClientMessage::Ping => return Ok(()),
+    };
+    if !connection_state.is_authenticated() {
+        return send_error(
+            session,
+            if sync.is_some() { "sync" } else { "subscribe" },
+            WsErrorCode::AuthRequired,
+            "Authentication required before subscribing",
+            compression_enabled,
+        )
+        .await
+        .map_err(|_| "Failed to send authentication error".to_string());
     }
+    handle_subscribe(
+        connection_state,
+        subscription,
+        session,
+        rate_limiter,
+        live_query_manager,
+        compression_enabled,
+        sync,
+    )
+    .await
 }

@@ -19,7 +19,10 @@ use crate::{
     client::network::Network,
     error::{KalamLinkError, Result},
     event_handlers::EventHandlers,
-    models::{ConnectionOptions, SubscriptionAckMode, SubscriptionInfo, SubscriptionOptions},
+    models::{
+        ConnectionOptions, ServerMessage, SubscriptionAckMode, SubscriptionInfo,
+        SubscriptionOptions, SubscriptionRequest,
+    },
     subscription::SubscriptionDelivery,
     timeouts::KalamLinkTimeouts,
 };
@@ -28,6 +31,7 @@ mod pending_next_batch;
 mod reconnect;
 mod registry;
 mod routing;
+mod sync_entry;
 
 use reconnect::connection_task;
 pub(crate) use registry::ResumeCache as SharedResumeCache;
@@ -39,6 +43,7 @@ pub(crate) struct SharedConnection {
     cmd_tx: mpsc::Sender<ConnCmd>,
     connected: watch::Receiver<bool>,
     _task: JoinHandle<()>,
+    sync_budget: tokio::sync::Mutex<(tokio::time::Instant, u32)>,
 }
 
 #[derive(Clone)]
@@ -143,7 +148,61 @@ impl SharedConnection {
             cmd_tx,
             connected,
             _task: task,
+            sync_budget: tokio::sync::Mutex::new((tokio::time::Instant::now(), 0)),
         })
+    }
+
+    // The server charges all subscriptions against a single 50-frame
+    // window. Leave headroom for ordinary traffic. Only sync callers wait,
+    // never the reader, heartbeat or unsubscribe loop.
+    async fn reserve_sync_frame(&self) {
+        let mut budget = self.sync_budget.lock().await;
+        let window = Duration::from_secs(1);
+        if budget.1 >= 36 {
+            tokio::time::sleep_until(budget.0 + window).await;
+        }
+        if budget.0.elapsed() >= window {
+            *budget = (tokio::time::Instant::now(), 0);
+        }
+        budget.1 += 1;
+    }
+
+    pub(crate) async fn start_sync(
+        &self,
+        subscription: SubscriptionRequest,
+        sync_token: Option<String>,
+    ) -> Result<(u64, mpsc::Receiver<ServerMessage>)> {
+        self.reserve_sync_frame().await;
+        let (events, rx) = mpsc::channel(32);
+        let (started, result) = oneshot::channel();
+        self.cmd_tx
+            .send(ConnCmd::StartSync {
+                subscription,
+                sync_token,
+                events,
+                started,
+            })
+            .await
+            .map_err(|_| KalamLinkError::Cancelled)?;
+        let generation = result.await.map_err(|_| KalamLinkError::Cancelled)??;
+        Ok((generation, rx))
+    }
+
+    pub(crate) async fn next_sync_page(
+        &self,
+        id: String,
+        generation: u64,
+        cursor: crate::VersionId,
+    ) -> Result<()> {
+        self.reserve_sync_frame().await;
+        self.cmd_tx
+            .send(ConnCmd::NextSyncPage {
+                id,
+                generation,
+                cursor,
+            })
+            .await
+            .map_err(|_| KalamLinkError::Cancelled)
     }
 
     /// Send a subscribe command without waiting for the server Ready ack.
@@ -283,8 +342,8 @@ mod tests {
 
     use super::{
         registry::{
-            clear_startup_deadline, reset_startup_deadline, resolve_subscription_key,
-            resume_startup_deadline, startup_deadline, SubEntry,
+            clear_startup_deadline, reset_startup_deadline, resume_startup_deadline,
+            startup_deadline, SubEntry,
         },
         *,
     };
@@ -349,26 +408,31 @@ mod tests {
         assert!(remaining > Duration::from_secs(4));
     }
 
-    #[test]
-    fn subscription_key_resolution_requires_exact_id() {
-        let subs = HashMap::from([("sub_1".to_string(), make_test_entry("SELECT 1"))]);
-
-        let direct = resolve_subscription_key("sub_1", &subs).expect("direct match");
-        assert_eq!(direct.as_str("sub_1"), "sub_1");
-
-        let fallback =
-            resolve_subscription_key("prefix-sub_1", &subs).expect("unique suffix match");
-        assert_eq!(fallback.as_str("prefix-sub_1"), "sub_1");
-    }
-
-    #[test]
-    fn subscription_key_resolution_rejects_ambiguous_suffixes() {
-        let subs = HashMap::from([
-            ("sub_1".to_string(), make_test_entry("SELECT 1")),
-            ("xsub_1".to_string(), make_test_entry("SELECT 2")),
-        ]);
-
-        assert!(resolve_subscription_key("prefix-xsub_1", &subs).is_none());
+    #[tokio::test]
+    async fn late_sync_frame_cannot_match_a_live_subscription_by_suffix() {
+        let (mut ws, _peer) = test_socket().await;
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut entry = make_test_entry("SELECT 1");
+        entry.event_tx = tx;
+        entry.pending_result_tx = None;
+        let mut subs = HashMap::from([("notes".to_owned(), entry)]);
+        for id in ["sync-notes", "notes"] {
+            routing::route_event(
+                ChangeEvent::Insert {
+                    subscription_id: id.to_owned(),
+                    rows: vec![HashMap::new()],
+                },
+                &mut ws,
+                &mut subs,
+                &ResumeCache::default(),
+                &KalamLinkTimeouts::default(),
+                SerializationType::Json,
+                false,
+            )
+            .await
+            .unwrap();
+            assert_eq!(rx.try_recv().is_ok(), id == "notes");
+        }
     }
 
     fn make_test_entry(sql: &str) -> SubEntry {
@@ -416,6 +480,7 @@ mod tests {
             cmd_tx,
             connected,
             _task: task,
+            sync_budget: tokio::sync::Mutex::new((tokio::time::Instant::now(), 0)),
         };
 
         tokio::time::timeout(Duration::from_secs(1), connection.disconnect())
@@ -438,6 +503,7 @@ mod tests {
             cmd_tx,
             connected,
             _task: task,
+            sync_budget: tokio::sync::Mutex::new((tokio::time::Instant::now(), 0)),
         };
 
         connection.disconnect().await;

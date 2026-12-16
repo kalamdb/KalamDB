@@ -17,6 +17,10 @@ import 'generated/models.dart' as gen;
 import 'generated/frb_generated.dart';
 import 'sql_params.dart';
 import 'subscription_stream.dart';
+import 'generated/sync_subscription.dart';
+import 'sync_checkpoint.dart';
+import 'sync_event.dart';
+import 'sync_mode.dart';
 
 /// Default [AuthProvider] used when no auth is specified — returns [NoAuth].
 Future<Auth> _noAuth() async => const NoAuth();
@@ -689,7 +693,10 @@ class KalamClient {
           domain = versionDomain ?? domain;
           // A filtered replay may end with no matching rows. Snapshot
           // checkpoints still come from actual delivered rows.
-          if (!hasMore && status == 'replay_ready' && lastSeqId != null && domain != null) {
+          if (!hasMore &&
+              status == 'replay_ready' &&
+              lastSeqId != null &&
+              domain != null) {
             checkpoint = LiveCheckpoint(
                 subscriptionId: subscriptionId,
                 lastVersionId: VersionId(lastSeqId));
@@ -838,6 +845,67 @@ class KalamClient {
   // ---------------------------------------------------------------------------
   // Lifecycle
   // ---------------------------------------------------------------------------
+
+  /// Synchronize a SQL result on the same connection as live subscriptions.
+  /// A gap ends this stream. Reopen with the last committed ready checkpoint.
+  Stream<SyncEvent> sync(
+    String sql, {
+    String? subscriptionId,
+    SyncCheckpoint? checkpoint,
+    int batchSize = 1000,
+    List<Object?>? params,
+  }) {
+    final id = subscriptionId ?? 'sync_${++_subscriptionIdCounter}';
+    final boundSql = bindSqlParams(sql, params);
+    DartSyncSubscription? active;
+    SyncMode? mode;
+    var first = true;
+
+    return runBridgeSubscriptionStream<DartSyncSubscription,
+        Map<String, dynamic>, SyncEvent>(
+      description: 'sync $id',
+      isDisposed: () => _isDisposed,
+      open: () async {
+        await _ensureJwtForBasicAuth();
+        return active = await bridge.dartSyncSubscribe(
+          client: _handle,
+          id: id,
+          sql: boundSql,
+          batchSize: batchSize,
+          checkpoint:
+              checkpoint == null ? null : jsonEncode(checkpoint.toJson()),
+        );
+      },
+      next: (handle) async {
+        while (true) {
+          final raw = await bridge.dartSyncNext(subscription: handle);
+          if (raw == null) return null;
+          final event = jsonDecode(raw) as Map<String, dynamic>;
+          if (event['type'] != 'subscription_ack') return event;
+          mode = SyncMode.values.byName(event['sync_mode'] as String);
+        }
+      },
+      decode: (_, event) {
+        final change = event['change_type'] as String?;
+        final rows = event[change == 'delete' ? 'old_values' : 'rows'] as List;
+        final receipt = event['checkpoint'] as Map<String, dynamic>?;
+        final page = SyncEvent(
+          rows: rows.cast<Map<String, dynamic>>(),
+          mode: change == null ? mode : null,
+          firstPage: first,
+          changeType: change,
+          checkpoint: receipt == null ? null : SyncCheckpoint.fromJson(receipt),
+        );
+        first = false;
+        return page;
+      },
+      cancel: () async {
+        final handle = active;
+        if (handle != null) await bridge.dartSyncClose(subscription: handle);
+      },
+      close: (handle) => bridge.dartSyncClose(subscription: handle),
+    );
+  }
 
   /// Release resources. The client should not be used after this call.
   Future<void> dispose() async {

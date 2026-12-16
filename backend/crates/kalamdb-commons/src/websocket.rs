@@ -416,6 +416,7 @@ impl WebSocketMessage {
                 batch_control,
                 schema,
             } => ServerMessage::SubscriptionAck {
+                sync: None,
                 subscription_id: subscription_id.clone(),
                 total_rows: *total_rows,
                 batch_control: batch_control.clone(),

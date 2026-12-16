@@ -36,6 +36,7 @@ use crate::{
         DartDisconnectReason, DartFileDownload, DartFileRef, DartFileUpload, DartLiveRowsConfig,
         DartLiveRowsEvent, DartLoginResponse, DartQueryResponse, DartSubscriptionConfig,
     },
+    sync_subscription::DartSyncSubscription,
     websocket_auth::WebSocketAuth,
 };
 
@@ -824,6 +825,44 @@ pub async fn dart_live_events_close(
 #[frb(sync)]
 pub fn dart_live_events_id(subscription: &DartLiveEventsSubscription) -> String {
     subscription.sub_id.clone()
+}
+
+/// Register a current-result query on the shared native client.
+pub async fn dart_sync_subscribe(
+    client: &DartKalamClient,
+    id: String,
+    sql: String,
+    batch_size: u32,
+    checkpoint: Option<String>,
+) -> anyhow::Result<DartSyncSubscription> {
+    let saved = checkpoint.as_deref().map(serde_json::from_str).transpose()?;
+    let stream = client.inner.sync(&id, &sql, batch_size as usize, saved).await?;
+    Ok(DartSyncSubscription {
+        stream: Mutex::new(Some(stream)),
+        cancelled: Notify::new(),
+    })
+}
+
+/// Pull one page or live change. The native reader validates each boundary.
+pub async fn dart_sync_next(subscription: &DartSyncSubscription) -> anyhow::Result<Option<String>> {
+    let mut guard = subscription.stream.lock().await;
+    let Some(stream) = guard.as_mut() else {
+        return Ok(None);
+    };
+    let event = tokio::select! {
+        _ = subscription.cancelled.notified() => return Ok(None),
+        frame = stream.next_frame() => frame?,
+    };
+    Ok(Some(serde_json::to_string(&event)?))
+}
+
+/// Cancel only this handle, including an outstanding read.
+pub async fn dart_sync_close(subscription: &DartSyncSubscription) -> anyhow::Result<()> {
+    subscription.cancelled.notify_one();
+    if let Some(stream) = subscription.stream.lock().await.take() {
+        stream.close().await?;
+    }
+    Ok(())
 }
 
 /// Create a materialized live-query subscription.

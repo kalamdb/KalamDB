@@ -14,7 +14,7 @@ use kalamdb_auth::{authenticate, extract_user_id_for_audit, AuthRequest, UserRep
 use kalamdb_commons::{
     models::{ConnectionInfo, UserId},
     websocket::{ProtocolOptions, WsAuthCredentials},
-    Role, WebSocketMessage,
+    Role, ServerMessage,
 };
 use kalamdb_core::app_context::AppContext;
 use kalamdb_live::SharedConnectionState;
@@ -163,7 +163,7 @@ pub async fn complete_ws_auth(
     connection_state.mark_authenticated(user_id.clone(), role);
     connection_state.set_protocol(protocol);
 
-    let msg = WebSocketMessage::AuthSuccess {
+    let msg = ServerMessage::AuthSuccess {
         user: user_id.clone(),
         role,
         protocol,
@@ -193,7 +193,7 @@ pub async fn send_current_auth_success(
     if let (Some(user_id), Some(role)) = (connection_state.user_id(), connection_state.user_role())
     {
         let protocol = connection_state.protocol();
-        let msg = WebSocketMessage::AuthSuccess {
+        let msg = ServerMessage::AuthSuccess {
             user: user_id.clone(),
             role,
             protocol,

@@ -9,6 +9,7 @@ use arrow::datatypes::Schema as ArrowSchema;
 use async_trait::async_trait;
 use datafusion::{arrow::record_batch::RecordBatch, prelude::SessionContext};
 use kalamdb_commons::{
+    ids::VersionId,
     models::{ReadContext, TableId, UserId},
     schemas::TableDefinition,
     Role, TableType,
@@ -51,6 +52,7 @@ impl SchemaRegistryLookup {
     }
 }
 
+#[async_trait]
 impl LiveSchemaLookup for SchemaRegistryLookup {
     fn get_table_definition(&self, table_id: &TableId) -> Option<Arc<TableDefinition>> {
         self.registry.get(table_id).map(|cached| Arc::clone(&cached.table))
@@ -60,6 +62,20 @@ impl LiveSchemaLookup for SchemaRegistryLookup {
         self.registry
             .get_arrow_schema(table_id)
             .map_err(|e| LiveError::TableNotFound(e.to_string()))
+    }
+
+    async fn sync_version_bound(
+        &self,
+        table_id: &TableId,
+        user: &UserId,
+        window: Option<(Option<VersionId>, usize)>,
+    ) -> Result<Option<VersionId>, LiveError> {
+        self.registry
+            .get_kalam_provider(table_id)
+            .ok_or_else(|| LiveError::TableNotFound(table_id.to_string()))?
+            .sync_version_bound(user, window)
+            .await
+            .map_err(|e| LiveError::ExecutionError(e.to_string()))
     }
 }
 

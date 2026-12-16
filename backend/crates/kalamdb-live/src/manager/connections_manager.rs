@@ -20,6 +20,7 @@
 //! - O(N) atomic reads per tick — no mpsc events, no synchronised wakeups
 
 use std::{
+    collections::HashMap,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
@@ -67,13 +68,11 @@ pub struct ConnectionsManager {
     connections_by_ip: DashMap<ConnectionInfo, usize>,
 
     // === Secondary Indices (for efficient lookups) ===
-    /// (UserId, TableId) → handles for per-user table notification delivery.
-    user_table_subscriptions:
-        DashMap<(UserId, TableId), Arc<DashMap<LiveQueryId, SubscriptionHandle>>>,
+    /// The outer shard protects the small set of devices for each user/table.
+    /// Avoid allocating another per-CPU shard array for every pair.
+    user_table_subscriptions: DashMap<(UserId, TableId), HashMap<LiveQueryId, SubscriptionHandle>>,
     /// RLS-derived exact-key index for shared-table subscriptions.
     shared_subscribers: IndexedSubscriberRelation,
-    /// Shared empty map to avoid allocations on lookup misses
-    empty_subscriptions: Arc<DashMap<LiveQueryId, SubscriptionHandle>>,
 
     // === Configuration ===
     /// Node identifier for this server
@@ -112,7 +111,6 @@ impl ConnectionsManager {
             self.connections_by_ip.shrink_to_fit();
             self.user_table_subscriptions.shrink_to_fit();
             self.shared_subscribers.shrink_to_fit();
-            self.empty_subscriptions.shrink_to_fit();
             return;
         }
 
@@ -175,7 +173,6 @@ impl ConnectionsManager {
             connections_by_ip: DashMap::new(),
             user_table_subscriptions: DashMap::new(),
             shared_subscribers: IndexedSubscriberRelation::default(),
-            empty_subscriptions: Arc::new(DashMap::new()),
             node_id,
             client_timeout,
             auth_timeout,
@@ -375,16 +372,7 @@ impl ConnectionsManager {
                     if *is_shared {
                         self.shared_subscribers.unindex(live_id);
                     } else if let Some(user_id) = shared_state.user_id() {
-                        let key = (user_id.clone(), table_id.clone());
-                        if let Some(entries) = self.user_table_subscriptions.get(&key) {
-                            entries.remove(live_id);
-                            let is_empty = entries.is_empty();
-                            drop(entries);
-                            if is_empty {
-                                self.user_table_subscriptions
-                                    .remove_if(&key, |_, handles| handles.is_empty());
-                            }
-                        }
+                        self.remove_user_handle(user_id, live_id, table_id);
                     }
                 }
 
@@ -420,7 +408,7 @@ impl ConnectionsManager {
     pub fn index_subscription(
         &self,
         user_id: &UserId,
-        connection_id: &ConnectionId,
+        _connection_id: &ConnectionId,
         live_id: LiveQueryId,
         table_id: TableId,
         handle: SubscriptionHandle,
@@ -431,21 +419,15 @@ impl ConnectionsManager {
             table_id,
             live_id
         );
-        // Add to (UserId, TableId) → Arc<DashMap<LiveQueryId, SubscriptionHandle>> index
-        self.user_table_subscriptions
+        let previous = self
+            .user_table_subscriptions
             .entry((user_id.clone(), table_id))
-            .and_modify(|handles| {
-                handles.insert(live_id.clone(), handle.clone());
-            })
-            .or_insert_with(|| {
-                let handles = DashMap::new();
-                handles.insert(live_id.clone(), handle.clone());
-                Arc::new(handles)
-            });
-        let _ = connection_id;
-
-        let count = self.total_subscriptions.fetch_add(1, Ordering::AcqRel) + 1;
-        self.peak_subscriptions.fetch_max(count, Ordering::AcqRel);
+            .or_default()
+            .insert(live_id, handle);
+        if previous.is_none() {
+            let count = self.total_subscriptions.fetch_add(1, Ordering::AcqRel) + 1;
+            self.peak_subscriptions.fetch_max(count, Ordering::AcqRel);
+        }
     }
 
     /// Index a shared-table subscription by its bound live route.
@@ -479,21 +461,30 @@ impl ConnectionsManager {
         live_id: &LiveQueryId,
         table_id: &TableId,
     ) {
-        // Remove from user_table_subscriptions index
-        let key = (user_id.clone(), table_id.clone());
-        if let Some(handles) = self.user_table_subscriptions.get(&key) {
-            if let Some((_, handle)) = handles.remove(live_id) {
-                if let Some(flow_control) = handle.flow_control.as_ref() {
-                    flow_control.release_buffer();
-                }
+        if let Some(handle) = self.remove_user_handle(user_id, live_id, table_id) {
+            if let Some(flow) = handle.flow_control {
+                flow.release_buffer();
             }
-            if handles.is_empty() {
-                drop(handles);
-                self.user_table_subscriptions.remove(&key);
-            }
+            self.total_subscriptions.fetch_sub(1, Ordering::AcqRel);
         }
+    }
 
-        self.total_subscriptions.fetch_sub(1, Ordering::AcqRel);
+    fn remove_user_handle(
+        &self,
+        user_id: &UserId,
+        live_id: &LiveQueryId,
+        table_id: &TableId,
+    ) -> Option<SubscriptionHandle> {
+        // Registration cannot race the empty check and lose a newly added device.
+        let key = (user_id.clone(), table_id.clone());
+        let Entry::Occupied(mut bucket) = self.user_table_subscriptions.entry(key) else {
+            return None;
+        };
+        let removed = bucket.get_mut().remove(live_id);
+        if bucket.get().is_empty() {
+            bucket.remove();
+        }
+        removed
     }
 
     /// Remove shared table subscription from indices
@@ -528,9 +519,11 @@ impl ConnectionsManager {
     ) -> Option<SubscriptionHandle> {
         // Client subscription ids are reused across devices and connections.
         // The full live id keeps replay on the socket that requested it.
-        self.get_subscriptions_for_table(user_id, table_id)
+        self.user_table_subscriptions
+            .get(&(user_id.clone(), table_id.clone()))?
+            .value()
             .get(live_id)
-            .map(|entry| entry.value().clone())
+            .cloned()
     }
 
     pub fn shared_subscription_handle(
@@ -554,19 +547,16 @@ impl ConnectionsManager {
         self.shared_subscribers.is_empty()
     }
 
-    /// Get subscription handles for a specific (user, table) pair for notification routing
-    ///
-    /// Returns lightweight handles containing only the data needed for filtering and routing.
-    #[inline]
-    pub fn get_subscriptions_for_table(
+    /// Snapshot the handles under the shard guard, then release it before fanout.
+    pub(crate) fn get_subscriptions_for_table(
         &self,
         user_id: &UserId,
         table_id: &TableId,
-    ) -> Arc<DashMap<LiveQueryId, SubscriptionHandle>> {
+    ) -> Vec<SubscriptionHandle> {
         self.user_table_subscriptions
             .get(&(user_id.clone(), table_id.clone()))
-            .map(|handles| Arc::clone(handles.value()))
-            .unwrap_or_else(|| Arc::clone(&self.empty_subscriptions))
+            .map(|handles| handles.value().values().cloned().collect())
+            .unwrap_or_default()
     }
 
     /// Get RLS-indexed shared-table candidates for a changed row.
@@ -861,11 +851,10 @@ mod tests {
     ) {
         let handles = registry.get_subscriptions_for_table(user_id, table_id);
         let notification = Arc::new(notification);
-        for handle in handles.iter() {
-            let live_id = handle.key().clone();
+        for handle in handles {
             if let Err(e) = handle.notification_tx.try_send(Arc::clone(&notification)) {
                 if matches!(e, mpsc::error::TrySendError::Full(_)) {
-                    warn!("Notification channel full for {}, dropping", live_id);
+                    warn!("Notification channel full for {}, dropping", handle.subscription_id);
                 }
             }
         }
@@ -1186,6 +1175,55 @@ mod tests {
             .same_channel(&tx_b));
         let other = LiveQueryId::new(user.clone(), ConnectionId::new("absent"), "messages");
         assert!(registry.user_subscription_handle(&user, &table, &other).is_none());
+        registry.unindex_subscription(&user, &live_a, &table);
+        let remaining = registry.get_subscriptions_for_table(&user, &table);
+        assert_eq!(remaining.len(), 1);
+        assert!(remaining[0].notification_tx.same_channel(&tx_b));
+        registry.unindex_subscription(&user, &live_b, &table);
+        assert!(!registry.has_subscriptions(&user, &table));
+        assert_eq!(registry.subscription_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn concurrent_device_churn_preserves_the_remaining_user_route() {
+        let registry = create_test_registry();
+        let user = UserId::new("alice");
+        let table = make_table_id("app", "notes");
+        let (tx, _rx) = mpsc::channel(1);
+        let handle = create_test_handle(tx);
+        // Race last-device removal against another device joining the same scope.
+        std::thread::scope(|scope| {
+            for device in 0..8 {
+                let registry = Arc::clone(&registry);
+                let user = user.clone();
+                let table = table.clone();
+                let handle = handle.clone();
+                scope.spawn(move || {
+                    let conn = ConnectionId::new(format!("device-{device}"));
+                    let id = LiveQueryId::new(user.clone(), conn.clone(), "notes");
+                    for _ in 0..256 {
+                        registry.index_subscription(
+                            &user,
+                            &conn,
+                            id.clone(),
+                            table.clone(),
+                            handle.clone(),
+                        );
+                        assert!(registry.user_subscription_handle(&user, &table, &id).is_some());
+                        registry.unindex_subscription(&user, &id, &table);
+                    }
+                    if device == 0 {
+                        registry.index_subscription(&user, &conn, id, table, handle);
+                    }
+                });
+            }
+        });
+        assert_eq!(registry.subscription_count(), 1);
+        let id = LiveQueryId::new(user.clone(), ConnectionId::new("device-0"), "notes");
+        assert!(registry.user_subscription_handle(&user, &table, &id).is_some());
+        registry.unindex_subscription(&user, &id, &table);
+        assert!(!registry.has_subscriptions(&user, &table));
+        assert_eq!(registry.subscription_count(), 0);
     }
 
     #[tokio::test]
@@ -1317,6 +1355,7 @@ mod tests {
         assert!(registry.has_subscriptions(&user_id, &table_id));
 
         registry.unindex_subscription(&user_id, &live_id, &table_id);
+        registry.unindex_subscription(&user_id, &live_id, &table_id);
 
         assert!(!registry.has_subscriptions(&user_id, &table_id));
         assert!(registry.get_subscriptions_for_table(&user_id, &table_id).is_empty());
@@ -1345,16 +1384,16 @@ mod tests {
         let subscription_state = super::super::super::models::SubscriptionState {
             live_id: live_id.clone(),
             table_id: table_id.clone(),
-            filter_expr: None,
-            projections: None,
-            initial_load: Some(super::super::super::models::InitialLoadState {
-                replay: None,
+            initial_load: Some(Box::new(super::super::super::models::InitialLoadState {
+                cursor: super::super::super::models::LoadCursor::Snapshot {
+                    through: None,
+                    predicate: None,
+                },
+                projections: None,
                 batch_size: 100,
-                snapshot_end_seq: None,
-                snapshot_end_commit_seq: None,
                 current_batch_num: 0,
                 flow_control: Arc::new(SubscriptionFlowControl::new()),
-            }),
+            })),
             is_shared: true,
             runtime_metadata: Arc::new(SubscriptionRuntimeMetadata::new(
                 "SELECT * FROM shared.orders",
@@ -1367,6 +1406,15 @@ mod tests {
             !reg.state.insert_subscription(Arc::from("sub1"), subscription_state),
             "duplicate subscription IDs must not replace active state or leak counters"
         );
+        assert_eq!(reg.state.subscription_count(), 1);
+
+        // A deny-all route has no indexed handle. Its empty result still completes.
+        assert!(reg.state.is_loading("sub1"));
+        assert_eq!(reg.state.increment_batch_num("sub1"), Some(1));
+        assert_eq!(reg.state.complete_initial_load("sub1"), 0);
+        assert!(!reg.state.is_loading("sub1"));
+        assert!(reg.state.get_subscription("sub1").unwrap().initial_load.is_none());
+        assert_eq!(reg.state.increment_batch_num("sub1"), None);
         assert_eq!(reg.state.subscription_count(), 1);
 
         let (tx, _rx) = mpsc::channel(64);

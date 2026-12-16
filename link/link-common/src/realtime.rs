@@ -7,6 +7,14 @@ use crate::{
     ChangeEvent, ConnectionOptions, KalamLinkTimeouts, SubscriptionOptions, VersionId,
 };
 
+mod sync_checkpoint;
+mod sync_cursor;
+mod sync_frame;
+
+pub use sync_checkpoint::SyncCheckpoint;
+pub use sync_cursor::SyncCursor;
+pub use sync_frame::SyncFrame;
+
 /// Retry budget for one outage. Reset only after the subscription set recovers.
 #[derive(Default)]
 pub struct RetryBackoff {

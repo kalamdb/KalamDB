@@ -32,6 +32,9 @@ mod files;
 pub(crate) mod network;
 pub use network::Network as NetworkNotifier;
 mod runtime;
+mod sync_subscription;
+pub use crate::realtime::SyncCheckpoint;
+pub use sync_subscription::SyncSubscription;
 
 #[cfg(test)]
 mod tests;

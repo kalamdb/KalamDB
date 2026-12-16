@@ -12,7 +12,7 @@ use link_common::{
         ChangeEvent, ClientMessage, SerializationType, ServerMessage, SubscriptionOptions,
         SubscriptionRequest,
     },
-    realtime::{resume_acknowledged, SubscriptionRecovery},
+    realtime::{resume_acknowledged, SubscriptionRecovery, SyncCursor},
     VersionDomain,
 };
 
@@ -115,21 +115,32 @@ impl KalamClient {
         subscription_options: SubscriptionOptions,
         callback: js_sys::Function,
         callback_mode: SubscriptionCallbackMode,
+        id: Option<String>,
+        sync_token: Option<String>,
     ) -> Result<String, JsValue> {
         self.realtime.connect().await?;
 
         let mut subscription_options = subscription_options;
-        if subscription_options.from.is_some() && subscription_options.version_domain.is_none() {
+        let is_sync = matches!(callback_mode, SubscriptionCallbackMode::Sync(_));
+        if !is_sync
+            && subscription_options.from.is_some()
+            && subscription_options.version_domain.is_none()
+        {
             if let Some(domain) = self.realtime.learned_domains.borrow().get(&sql).cloned() {
                 subscription_options.version_domain = Some(domain);
             }
         }
 
-        let subscription_id = format!(
-            "sub-{:x}-{}",
-            subscription_hash(&sql),
-            SUBSCRIPTION_COUNTER.fetch_add(1, Ordering::Relaxed),
-        );
+        let subscription_id = id.unwrap_or_else(|| {
+            format!(
+                "sub-{:x}-{}",
+                subscription_hash(&sql),
+                SUBSCRIPTION_COUNTER.fetch_add(1, Ordering::Relaxed),
+            )
+        });
+        if self.realtime.subscriptions.borrow().contains_key(&subscription_id) {
+            return Err(JsValue::from_str("Subscription id already in use"));
+        }
         let (subscribe_promise, subscribe_resolve, subscribe_reject) = create_promise();
 
         self.realtime.subscriptions.borrow_mut().insert(
@@ -137,7 +148,7 @@ impl KalamClient {
             SubscriptionState {
                 sql: sql.clone(),
                 options: subscription_options.clone(),
-                callback,
+                callback: callback.clone(),
                 last_seq_id: None,
                 batch_seq_id: None,
                 resume_pending: false,
@@ -149,20 +160,22 @@ impl KalamClient {
         );
 
         if let Some(ws) = self.realtime.socket().as_ref() {
-            let subscribe_msg = ClientMessage::Subscribe {
-                subscription: SubscriptionRequest {
-                    id: subscription_id.clone(),
-                    sql: sql.clone(),
-                    options: Some(subscription_options),
-                },
+            let subscription = SubscriptionRequest {
+                id: subscription_id.clone(),
+                sql,
+                options: Some(subscription_options),
             };
-            wasm_debug_log!(&format!(
-                "KalamClient: Sending subscribe request - id: {}, sql: {}",
-                subscription_id, sql
-            ));
+            let message = if is_sync {
+                ClientMessage::Sync {
+                    subscription,
+                    sync_token,
+                }
+            } else {
+                ClientMessage::Subscribe { subscription }
+            };
             if let Err(error) = send_ws_message_traced(
                 ws,
-                &subscribe_msg,
+                &message,
                 self.realtime.serialization.get(),
                 &self.realtime.on_send,
             ) {
@@ -177,7 +190,17 @@ impl KalamClient {
         }
 
         if let Err(error) = self.realtime.await_subscription(subscribe_promise).await {
-            let _ = self.unsubscribe(subscription_id.clone()).await;
+            // A cancelled registration may already have been replaced under
+            // the same caller-supplied id by the time its promise rejects.
+            let current = self
+                .realtime
+                .subscriptions
+                .borrow()
+                .get(&subscription_id)
+                .is_some_and(|state| state.callback == callback);
+            if current {
+                let _ = self.unsubscribe(subscription_id.clone()).await;
+            }
             return Err(error);
         }
         wasm_debug_log!(&format!("KalamClient: Subscribed with ID: {}", subscription_id));
@@ -421,76 +444,6 @@ impl SubscriptionDispatch {
     }
 }
 
-fn subscription_id_from_server_message(event: &ServerMessage) -> Option<&str> {
-    match event {
-        ServerMessage::SubscriptionAck {
-            subscription_id,
-            total_rows: _total_rows,
-            ..
-        } => {
-            wasm_debug_log!(&format!(
-                "KalamClient: Parsed SubscriptionAck - id: {}, total_rows: {}",
-                subscription_id, _total_rows
-            ));
-            Some(subscription_id.as_str())
-        },
-        ServerMessage::InitialDataBatch {
-            subscription_id,
-            batch_control: _batch_control,
-            rows: _rows,
-        } => {
-            wasm_debug_log!(&format!(
-                "KalamClient: Parsed InitialDataBatch - id: {}, rows: {}, status: {:?}",
-                subscription_id,
-                _rows.len(),
-                _batch_control.status
-            ));
-            Some(subscription_id.as_str())
-        },
-        ServerMessage::Change {
-            subscription_id,
-            change_type: _change_type,
-            rows: _rows,
-            old_values: _,
-        } => {
-            wasm_debug_log!(&format!(
-                "KalamClient: Parsed Change - id: {}, type: {:?}, rows: {:?}",
-                subscription_id,
-                _change_type,
-                _rows.as_ref().map(|value| value.len())
-            ));
-            Some(subscription_id.as_str())
-        },
-        ServerMessage::Error {
-            subscription_id,
-            code: _code,
-            message: _message,
-            ..
-        } => {
-            wasm_debug_log!(&format!(
-                "KalamClient: Parsed Error - id: {}, code: {}, msg: {}",
-                subscription_id, _code, _message
-            ));
-            Some(subscription_id.as_str())
-        },
-        _ => None,
-    }
-}
-
-fn resolve_subscription_key<'a>(
-    subscription_id: &'a str,
-    subscriptions: &HashMap<String, SubscriptionState>,
-) -> Option<&'a str> {
-    // The server echoes the exact subscription_id the client sent, so an exact
-    // match is always correct. The previous ends_with() fallback was unsafe with
-    // multiple concurrent subscriptions because it could match the wrong entry.
-    if subscriptions.contains_key(subscription_id) {
-        Some(subscription_id)
-    } else {
-        None
-    }
-}
-
 fn remember_learned_domain(
     learned_domains: &RefCell<HashMap<String, VersionDomain>>,
     sql: &str,
@@ -510,25 +463,7 @@ pub(crate) fn dispatch_subscription_server_message(
     learned_domains: &RefCell<HashMap<String, VersionDomain>>,
     event: &ServerMessage,
 ) -> Option<SubscriptionDispatch> {
-    let subscription_id = subscription_id_from_server_message(event)?;
-    let matched_key = {
-        let subs = subscriptions.borrow();
-        wasm_debug_log!(&format!(
-            "KalamClient: Looking for callback for subscription_id: {} (registered subs: {})",
-            subscription_id,
-            subs.len()
-        ));
-        resolve_subscription_key(subscription_id, &subs)
-    };
-
-    let Some(client_id) = matched_key else {
-        wasm_debug_log!(&format!(
-            "KalamClient: No callback found for subscription_id: {}",
-            subscription_id
-        ));
-        return None;
-    };
-
+    let client_id = event.subscription_id()?;
     let mut callback = None;
     let mut payload = None;
     let mut resolve_subscribe = None;
@@ -539,14 +474,34 @@ pub(crate) fn dispatch_subscription_server_message(
 
     {
         let mut subs = subscriptions.borrow_mut();
-        if let Some(state) = subs.get_mut(client_id) {
+        {
+            let state = subs.get_mut(client_id)?;
+            let is_sync = matches!(state.callback_mode, SubscriptionCallbackMode::Sync(_));
             let recovery_action = match event {
-                ServerMessage::Error { code, message, .. } if !state.awaiting_initial_response => {
+                ServerMessage::Error { code, message, .. }
+                    if !is_sync && !state.awaiting_initial_response =>
+                {
                     SubscriptionRecovery::from_error(code, message)
                 },
                 _ => None,
             };
-            if let Some(action) = recovery_action {
+            if let SubscriptionCallbackMode::Sync(cursor) = &mut state.callback_mode {
+                callback = Some(state.callback.clone());
+                payload = if matches!(event, ServerMessage::Error { .. }) {
+                    serde_json::to_string(event).ok()
+                } else {
+                    match cursor.accept(event) {
+                        Ok(frame) => serde_json::to_string(&frame).ok(),
+                        Err(error) => serde_json::to_string(&ServerMessage::Error {
+                            subscription_id: client_id.to_owned(),
+                            code: "DELIVERY_GAP".into(),
+                            message: error.to_string(),
+                        })
+                        .ok(),
+                    }
+                };
+                state.batch_seq_id = cursor.next_after();
+            } else if let Some(action) = recovery_action {
                 action.apply(&mut state.options, &mut state.last_seq_id);
                 state.batch_seq_id = None;
                 if action == SubscriptionRecovery::Snapshot {
@@ -573,7 +528,8 @@ pub(crate) fn dispatch_subscription_server_message(
             match event {
                 ServerMessage::SubscriptionAck { batch_control, .. } => {
                     state.batch_seq_id = batch_control.last_seq_id;
-                    if let Some(domain) = batch_control.version_domain.clone() {
+                    if let Some(domain) = batch_control.version_domain.clone().filter(|_| !is_sync)
+                    {
                         let sql = state.sql.clone();
                         state.options.version_domain = Some(domain.clone());
                         remember_learned_domain(learned_domains, &sql, domain);
@@ -1357,6 +1313,36 @@ impl KalamClient {
             subscription_options,
             callback,
             SubscriptionCallbackMode::raw(),
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Register a pull-paged SQL result on this client's live-query socket.
+    #[wasm_bindgen(js_name = sync)]
+    pub async fn sync(
+        &self,
+        sql: String,
+        options: String,
+        callback: js_sys::Function,
+        id: Option<String>,
+        token: Option<String>,
+    ) -> Result<String, JsValue> {
+        let options: SubscriptionOptions = serde_json::from_str(&options)
+            .map_err(|e| JsValue::from_str(&format!("Invalid sync options: {e}")))?;
+        let qualified = qualify_subscription_sql(&sql, self.default_namespace.borrow().as_deref());
+        let cursor = SyncCursor::AwaitingAck {
+            resuming: token.is_some(),
+            from: options.from,
+        };
+        self.register_subscription(
+            qualified,
+            options,
+            callback,
+            SubscriptionCallbackMode::Sync(cursor),
+            id,
+            token,
         )
         .await
     }
@@ -1390,6 +1376,8 @@ impl KalamClient {
                 limit: parsed_options.limit,
                 key_columns: parsed_options.key_columns,
             }),
+            None,
+            None,
         )
         .await
     }
@@ -1400,6 +1388,11 @@ impl KalamClient {
     /// * `subscription_id` - ID returned from subscribe()
     pub async fn unsubscribe(&self, subscription_id: String) -> Result<(), JsValue> {
         let removed = self.realtime.subscriptions.borrow_mut().remove(&subscription_id);
+        if let Some(state) = &removed {
+            if matches!(state.callback_mode, SubscriptionCallbackMode::Sync(_)) {
+                let _ = state.callback.call1(&JsValue::NULL, &JsValue::NULL);
+            }
+        }
         if let Some(reject) = removed.and_then(|state| state.pending_subscribe_reject) {
             let _ = reject.call1(&JsValue::NULL, &JsValue::from_str("Subscription cancelled"));
         }

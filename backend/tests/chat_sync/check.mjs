@@ -385,7 +385,10 @@ async function checkEviction() {
 
 const [, , , sdkDir, library] = process.argv;
 await isolated(async (ctx) => {
-  if (sdkDir === '--eviction') await checkEviction();
+  if (sdkDir === '--storage-sync') {
+    const { checkStorageSync } = await import('./storage-sync.mjs');
+    await checkStorageSync(ctx);
+  } else if (sdkDir === '--eviction') await checkEviction();
   else if (sdkDir === '--large-list') await largeList();
   else if (sdkDir === '--reconnect') await reconnect(ctx, library, process.argv[5]);
   else if (sdkDir && library) await coldRestart(ctx, sdkDir, library);
