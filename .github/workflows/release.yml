@@ -424,7 +424,7 @@ jobs:
           cp target/license/THIRD_PARTY_LICENSES.md "dist/$VERSION/THIRD_PARTY_LICENSES.md"
 
       - name: Upload license artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: dist-licenses
           path: |
@@ -530,7 +530,7 @@ jobs:
           npm run build
 
       - name: Upload UI dist
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: ui-dist
           path: ui/dist/
@@ -589,7 +589,7 @@ jobs:
           (cd "dist/$VERSION" && tar -czf "$CLI_OUT.tar.gz" "$CLI_OUT")
 
       - name: Upload CLI artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: dist-cli-linux-x86_64
           path: dist/${{ needs.read_version.outputs.version }}/*.tar.gz
@@ -664,7 +664,7 @@ jobs:
           & "$env:GITHUB_WORKSPACE/.github/scripts/verify-windows-release-zip.ps1" -ZipPath $zipPath
 
       - name: Upload CLI artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: dist-cli-windows-x86_64
           path: dist/${{ needs.read_version.outputs.version }}/*.zip
@@ -737,7 +737,7 @@ jobs:
           (cd "dist/$VERSION" && tar -czf "$CLI_OUT.tar.gz" "$CLI_OUT")
 
       - name: Upload CLI artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: dist-cli-macos-arm
           path: dist/${{ needs.read_version.outputs.version }}/*.tar.gz
@@ -833,7 +833,7 @@ jobs:
           (cd "dist/$VERSION" && tar -czf "$SRV_OUT.tar.gz" "$SRV_OUT")
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: dist-linux-x86_64
           path: dist/${{ needs.read_version.outputs.version }}/*
@@ -954,7 +954,7 @@ jobs:
           (cd "dist/$VERSION" && tar -czf "$SRV_OUT.tar.gz" "$SRV_OUT")
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: dist-linux-aarch64
           path: dist/${{ needs.read_version.outputs.version }}/*
@@ -1026,7 +1026,7 @@ jobs:
           (cd "dist/$VERSION" && tar -czf "$CLI_OUT.tar.gz" "$CLI_OUT")
 
       - name: Upload CLI artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: dist-cli-linux-aarch64
           path: dist/${{ needs.read_version.outputs.version }}/*.tar.gz
@@ -1147,7 +1147,7 @@ jobs:
           & "$env:GITHUB_WORKSPACE/.github/scripts/verify-windows-release-zip.ps1" -ZipPath $zipPath
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: dist-windows-x86_64
           path: dist/${{ needs.read_version.outputs.version }}/*.zip
@@ -1293,7 +1293,7 @@ jobs:
           (cd "dist/$VERSION" && tar -czf "$SRV_OUT.tar.gz" "$SRV_OUT")
 
       - name: Upload artifacts (macos arm)
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: dist-macos-arm
           path: dist/${{ needs.read_version.outputs.version }}/*
@@ -1368,7 +1368,7 @@ jobs:
           (cd "dist/$VERSION" && tar -czf "$CLI_OUT.tar.gz" "$CLI_OUT")
 
       - name: Upload CLI artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: dist-cli-macos-x86_64
           path: dist/${{ needs.read_version.outputs.version }}/*.tar.gz
@@ -1460,7 +1460,7 @@ jobs:
           (cd "dist/$VERSION" && tar -czf "$SRV_OUT.tar.gz" "$SRV_OUT")
 
       - name: Upload artifacts (macos intel)
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: dist-macos-x86_64
           path: dist/${{ needs.read_version.outputs.version }}/*
@@ -1525,7 +1525,7 @@ jobs:
           (cd "dist/$VERSION" && tar -czf "$CLI_OUT.tar.gz" "$CLI_OUT")
 
       - name: Upload CLI artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: dist-cli-linux-x86_64-musl
           path: dist/${{ needs.read_version.outputs.version }}/*.tar.gz
@@ -1619,7 +1619,7 @@ jobs:
           (cd "dist/$VERSION" && tar -czf "$SRV_OUT.tar.gz" "$SRV_OUT")
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: dist-linux-x86_64-musl
           path: dist/${{ needs.read_version.outputs.version }}/*
@@ -1682,7 +1682,7 @@ jobs:
           (cd "dist/$VERSION" && tar -czf "$CLI_OUT.tar.gz" "$CLI_OUT")
 
       - name: Upload CLI artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: dist-cli-linux-aarch64-musl
           path: dist/${{ needs.read_version.outputs.version }}/*.tar.gz
@@ -1783,7 +1783,7 @@ jobs:
           (cd "dist/$VERSION" && tar -czf "$SRV_OUT.tar.gz" "$SRV_OUT")
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: dist-linux-aarch64-musl
           path: dist/${{ needs.read_version.outputs.version }}/*
@@ -1882,7 +1882,7 @@ jobs:
           ls -lh "dist/${VERSION}/"
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: dist-pg-extension-linux-x86_64
           path: dist/${{ needs.read_version.outputs.version }}/*
@@ -2056,7 +2056,7 @@ jobs:
 
       - name: Upload test results
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: smoke-test-results
           path: |
@@ -2322,7 +2322,7 @@ jobs:
 
       - name: Upload PG native test results
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: pg-native-test-results
           path: pg-native-test-results/*
@@ -2878,7 +2878,7 @@ jobs:
 
       - name: Upload Docker verification artifacts
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: docker-image-verification
           path: |
@@ -3196,7 +3196,7 @@ jobs:
 
       - name: Upload PG Docker test artifacts
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: pg-docker-test-results
           path: |

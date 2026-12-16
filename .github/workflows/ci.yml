@@ -355,7 +355,7 @@ jobs:
 
       - name: Upload compilation timings
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: cargo-timings
           path: target/cargo-timings/
@@ -391,7 +391,7 @@ jobs:
 
       - name: Upload fresh server log
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: fresh-server-log
           path: ci-artifacts/fresh-server.log
@@ -661,7 +661,7 @@ jobs:
             --output target/license/THIRD_PARTY_LICENSES.md
 
       - name: Upload license reports
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: license-reports
           path: target/license/
