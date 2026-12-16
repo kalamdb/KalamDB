@@ -29,7 +29,7 @@
     "@kalamdb/client": "file:../link/sdks/typescript/client",
     "@kalamdb/orm": "file:../link/sdks/typescript/orm",
     "@monaco-editor/react": "^4.7.0",
-    "@reduxjs/toolkit": "^2.13.0",
+    "@reduxjs/toolkit": "^2.16.0",
     "@tailwindcss/postcss": "^4.3.3",
     "@tanstack/react-table": "^9.3.1",
     "class-variance-authority": "^0.7.1",
