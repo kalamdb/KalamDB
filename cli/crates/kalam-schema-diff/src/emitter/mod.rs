@@ -49,6 +49,18 @@ pub(crate) fn diff_schema_parts(
         namespaces.push(emit_create_namespace(namespace));
     }
 
+    for (policy_key, current_policy) in &current.policies {
+        if target.policies.contains_key(policy_key) {
+            continue;
+        }
+
+        if !target.tables.contains_key(&current_policy.table_key) {
+            continue;
+        }
+
+        emit_drop_policy(current_policy, allow_drop, &mut body);
+        body.push(String::new());
+    }
     for (table_key, target_table) in &target.tables {
         match current.tables.get(table_key) {
             Some(current_table) => {
@@ -74,19 +86,6 @@ pub(crate) fn diff_schema_parts(
                 body.push(String::new());
             },
         }
-    }
-
-    for (policy_key, current_policy) in &current.policies {
-        if target.policies.contains_key(policy_key) {
-            continue;
-        }
-
-        if !target.tables.contains_key(&current_policy.table_key) {
-            continue;
-        }
-
-        emit_drop_policy(current_policy, allow_drop, &mut body);
-        body.push(String::new());
     }
 
     for (topic_key, target_topic) in &target.topics {
@@ -159,10 +158,21 @@ fn diff_existing_table_policies(
         .map(|policy| (policy.key.as_str(), *policy))
         .collect::<std::collections::BTreeMap<_, _>>();
 
+    // A pending removal may leave an old permissive policy active in the database.
+    // Keep additions advisory until destructive changes are explicitly allowed.
+    let has_removed_policies =
+        current_policies.iter().any(|policy| !target.policies.contains_key(&policy.key));
+
     for policy in target_policies {
         match current_by_key.get(policy.key.as_str()) {
             Some(current_policy) => {
                 emit_changed_policy(current_policy, policy, allow_drop, out);
+            },
+            None if has_removed_policies && !allow_drop => {
+                out.push(format!(
+                    "-- recommended replacement: {}",
+                    emit_create_policy(policy).trim_end_matches(';')
+                ));
             },
             None => {
                 out.push(emit_create_policy(policy));
