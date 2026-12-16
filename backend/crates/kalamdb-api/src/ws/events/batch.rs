@@ -7,13 +7,15 @@ use std::sync::Arc;
 use actix_ws::Session;
 use kalamdb_commons::{ids::VersionId, websocket::BatchControl, WebSocketMessage};
 use kalamdb_core::providers::arrow_json_conversion::row_into_json_map;
-use kalamdb_live::{LiveQueryManager, SharedConnectionState};
+use kalamdb_live::{InitialDataResult, LiveQueryManager, SharedConnectionState};
 use kalamdb_observability::record_subscription_delivery;
-use log::error;
 use tracing::debug;
 
-use super::{estimate_rows_payload_bytes, send_error, send_message, send_replay_page};
-use crate::ws::models::WsErrorCode;
+use super::{
+    estimate_rows_payload_bytes, send_error, send_message, send_replay_page,
+    unsubscribe::handle_unsubscribe,
+};
+use crate::{limiter::RateLimiter, ws::models::WsErrorCode};
 
 /// Handle next batch request
 ///
@@ -24,6 +26,7 @@ pub async fn handle_next_batch(
     subscription_id: &str,
     last_seq_id: Option<VersionId>,
     session: &mut Session,
+    rate_limiter: &Arc<RateLimiter>,
     live_query_manager: &Arc<LiveQueryManager>,
     compression_enabled: bool,
 ) -> Result<(), String> {
@@ -41,89 +44,32 @@ pub async fn handle_next_batch(
         .await
     {
         Ok(result) => {
-            // Use BatchControl::new() which handles status based on batch_num and has_more
-            let batch_control = BatchControl::new(batch_num, result.has_more, result.last_seq);
-            if let Some(notifications) = result.replay_notifications {
-                send_replay_page(
-                    session,
-                    subscription_id,
-                    &notifications,
-                    batch_control,
-                    connection_state.serialization_type(),
-                    compression_enabled,
-                )
-                .await?;
-                if !result.has_more {
-                    connection_state.complete_initial_load(subscription_id);
-                }
-                return Ok(());
-            }
-
-            debug!(
-                "Sending batch {}: {} rows, has_more={}",
-                batch_num,
-                result.rows.len(),
-                result.has_more
-            );
-
-            // Convert Row objects to HashMap
-            let mut rows_json = Vec::with_capacity(result.rows.len());
-            for row in result.rows {
-                match row_into_json_map(row) {
-                    Ok(json) => rows_json.push(json),
-                    Err(e) => {
-                        error!("Failed to convert row to JSON: {}", e);
-                        return send_error(
-                            session,
-                            subscription_id,
-                            WsErrorCode::ConversionError,
-                            &format!("Failed to convert row data: {}", e),
-                            compression_enabled,
-                        )
-                        .await
-                        .map_err(|_| "Failed to send error message".to_string());
-                    },
-                }
-            }
-
-            let msg = WebSocketMessage::initial_data_batch(
-                subscription_id.to_string(),
-                rows_json,
-                batch_control,
-            );
-            let ser = connection_state.serialization_type();
-            let delivered_rows = match &msg {
-                WebSocketMessage::InitialDataBatch { rows, .. } => rows.len() as u64,
-                _ => 0,
-            };
-            if send_message(session, &msg, ser, compression_enabled).await.is_err() {
-                return Err("Failed to deliver continuation batch".into());
-            } else {
-                let delivered_bytes = match &msg {
-                    WebSocketMessage::InitialDataBatch { rows, .. } => {
-                        estimate_rows_payload_bytes(rows)
-                    },
-                    _ => 0,
-                };
-                record_subscription_delivery(delivered_rows, delivered_bytes);
-            }
-
-            if !result.has_more {
-                let flushed = connection_state.complete_initial_load(subscription_id);
-                if flushed > 0 {
-                    debug!(
-                        "Flushed {} buffered notifications after initial load for {}",
-                        flushed, subscription_id
-                    );
-                }
-            }
-            Ok(())
+            let control = BatchControl::new(batch_num, result.has_more, result.last_seq);
+            deliver_page(
+                connection_state,
+                subscription_id,
+                result,
+                control,
+                session,
+                rate_limiter,
+                live_query_manager,
+                compression_enabled,
+            )
+            .await
         },
         Err(e) => {
             let code = match &e {
                 kalamdb_live::error::LiveError::InvalidOperation(message)
                     if message.contains("stale resume cursor") =>
                 {
+                    // This page cannot be retried against a different visibility boundary.
+                    handle_unsubscribe(
+                        connection_state,
+                        subscription_id,
+                        rate_limiter,
+                        live_query_manager,
+                    )
+                    .await?;
                     WsErrorCode::CursorExpired
                 },
                 _ => WsErrorCode::BatchFetchFailed,
@@ -133,4 +79,53 @@ pub async fn handle_next_batch(
             Ok(())
         },
     }
+}
+
+/// Both the first page and every continuation use the same delivery barrier.
+/// A failed conversion or write must never open the live queue.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn deliver_page(
+    connection: &SharedConnectionState,
+    id: &str,
+    page: InitialDataResult,
+    control: BatchControl,
+    session: &mut Session,
+    limiter: &Arc<RateLimiter>,
+    manager: &Arc<LiveQueryManager>,
+    compress: bool,
+) -> Result<(), String> {
+    let serialization = connection.serialization_type();
+    if let Some(notifications) = page.replay_notifications {
+        send_replay_page(session, id, &notifications, control, serialization, compress).await?;
+    } else {
+        let mut rows = Vec::with_capacity(page.rows.len());
+        for row in page.rows {
+            match row_into_json_map(row) {
+                Ok(data) => rows.push(data),
+                Err(error) => {
+                    handle_unsubscribe(connection, id, limiter, manager).await?;
+                    return send_error(
+                        session,
+                        id,
+                        WsErrorCode::ConversionError,
+                        &format!("Failed to convert row data: {error}"),
+                        compress,
+                    )
+                    .await
+                    .map_err(|_| "Failed to send conversion error".to_string());
+                },
+            }
+        }
+        let count = rows.len() as u64;
+        let bytes = estimate_rows_payload_bytes(&rows);
+        let message = WebSocketMessage::initial_data_batch(id.to_owned(), rows, control);
+        send_message(session, &message, serialization, compress)
+            .await
+            .map_err(|_| "Failed to deliver subscription batch".to_string())?;
+        record_subscription_delivery(count, bytes);
+    }
+    if !page.has_more {
+        connection.complete_initial_load(id);
+    }
+    Ok(())
 }

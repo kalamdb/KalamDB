@@ -6,7 +6,7 @@ use kalamdb_commons::{ids::VersionId, models::UserId, schemas::TableDefinition, 
 use crate::traits::LiveAuthorization;
 
 pub(crate) struct SyncReceipt {
-    pub token: String,
+    pub token: Arc<str>,
     pub checkpoint: Option<VersionId>,
     pub user: UserId,
     pub role: Role,

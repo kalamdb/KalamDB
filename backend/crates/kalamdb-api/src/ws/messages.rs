@@ -223,6 +223,7 @@ async fn handle_client_message(
                 &subscription_id,
                 last_seq_id,
                 session,
+                rate_limiter,
                 live_query_manager,
                 compression_enabled,
             )

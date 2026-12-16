@@ -70,6 +70,15 @@ struct ScopeKey {
     table_id: TableId,
 }
 
+impl ScopeKey {
+    fn new(user_id: Option<&UserId>, table_id: &TableId) -> Self {
+        Self {
+            user_id: user_id.cloned(),
+            table_id: table_id.clone(),
+        }
+    }
+}
+
 struct ReplayEvent {
     version: VersionId,
     notification: Arc<ChangeNotification>,
@@ -213,17 +222,18 @@ impl ScopeLog {
     }
 
     fn changes_after(&self, from: VersionId) -> Vec<Arc<ChangeNotification>> {
+        let start = self.events.partition_point(|event| event.version <= from);
         self.events
             .iter()
-            .filter(|event| event.version > from)
+            .skip(start)
             .map(|event| Arc::clone(&event.notification))
             .collect()
     }
 }
 
 struct ReplayState {
-    receipts: HashMap<ScopeKey, HashMap<String, SyncReceipt>>,
-    receipt_order: VecDeque<(ScopeKey, String)>,
+    receipts: HashMap<ScopeKey, HashMap<Arc<str>, SyncReceipt>>,
+    receipt_order: VecDeque<(ScopeKey, Arc<str>)>,
     scopes: HashMap<ScopeKey, ScopeLog>,
     lru: VecDeque<ScopeKey>,
 }
@@ -282,10 +292,7 @@ impl ReplayLog {
         domain: Option<&VersionDomain>,
     ) {
         let mut inner = self.inner.lock();
-        let key = ScopeKey {
-            user_id: user_id.cloned(),
-            table_id: table_id.clone(),
-        };
+        let key = ScopeKey::new(user_id, table_id);
         inner.begin(key.clone());
         let scope = inner.scopes.get_mut(&key).expect("scope initialized");
         if scope.domain.as_ref() != domain {
@@ -305,10 +312,7 @@ impl ReplayLog {
         from: Option<VersionId>,
         receipt: SyncReceipt,
     ) -> bool {
-        let key = ScopeKey {
-            user_id: user_id.cloned(),
-            table_id: table_id.clone(),
-        };
+        let key = ScopeKey::new(user_id, table_id);
         let prior = {
             let mut inner = self.inner.lock();
             let prior = previous_token
@@ -344,10 +348,7 @@ impl ReplayLog {
         token: &str,
         checkpoint: Option<VersionId>,
     ) {
-        let key = ScopeKey {
-            user_id: user_id.cloned(),
-            table_id: table_id.clone(),
-        };
+        let key = ScopeKey::new(user_id, table_id);
         let mut inner = self.inner.lock();
         if let Some(entries) = inner.receipts.get_mut(&key) {
             if let Some(entry) = entries.get_mut(token) {
@@ -362,10 +363,7 @@ impl ReplayLog {
         table_id: &TableId,
         token: &str,
     ) -> bool {
-        let key = ScopeKey {
-            user_id: user_id.cloned(),
-            table_id: table_id.clone(),
-        };
+        let key = ScopeKey::new(user_id, table_id);
         self.inner
             .lock()
             .receipts
@@ -375,10 +373,7 @@ impl ReplayLog {
 
     pub(crate) fn tracking(&self, user_id: Option<&UserId>, table_id: &TableId) -> bool {
         let inner = self.inner.lock();
-        let key = ScopeKey {
-            user_id: user_id.cloned(),
-            table_id: table_id.clone(),
-        };
+        let key = ScopeKey::new(user_id, table_id);
         inner.scopes.contains_key(&key) || inner.receipts.contains_key(&key)
     }
 
@@ -389,10 +384,7 @@ impl ReplayLog {
         snapshot: VersionId,
     ) {
         let mut inner = self.inner.lock();
-        let key = ScopeKey {
-            user_id: user_id.cloned(),
-            table_id: table_id.clone(),
-        };
+        let key = ScopeKey::new(user_id, table_id);
         inner.begin(key.clone());
         if let Some(scope) = inner.scopes.get_mut(&key) {
             scope.note_snapshot(snapshot);
@@ -401,10 +393,7 @@ impl ReplayLog {
 
     pub(crate) fn note_empty(&self, user_id: Option<&UserId>, table_id: &TableId) {
         let mut inner = self.inner.lock();
-        let key = ScopeKey {
-            user_id: user_id.cloned(),
-            table_id: table_id.clone(),
-        };
+        let key = ScopeKey::new(user_id, table_id);
         inner.begin(key.clone());
         if let Some(scope) = inner.scopes.get_mut(&key) {
             scope.note_empty();
@@ -417,12 +406,9 @@ impl ReplayLog {
         table_id: &TableId,
         notification: Arc<ChangeNotification>,
     ) {
-        let mut inner = self.inner.lock();
-        let key = ScopeKey {
-            user_id: user_id.cloned(),
-            table_id: table_id.clone(),
-        };
+        let key = ScopeKey::new(user_id, table_id);
         let version = version_of(notification.as_ref());
+        let mut inner = self.inner.lock();
         // A delete can disappear at flush. An update can leave a filter
         // or an RLS policy. In those cases require a fresh authorized set.
         if version.is_none() || notification.change_type == ChangeType::Delete {
@@ -456,10 +442,7 @@ impl ReplayLog {
         let inner = self.inner.lock();
         inner
             .scopes
-            .get(&ScopeKey {
-                user_id: user_id.cloned(),
-                table_id: table_id.clone(),
-            })
+            .get(&ScopeKey::new(user_id, table_id))
             .is_some_and(|scope| scope.covers(from))
     }
 
@@ -474,10 +457,7 @@ impl ReplayLog {
         let inner = self.inner.lock();
         inner
             .scopes
-            .get(&ScopeKey {
-                user_id: user_id.cloned(),
-                table_id: table_id.clone(),
-            })?
+            .get(&ScopeKey::new(user_id, table_id))?
             .page_after(from, through, limit)
     }
 
@@ -490,10 +470,7 @@ impl ReplayLog {
         // Return `None` for an expired prefix, distinct from a valid empty
         // replay. Validate coverage while capturing the events under this lock.
         let inner = self.inner.lock();
-        let scope = inner.scopes.get(&ScopeKey {
-            user_id: user_id.cloned(),
-            table_id: table_id.clone(),
-        })?;
+        let scope = inner.scopes.get(&ScopeKey::new(user_id, table_id))?;
         if !scope.covers(from) {
             return None;
         }
@@ -501,7 +478,7 @@ impl ReplayLog {
     }
 }
 
-fn version_of(notification: &ChangeNotification) -> Option<VersionId> {
+pub(crate) fn version_of(notification: &ChangeNotification) -> Option<VersionId> {
     notification
         .row_data
         .values

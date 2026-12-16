@@ -13,7 +13,7 @@ mod sync_receipt;
 pub(crate) use sync_receipt::SyncReceipt;
 pub(crate) use storage_sync::StorageSync;
 
-pub(crate) use connection::epoch_millis;
+pub(crate) use connection::{epoch_millis, LoadCursor};
 // Re-export commonly used types
 pub use connection::{
     Accept, BufferedNotification, ConnectionEvent, ConnectionRegistration, ConnectionState,

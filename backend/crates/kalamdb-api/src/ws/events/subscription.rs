@@ -11,12 +11,10 @@ use kalamdb_commons::{
     },
     WebSocketMessage,
 };
-use kalamdb_core::providers::arrow_json_conversion::row_into_json_map;
 use kalamdb_live::{InitialDataOptions, LiveQueryManager, SharedConnectionState};
-use kalamdb_observability::record_subscription_delivery;
 use log::{debug, error, warn};
 
-use super::{estimate_rows_payload_bytes, send_error, send_json, send_message, send_replay_page};
+use super::{batch::deliver_page, send_error, send_json, send_message};
 use crate::{limiter::RateLimiter, ws::models::WsErrorCode};
 
 /// Handle subscription request
@@ -182,7 +180,7 @@ async fn subscribe(
                 BatchControl::new(0, false, None)
             };
 
-            batch_control.version_domain = result.version_domain.clone();
+            batch_control.version_domain = result.version_domain;
             if result
                 .initial_data
                 .as_ref()
@@ -194,7 +192,7 @@ async fn subscribe(
                 subscription_id.clone(),
                 0,
                 batch_control.clone(),
-                result.schema.clone(),
+                result.schema,
             );
             let ser = connection_state.serialization_type();
             if let Some((token, _)) = sync {
@@ -213,95 +211,17 @@ async fn subscribe(
             .map_err(|_| "Failed to send subscription acknowledgement".to_string())?;
 
             if let Some(initial) = result.initial_data {
-                if let Some(notifications) = initial.replay_notifications {
-                    send_replay_page(
-                        session,
-                        &subscription_id,
-                        &notifications,
-                        batch_control,
-                        ser,
-                        compression_enabled,
-                    )
-                    .await?;
-                    if !initial.has_more {
-                        connection_state.complete_initial_load(&subscription_id);
-                    }
-                    return Ok(());
-                }
-                // Convert Row objects to HashMap (always using simple JSON format)
-                let mut rows_json = Vec::with_capacity(initial.rows.len());
-                for row in initial.rows {
-                    match row_into_json_map(row) {
-                        Ok(json) => rows_json.push(json),
-                        Err(e) => {
-                            error!("Failed to convert row to JSON: {}", e);
-                            // Cleanup: unregister the subscription since we can't
-                            // deliver initial data and the client will get an error
-                            if let Err(cleanup_err) = live_query_manager
-                                .unregister_subscription(
-                                    connection_state,
-                                    &subscription_id,
-                                    &result.live_id,
-                                )
-                                .await
-                            {
-                                error!(
-                                    "Failed to cleanup subscription {} after conversion error: {}",
-                                    subscription_id, cleanup_err
-                                );
-                            }
-                            rate_limiter.decrement_subscription(&user_id);
-                            return send_error(
-                                session,
-                                &subscription_id,
-                                WsErrorCode::ConversionError,
-                                &format!("Failed to convert row data: {}", e),
-                                compression_enabled,
-                            )
-                            .await
-                            .map_err(|_| "Failed to send error message".to_string());
-                        },
-                    }
-                }
-
-                let batch_msg = WebSocketMessage::initial_data_batch(
-                    subscription_id.clone(),
-                    rows_json,
+                deliver_page(
+                    connection_state,
+                    &subscription_id,
+                    initial,
                     batch_control,
-                );
-                let delivered_rows = match &batch_msg {
-                    WebSocketMessage::InitialDataBatch { rows, .. } => rows.len() as u64,
-                    _ => 0,
-                };
-                if send_message(session, &batch_msg, ser, compression_enabled).await.is_err() {
-                    return Err("Failed to deliver initial data batch".into());
-                } else {
-                    let delivered_bytes = match &batch_msg {
-                        WebSocketMessage::InitialDataBatch { rows, .. } => {
-                            estimate_rows_payload_bytes(rows)
-                        },
-                        _ => 0,
-                    };
-                    record_subscription_delivery(delivered_rows, delivered_bytes);
-                }
-
-                if !initial.has_more {
-                    let flushed = connection_state.complete_initial_load(&subscription_id);
-                    if flushed > 0 {
-                        debug!(
-                            "Flushed {} buffered notifications after initial load for {}",
-                            flushed, subscription_id
-                        );
-                    }
-                }
-            } else {
-                let flushed = connection_state.complete_initial_load(&subscription_id.clone());
-                if flushed > 0 {
-                    debug!(
-                        "Flushed {} buffered notifications after initial load for {}",
-                        flushed, subscription_id
-                    );
-                }
+                    session,
+                    rate_limiter,
+                    live_query_manager,
+                    compression_enabled,
+                )
+                .await?;
             }
 
             Ok(())

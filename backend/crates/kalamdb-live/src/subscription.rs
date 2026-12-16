@@ -13,7 +13,6 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use kalamdb_commons::{
-    ids::VersionId,
     models::{ConnectionId, LiveQueryId, TableId, UserId},
     websocket::SubscriptionRequest,
     TableType,
@@ -24,7 +23,7 @@ use log::debug;
 use super::{
     manager::ConnectionsManager,
     models::{
-        InitialLoadState, LiveRoute, SharedConnectionState, SubscriptionFlowControl,
+        InitialLoadState, LiveRoute, LoadCursor, SharedConnectionState, SubscriptionFlowControl,
         SubscriptionHandle, SubscriptionRuntimeMetadata, SubscriptionState,
         MAX_SUBSCRIPTIONS_PER_CONNECTION,
     },
@@ -127,8 +126,6 @@ impl SubscriptionService {
         metadata.storage_sync = storage_sync;
         let runtime_metadata = Arc::new(metadata);
 
-        // Wrap filter_expr and projections in Arc for zero-copy sharing between state and handle
-        let filter_expr_arc = filter_expr.map(Arc::new);
         let projections_arc = projections.map(Arc::new);
         let subscription_id = Arc::<str>::from(request.id.as_str());
 
@@ -140,16 +137,14 @@ impl SubscriptionService {
         let subscription_state = SubscriptionState {
             live_id: live_id.clone(),
             table_id: table_id.clone(),
-            filter_expr: filter_expr_arc.clone(),
-            projections: projections_arc.clone(),
-            initial_load: flow_control.as_ref().map(|flow_control| InitialLoadState {
-                replay: None,
-                sync: None,
-                batch_size,
-                snapshot_end_seq: None,
-                snapshot_end_commit_seq: None,
-                current_batch_num: 0,
-                flow_control: Arc::clone(flow_control),
+            initial_load: flow_control.as_ref().map(|flow_control| {
+                Box::new(InitialLoadState {
+                    cursor: LoadCursor::Snapshot { through: None, predicate: None },
+                    projections: projections_arc.clone(),
+                    batch_size,
+                    current_batch_num: 0,
+                    flow_control: Arc::clone(flow_control),
+                })
             }),
             is_shared,
             runtime_metadata: Arc::clone(&runtime_metadata),
@@ -158,7 +153,7 @@ impl SubscriptionService {
         // Index a routing handle (filter, authorization, and channel are Arc-shared).
         let subscription_handle = SubscriptionHandle {
             subscription_id: Arc::clone(&subscription_id),
-            filter_expr: filter_expr_arc,
+            filter_expr: filter_expr.map(Arc::new),
             authorization,
             projections: projections_arc,
             notification_tx,
@@ -167,10 +162,7 @@ impl SubscriptionService {
             runtime_metadata,
         };
 
-        // CRITICAL: Index subscription BEFORE sending Raft command to avoid race condition.
-        // If we index after Raft, INSERT commands might be applied before the subscription
-        // is indexed, causing notifications to be missed.
-        // Add subscription to connection state
+        // Install the route before reading the snapshot boundary.
         if !connection_state.insert_subscription(subscription_id, subscription_state) {
             return Err(LiveError::InvalidOperation(format!(
                 "Subscription ID '{}' is already active on this connection",
@@ -202,31 +194,6 @@ impl SubscriptionService {
         );
 
         Ok(live_id)
-    }
-
-    /// Update the snapshot_end_seq for a subscription after initial data fetch
-    pub fn update_snapshot_end_seq(
-        &self,
-        connection_state: &SharedConnectionState,
-        subscription_id: &str,
-        snapshot_end_seq: VersionId,
-    ) {
-        connection_state.update_snapshot_end_seq(subscription_id, Some(snapshot_end_seq));
-    }
-
-    /// Update sequence and commit snapshot boundaries after initial data planning.
-    pub fn update_snapshot_boundaries(
-        &self,
-        connection_state: &SharedConnectionState,
-        subscription_id: &str,
-        snapshot_end_seq: Option<VersionId>,
-        snapshot_end_commit_seq: Option<u64>,
-    ) {
-        connection_state.update_snapshot_boundaries(
-            subscription_id,
-            snapshot_end_seq,
-            snapshot_end_commit_seq,
-        );
     }
 
     /// Unregister a single live query subscription.

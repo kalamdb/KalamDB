@@ -3,7 +3,7 @@
 //! These models support both live query WebSocket subscriptions and topic consumer connections.
 
 use std::{
-    collections::{hash_map::Entry, HashMap, VecDeque},
+    collections::{hash_map::Entry, HashMap},
     sync::{
         atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering},
         Arc, OnceLock,
@@ -85,8 +85,7 @@ pub enum ConnectionEvent {
 
 /// Routing handle stored in subscription indices.
 ///
-/// Filter, authorization, flow control, and the notification channel are Arc-shared
-/// with `SubscriptionState`. Cloning a handle does not clone the evaluator or buffer.
+/// Cloning a handle shares the compiled filter, authorization and queue.
 #[derive(Debug, Clone)]
 pub struct SubscriptionHandle {
     /// Stable subscription identifier shared across all notifications for this subscriber.
@@ -118,7 +117,6 @@ pub struct SubscriptionRuntimeMetadata {
     changes: AtomicI64,
     delivery_gapped: AtomicBool,
     pub(crate) storage_sync: bool,
-    pub(crate) sync_fence: OnceLock<VersionId>,
 }
 
 impl SubscriptionRuntimeMetadata {
@@ -131,7 +129,6 @@ impl SubscriptionRuntimeMetadata {
             changes: AtomicI64::new(0),
             delivery_gapped: AtomicBool::new(false),
             storage_sync: false,
-            sync_fence: OnceLock::new(),
         }
     }
 
@@ -211,12 +208,6 @@ const PHASE_CATCHUP: u8 = 0;
 const PHASE_LIVE: u8 = 1;
 const PHASE_FAILED: u8 = 2;
 
-#[derive(Debug)]
-struct Gate {
-    snapshot_end: Option<i64>,
-    pending: VecDeque<BufferedNotification>,
-}
-
 /// Catch-up buffer for one subscription.
 ///
 /// After the snapshot prefix is queued, `phase` is live and later sends only
@@ -225,7 +216,9 @@ struct Gate {
 #[derive(Debug)]
 pub struct SubscriptionFlowControl {
     phase: AtomicU8,
-    gate: Mutex<Gate>,
+    // Valid row versions are positive. Zero covers no committed row.
+    snapshot_end: AtomicI64,
+    pending: Mutex<Vec<BufferedNotification>>,
 }
 
 /// Catch-up handoff failed; the subscription must lapse.
@@ -242,20 +235,21 @@ impl SubscriptionFlowControl {
     pub fn new() -> Self {
         Self {
             phase: AtomicU8::new(PHASE_CATCHUP),
-            gate: Mutex::new(Gate {
-                snapshot_end: None,
-                pending: VecDeque::new(),
-            }),
+            snapshot_end: AtomicI64::new(0),
+            pending: Mutex::new(Vec::new()),
         }
     }
 
     pub fn set_snapshot_end_seq(&self, snapshot_end_seq: Option<VersionId>) {
-        let mut gate = self.gate.lock();
-        gate.snapshot_end = snapshot_end_seq.map(|version| version.as_i64());
-        if let Some(end) = gate.snapshot_end {
-            gate.pending
-                .retain(|item| item.seq.is_none_or(|version| version.as_i64() > end));
-        }
+        let mut pending = self.pending.lock();
+        let end = snapshot_end_seq.map_or(0, |version| version.as_i64());
+        self.snapshot_end.store(end, Ordering::Release);
+        pending.retain(|item| item.seq.is_none_or(|version| version.as_i64() > end));
+    }
+
+    #[inline]
+    fn covered(&self, seq: Option<VersionId>) -> bool {
+        seq.is_some_and(|version| version.as_i64() <= self.snapshot_end.load(Ordering::Acquire))
     }
 
     /// Offer a change. Once live, this does not take the catch-up mutex.
@@ -265,35 +259,63 @@ impl SubscriptionFlowControl {
         seq: Option<VersionId>,
         tx: &NotificationSender,
     ) -> Accept {
-        match self.phase.load(Ordering::Acquire) {
-            PHASE_FAILED => return Accept::Failed,
-            PHASE_LIVE => return send_live(&self.phase, notification, tx),
-            _ => {},
+        // Delayed notification workers can arrive after the handoff. The same
+        // boundary applies on both sides of that transition.
+        let phase = self.phase.load(Ordering::Acquire);
+        if phase == PHASE_FAILED {
+            return Accept::Failed;
+        }
+        if self.covered(seq) {
+            return Accept::Covered;
+        }
+        if phase == PHASE_LIVE {
+            return send_live(&self.phase, notification, tx);
         }
 
-        let mut gate = self.gate.lock();
+        let mut pending = self.pending.lock();
         match self.phase.load(Ordering::Acquire) {
             PHASE_FAILED => Accept::Failed,
+            _ if self.covered(seq) => Accept::Covered,
             PHASE_LIVE => send_live(&self.phase, notification, tx),
-            _ => {
-                let result = queue_change(&mut gate, notification, seq);
-                if result == Accept::Failed {
-                    self.phase.store(PHASE_FAILED, Ordering::Release);
-                }
-                result
-            },
+            _ => self.queue_change(&mut pending, notification, seq),
         }
+    }
+
+    fn queue_change(
+        &self,
+        pending: &mut Vec<BufferedNotification>,
+        notification: Arc<WireNotification>,
+        seq: Option<VersionId>,
+    ) -> Accept {
+        // Ordered fanout appends in O(1). Only an overlap with replay or
+        // out-of-order arrival needs a search. Unversioned changes stay FIFO.
+        let mut index = pending.len();
+        if let Some(version) = seq {
+            if pending.last().is_some_and(|item| item.seq.is_none_or(|v| v >= version)) {
+                index = pending.partition_point(|item| item.seq.is_some_and(|v| v < version));
+                if pending.get(index).is_some_and(|item| item.seq == seq) {
+                    return Accept::Stored;
+                }
+            }
+        }
+        if pending.len() >= MAX_BUFFERED_NOTIFICATIONS_PER_SUBSCRIPTION {
+            *pending = Vec::new();
+            self.phase.store(PHASE_FAILED, Ordering::Release);
+            return Accept::Failed;
+        }
+        pending.insert(index, BufferedNotification { seq, notification });
+        Accept::Stored
     }
 
     /// Move the catch-up prefix onto the live channel, then accept live sends.
     pub fn finish(&self, tx: &NotificationSender) -> Result<usize, FlowControlFailed> {
-        let mut gate = self.gate.lock();
+        let mut pending = self.pending.lock();
         if self.phase.load(Ordering::Acquire) == PHASE_FAILED {
             return Err(FlowControlFailed);
         }
-        let pending = take_pending(&mut gate.pending);
+        let items = std::mem::take(&mut *pending);
         let mut sent = 0usize;
-        for item in pending {
+        for item in items {
             match send_live(&self.phase, item.notification, tx) {
                 Accept::Sent => sent += 1,
                 Accept::Failed => return Err(FlowControlFailed),
@@ -310,9 +332,8 @@ impl SubscriptionFlowControl {
 
     /// Test and pre-completed subscriptions skip catch-up.
     pub fn mark_initial_complete(&self) {
-        let mut gate = self.gate.lock();
-        gate.pending.clear();
-        gate.pending.shrink_to_fit();
+        let mut pending = self.pending.lock();
+        *pending = Vec::new();
         self.phase.store(PHASE_LIVE, Ordering::Release);
     }
 
@@ -321,43 +342,19 @@ impl SubscriptionFlowControl {
     }
 
     pub fn buffer_notification(&self, notification: Arc<WireNotification>, seq: Option<VersionId>) {
-        let mut gate = self.gate.lock();
-        if queue_change(&mut gate, notification, seq) == Accept::Failed {
-            self.phase.store(PHASE_FAILED, Ordering::Release);
+        let mut pending = self.pending.lock();
+        if !self.is_gapped() && !self.covered(seq) {
+            self.queue_change(&mut pending, notification, seq);
         }
     }
 
     pub fn drain_buffered_notifications(&self) -> Vec<BufferedNotification> {
-        let mut gate = self.gate.lock();
-        take_pending(&mut gate.pending)
+        std::mem::take(&mut *self.pending.lock())
     }
 
     pub fn release_buffer(&self) {
-        let mut gate = self.gate.lock();
-        gate.pending.clear();
-        gate.pending.shrink_to_fit();
+        *self.pending.lock() = Vec::new();
     }
-}
-
-fn queue_change(
-    gate: &mut Gate,
-    notification: Arc<WireNotification>,
-    seq: Option<VersionId>,
-) -> Accept {
-    if let (Some(end), Some(version)) = (gate.snapshot_end, seq) {
-        if version.as_i64() <= end {
-            return Accept::Covered;
-        }
-    }
-    if seq.is_some_and(|version| gate.pending.iter().any(|item| item.seq == Some(version))) {
-        return Accept::Stored;
-    }
-    if gate.pending.len() >= MAX_BUFFERED_NOTIFICATIONS_PER_SUBSCRIPTION {
-        gate.pending.clear();
-        return Accept::Failed;
-    }
-    gate.pending.push_back(BufferedNotification { seq, notification });
-    Accept::Stored
 }
 
 fn send_live(
@@ -375,73 +372,44 @@ fn send_live(
     }
 }
 
-fn take_pending(pending: &mut VecDeque<BufferedNotification>) -> Vec<BufferedNotification> {
-    let slice = pending.make_contiguous();
-    slice.sort_by(|left, right| match (left.seq, right.seq) {
-        (Some(left_seq), Some(right_seq)) => left_seq.cmp(&right_seq),
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        (None, None) => std::cmp::Ordering::Equal,
-    });
-    let drained: Vec<BufferedNotification> = pending.drain(..).collect();
-    pending.shrink_to_fit();
-    drained
+/// A subscription has exactly one continuation while it is loading.
+#[derive(Debug, Clone)]
+pub(crate) enum LoadCursor {
+    Snapshot {
+        through: Option<VersionId>,
+        predicate: Option<Arc<str>>,
+    },
+    Replay {
+        generation: u64,
+        through: VersionId,
+        next_after: Option<VersionId>,
+    },
+    Sync(super::StorageSync),
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct ReplayWindow {
-    pub(crate) generation: u64,
-    pub(crate) through: VersionId,
-    pub(crate) next_after: Option<VersionId>,
-}
-
-/// Optional initial-load state for subscriptions that fetch a snapshot.
 #[derive(Debug, Clone)]
 pub struct InitialLoadState {
-    pub(crate) replay: Option<ReplayWindow>,
-    pub(crate) sync: Option<super::StorageSync>,
-    /// Batch size for initial data loading
+    pub(crate) cursor: LoadCursor,
+    pub(crate) projections: Option<Arc<Vec<String>>>,
     pub batch_size: usize,
-    /// Snapshot boundary VersionId for consistent batch loading
-    pub snapshot_end_seq: Option<VersionId>,
-    /// Deterministic snapshot boundary for reconnects across followers
-    pub snapshot_end_commit_seq: Option<u64>,
-    /// Current batch number for pagination tracking (0-indexed)
-    /// Incremented after each batch is sent
     pub current_batch_num: u32,
-    /// Flow control for initial load buffering and snapshot gating
     pub flow_control: Arc<SubscriptionFlowControl>,
 }
 
-/// Subscription state - stored only in ConnectionState.subscriptions
-///
-/// Contains all metadata needed for:
-/// - Notification filtering (filter_expr)
-/// - Column projections (projections)
-/// - Optional initial data batch fetching and pagination
-///
-/// Memory optimization: Uses Arc<RowFilter> for filter sharing and allocates
-/// snapshot/batch state only when the subscription actually requests it.
+/// The routing index owns the compiled filter and live projections.
+/// Loading data occupies one pointer in the connection map, even for live-only queries.
 #[derive(Debug, Clone)]
 pub struct SubscriptionState {
     pub live_id: LiveQueryId,
     pub table_id: TableId,
-    /// Compiled filter expression from WHERE clause (parsed once at subscription time)
-    /// None means no filter (SELECT * without WHERE)
-    /// Arc-wrapped for sharing with SubscriptionHandle
-    pub filter_expr: Option<Arc<RowFilter>>,
-    /// Column projections from SELECT clause (None = SELECT *, i.e., all columns)
-    /// Arc-wrapped for sharing with SubscriptionHandle
-    pub projections: Option<Arc<Vec<String>>>,
-    /// Optional initial-load state. None means the subscription streams live changes only.
-    pub initial_load: Option<InitialLoadState>,
+    pub initial_load: Option<Box<InitialLoadState>>,
     /// Whether this subscription is for a shared table (affects index cleanup)
     pub is_shared: bool,
     /// Runtime metadata exposed by the in-memory live views.
     pub runtime_metadata: Arc<SubscriptionRuntimeMetadata>,
 }
 
-/// Connection state — lock-free interior mutability for 100k+ concurrent connections.
+/// Per-socket connection state.
 ///
 /// Identity and channel fields are immutable after construction.
 /// Auth fields use set-once primitives (OnceLock + AtomicBool).
@@ -687,84 +655,50 @@ impl ConnectionState {
         result
     }
 
-    /// Update snapshot_end_seq for a subscription.
-    pub fn update_snapshot_end_seq(
-        &self,
-        subscription_id: &str,
-        snapshot_end_seq: Option<VersionId>,
-    ) {
-        self.update_snapshot_boundaries(subscription_id, snapshot_end_seq, None);
-    }
-
-    /// Update snapshot boundaries for a subscription.
-    pub fn update_snapshot_boundaries(
-        &self,
-        subscription_id: &str,
-        snapshot_end_seq: Option<VersionId>,
-        snapshot_end_commit_seq: Option<u64>,
-    ) {
-        if let Some(sub) = self.subscriptions.write().get_mut(subscription_id) {
-            if let Some(initial_load) = sub.initial_load.as_mut() {
-                initial_load.snapshot_end_seq = snapshot_end_seq;
-                initial_load.snapshot_end_commit_seq = snapshot_end_commit_seq;
-                initial_load.flow_control.set_snapshot_end_seq(snapshot_end_seq);
-            }
+    pub(crate) fn set_snapshot_end(&self, id: &str, through: Option<VersionId>) {
+        let subscriptions = self.subscriptions.read();
+        if let Some(load) = subscriptions.get(id).and_then(|s| s.initial_load.as_ref()) {
+            load.flow_control.set_snapshot_end_seq(through);
         }
     }
 
-    pub(crate) fn set_storage_sync(&self, id: &str, sync: super::StorageSync) {
+    pub(crate) fn set_cursor(&self, id: &str, cursor: LoadCursor) {
         let mut subscriptions = self.subscriptions.write();
         if let Some(load) = subscriptions.get_mut(id).and_then(|s| s.initial_load.as_mut()) {
-            load.sync = Some(sync);
+            load.cursor = cursor;
         }
     }
 
-    pub(crate) fn set_replay_window(
-        &self,
-        subscription_id: &str,
-        generation: u64,
-        through: VersionId,
-        next_after: Option<VersionId>,
-    ) {
-        if let Some(sub) = self.subscriptions.write().get_mut(subscription_id) {
-            if let Some(load) = sub.initial_load.as_mut() {
-                load.replay = Some(ReplayWindow {
-                    generation,
-                    through,
-                    next_after,
-                });
-                load.snapshot_end_seq = Some(through);
-                load.flow_control.set_snapshot_end_seq(Some(through));
-            }
-        }
+    /// A deny-all route has no fanout handle, but it still owns a loading
+    /// subscription and must be able to finish an empty replacement.
+    pub(crate) fn is_loading(&self, id: &str) -> bool {
+        self.subscriptions.read().get(id).is_some_and(|sub| {
+            !sub.runtime_metadata.is_gapped()
+                && sub.initial_load.as_ref().is_some_and(|load| !load.flow_control.is_gapped())
+        })
     }
 
-    /// Mark initial load complete and flush buffered notifications.
-    ///
-    /// Clones the flow_control Arc and drops the map read lock before flushing
-    /// to avoid holding the lock during channel sends.
+    /// Detach the cursor exactly once, then hand off the queue outside the map lock.
     pub fn complete_initial_load(&self, subscription_id: &str) -> usize {
         let (flow_control, runtime_metadata) = {
-            let subscriptions = self.subscriptions.read();
-            match subscriptions.get(subscription_id) {
-                Some(sub) => (
-                    sub.initial_load
-                        .as_ref()
-                        .map(|initial_load| Arc::clone(&initial_load.flow_control)),
-                    Arc::clone(&sub.runtime_metadata),
-                ),
-                None => return 0,
-            }
-        };
-        let Some(flow_control) = flow_control else {
-            return 0;
+            let mut subscriptions = self.subscriptions.write();
+            let Some(sub) = subscriptions.get_mut(subscription_id) else {
+                return 0;
+            };
+            let Some(load) = sub.initial_load.take() else {
+                return 0;
+            };
+            (load.flow_control, Arc::clone(&sub.runtime_metadata))
         };
 
         let delivery_timestamp_ms = epoch_millis();
         match flow_control.finish(&self.notification_tx) {
             Ok(sent) => {
-                for _ in 0..sent {
-                    runtime_metadata.record_delivery_at(delivery_timestamp_ms);
+                if sent != 0 {
+                    runtime_metadata
+                        .last_update_ms
+                        .store(delivery_timestamp_ms as i64, Ordering::Release);
+                    runtime_metadata.changes.fetch_add(sent as i64, Ordering::AcqRel);
                 }
                 sent
             },
@@ -837,6 +771,32 @@ mod tests {
     }
 
     #[test]
+    fn handoff_merges_overlaps_and_releases_the_buffer() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let flow = SubscriptionFlowControl::new();
+        let version = |v| Some(VersionId::try_from_i64(v).unwrap());
+        for (id, seq) in [
+            ("covered", version(5)),
+            ("tail-1", None),
+            ("seven", version(7)),
+            ("six", version(6)),
+            ("duplicate", version(7)),
+            ("tail-2", None),
+        ] {
+            assert_eq!(flow.accept(make_notification(id), seq, &tx), Accept::Stored);
+        }
+        flow.set_snapshot_end_seq(version(5));
+        assert_eq!(flow.finish(&tx).unwrap(), 4);
+        assert_eq!(flow.pending.lock().capacity(), 0);
+        assert_eq!(flow.accept(make_notification("late"), version(5), &tx), Accept::Covered);
+        assert_eq!(flow.accept(make_notification("live"), version(8), &tx), Accept::Sent);
+        for expected in ["six", "seven", "tail-1", "tail-2", "live"] {
+            assert_eq!(rx.try_recv().unwrap().subscription_id.as_ref(), expected);
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn test_subscription_flow_control_limits_buffer_growth() {
         let flow_control = SubscriptionFlowControl::new();
 
@@ -846,6 +806,12 @@ mod tests {
                 Some(VersionId::try_from_i64(seq).unwrap()),
             );
         }
+        // A replay overlap at capacity does not create a gap.
+        flow_control.buffer_notification(
+            make_notification("sub-1"),
+            Some(VersionId::try_from_i64(1).unwrap()),
+        );
+        assert!(!flow_control.is_gapped());
         flow_control.buffer_notification(
             make_notification("sub-1"),
             Some(

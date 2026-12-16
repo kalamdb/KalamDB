@@ -32,3 +32,14 @@ node backend/tests/chat_sync/check.mjs /path/to/kalamdb-server --storage-sync
 ```
 
 The first command checks the reference client using synthetic pages. The second starts an isolated loopback server, tests 100,000 offline inserts and incremental paging, restarts on the same storage and checks a full replacement, edits, deletes, predicate exits, membership changes and live handoff.
+
+## Concurrent subscriptions
+
+Run the shared-room diagnostic twice against a development binary. Each invocation creates an isolated database with 1,024 sockets and two subscriptions per socket. It checks recipient identity and duplicate delivery, and prints server resident memory, CPU time and delivery latency.
+
+```sh
+node backend/tests/chat_sync/load.mjs /path/to/kalamdb-server --load 1024 16 50 index 0 wide rooms
+KALAMDB_LOAD_SYNC=1 node backend/tests/chat_sync/load.mjs /path/to/kalamdb-server --load 1024 16 50 index 0 wide rooms
+```
+
+Run the default command against the base revision too for a before-and-after comparison. RSS includes other server activity, allocator capacity, SQL execution and connections. This shared-room run does not measure the USER routing index.

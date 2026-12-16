@@ -36,6 +36,7 @@ use super::{
 };
 use crate::{
     error::LiveError,
+    replay_log::version_of,
     fanout::{CommitSideEffectPlan, FanoutOwnerScope},
 };
 
@@ -94,18 +95,6 @@ impl PayloadCacheKey {
             None => Self::AllColumns,
         }
     }
-}
-
-#[inline]
-fn extract_seq(change_notification: &ChangeNotification) -> Option<VersionId> {
-    use datafusion_common::ScalarValue;
-    change_notification.row_data.values.get(SystemColumnNames::VERSION).and_then(
-        |value| match value {
-            ScalarValue::Int64(Some(seq)) => VersionId::try_from_i64(*seq).ok(),
-            ScalarValue::UInt64(Some(seq)) => VersionId::try_from_i64(*seq as i64).ok(),
-            _ => None,
-        },
-    )
 }
 
 #[inline]
@@ -347,13 +336,6 @@ fn try_deliver(
         return false;
     }
 
-    // A notification worker may finish after the catch-up gate has opened.
-    // Suppress those already covered by this device's storage snapshot.
-    if let (Some(version), Some(end)) = (seq_value, handle.runtime_metadata.sync_fence.get()) {
-        if version <= *end {
-            return false;
-        }
-    }
     if let Some(flow_control) = handle.flow_control.as_ref() {
         return match flow_control.accept(notification, seq_value, &handle.notification_tx) {
             Accept::Stored | Accept::Covered => false,
@@ -474,11 +456,7 @@ impl NotificationService {
     async fn process_notification(&self, task: NotificationTask, worker_idx: usize) {
         // Route to subscriptions
         let handles = if let Some(ref user_id) = task.user_id {
-            self.registry
-                .get_subscriptions_for_table(user_id, &task.table_id)
-                .iter()
-                .map(|entry| entry.value().clone())
-                .collect()
+            self.registry.get_subscriptions_for_table(user_id, &task.table_id)
         } else {
             self.registry.get_shared_subscription_candidates(
                 &task.table_id,
@@ -518,6 +496,15 @@ impl NotificationService {
         self.registry
             .replay()
             .record(user_id.as_ref(), &table_id, Arc::clone(&notification));
+        // A disconnected device may still need replay invalidation. Once recorded,
+        // there is no reason to queue a fanout task for an empty routing index.
+        let has_receivers = match &user_id {
+            Some(user) => self.registry.has_subscriptions(user, &table_id),
+            None => self.registry.has_shared_subscriptions(&table_id),
+        };
+        if !has_receivers {
+            return;
+        }
         let worker_idx = self.worker_index(user_id.as_ref(), &table_id);
         let task = NotificationTask {
             user_id,
@@ -544,11 +531,7 @@ impl NotificationService {
 
     fn lapse_scope(&self, user_id: Option<&UserId>, table_id: &TableId) {
         let handles = if let Some(user_id) = user_id {
-            self.registry
-                .get_subscriptions_for_table(user_id, table_id)
-                .iter()
-                .map(|entry| entry.value().clone())
-                .collect::<Vec<_>>()
+            self.registry.get_subscriptions_for_table(user_id, table_id)
         } else {
             self.registry.shared_handles_for_table(table_id)
         };
@@ -604,7 +587,7 @@ impl NotificationService {
             return Ok(0);
         }
 
-        let seq_value = extract_seq(change.as_ref());
+        let seq_value = version_of(change.as_ref());
         let delivery_timestamp_ms = epoch_millis();
 
         if handle_count == 1 {
@@ -861,7 +844,7 @@ pub(crate) fn project_resume_page(
     }
     let mut notifications = Vec::with_capacity(events.len());
     for event in events {
-        if handle.runtime_metadata.is_gapped() || extract_seq(event).is_none() {
+        if handle.runtime_metadata.is_gapped() || version_of(event).is_none() {
             return Err(LiveError::InvalidOperation("live delivery gap during replay page".into()));
         }
         if let Some(notification) = project_notification(
@@ -890,7 +873,7 @@ pub(crate) fn deliver_resume_events(
         if handle.runtime_metadata.is_gapped() {
             break;
         }
-        let version = extract_seq(event).ok_or_else(|| {
+        let version = version_of(event).ok_or_else(|| {
             signal_lapse(&handle);
             LiveError::InvalidOperation("Replay change is missing its version".into())
         })?;
@@ -1016,7 +999,7 @@ mod tests {
         let mut handle = make_shared_handle("sync", tx, Arc::clone(&flow), None, None);
         let meta = Arc::get_mut(&mut handle.runtime_metadata).unwrap();
         meta.storage_sync = true;
-        meta.sync_fence.set(VersionId::try_from_i64(10).unwrap()).unwrap();
+        flow.set_snapshot_end_seq(Some(VersionId::try_from_i64(10).unwrap()));
         let old = make_row(7, "original", 9);
         let new = make_row(7, "edited", 11);
         let keys = vec!["id".to_string()];

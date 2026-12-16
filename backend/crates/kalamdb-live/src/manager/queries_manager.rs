@@ -31,7 +31,10 @@ use crate::{
     error::LiveError,
     helpers::initial_data::{InitialDataFetcher, InitialDataOptions, InitialDataResult},
     manager::ConnectionsManager,
-    models::{LiveRoute, SharedConnectionState, StorageSync, SubscriptionResult, SyncReceipt},
+    models::{
+        InitialLoadState, LiveRoute, LoadCursor, SharedConnectionState, StorageSync,
+        SubscriptionResult, SyncReceipt,
+    },
     subscription::SubscriptionService,
     traits::{LiveApplyBarrier, LiveAuthorizationBinder, LiveSchemaLookup},
 };
@@ -239,8 +242,13 @@ impl LiveQueryManager {
         let max = kalamdb_commons::websocket::MAX_ROWS_PER_BATCH;
         let limit = options.and_then(|o| o.batch_size).unwrap_or(max).clamp(1, max);
         let initial = InitialDataOptions::batch(None, None, limit);
-        self.register_with_load(connection_state, request, Some(initial), Some((token, previous_token)))
-            .await
+        self.register_with_load(
+            connection_state,
+            request,
+            Some(initial),
+            Some((Arc::from(token), previous_token)),
+        )
+        .await
     }
 
     async fn register_with_load(
@@ -248,7 +256,7 @@ impl LiveQueryManager {
         connection_state: &SharedConnectionState,
         request: &SubscriptionRequest,
         initial_data_options: Option<InitialDataOptions>,
-        tokens: Option<(&str, Option<&str>)>,
+        tokens: Option<(Arc<str>, Option<&str>)>,
     ) -> Result<SubscriptionResult, LiveError> {
         let storage_sync = tokens.is_some();
         // Get user_id from connection state
@@ -319,7 +327,7 @@ impl LiveQueryManager {
             .clamp(1, kalamdb_commons::websocket::MAX_ROWS_PER_BATCH);
 
         // Compile row-local filter from WHERE clause once for live change fanout.
-        let where_clause = parsed_query.where_clause.clone();
+        let where_clause = parsed_query.where_clause;
         let filter_expr = Self::compile_subscription_filter(where_clause.as_deref(), &user_id)?;
         let (authorization, live_route) = if table_def.table_type
             == kalamdb_commons::TableType::Shared
@@ -338,7 +346,7 @@ impl LiveQueryManager {
         };
 
         // Extract column projections from SELECT clause (None = SELECT *, all columns)
-        let projections = parsed_query.projections.clone();
+        let projections = parsed_query.projections;
 
         let scope_user = match table_def.table_type {
             kalamdb_commons::TableType::Shared => None,
@@ -407,25 +415,25 @@ impl LiveQueryManager {
                     );
                 }
 
-                let can_merge = if let Some((token, prior)) = tokens {
+                let can_merge = if let Some((token, prior)) = &tokens {
                     let receipt = SyncReceipt {
-                        token: token.to_owned(),
+                        token: Arc::clone(token),
                         checkpoint: None,
                         user: user_id.clone(),
                         role: user_role,
                         table: Arc::clone(&table_def),
                         query: Arc::from(request.sql.as_str()),
-                        authorization: sync_auth,
+                        authorization: sync_auth.clone(),
                         filtered: where_clause.is_some(),
                     };
-                    self.registry.replay().begin_sync(
+                    let matched = self.registry.replay().begin_sync(
                         scope_user.as_ref(),
                         &table_id,
-                        prior,
+                        *prior,
                         previous,
                         receipt,
-                    )
-                        && version_domain.as_ref() == supplied
+                    );
+                    matched && version_domain.as_ref() == supplied
                 } else {
                     false
                 };
@@ -447,25 +455,31 @@ impl LiveQueryManager {
                         .await?
                 };
 
+                connection_state.set_snapshot_end(&request.id, snapshot_version);
                 if let Some((token, _)) = tokens {
                     replace = !(can_merge
                         && previous <= snapshot_version
-                        && self.registry.replay().sync_current(scope_user.as_ref(), &table_id, token));
-                    self.subscription_service.update_snapshot_boundaries(
-                        connection_state,
-                        &request.id,
-                        snapshot_version,
-                        None,
-                    );
+                        && self
+                            .registry
+                            .replay()
+                            .sync_current(scope_user.as_ref(), &table_id, &token));
                     let sync = StorageSync {
-                        token: Arc::from(token),
+                        token,
+                        authorization: sync_auth,
                         table: Arc::clone(&table_def),
                         predicate: where_clause.as_deref().map(Arc::from),
                         through: snapshot_version,
                         next_after: if replace { None } else { previous },
                     };
                     return self
-                        .storage_page(connection_state, &live_id, &table_id, sync, batch_size)
+                        .storage_page(
+                            connection_state,
+                            &live_id,
+                            &table_id,
+                            sync,
+                            batch_size,
+                            projections.as_deref(),
+                        )
                         .await;
                 }
 
@@ -480,14 +494,13 @@ impl LiveQueryManager {
                 }
 
                 fetch_options.until_seq = snapshot_version;
-                fetch_options.until_commit_seq = None;
-                self.subscription_service.update_snapshot_boundaries(
-                    connection_state,
+                connection_state.set_cursor(
                     &request.id,
-                    snapshot_version,
-                    None,
+                    LoadCursor::Snapshot {
+                        through: snapshot_version,
+                        predicate: where_clause.as_deref().map(Arc::from),
+                    },
                 );
-
                 self.initial_data_fetcher
                     .fetch_initial_data(
                         &live_id,
@@ -548,23 +561,13 @@ impl LiveQueryManager {
         table_id: &TableId,
         mut sync: StorageSync,
         batch_size: usize,
+        projections: Option<&[String]>,
     ) -> Result<InitialDataResult, LiveError> {
         let id = live_id.subscription_id();
         let stale = || LiveError::InvalidOperation(
             "stale resume cursor: visibility, schema or live delivery changed during sync".into(),
         );
         let role = connection.user_role().ok_or_else(stale)?;
-        let handle = if sync.table.table_type == TableType::Shared {
-            self.registry.shared_subscription_handle(table_id, live_id)
-        } else {
-            self.registry.user_subscription_handle(live_id.user_id(), table_id, live_id)
-        }
-        .ok_or_else(stale)?;
-
-        if let Some(end) = sync.through {
-            handle.runtime_metadata.sync_fence.get_or_init(|| end);
-        }
-
         // The SQL reader applies the authenticated role and RLS to each
         // storage page. Reject a changed binding even on an empty page.
         let validate = || -> Result<(), LiveError> {
@@ -573,9 +576,8 @@ impl LiveQueryManager {
                 || current.created_at != sync.table.created_at
                 || current.schema_version != sync.table.schema_version
                 || current.shared_version_domain() != sync.table.shared_version_domain()
-                || handle.runtime_metadata.is_gapped()
-                || handle.flow_control.as_ref().is_some_and(|flow| flow.is_gapped())
-                || handle.authorization.as_ref().is_some_and(|auth| !auth.is_current())
+                || !connection.is_loading(id)
+                || sync.authorization.as_ref().is_some_and(|auth| !auth.is_current())
             {
                 return Err(stale());
             }
@@ -584,26 +586,16 @@ impl LiveQueryManager {
         validate()?;
         let page = self
             .initial_data_fetcher
-            .fetch_sync_page(
-                live_id,
-                role,
-                table_id,
-                &sync,
-                batch_size,
-                handle.projections.as_deref().map(Vec::as_slice),
-            )
+            .fetch_sync_page(live_id, role, table_id, &sync, batch_size, projections)
             .await?;
         validate()?;
-        sync.next_after = if page.has_more {
-            Some(page.last_seq.ok_or_else(stale)?)
+        if page.has_more {
+            sync.next_after = Some(page.last_seq.ok_or_else(stale)?);
+            connection.set_cursor(id, LoadCursor::Sync(sync));
         } else {
-            None
-        };
-        if !page.has_more {
             let owner = (sync.table.table_type == TableType::User).then_some(live_id.user_id());
             self.registry.replay().complete_sync(owner, table_id, &sync.token, page.last_seq);
         }
-        connection.set_storage_sync(id, sync);
         Ok(page)
     }
 
@@ -629,12 +621,7 @@ impl LiveQueryManager {
                     LiveError::InvalidOperation(format!("stale resume cursor: {reason}"))
                 })?;
 
-        self.subscription_service.update_snapshot_boundaries(
-            connection_state,
-            live_id.subscription_id(),
-            Some(from),
-            None,
-        );
+        connection_state.set_snapshot_end(live_id.subscription_id(), Some(from));
         let handle = match scope_user {
             Some(user_id) => self.registry.user_subscription_handle(user_id, table_id, live_id),
             None => self.registry.shared_subscription_handle(table_id, live_id),
@@ -648,10 +635,8 @@ impl LiveQueryManager {
             replay_notifications: None,
             rows: Vec::new(),
             last_seq: Some(from),
-            last_commit_seq: None,
             has_more: false,
             snapshot_end_seq: Some(from),
-            snapshot_end_commit_seq: None,
         })
     }
 
@@ -688,21 +673,22 @@ impl LiveQueryManager {
         .ok_or_else(|| {
             LiveError::NotFound(format!("Subscription not found during replay: {}", live_id))
         })?;
-        connection_state.set_replay_window(
+        connection_state.set_snapshot_end(live_id.subscription_id(), Some(page.through));
+        connection_state.set_cursor(
             live_id.subscription_id(),
-            page.generation,
-            page.through,
-            page.has_more.then_some(page.next_after),
+            LoadCursor::Replay {
+                generation: page.generation,
+                through: page.through,
+                next_after: page.has_more.then_some(page.next_after),
+            },
         );
         let notifications = crate::notification::project_resume_page(&handle, &page.events)?;
         Ok(InitialDataResult {
             replay_notifications: Some(notifications),
             rows: Vec::new(),
             last_seq: Some(page.next_after),
-            last_commit_seq: None,
             has_more: page.has_more,
             snapshot_end_seq: Some(page.through),
-            snapshot_end_commit_seq: None,
         })
     }
 
@@ -719,93 +705,72 @@ impl LiveQueryManager {
         let sub_state = connection_state.get_subscription(subscription_id).ok_or_else(|| {
             LiveError::NotFound(format!("Subscription not found: {}", subscription_id))
         })?;
-        let initial_load = sub_state.initial_load.as_ref().ok_or_else(|| {
-            LiveError::InvalidOperation(format!(
-                "Subscription {} was created without initial data loading",
-                subscription_id
-            ))
+        let load = sub_state.initial_load.ok_or_else(|| {
+            LiveError::InvalidOperation("No pending subscription batch".into())
         })?;
-
-        if let Some(sync) = &initial_load.sync {
-            if sync.next_after.is_none() || since_seq != sync.next_after {
-                return Err(LiveError::InvalidOperation(
-                    "Unexpected storage sync acknowledgement".into(),
-                ));
-            }
-            return self
-                .storage_page(
+        let live_id = &sub_state.live_id;
+        let table_id = &sub_state.table_id;
+        let InitialLoadState { cursor, projections, batch_size, .. } = *load;
+        let projections = projections.as_deref().map(Vec::as_slice);
+        match cursor {
+            LoadCursor::Sync(sync) => {
+                if sync.next_after.is_none() || since_seq != sync.next_after {
+                    return Err(LiveError::InvalidOperation(
+                        "Unexpected storage sync acknowledgement".into(),
+                    ));
+                }
+                self.storage_page(
                     connection_state,
-                    &sub_state.live_id,
-                    &sub_state.table_id,
-                    sync.clone(),
-                    initial_load.batch_size,
+                    live_id,
+                    table_id,
+                    sync,
+                    batch_size,
+                    projections,
                 )
-                .await;
+                .await
+            },
+            LoadCursor::Replay { generation, through, next_after } => {
+                let from = next_after.ok_or_else(|| {
+                    LiveError::InvalidOperation("Replay is already complete".into())
+                })?;
+                if since_seq != Some(from) {
+                    return Err(LiveError::InvalidOperation(
+                        "Unexpected replay page acknowledgement".into(),
+                    ));
+                }
+                let owner = (!sub_state.is_shared).then_some(live_id.user_id());
+                self.replay_page(
+                    connection_state,
+                    live_id,
+                    table_id,
+                    owner,
+                    from,
+                    Some(through),
+                    Some(generation),
+                    batch_size,
+                )
+            },
+            LoadCursor::Snapshot { through, predicate } => {
+                let role = connection_state.user_role().ok_or_else(|| {
+                    LiveError::InvalidOperation("Missing role for subscription".into())
+                })?;
+                let table = self.schema_lookup.get_table_definition(table_id).ok_or_else(|| {
+                    LiveError::NotFound(format!("Table {} not found for batch fetch", table_id))
+                })?;
+                let options = InitialDataOptions::batch(since_seq, through, batch_size);
+                self.initial_data_fetcher
+                    .fetch_initial_data(
+                        live_id,
+                        role,
+                        table_id,
+                        table.table_type,
+                        options,
+                        predicate.as_deref(),
+                        projections,
+                    )
+                    .await
+            },
         }
-
-        if let Some(window) = initial_load.replay {
-            let from = window
-                .next_after
-                .ok_or_else(|| LiveError::InvalidOperation("Replay is already complete".into()))?;
-            if since_seq != Some(from) {
-                return Err(LiveError::InvalidOperation(
-                    "Unexpected replay page acknowledgement".into(),
-                ));
-            }
-            let scope_user = if sub_state.is_shared {
-                None
-            } else {
-                Some(sub_state.live_id.user_id())
-            };
-            return self.replay_page(
-                connection_state,
-                &sub_state.live_id,
-                &sub_state.table_id,
-                scope_user,
-                from,
-                Some(window.through),
-                Some(window.generation),
-                initial_load.batch_size,
-            );
-        }
-
-        let user_role = connection_state.user_role().ok_or_else(|| {
-            LiveError::InvalidOperation("Connection authenticated without role context".to_string())
-        })?;
-
-        let table_def =
-            self.schema_lookup.get_table_definition(&sub_state.table_id).ok_or_else(|| {
-                LiveError::NotFound(format!(
-                    "Table {} not found for batch fetch",
-                    sub_state.table_id
-                ))
-            })?;
-
-        // Extract WHERE clause from the stored query in runtime metadata
-        let where_clause = QueryParser::extract_where_clause(sub_state.runtime_metadata.query());
-
-        // Get projections from subscription state (Arc<Vec<String>> -> Option<&[String]>)
-        let projections_ref = sub_state.projections.as_deref().map(|v| v.as_slice());
-
-        // Create batch options with metadata from subscription state
-        let fetch_options = InitialDataOptions::batch(
-            since_seq,
-            initial_load.snapshot_end_seq,
-            initial_load.batch_size,
-        )
-        .with_commit_range(None, initial_load.snapshot_end_commit_seq);
-
-        self.initial_data_fetcher
-            .fetch_initial_data(
-                &sub_state.live_id,
-                user_role,
-                &sub_state.table_id,
-                table_def.table_type,
-                fetch_options,
-                where_clause?.as_deref(),
-                projections_ref,
-            )
-            .await
     }
 
     /// Unregister a WebSocket connection
@@ -909,7 +874,7 @@ mod tests {
         let table = table_id();
         let schema = Arc::new(shared_table_def());
         let receipt = |token: &str| SyncReceipt {
-            token: token.to_owned(),
+            token: Arc::from(token),
             user: test_user_id(),
             role: Role::Dba,
             query: Arc::from("SELECT * FROM shared.events"),
