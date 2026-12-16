@@ -11,9 +11,10 @@ use kalamdb_commons::{
             ColumnDefinition, ForeignKeyAction, ForeignKeyDefinition, ScalarIndexDefinition,
             TableDefinition,
         },
-        BuiltinDefault, ColumnId, SchemaId, TableId, TableName, UserId,
+        BuiltinDefault, ColumnId, ReadContext, SchemaId, TableId, TableName, UserId,
     },
     schemas::{ColumnDefault, TableOptions, TableType},
+    Role,
 };
 use kalamdb_core::{
     app_context::AppContext,
@@ -2045,7 +2046,19 @@ async fn apply_alter_data_migrations(
                             )
                             .map_err(KalamDbError::InvalidOperation)?
                         {
-                            reject_null_default_for_not_null(&domain_default, new_field)?;
+                            if domain_default.is_null() {
+                                reject_nulls_in_existing_rows(
+                                    app_context,
+                                    context,
+                                    table_id,
+                                    prev_def,
+                                    column_name,
+                                )
+                                .await?;
+                                new_def.columns[col_idx].missing_default =
+                                    unread_column_filler(new_field, &new_def.columns[col_idx]);
+                                return Ok(());
+                            }
                             let json_val = kalamdb_commons::conversions::scalar_to_json_for_column(
                                 &domain_default,
                                 &new_def.columns[col_idx].data_type(),
@@ -2053,21 +2066,37 @@ async fn apply_alter_data_migrations(
                             .map_err(KalamDbError::InvalidOperation)?;
                             new_def.columns[col_idx].missing_default =
                                 Some(ColumnDefault::Literal(json_val));
-                        } else if table_has_live_rows(app_context, table_id, prev_def)? {
-                            return Err(KalamDbError::InvalidOperation(format!(
-                                "column \"{}\" of relation \"{}\" contains null values",
+                        } else {
+                            reject_nulls_in_existing_rows(
+                                app_context,
+                                context,
+                                table_id,
+                                prev_def,
                                 column_name,
-                                table_id.full_name()
-                            )));
+                            )
+                            .await?;
+                            new_def.columns[col_idx].missing_default =
+                                unread_column_filler(new_field, &new_def.columns[col_idx]);
                         }
                     }
                 },
                 ColumnDefault::Literal(json_val) => {
                     let scalar = kalamdb_commons::conversions::json_value_to_scalar(json_val);
-                    let coerced =
-                        kalamdb_commons::conversions::coerce_scalar_to_field(scalar, new_field)
-                            .map_err(KalamDbError::InvalidOperation)?;
-                    reject_null_default_for_not_null(&coerced, new_field)?;
+                    if scalar.is_null() && !new_field.is_nullable() {
+                        reject_nulls_in_existing_rows(
+                            app_context,
+                            context,
+                            table_id,
+                            prev_def,
+                            column_name,
+                        )
+                        .await?;
+                        new_def.columns[col_idx].missing_default =
+                            unread_column_filler(new_field, &new_def.columns[col_idx]);
+                        return Ok(());
+                    }
+                    kalamdb_commons::conversions::coerce_scalar_to_field(scalar, new_field)
+                        .map_err(KalamDbError::InvalidOperation)?;
                     new_def.columns[col_idx].missing_default =
                         Some(ColumnDefault::Literal(json_val.clone()));
                 },
@@ -2076,10 +2105,22 @@ async fn apply_alter_data_migrations(
                     if !is_volatile {
                         let scalar =
                             evaluate_default_function_call(app_context, context, call).await?;
+                        if scalar.is_null() && !new_field.is_nullable() {
+                            reject_nulls_in_existing_rows(
+                                app_context,
+                                context,
+                                table_id,
+                                prev_def,
+                                column_name,
+                            )
+                            .await?;
+                            new_def.columns[col_idx].missing_default =
+                                unread_column_filler(new_field, &new_def.columns[col_idx]);
+                            return Ok(());
+                        }
                         let coerced =
                             kalamdb_commons::conversions::coerce_scalar_to_field(scalar, new_field)
                                 .map_err(KalamDbError::InvalidOperation)?;
-                        reject_null_default_for_not_null(&coerced, new_field)?;
                         let json_val = kalamdb_commons::conversions::scalar_to_json_for_column(
                             &coerced,
                             &new_def.columns[col_idx].data_type(),
@@ -2088,6 +2129,16 @@ async fn apply_alter_data_migrations(
                         new_def.columns[col_idx].missing_default =
                             Some(ColumnDefault::Literal(json_val));
                     } else {
+                        // The backfill rewrites hot rows only, so check flushed rows here.
+                        if !new_field.is_nullable()
+                            && table_has_live_flushed_rows(app_context, context, table_id, prev_def)
+                                .await?
+                            && evaluate_default_function_call(app_context, context, call)
+                                .await?
+                                .is_null()
+                        {
+                            return Err(null_in_existing_rows(table_id, column_name));
+                        }
                         let col_name = new_def.columns[col_idx].column_name.clone();
                         backfill_volatile_added_column(BackfillVolatileAddedColumnParams {
                             app_context,
@@ -2189,17 +2240,27 @@ async fn apply_alter_data_migrations(
     Ok(())
 }
 
-/// Existing rows read an added column through its stored default, so a null
-/// default would surface nulls in a NOT NULL column.
-fn reject_null_default_for_not_null(
-    default: &ScalarValue,
-    field: &datafusion::arrow::datatypes::Field,
+fn null_in_existing_rows(table_id: &TableId, column_name: &str) -> KalamDbError {
+    KalamDbError::InvalidOperation(format!(
+        "column \"{column_name}\" of relation \"{}\" contains null values",
+        table_id.full_name()
+    ))
+}
+
+/// Reject a NOT NULL column without a usable default when the table has rows.
+///
+/// PostgreSQL accepts the column on an empty table and enforces NOT NULL on later inserts.
+async fn reject_nulls_in_existing_rows(
+    app_context: &Arc<AppContext>,
+    context: &ExecutionContext,
+    table_id: &TableId,
+    prev_def: &TableDefinition,
+    column_name: &str,
 ) -> Result<(), KalamDbError> {
-    if default.is_null() && !field.is_nullable() {
-        return Err(KalamDbError::InvalidOperation(format!(
-            "column \"{}\" is NOT NULL but its default is null",
-            field.name()
-        )));
+    if table_has_live_hot_rows(app_context, table_id, prev_def)?
+        || table_has_live_flushed_rows(app_context, context, table_id, prev_def).await?
+    {
+        return Err(null_in_existing_rows(table_id, column_name));
     }
     Ok(())
 }
@@ -2294,7 +2355,75 @@ async fn evaluate_default_function_call(
     .await
 }
 
-fn table_has_live_rows(
+/// Non-null `missing_default` for a NOT NULL column that no visible row reads.
+///
+/// Flushed files can still hold rows that were deleted later. A scan adds the new column to them
+/// before it drops them, and a null there fails the scan.
+fn unread_column_filler(
+    field: &datafusion::arrow::datatypes::Field,
+    column: &ColumnDefinition,
+) -> Option<ColumnDefault> {
+    let json = match field.data_type() {
+        datafusion::arrow::datatypes::DataType::FixedSizeBinary(16) => {
+            serde_json::Value::String("00000000-0000-0000-0000-000000000000".to_string())
+        },
+        data_type => kalamdb_commons::conversions::scalar_to_json_for_column(
+            &ScalarValue::new_default(data_type).ok()?,
+            &column.data_type(),
+        )
+        .ok()?,
+    };
+    let stored = kalamdb_commons::conversions::coerce_scalar_to_field(
+        kalamdb_commons::conversions::json_value_to_scalar(&json),
+        field,
+    )
+    .ok()?;
+    (!stored.is_null()).then_some(ColumnDefault::Literal(json))
+}
+
+/// True when a flushed scope of the table still has a visible row.
+///
+/// The table provider merges hot and cold versions, so a flushed row that was deleted later does
+/// not count. DDL covers every user, so each flushed user scope is read as that user.
+async fn table_has_live_flushed_rows(
+    app_context: &Arc<AppContext>,
+    context: &ExecutionContext,
+    table_id: &TableId,
+    table_def: &TableDefinition,
+) -> Result<bool, KalamDbError> {
+    let scopes = match table_def.table_type {
+        TableType::Shared => vec![context.user_id().clone()],
+        TableType::User => app_context
+            .manifest_service()
+            .get_manifest_user_ids(table_id)
+            .map_err(|e| KalamDbError::ExecutionError(e.to_string()))?,
+        TableType::Stream | TableType::System => return Ok(false),
+    };
+    let Some(pk_col) = table_def.columns.iter().find(|c| c.is_primary_key) else {
+        return Ok(false);
+    };
+    let provider = app_context.schema_registry().get_provider(table_id).ok_or_else(|| {
+        KalamDbError::NotFound(format!("Table '{}' not found", table_id.full_name()))
+    })?;
+    for user_id in scopes {
+        let session =
+            ExecutionContext::new(user_id, Role::System, app_context.base_session_context())
+                .with_read_context(ReadContext::Internal)
+                .create_session_with_user();
+        let batches = session
+            .read_table(provider.clone())?
+            .select_columns(&[pk_col.column_name.as_str()])?
+            .limit(0, Some(1))?
+            .collect()
+            .await?;
+        if batches.iter().any(|batch| batch.num_rows() > 0) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn table_has_live_hot_rows(
     app_context: &Arc<AppContext>,
     table_id: &TableId,
     table_def: &TableDefinition,
@@ -2443,6 +2572,9 @@ async fn backfill_volatile_added_column(
                 if !row._deleted {
                     let raw_val =
                         evaluate_default_function_call(app_context, context, call).await?;
+                    if raw_val.is_null() && !new_field.is_nullable() {
+                        return Err(null_in_existing_rows(table_id, col_name));
+                    }
                     let coerced =
                         kalamdb_commons::conversions::coerce_scalar_to_field(raw_val, new_field)
                             .map_err(KalamDbError::InvalidOperation)?;
@@ -2481,6 +2613,9 @@ async fn backfill_volatile_added_column(
                 if !row._deleted {
                     let raw_val =
                         evaluate_default_function_call(app_context, context, call).await?;
+                    if raw_val.is_null() && !new_field.is_nullable() {
+                        return Err(null_in_existing_rows(table_id, col_name));
+                    }
                     let coerced =
                         kalamdb_commons::conversions::coerce_scalar_to_field(raw_val, new_field)
                             .map_err(KalamDbError::InvalidOperation)?;
