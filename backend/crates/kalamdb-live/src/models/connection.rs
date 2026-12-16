@@ -117,6 +117,8 @@ pub struct SubscriptionRuntimeMetadata {
     last_update_ms: AtomicI64,
     changes: AtomicI64,
     delivery_gapped: AtomicBool,
+    pub(crate) storage_sync: bool,
+    pub(crate) sync_fence: OnceLock<VersionId>,
 }
 
 impl SubscriptionRuntimeMetadata {
@@ -128,6 +130,8 @@ impl SubscriptionRuntimeMetadata {
             last_update_ms: AtomicI64::new(created_at_ms),
             changes: AtomicI64::new(0),
             delivery_gapped: AtomicBool::new(false),
+            storage_sync: false,
+            sync_fence: OnceLock::new(),
         }
     }
 
@@ -395,6 +399,7 @@ pub(crate) struct ReplayWindow {
 #[derive(Debug, Clone)]
 pub struct InitialLoadState {
     pub(crate) replay: Option<ReplayWindow>,
+    pub(crate) sync: Option<super::StorageSync>,
     /// Batch size for initial data loading
     pub batch_size: usize,
     /// Snapshot boundary VersionId for consistent batch loading
@@ -704,6 +709,13 @@ impl ConnectionState {
                 initial_load.snapshot_end_commit_seq = snapshot_end_commit_seq;
                 initial_load.flow_control.set_snapshot_end_seq(snapshot_end_seq);
             }
+        }
+    }
+
+    pub(crate) fn set_storage_sync(&self, id: &str, sync: super::StorageSync) {
+        let mut subscriptions = self.subscriptions.write();
+        if let Some(load) = subscriptions.get_mut(id).and_then(|s| s.initial_load.as_mut()) {
+            load.sync = Some(sync);
         }
     }
 

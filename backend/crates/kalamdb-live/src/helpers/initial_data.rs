@@ -23,6 +23,7 @@ use once_cell::sync::OnceCell;
 
 use crate::{
     error::{LiveError, LiveResultExt},
+    models::StorageSync,
     traits::{LiveSchemaLookup, LiveSqlExecutor},
 };
 
@@ -330,6 +331,37 @@ impl InitialDataFetcher {
         })
     }
 
+    /// Page visible rows by version. The caller selects the last trusted
+    /// cursor or starts a replacement snapshot from the beginning.
+    pub(crate) async fn fetch_sync_page(
+        &self,
+        live_id: &kalamdb_commons::models::LiveQueryId,
+        role: Role,
+        table_id: &TableId,
+        sync: &StorageSync,
+        batch_size: usize,
+        projections: Option<&[String]>,
+    ) -> Result<InitialDataResult, LiveError> {
+        // No MAX means no matching row at registration. Do not accidentally
+        // start an unfenced scan if new writes arrive after that empty read.
+        let limit = if sync.through.is_some() { batch_size } else { 0 };
+        let mut options = InitialDataOptions::batch(sync.next_after, sync.through, limit);
+        options.include_deleted = false;
+        let mut page = self
+            .fetch_initial_data(
+                live_id,
+                role,
+                table_id,
+                sync.table.table_type,
+                options.clone(),
+                sync.predicate.as_deref(),
+                projections,
+            )
+            .await?;
+        validate_sync_versions(&mut page, &options)?;
+        Ok(page)
+    }
+
     /// Compute snapshot end sequence for a subscription.
     ///
     /// Compute the snapshot boundary from rows already materialized on this node.
@@ -439,7 +471,7 @@ impl InitialDataFetcher {
         }
 
         if let Some(where_sql) = where_clause {
-            where_clauses.push(where_sql.to_string());
+            where_clauses.push(format!("({where_sql})"));
         }
 
         where_clauses
@@ -451,6 +483,29 @@ impl InitialDataFetcher {
             has_deleted: schema.field_with_name(SystemColumnNames::DELETED).is_ok(),
         })
     }
+}
+
+/// Check strict progress before exposing a cursor. JSON must preserve all 63 bits.
+fn validate_sync_versions(
+    page: &mut InitialDataResult,
+    options: &InitialDataOptions,
+) -> Result<(), LiveError> {
+    let invalid = || LiveError::InvalidOperation("Invalid storage sync version range".into());
+    let mut last = None;
+    for row in &mut page.rows {
+        let cell = row.values.get_mut(SystemColumnNames::VERSION).ok_or_else(invalid)?;
+        let ScalarValue::Int64(Some(raw)) = cell else {
+            return Err(invalid());
+        };
+        let version = VersionId::try_from_i64(*raw).map_err(|_| invalid())?;
+        if Some(version) <= last.or(options.since_seq) || Some(version) > options.until_seq {
+            return Err(invalid());
+        }
+        *cell = ScalarValue::Utf8(Some(version.to_decimal_string()));
+        last = Some(version);
+    }
+    page.last_seq = last.or(options.since_seq);
+    Ok(())
 }
 
 async fn materialize_initial_rows(
@@ -793,6 +848,41 @@ mod tests {
         assert_eq!(ids, vec!["c5-s9", "c5-s10", "c5-s11"]);
     }
 
+    #[test]
+    fn storage_sync_checks_progress_and_preserves_empty_checkpoints() {
+        let options = InitialDataOptions::batch(Some(VersionId::try_from_i64(9).unwrap()), Some(VersionId::try_from_i64(50).unwrap()), 3);
+        let page = |versions: &[i64]| InitialDataResult {
+            replay_notifications: None,
+            rows: versions
+                .iter()
+                .map(|v| Row::new(BTreeMap::from([(
+                    SystemColumnNames::VERSION.to_string(),
+                    ScalarValue::Int64(Some(*v)),
+                )])))
+                .collect(),
+            last_seq: None,
+            last_commit_seq: None,
+            has_more: false,
+            snapshot_end_seq: options.until_seq,
+            snapshot_end_commit_seq: None,
+        };
+        let mut mixed = page(&[11, 15, 34]);
+        validate_sync_versions(&mut mixed, &options).unwrap();
+        assert_eq!(mixed.rows.len(), 3);
+        assert_eq!(mixed.last_seq, Some(VersionId::try_from_i64(34).unwrap()));
+        assert!(!mixed.has_more);
+        assert_eq!(
+            mixed.rows[1].values[SystemColumnNames::VERSION],
+            ScalarValue::Utf8(Some("15".to_string()))
+        );
+        for bad in [&[9, 10], &[13, 13], &[16, 14], &[44, 51]] {
+            assert!(validate_sync_versions(&mut page(bad), &options).is_err());
+        }
+        let mut empty = page(&[]);
+        validate_sync_versions(&mut empty, &options).unwrap();
+        assert_eq!(empty.last_seq, options.since_seq);
+    }
+
     #[tokio::test]
     async fn snapshot_boundary_uses_local_max_seq_query() {
         let fetcher = InitialDataFetcher::new(Arc::new(EmptySchemaLookup));
@@ -945,7 +1035,7 @@ mod tests {
             executor.seen_sql.lock().as_slice(),
             [
                 "SELECT \"id\", \"_version\" FROM \"app\".\"items\" WHERE \"_version\" > 10 AND \
-                 \"_version\" <= 40 AND id > 0 ORDER BY \"_version\" ASC LIMIT 3"
+                 \"_version\" <= 40 AND (id > 0) ORDER BY \"_version\" ASC LIMIT 3"
             ],
         );
     }

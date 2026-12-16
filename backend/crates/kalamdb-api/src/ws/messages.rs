@@ -5,7 +5,7 @@ use bytes::Bytes;
 use kalamdb_auth::UserRepository;
 use kalamdb_commons::{
     models::ConnectionInfo,
-    websocket::{ClientMessage, SerializationType},
+    websocket::{ClientMessage, SerializationType, SubscriptionRequest},
 };
 use kalamdb_live::{LiveQueryManager, SharedConnectionState};
 
@@ -15,12 +15,23 @@ use super::{
         auth::{handle_authenticate, send_current_auth_success},
         batch::handle_next_batch,
         send_error,
-        subscription::handle_subscribe,
+        subscription::{handle_storage_sync, handle_subscribe},
         unsubscribe::handle_unsubscribe,
     },
     models::WsErrorCode,
 };
 use crate::limiter::RateLimiter;
+
+// Keep the binary event replay contract unchanged. Older servers reject
+// this new command instead of silently interpreting sync as event replay.
+#[derive(serde::Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum SyncCommand {
+    Sync {
+        subscription: SubscriptionRequest,
+        sync_token: Option<String>,
+    },
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_text_message(
@@ -34,11 +45,44 @@ pub(super) async fn handle_text_message(
     user_repo: &Arc<dyn UserRepository>,
     compression_enabled: bool,
 ) -> Result<(), String> {
-    let msg: ClientMessage = kalamdb_serialization::decode_bounded_json_as(
-        text.as_bytes(),
+    let bytes = text.as_bytes();
+    let msg: ClientMessage = match kalamdb_serialization::decode_bounded_json_as(
+        bytes,
         kalamdb_serialization::DomainDecodeBudget::default(),
-    )
-    .map_err(|error| format!("Invalid message: {error}"))?;
+    ) {
+        Ok(msg) => msg,
+        Err(error) => {
+            let SyncCommand::Sync { subscription, sync_token } = kalamdb_serialization::decode_bounded_json_as(
+                bytes,
+                kalamdb_serialization::DomainDecodeBudget::default(),
+            )
+            .map_err(|_| format!("Invalid message: {error}"))?;
+            if !connection_state.is_authenticated() {
+                return send_error(
+                    session,
+                    "sync",
+                    WsErrorCode::AuthRequired,
+                    "Authentication required before syncing",
+                    compression_enabled,
+                )
+                .await
+                .map_err(|_| "Failed to send sync error".to_string());
+            }
+            if connection_state.serialization_type() != SerializationType::Json {
+                return Err("Storage sync requires JSON serialization".into());
+            }
+            return handle_storage_sync(
+                connection_state,
+                subscription,
+                sync_token.as_deref(),
+                session,
+                rate_limiter,
+                live_query_manager,
+                compression_enabled,
+            )
+            .await;
+        },
+    };
 
     handle_client_message(
         msg,

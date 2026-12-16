@@ -28,14 +28,10 @@ async function denyWrite(table, statement) {
 }
 async function drainReplay(client, id, query, options) {
   const feed = await subscribe(client, id, query, options);
-  let previous = options.from;
-  while (true) {
+  for (let i = 0; i < 20; i++) {
     const last = feed().at(-1);
     if (last.type === 'error' || last.batch_control?.status === 'replay_ready') return feed;
     if (!last.batch_control?.has_more) throw Error('Invalid replay boundary');
-    const cursor = last.batch_control.last_seq_id;
-    if (cursor == null || BigInt(cursor) <= BigInt(previous)) throw Error('Replay cursor stalled');
-    previous = cursor;
     const count = feed().length;
     client.send({ type: 'next_batch', subscription_id: id, last_seq_id: last.batch_control.last_seq_id });
     await waitFor(
@@ -46,6 +42,7 @@ async function drainReplay(client, id, query, options) {
       id + ' next page',
     );
   }
+  throw Error('Replay page limit exceeded');
 }
 
 async function checkSubscriptions() {
@@ -340,59 +337,6 @@ async function checkSummarySnapshot() {
   );
 }
 
-// Run with --insert-replay. Exceed both cache budgets while disconnected.
-// Include rows visible to Alice outside her filter and rows hidden by RLS.
-async function checkInsertReplay() {
-  const original = await connect('alice');
-  const feed = await subscribe(original, 'saved', thread);
-  const cursor = feed().find((e) => e.type === 'initial_data_batch').batch_control;
-  original.socket.close();
-  await waitFor(() => original.socket.readyState === WebSocket.CLOSED, 'disconnect');
-  const expected = new Set();
-  const body = 'x'.repeat(512);
-  for (let i = 0; i < 17000; i += 100) {
-    const values = Array.from({ length: 100 }, (_, j) => {
-      const id = i + j;
-      const group = id % 17 === 0 ? 'other' : id % 19 === 0 ? 'direct' : 'group1';
-      if (group === 'group1') expected.add('missed-' + id);
-      return `('missed-${id}','${group}','${body}',${id + 2})`;
-    });
-    await sql(`INSERT INTO masky.shared_messages (message_id,conversation_id,body,message_revision)
-      VALUES ${values.join(',')}`);
-  }
-  const client = await connect('alice');
-  const result = await drainReplay(client, 'catchup', thread, {
-    from: cursor.last_seq_id,
-    version_domain: cursor.version_domain,
-    replay_pages: true,
-    batch_size: 97,
-  });
-  const pages = result().filter((event) => event.type === 'initial_data_batch');
-  check('replay finishes across many batches', pages.length > 100 &&
-    pages.at(-1).batch_control.status === 'replay_ready' && !snapshot(result).length);
-  let version = BigInt(cursor.last_seq_id);
-  let count = 0;
-  for (const event of result()) {
-    if (event.type === 'initial_data_batch') {
-      if (count > 97) throw Error('Oversized page');
-      count = 0;
-    }
-    if (event.type !== 'change') continue;
-    if (event.change_type !== 'insert') throw Error('Unexpected mutation');
-    for (const row of event.rows) {
-      if (row.conversation_id !== 'group1' || !expected.delete(row.message_id))
-        throw Error('Wrong scope or duplicate message');
-      if (BigInt(row._version) <= version) throw Error('Out-of-order replay');
-      version = BigInt(row._version);
-      count++;
-    }
-  }
-  check('all visible messages returned exactly once', expected.size === 0);
-  await publish('group1', 90001);
-  await waitFor(() => changes(result).some((e) =>
-    e.rows?.some((row) => row.message_id === 'group190001')), 'live after insert replay');
-}
-
 // Exceed the shared replay byte budget without relying on the event-count cap.
 async function checkEviction() {
   const initial = await connect('alice');
@@ -441,8 +385,10 @@ async function checkEviction() {
 
 const [, , , sdkDir, library] = process.argv;
 await isolated(async (ctx) => {
-  if (sdkDir === '--insert-replay') await checkInsertReplay();
-  else if (sdkDir === '--eviction') await checkEviction();
+  if (sdkDir === '--storage-sync') {
+    const { checkStorageSync } = await import('./storage-sync.mjs');
+    await checkStorageSync(ctx);
+  } else if (sdkDir === '--eviction') await checkEviction();
   else if (sdkDir === '--large-list') await largeList();
   else if (sdkDir === '--reconnect') await reconnect(ctx, library, process.argv[5]);
   else if (sdkDir && library) await coldRestart(ctx, sdkDir, library);

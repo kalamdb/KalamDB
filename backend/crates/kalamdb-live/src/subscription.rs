@@ -67,6 +67,16 @@ impl SubscriptionService {
         request: &SubscriptionRequest,
         params: RegisterSubscriptionParams,
     ) -> Result<LiveQueryId, LiveError> {
+        self.register_with_mode(connection_state, request, params, false).await
+    }
+
+    pub(crate) async fn register_with_mode(
+        &self,
+        connection_state: &SharedConnectionState,
+        request: &SubscriptionRequest,
+        params: RegisterSubscriptionParams,
+        storage_sync: bool,
+    ) -> Result<LiveQueryId, LiveError> {
         let RegisterSubscriptionParams {
             table_id,
             filter_expr,
@@ -109,11 +119,13 @@ impl SubscriptionService {
             .transpose()
             .into_serialization_error("Failed to serialize options")?;
         let created_at_ms = Utc::now().timestamp_millis();
-        let runtime_metadata = Arc::new(SubscriptionRuntimeMetadata::new(
+        let mut metadata = SubscriptionRuntimeMetadata::new(
             request.sql.as_str(),
             options_json.as_deref(),
             created_at_ms,
-        ));
+        );
+        metadata.storage_sync = storage_sync;
+        let runtime_metadata = Arc::new(metadata);
 
         // Wrap filter_expr and projections in Arc for zero-copy sharing between state and handle
         let filter_expr_arc = filter_expr.map(Arc::new);
@@ -132,6 +144,7 @@ impl SubscriptionService {
             projections: projections_arc.clone(),
             initial_load: flow_control.as_ref().map(|flow_control| InitialLoadState {
                 replay: None,
+                sync: None,
                 batch_size,
                 snapshot_end_seq: None,
                 snapshot_end_commit_seq: None,

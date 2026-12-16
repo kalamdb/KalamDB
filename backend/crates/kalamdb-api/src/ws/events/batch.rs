@@ -96,7 +96,9 @@ pub async fn handle_next_batch(
                 WebSocketMessage::InitialDataBatch { rows, .. } => rows.len() as u64,
                 _ => 0,
             };
-            if send_message(session, &msg, ser, compression_enabled).await.is_ok() {
+            if send_message(session, &msg, ser, compression_enabled).await.is_err() {
+                return Err("Failed to deliver continuation batch".into());
+            } else {
                 let delivered_bytes = match &msg {
                     WebSocketMessage::InitialDataBatch { rows, .. } => {
                         estimate_rows_payload_bytes(rows)

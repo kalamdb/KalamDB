@@ -300,6 +300,12 @@ fn visible_change<'a>(
             match (row_is_visible(handle, old_row), row_is_visible(handle, new_row)) {
                 (false, false) => None,
                 (false, true) => Some((VisibleChange::Insert, new_row, None)),
+                // A write can replace an unread hot row while its page is in
+                // flight. A sync client needs a complete upsert, not a delta
+                // against a baseline it may never have seen.
+                (true, true) if handle.runtime_metadata.storage_sync => {
+                    Some((VisibleChange::Insert, new_row, None))
+                },
                 (true, true) => Some((VisibleChange::Update, new_row, Some(old_row))),
                 (true, false) => Some((VisibleChange::Revoke, new_row, Some(old_row))),
             }
@@ -341,6 +347,13 @@ fn try_deliver(
         return false;
     }
 
+    // A notification worker may finish after the catch-up gate has opened.
+    // Suppress those already covered by this device's storage snapshot.
+    if let (Some(version), Some(end)) = (seq_value, handle.runtime_metadata.sync_fence.get()) {
+        if version <= *end {
+            return false;
+        }
+    }
     if let Some(flow_control) = handle.flow_control.as_ref() {
         return match flow_control.accept(notification, seq_value, &handle.notification_tx) {
             Accept::Stored | Accept::Covered => false,
@@ -717,7 +730,8 @@ fn dispatch_chunk(
     delivery_timestamp_ms: u64,
 ) -> Result<usize, LiveError> {
     if handles.iter().all(|handle| {
-        handle.authorization.is_none()
+        !handle.runtime_metadata.storage_sync
+            && handle.authorization.is_none()
             && handle.filter_expr.is_none()
             && handle.projections.is_none()
     }) {
@@ -993,6 +1007,44 @@ mod tests {
                 1,
             )),
         }
+    }
+
+    #[test]
+    fn sync_handoff_uses_full_upserts_and_preserves_visibility_removals() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let flow = Arc::new(SubscriptionFlowControl::new());
+        let mut handle = make_shared_handle("sync", tx, Arc::clone(&flow), None, None);
+        let meta = Arc::get_mut(&mut handle.runtime_metadata).unwrap();
+        meta.storage_sync = true;
+        meta.sync_fence.set(VersionId::try_from_i64(10).unwrap()).unwrap();
+        let old = make_row(7, "original", 9);
+        let new = make_row(7, "edited", 11);
+        let keys = vec!["id".to_string()];
+        let update = ChangeNotification::update(
+            make_table_id("app", "chat"),
+            old.clone(),
+            new.clone(),
+            keys.clone(),
+        );
+        dispatch_change_chunk(vec![handle.clone()], &update, Some(VersionId::try_from_i64(11).unwrap()), 0)
+            .unwrap();
+        assert!(rx.try_recv().is_err());
+        assert_eq!(flow.finish(&handle.notification_tx).unwrap(), 1);
+        let upsert = rx.try_recv().unwrap();
+        assert_eq!(upsert.payload.change_type, ChangeType::Insert);
+        let row = &upsert.payload.rows.as_ref().unwrap()[0];
+        assert!(row.contains_key("id") && row.contains_key("body"));
+        assert!(!try_deliver(&handle, upsert, Some(VersionId::try_from_i64(10).unwrap()), 0));
+        assert!(rx.try_recv().is_err());
+
+        handle.authorization = Some(Arc::new(BodyAuthorization("original")));
+        let removal = project_notification(&handle, &new, Some(&old), &ChangeType::Update, &keys)
+            .unwrap()
+            .unwrap();
+        assert_eq!(removal.payload.change_type, ChangeType::Delete);
+        let deleted = &removal.payload.old_values.as_ref().unwrap()[0];
+        assert!(deleted.contains_key("id") && !deleted.contains_key("body"));
+        assert!(removal.payload.rows.is_none());
     }
 
     #[tokio::test]

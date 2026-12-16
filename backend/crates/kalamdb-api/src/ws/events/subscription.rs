@@ -16,7 +16,7 @@ use kalamdb_live::{InitialDataOptions, LiveQueryManager, SharedConnectionState};
 use kalamdb_observability::record_subscription_delivery;
 use log::{debug, error, warn};
 
-use super::{estimate_rows_payload_bytes, send_error, send_message, send_replay_page};
+use super::{estimate_rows_payload_bytes, send_error, send_json, send_message, send_replay_page};
 use crate::{limiter::RateLimiter, ws::models::WsErrorCode};
 
 /// Handle subscription request
@@ -32,6 +32,48 @@ pub async fn handle_subscribe(
     rate_limiter: &Arc<RateLimiter>,
     live_query_manager: &Arc<LiveQueryManager>,
     compression_enabled: bool,
+) -> Result<(), String> {
+    subscribe(
+        connection_state,
+        subscription,
+        session,
+        rate_limiter,
+        live_query_manager,
+        compression_enabled,
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn handle_storage_sync(
+    connection_state: &SharedConnectionState,
+    subscription: SubscriptionRequest,
+    previous: Option<&str>,
+    session: &mut Session,
+    rate_limiter: &Arc<RateLimiter>,
+    live_query_manager: &Arc<LiveQueryManager>,
+    compression_enabled: bool,
+) -> Result<(), String> {
+    subscribe(
+        connection_state,
+        subscription,
+        session,
+        rate_limiter,
+        live_query_manager,
+        compression_enabled,
+        Some((uuid::Uuid::new_v4().simple().to_string(), previous)),
+    )
+    .await
+}
+
+async fn subscribe(
+    connection_state: &SharedConnectionState,
+    subscription: SubscriptionRequest,
+    session: &mut Session,
+    rate_limiter: &Arc<RateLimiter>,
+    live_query_manager: &Arc<LiveQueryManager>,
+    compression_enabled: bool,
+    sync: Option<(String, Option<&str>)>,
 ) -> Result<(), String> {
     let user_id = connection_state.user_id().cloned().ok_or("Not authenticated")?;
 
@@ -109,10 +151,16 @@ pub async fn handle_subscribe(
 
     // Register subscription with initial data fetch
     // LiveQueryManager handles all SQL parsing, permission checks, and registration internally
-    match live_query_manager
-        .register_subscription_with_initial_data(connection_state, &subscription, initial_opts)
-        .await
-    {
+    let registration = if let Some((token, previous)) = &sync {
+        live_query_manager
+            .register_storage_sync(connection_state, &subscription, token, *previous)
+            .await
+    } else {
+        live_query_manager
+            .register_subscription_with_initial_data(connection_state, &subscription, initial_opts)
+            .await
+    };
+    match registration {
         Ok(result) => {
             if let Some(ref initial) = result.initial_data {
                 debug!("Initial data: {} rows, has_more={}", initial.rows.len(), initial.has_more);
@@ -149,9 +197,20 @@ pub async fn handle_subscribe(
                 result.schema.clone(),
             );
             let ser = connection_state.serialization_type();
-            send_message(session, &ack, ser, compression_enabled)
-                .await
-                .map_err(|_| "Failed to send subscription acknowledgement".to_string())?;
+            if let Some((token, _)) = sync {
+                let mut ack = serde_json::to_value(&ack)
+                    .map_err(|_| "Failed to encode sync acknowledgement".to_string())?;
+                ack["sync_token"] = token.into();
+                ack["sync_mode"] = serde_json::Value::from(if result.replace {
+                    "replace"
+                } else {
+                    "merge"
+                });
+                send_json(session, &ack, compression_enabled).await
+            } else {
+                send_message(session, &ack, ser, compression_enabled).await
+            }
+            .map_err(|_| "Failed to send subscription acknowledgement".to_string())?;
 
             if let Some(initial) = result.initial_data {
                 if let Some(notifications) = initial.replay_notifications {
@@ -214,7 +273,9 @@ pub async fn handle_subscribe(
                     WebSocketMessage::InitialDataBatch { rows, .. } => rows.len() as u64,
                     _ => 0,
                 };
-                if send_message(session, &batch_msg, ser, compression_enabled).await.is_ok() {
+                if send_message(session, &batch_msg, ser, compression_enabled).await.is_err() {
+                    return Err("Failed to deliver initial data batch".into());
+                } else {
                     let delivered_bytes = match &batch_msg {
                         WebSocketMessage::InitialDataBatch { rows, .. } => {
                             estimate_rows_payload_bytes(rows)

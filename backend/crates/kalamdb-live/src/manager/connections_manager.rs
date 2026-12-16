@@ -1349,6 +1349,7 @@ mod tests {
             projections: None,
             initial_load: Some(super::super::super::models::InitialLoadState {
                 replay: None,
+                sync: None,
                 batch_size: 100,
                 snapshot_end_seq: None,
                 snapshot_end_commit_seq: None,

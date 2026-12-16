@@ -6,7 +6,12 @@
 
 pub mod connection;
 mod live_route;
+mod storage_sync;
 pub mod subscription;
+mod sync_receipt;
+
+pub(crate) use sync_receipt::SyncReceipt;
+pub(crate) use storage_sync::StorageSync;
 
 pub(crate) use connection::epoch_millis;
 // Re-export commonly used types
