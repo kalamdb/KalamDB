@@ -33,6 +33,8 @@
 
 use anyhow::{anyhow, Result};
 
+use crate::parser::utils::sql_tokens::SqlTokens;
+
 /// Job management commands
 #[derive(Debug, Clone, PartialEq)]
 pub enum JobCommand {
@@ -61,55 +63,16 @@ pub enum JobCommand {
 /// let cmd = parse_job_command("KILL JOB 'flush-001'").unwrap();
 /// ```
 pub fn parse_job_command(sql: &str) -> Result<JobCommand> {
-    use crate::parser::utils::normalize_sql;
+    let tokens = SqlTokens::tokenize(sql).map_err(|e| anyhow!(e))?;
 
-    let normalized = normalize_sql(sql);
-    let sql_upper = normalized.to_uppercase();
-
-    // Check for KILL JOB command
-    if sql_upper.starts_with("KILL JOB") {
-        return parse_kill_job(&normalized);
-    }
-
-    Err(anyhow!("Unknown job command: {}", sql))
-}
-
-/// Parse KILL JOB command
-///
-/// Syntax: KILL JOB 'job_id' | KILL JOB "job_id" | KILL JOB job_id
-fn parse_kill_job(sql: &str) -> Result<JobCommand> {
-    // Remove "KILL JOB" prefix (handle variable whitespace)
-    let parts: Vec<&str> = sql.split_whitespace().collect();
-    if parts.len() < 3 {
-        return Err(anyhow!("KILL JOB requires a job_id"));
-    }
-
-    let job_id_part = parts[2..].join(" ");
-
-    if job_id_part.is_empty() {
-        return Err(anyhow!("KILL JOB requires a job_id"));
-    }
-
-    // Extract job_id (handle quoted and unquoted)
-    let job_id = if job_id_part.starts_with('\'') || job_id_part.starts_with('"') {
-        // Quoted job_id
-        let quote_char = job_id_part.chars().next().unwrap();
-        let end_quote = job_id_part[1..]
-            .find(quote_char)
-            .ok_or_else(|| anyhow!("Unterminated string in KILL JOB command"))?;
-        job_id_part[1..=end_quote].to_string()
-    } else {
-        // Unquoted job_id (take until whitespace or semicolon)
-        job_id_part
-            .split(|c: char| c.is_whitespace() || c == ';')
-            .next()
-            .unwrap_or("")
-            .to_string()
+    // KILL JOB 'job_id' | KILL JOB "job_id" | KILL JOB job_id
+    let Some(id_at) = tokens.strip_prefix("KILL JOB") else {
+        return Err(anyhow!("Unknown job command: {}", sql));
     };
-
-    if job_id.is_empty() {
-        return Err(anyhow!("KILL JOB requires a non-empty job_id"));
-    }
+    let job_id = tokens
+        .value(id_at)
+        .filter(|job_id| !job_id.is_empty())
+        .ok_or_else(|| anyhow!("KILL JOB requires a job_id"))?;
 
     Ok(JobCommand::Kill { job_id })
 }

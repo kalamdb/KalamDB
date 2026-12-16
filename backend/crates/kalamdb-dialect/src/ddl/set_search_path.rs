@@ -2,7 +2,7 @@
 
 use kalamdb_commons::models::SchemaId;
 
-use crate::ddl::DdlResult;
+use crate::ddl::{create_type::split_top_level, parsing::strip_keyword_ci, DdlResult};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SetSearchPathStatement {
@@ -25,8 +25,8 @@ impl SetSearchPathStatement {
             return Err("Expected SET search_path statement".to_string());
         }
         let rest = rest["SEARCH_PATH".len()..].trim_start();
-        let rest = if rest.len() >= 3 && rest[..3].eq_ignore_ascii_case("TO ") {
-            rest[3..].trim_start()
+        let rest = if let Some(rest) = strip_keyword_ci(rest, "TO") {
+            rest
         } else if let Some(rest) = rest.strip_prefix('=') {
             rest.trim_start()
         } else {
@@ -38,7 +38,7 @@ impl SetSearchPathStatement {
             });
         }
         let mut schemas = Vec::new();
-        for part in rest.split(',') {
+        for part in split_top_level(rest, ',') {
             let part = part.trim();
             if part.is_empty() {
                 continue;

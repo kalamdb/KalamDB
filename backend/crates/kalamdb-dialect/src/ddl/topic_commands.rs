@@ -8,13 +8,19 @@
 //! - CONSUME FROM: Consume messages from a topic
 //! - RESET CONSUMER GROUP: Move a consumer group cursor to a specific next offset
 
+use std::str::FromStr;
+
 use kalamdb_commons::models::{PayloadMode, TableId, TopicId, TopicOp};
+use sqlparser::tokenizer::Token;
 
 use crate::{
     ddl::parsing::parse_table_reference,
     parser::{
         query_parser::QueryParser,
-        utils::{extract_identifier, extract_keyword_value, normalize_sql},
+        utils::{
+            normalize_sql,
+            sql_tokens::{string_literal, SqlTokens},
+        },
     },
     DdlAst,
 };
@@ -185,54 +191,36 @@ impl DdlAst for ResetConsumerGroupStatement {}
 ///
 /// Syntax: CREATE TOPIC [IF NOT EXISTS] <name> [PARTITIONS <count>] [WITH (...)]
 pub fn parse_create_topic(sql: &str) -> Result<CreateTopicStatement, String> {
-    let normalized = normalize_sql(sql);
-    let (definition_sql, (retention_seconds, retention_max_bytes)) =
-        split_topic_definition_and_retention(&normalized)?;
-    let sql_upper = definition_sql.to_uppercase();
+    let tokens = SqlTokens::tokenize(sql)?;
+    let mut name_at = tokens
+        .strip_prefix("CREATE TOPIC")
+        .ok_or_else(|| "Expected CREATE TOPIC".to_string())?;
 
-    if !sql_upper.starts_with("CREATE TOPIC") {
-        return Err("Expected CREATE TOPIC".to_string());
+    let if_not_exists = tokens.match_phrase("IF", name_at).is_some();
+    if if_not_exists {
+        name_at = tokens
+            .match_phrase("IF NOT EXISTS", name_at)
+            .ok_or_else(|| "Expected IF NOT EXISTS after CREATE TOPIC".to_string())?;
     }
-
-    let tokens: Vec<&str> =
-        definition_sql.trim().trim_end_matches(';').split_whitespace().collect();
-    if tokens.len() < 3 {
-        return Err("Topic name required after CREATE TOPIC".to_string());
-    }
-
-    let mut if_not_exists = false;
-    let topic_token_index = if tokens.get(2).is_some_and(|t| t.eq_ignore_ascii_case("IF")) {
-        if tokens.len() < 6
-            || !tokens[3].eq_ignore_ascii_case("NOT")
-            || !tokens[4].eq_ignore_ascii_case("EXISTS")
-        {
-            return Err("Expected IF NOT EXISTS after CREATE TOPIC".to_string());
-        }
-        if_not_exists = true;
-        5
-    } else {
-        2
-    };
-
-    let topic_name = tokens
-        .get(topic_token_index)
-        .ok_or_else(|| "Topic name required after CREATE TOPIC".to_string())?
-        .to_string();
+    let (topic_name, clauses) = tokens
+        .word(name_at)
+        .ok_or_else(|| "Topic name required after CREATE TOPIC".to_string())?;
 
     // Optional: PARTITIONS <count>
-    let partitions = if sql_upper.contains("PARTITIONS") {
-        let count_str = extract_keyword_value(&definition_sql, "PARTITIONS")?;
-        Some(
-            count_str
-                .parse::<u32>()
-                .map_err(|_| "Partition count must be a positive integer".to_string())?,
-        )
-    } else {
-        None
+    let partitions = match tokens.find("PARTITIONS", clauses) {
+        Some(clause) => {
+            Some(parse_number(&tokens, clause.end, "Partition count must be a positive integer")?)
+        },
+        None => None,
+    };
+
+    let (retention_seconds, retention_max_bytes) = match tokens.find("WITH", clauses) {
+        Some(clause) => parse_retention_options(tokens.text_from(clause.end))?,
+        None => (None, None),
     };
 
     Ok(CreateTopicStatement {
-        topic_name,
+        topic_name: topic_name.to_string(),
         if_not_exists,
         partitions,
         retention_seconds,
@@ -244,33 +232,15 @@ pub fn parse_create_topic(sql: &str) -> Result<CreateTopicStatement, String> {
 ///
 /// Syntax: DROP TOPIC [IF EXISTS] <name>
 pub fn parse_drop_topic(sql: &str) -> Result<DropTopicStatement, String> {
-    let normalized = normalize_sql(sql);
-    let sql_upper = normalized.to_uppercase();
-
-    if !sql_upper.starts_with("DROP TOPIC") {
-        return Err("Expected DROP TOPIC".to_string());
-    }
-
-    let rest = normalized["DROP TOPIC".len()..].trim_start();
-    let if_exists = rest.len() >= 9 && rest[..9].eq_ignore_ascii_case("IF EXISTS");
-    let name_src = if if_exists {
-        rest["IF EXISTS".len()..].trim_start()
-    } else {
-        rest
-    };
-    let topic_name = name_src
-        .split_whitespace()
-        .next()
-        .ok_or_else(|| "Expected topic name".to_string())?
-        .trim_end_matches(';')
-        .to_string();
-    if topic_name.is_empty() {
-        return Err("Expected topic name".to_string());
-    }
+    let tokens = SqlTokens::tokenize(sql)?;
+    let rest = tokens
+        .strip_prefix("DROP TOPIC")
+        .ok_or_else(|| "Expected DROP TOPIC".to_string())?;
+    let after_if_exists = tokens.match_phrase("IF EXISTS", rest);
 
     Ok(DropTopicStatement {
-        topic_name,
-        if_exists,
+        topic_name: parse_topic_name(&tokens, after_if_exists.unwrap_or(rest))?.0,
+        if_exists: after_if_exists.is_some(),
     })
 }
 
@@ -278,18 +248,21 @@ pub fn parse_drop_topic(sql: &str) -> Result<DropTopicStatement, String> {
 ///
 /// Syntax: CLEAR TOPIC <name>
 pub fn parse_clear_topic(sql: &str) -> Result<ClearTopicStatement, String> {
-    let normalized = normalize_sql(sql);
-    let sql_upper = normalized.to_uppercase();
-
-    if !sql_upper.starts_with("CLEAR TOPIC") {
-        return Err("Expected CLEAR TOPIC".to_string());
-    }
-
-    // Extract topic name (3rd token: CLEAR TOPIC <name>)
-    let topic_name = extract_identifier(&normalized, 2)?;
+    let tokens = SqlTokens::tokenize(sql)?;
+    let name_at = tokens
+        .strip_prefix("CLEAR TOPIC")
+        .ok_or_else(|| "Expected CLEAR TOPIC".to_string())?;
 
     Ok(ClearTopicStatement {
-        topic_id: TopicId::new(topic_name),
+        topic_id: TopicId::new(parse_topic_name(&tokens, name_at)?.0),
+    })
+}
+
+/// True when `clause` directly follows the topic name in an ALTER TOPIC statement.
+pub(crate) fn alter_topic_has_clause(sql: &str, clause: &str) -> bool {
+    SqlTokens::tokenize(sql).is_ok_and(|tokens| {
+        parse_alter_topic_name(&tokens)
+            .is_ok_and(|(_, clauses)| tokens.match_phrase(clause, clauses).is_some())
     })
 }
 
@@ -297,18 +270,16 @@ pub fn parse_clear_topic(sql: &str) -> Result<ClearTopicStatement, String> {
 ///
 /// Syntax: ALTER TOPIC <name> SET RETENTION WITH (...)
 pub fn parse_alter_topic_set_retention(sql: &str) -> Result<AlterTopicRetentionStatement, String> {
-    let normalized = normalize_sql(sql);
-    let sql_upper = normalized.to_uppercase();
-
-    if !sql_upper.starts_with("ALTER TOPIC") {
-        return Err("Expected ALTER TOPIC".to_string());
-    }
-    if !sql_upper.contains(" SET RETENTION ") {
-        return Err("Expected SET RETENTION".to_string());
-    }
-
-    let topic_name = extract_identifier(&normalized, 2)?;
-    let (retention_seconds, retention_max_bytes) = parse_retention_options_from_sql(&normalized)?;
+    let tokens = SqlTokens::tokenize(sql)?;
+    let (topic_name, clauses) = parse_alter_topic_name(&tokens)?;
+    let set_retention = tokens
+        .find("SET RETENTION", clauses)
+        .ok_or_else(|| "Expected SET RETENTION".to_string())?;
+    let with_clause = tokens
+        .find("WITH", set_retention.end)
+        .ok_or_else(|| "WITH clause not found".to_string())?;
+    let (retention_seconds, retention_max_bytes) =
+        parse_retention_options(tokens.text_from(with_clause.end))?;
 
     Ok(AlterTopicRetentionStatement {
         topic_name,
@@ -323,17 +294,12 @@ pub fn parse_alter_topic_set_retention(sql: &str) -> Result<AlterTopicRetentionS
 pub fn parse_alter_topic_clear_retention(
     sql: &str,
 ) -> Result<ClearTopicRetentionStatement, String> {
-    let normalized = normalize_sql(sql);
-    let sql_upper = normalized.to_uppercase();
-
-    if !sql_upper.starts_with("ALTER TOPIC") {
-        return Err("Expected ALTER TOPIC".to_string());
-    }
-    if !sql_upper.contains(" CLEAR RETENTION") {
+    let tokens = SqlTokens::tokenize(sql)?;
+    let (topic_name, clauses) = parse_alter_topic_name(&tokens)?;
+    if tokens.find("CLEAR RETENTION", clauses).is_none() {
         return Err("Expected CLEAR RETENTION".to_string());
     }
 
-    let topic_name = extract_identifier(&normalized, 2)?;
     Ok(ClearTopicRetentionStatement { topic_name })
 }
 
@@ -341,37 +307,45 @@ pub fn parse_alter_topic_clear_retention(
 ///
 /// Syntax: ALTER TOPIC <name> ADD SOURCE <table> ON <op> [WHERE ...] [WITH (...)]
 pub fn parse_alter_topic_add_source(sql: &str) -> Result<AddTopicSourceStatement, String> {
-    let normalized = normalize_sql(sql);
-    let sql_upper = normalized.to_uppercase();
+    let tokens = SqlTokens::tokenize(sql)?;
+    let (topic_name, clauses) = parse_alter_topic_name(&tokens)?;
 
-    if !sql_upper.starts_with("ALTER TOPIC") {
-        return Err("Expected ALTER TOPIC".to_string());
-    }
+    let source = tokens
+        .find("ADD SOURCE", clauses)
+        .ok_or_else(|| "Expected ADD SOURCE".to_string())?;
+    let (table_str, after_table) = tokens
+        .word(source.end)
+        .ok_or_else(|| "Missing value after SOURCE".to_string())?;
+    let (table_id, table_name_qualified) = parse_table_id(table_str)?;
 
-    // Extract topic name (3rd token)
-    let topic_name = extract_identifier(&normalized, 2)?;
+    let on = tokens
+        .find("ON", after_table)
+        .ok_or_else(|| "ON keyword not found".to_string())?;
+    let (operation, after_operation) =
+        tokens.word(on.end).ok_or_else(|| "Missing value after ON".to_string())?;
+    let operation = parse_topic_operation(operation)?;
 
-    // Extract table name after SOURCE
-    let table_str = extract_keyword_value(&normalized, "SOURCE")?;
-    let (table_id, table_name_qualified) = parse_table_id(&table_str)?;
+    let with_clause = tokens.find("WITH", after_operation);
 
-    // Extract operation after ON
-    let operation = parse_topic_operation(&extract_keyword_value(&normalized, "ON")?)?;
-
-    // Optional: WHERE clause (extract everything between WHERE and WITH/end)
-    let filter_expr = if sql_upper.contains(" WHERE ") {
-        let filter_expr = extract_where_clause(&normalized)?;
-        QueryParser::validate_row_filter_expr(&filter_expr).map_err(|e| e.to_string())?;
-        Some(filter_expr)
-    } else {
-        None
+    // Optional: WHERE clause (everything up to WITH or the end)
+    let filter_expr = match tokens.find("WHERE", after_operation) {
+        Some(clause) => {
+            let end = with_clause
+                .as_ref()
+                .map(|with| with.start)
+                .filter(|start| *start >= clause.end)
+                .unwrap_or(tokens.len());
+            let filter_expr = normalize_sql(tokens.text(clause.end..end));
+            QueryParser::validate_row_filter_expr(&filter_expr).map_err(|e| e.to_string())?;
+            Some(filter_expr)
+        },
+        None => None,
     };
 
     // Optional: WITH clause for payload mode
-    let payload_mode = if sql_upper.contains(" WITH ") {
-        parse_payload_mode_from_sql(&normalized)?
-    } else {
-        PayloadMode::Full // Default
+    let payload_mode = match with_clause {
+        Some(clause) => parse_payload_mode(&tokens, clause.end)?,
+        None => PayloadMode::Full,
     };
 
     Ok(AddTopicSourceStatement {
@@ -388,41 +362,25 @@ pub fn parse_alter_topic_add_source(sql: &str) -> Result<AddTopicSourceStatement
 ///
 /// Syntax: CONSUME FROM <topic> [GROUP '<id>'] [FROM <pos>] [LIMIT <n>]
 pub fn parse_consume(sql: &str) -> Result<ConsumeStatement, String> {
-    let normalized = normalize_sql(sql);
-    let sql_upper = normalized.to_uppercase();
+    let tokens = SqlTokens::tokenize(sql)?;
+    let name_at = tokens
+        .strip_prefix("CONSUME FROM")
+        .ok_or_else(|| "Expected CONSUME FROM".to_string())?;
+    let (topic_name, clauses) = parse_topic_name(&tokens, name_at)?;
 
-    if !sql_upper.starts_with("CONSUME FROM") {
-        return Err("Expected CONSUME FROM".to_string());
-    }
-
-    // Extract topic name (3rd token: CONSUME FROM <topic>)
-    let topic_name = extract_identifier(&normalized, 2)?;
-
-    // Optional: GROUP '<group_id>'
-    let group_id = if sql_upper.contains(" GROUP ") {
-        Some(extract_group_id(&normalized)?)
-    } else {
-        None
+    let group_id = match tokens.find("GROUP", clauses) {
+        Some(clause) => Some(parse_group_id(&tokens, clause.end)?),
+        None => None,
     };
-
-    // Optional: FROM <position>
-    let position = if sql_upper.contains(" FROM ") && sql_upper.split(" FROM ").count() > 2 {
-        // Second FROM is for position
-        parse_consume_position_from_sql(&normalized)?
-    } else {
-        ConsumePosition::Latest // Default
+    let position = match tokens.find("FROM", clauses) {
+        Some(clause) => parse_consume_position(&tokens, clause.end)?,
+        None => ConsumePosition::Latest,
     };
-
-    // Optional: LIMIT <count>
-    let limit = if sql_upper.contains(" LIMIT ") {
-        let limit_str = extract_keyword_value(&normalized, "LIMIT")?;
-        Some(
-            limit_str
-                .parse::<u64>()
-                .map_err(|_| "LIMIT must be a positive integer".to_string())?,
-        )
-    } else {
-        None
+    let limit = match tokens.find("LIMIT", clauses) {
+        Some(clause) => {
+            Some(parse_number(&tokens, clause.end, "LIMIT must be a positive integer")?)
+        },
+        None => None,
     };
 
     Ok(ConsumeStatement {
@@ -437,54 +395,22 @@ pub fn parse_consume(sql: &str) -> Result<ConsumeStatement, String> {
 ///
 /// Syntax: ACK <topic> GROUP '<group>' [PARTITION <n>] UPTO OFFSET <offset>
 pub fn parse_ack(sql: &str) -> Result<AckStatement, String> {
-    let normalized = normalize_sql(sql);
-    let sql_upper = normalized.to_uppercase();
+    let tokens = SqlTokens::tokenize(sql)?;
+    let name_at = tokens.strip_prefix("ACK").ok_or_else(|| "Expected ACK statement".to_string())?;
+    let (topic_name, clauses) = parse_topic_name(&tokens, name_at)?;
 
-    if !sql_upper.starts_with("ACK ") {
-        return Err("Expected ACK statement".to_string());
-    }
-
-    // Extract topic name (2nd token: ACK <topic>)
-    let topic_name = extract_identifier(&normalized, 1)?;
-
-    // Required: GROUP '<group_id>'
-    if !sql_upper.contains(" GROUP ") {
-        return Err("ACK requires GROUP clause".to_string());
-    }
-    let group_id = extract_group_id(&normalized)?;
-
-    // Optional: PARTITION <n> (default 0)
-    let partition_id = if sql_upper.contains(" PARTITION ") {
-        let partition_str = extract_keyword_value(&normalized, "PARTITION")?;
-        partition_str
-            .parse::<u32>()
-            .map_err(|_| "PARTITION must be a non-negative integer".to_string())?
-    } else {
-        0 // Default partition
-    };
-
-    // Required: UPTO OFFSET <offset>
-    if !sql_upper.contains(" UPTO ") || !sql_upper.contains(" OFFSET ") {
-        return Err("ACK requires UPTO OFFSET clause".to_string());
-    }
-
-    // Extract offset value after "OFFSET"
-    let offset_pos = sql_upper.find(" OFFSET ").ok_or_else(|| "OFFSET not found".to_string())?;
-    let after_offset = normalized[offset_pos + 8..].trim();
-    let offset_str = after_offset
-        .split_whitespace()
-        .next()
-        .ok_or_else(|| "Missing offset value".to_string())?;
-    let upto_offset = offset_str
-        .trim_end_matches(';')
-        .parse::<u64>()
-        .map_err(|_| format!("Invalid offset '{}'. Must be a non-negative integer", offset_str))?;
+    let group = tokens
+        .find("GROUP", clauses)
+        .ok_or_else(|| "ACK requires GROUP clause".to_string())?;
+    let offset = tokens
+        .find("UPTO OFFSET", clauses)
+        .ok_or_else(|| "ACK requires UPTO OFFSET clause".to_string())?;
 
     Ok(AckStatement {
         topic_name,
-        group_id,
-        partition_id,
-        upto_offset,
+        group_id: parse_group_id(&tokens, group.end)?,
+        partition_id: parse_partition_id(&tokens, clauses)?,
+        upto_offset: parse_offset(&tokens, offset.end)?,
     })
 }
 
@@ -492,36 +418,73 @@ pub fn parse_ack(sql: &str) -> Result<AckStatement, String> {
 ///
 /// Syntax: RESET CONSUMER GROUP '<group>' ON <topic> [PARTITION <n>] TO <offset>
 pub fn parse_reset_consumer_group(sql: &str) -> Result<ResetConsumerGroupStatement, String> {
-    let normalized = normalize_sql(sql);
-    let sql_upper = normalized.to_uppercase();
+    let tokens = SqlTokens::tokenize(sql)?;
+    let group_at = tokens
+        .strip_prefix("RESET CONSUMER GROUP")
+        .ok_or_else(|| "Expected RESET CONSUMER GROUP statement".to_string())?;
+    let group_id = parse_group_id(&tokens, group_at)?;
 
-    if !sql_upper.starts_with("RESET CONSUMER GROUP ") {
-        return Err("Expected RESET CONSUMER GROUP statement".to_string());
-    }
-
-    let group_id = extract_reset_group_id(&normalized)?;
-    let topic_name = extract_reset_topic_name(&normalized)?;
-
-    let partition_id = if sql_upper.contains(" PARTITION ") {
-        let partition_str = extract_keyword_value(&normalized, "PARTITION")?;
-        partition_str
-            .parse::<u32>()
-            .map_err(|_| "PARTITION must be a non-negative integer".to_string())?
-    } else {
-        0
-    };
-
-    let next_offset = extract_reset_next_offset(&normalized)?;
+    let on = tokens
+        .find("ON", group_at + 1)
+        .ok_or_else(|| "RESET requires ON <topic>".to_string())?;
+    let (topic_name, clauses) = parse_topic_name(&tokens, on.end)?;
+    let to = tokens
+        .find("TO", clauses)
+        .ok_or_else(|| "RESET requires TO <offset>".to_string())?;
 
     Ok(ResetConsumerGroupStatement {
         topic_name,
         group_id,
-        partition_id,
-        next_offset,
+        partition_id: parse_partition_id(&tokens, clauses)?,
+        next_offset: parse_offset(&tokens, to.end)?,
     })
 }
 
 // Helper functions
+
+/// Topic name at `at` and the position after it.
+fn parse_topic_name(tokens: &SqlTokens<'_>, at: usize) -> Result<(String, usize), String> {
+    tokens
+        .word(at)
+        .map(|(name, end)| (name.to_string(), end))
+        .ok_or_else(|| "Expected topic name".to_string())
+}
+
+/// Topic name after ALTER TOPIC and the position after it.
+fn parse_alter_topic_name(tokens: &SqlTokens<'_>) -> Result<(String, usize), String> {
+    let name_at = tokens
+        .strip_prefix("ALTER TOPIC")
+        .ok_or_else(|| "Expected ALTER TOPIC".to_string())?;
+    parse_topic_name(tokens, name_at)
+}
+
+fn parse_number<T: FromStr>(tokens: &SqlTokens<'_>, at: usize, error: &str) -> Result<T, String> {
+    tokens
+        .value(at)
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(|| error.to_string())
+}
+
+fn parse_offset(tokens: &SqlTokens<'_>, at: usize) -> Result<u64, String> {
+    let value = tokens.value(at).ok_or_else(|| "Missing offset value".to_string())?;
+    value
+        .parse()
+        .map_err(|_| format!("Invalid offset '{value}'. Must be a non-negative integer"))
+}
+
+/// Optional PARTITION clause, defaulting to partition 0.
+fn parse_partition_id(tokens: &SqlTokens<'_>, from: usize) -> Result<u32, String> {
+    match tokens.find("PARTITION", from) {
+        Some(clause) => {
+            parse_number(tokens, clause.end, "PARTITION must be a non-negative integer")
+        },
+        None => Ok(0),
+    }
+}
+
+fn parse_group_id(tokens: &SqlTokens<'_>, at: usize) -> Result<String, String> {
+    tokens.value(at).ok_or_else(|| "Missing consumer group ID".to_string())
+}
 
 fn parse_table_id(table_str: &str) -> Result<(TableId, bool), String> {
     let (namespace, table_name) = parse_table_reference(table_str)?;
@@ -535,7 +498,7 @@ fn parse_table_id(table_str: &str) -> Result<(TableId, bool), String> {
 }
 
 fn parse_topic_operation(op_str: &str) -> Result<TopicOp, String> {
-    match op_str.to_uppercase().as_str() {
+    match op_str.to_ascii_uppercase().as_str() {
         "INSERT" => Ok(TopicOp::Insert),
         "UPDATE" => Ok(TopicOp::Update),
         "DELETE" => Ok(TopicOp::Delete),
@@ -545,26 +508,10 @@ fn parse_topic_operation(op_str: &str) -> Result<TopicOp, String> {
 
 type ParsedRetentionOptions = (Option<Option<i64>>, Option<Option<i64>>);
 
-fn split_topic_definition_and_retention(
-    sql: &str,
-) -> Result<(String, ParsedRetentionOptions), String> {
-    let sql_upper = sql.to_uppercase();
-    if !sql_upper.contains(" WITH ") {
-        return Ok((sql.to_string(), (None, None)));
-    }
-
-    let with_pos = sql_upper.find(" WITH ").ok_or_else(|| "WITH clause not found".to_string())?;
-    let definition_sql = sql[..with_pos].trim().to_string();
-    let retention = parse_retention_options_from_sql(sql)?;
-
-    Ok((definition_sql, retention))
-}
-
-fn parse_retention_options_from_sql(sql: &str) -> Result<ParsedRetentionOptions, String> {
-    let sql_upper = sql.to_uppercase();
-    let with_pos = sql_upper.find(" WITH ").ok_or_else(|| "WITH clause not found".to_string())?;
-    let after_with = sql[with_pos + 6..].trim();
-    let inner = after_with
+/// Parse the parenthesized option list after WITH.
+fn parse_retention_options(options: &str) -> Result<ParsedRetentionOptions, String> {
+    let options = normalize_sql(options);
+    let inner = options
         .strip_prefix('(')
         .and_then(|value| value.strip_suffix(')'))
         .ok_or_else(|| "WITH clause must be parenthesized".to_string())?;
@@ -624,52 +571,24 @@ fn parse_nullable_i64(value: &str) -> Result<Option<i64>, String> {
     Ok(Some(parsed))
 }
 
-fn extract_where_clause(sql: &str) -> Result<String, String> {
-    let sql_upper = sql.to_uppercase();
-    let where_pos =
-        sql_upper.find(" WHERE ").ok_or_else(|| "WHERE clause not found".to_string())?;
-
-    let after_where = &sql[where_pos + 7..]; // Skip " WHERE "
-
-    // Find end of WHERE clause (WITH keyword or end of string)
-    let end_pos = after_where.to_uppercase().find(" WITH ").unwrap_or(after_where.len());
-
-    Ok(after_where[..end_pos].trim().to_string())
-}
-
-fn parse_payload_mode_from_sql(sql: &str) -> Result<PayloadMode, String> {
-    let sql_upper = sql.to_uppercase();
-    let with_pos = sql_upper.find(" WITH ").ok_or_else(|| "WITH clause not found".to_string())?;
-
-    let after_with = &sql[with_pos + 6..]; // Skip " WITH "
-
-    // Extract payload mode from WITH (payload = 'mode') or WITH (payload='mode')
-    if !after_with.contains("PAYLOAD") && !after_with.to_uppercase().contains("PAYLOAD") {
-        return Err("Expected 'payload' parameter in WITH clause".to_string());
+/// Parse `payload = <mode>` from the options after WITH.
+fn parse_payload_mode(tokens: &SqlTokens<'_>, from: usize) -> Result<PayloadMode, String> {
+    let payload = (from..tokens.len())
+        .find(|at| {
+            matches!(tokens.token(*at), Some(Token::Word(word))
+                if word.value.eq_ignore_ascii_case("payload"))
+        })
+        .ok_or_else(|| "Expected 'payload' parameter in WITH clause".to_string())?;
+    if tokens.token(payload + 1) != Some(&Token::Eq) {
+        return Err("Expected '=' after 'payload'".to_string());
     }
 
-    // Find the value after =
-    let eq_pos = after_with.find('=').ok_or_else(|| "Expected '=' after 'payload'".to_string())?;
-
-    let after_eq = &after_with[eq_pos + 1..].trim();
-
-    // Extract quoted or unquoted value
-    let mode_str = if let Some(rest) = after_eq.strip_prefix('\'') {
-        let end_quote =
-            rest.find('\'').ok_or_else(|| "Unclosed quote in payload mode".to_string())?;
-        &rest[..end_quote]
-    } else if let Some(rest) = after_eq.strip_prefix('"') {
-        let end_quote =
-            rest.find('"').ok_or_else(|| "Unclosed quote in payload mode".to_string())?;
-        &rest[..end_quote]
-    } else {
-        // Unquoted - take until space or )
-        let end_pos =
-            after_eq.find(|c: char| c.is_whitespace() || c == ')').unwrap_or(after_eq.len());
-        &after_eq[..end_pos]
+    let mode = match tokens.token(payload + 2) {
+        Some(Token::Word(word)) => word.value.as_str(),
+        Some(token) => string_literal(token).unwrap_or_default(),
+        None => "",
     };
-
-    match mode_str.to_lowercase().as_str() {
+    match mode.to_ascii_lowercase().as_str() {
         "key" => Ok(PayloadMode::Key),
         "full" => Ok(PayloadMode::Full),
         "diff" => Ok(PayloadMode::Diff),
@@ -677,113 +596,15 @@ fn parse_payload_mode_from_sql(sql: &str) -> Result<PayloadMode, String> {
     }
 }
 
-fn extract_group_id(sql: &str) -> Result<String, String> {
-    let sql_upper = sql.to_uppercase();
-    let group_pos =
-        sql_upper.find(" GROUP ").ok_or_else(|| "GROUP keyword not found".to_string())?;
-
-    let after_group = &sql[group_pos + 7..]; // Skip " GROUP "
-
-    // Extract quoted or unquoted identifier
-    let group_id = if let Some(rest) = after_group.strip_prefix('\'') {
-        let end_quote = rest.find('\'').ok_or_else(|| "Unclosed quote in group ID".to_string())?;
-        rest[..end_quote].to_string()
-    } else if let Some(rest) = after_group.strip_prefix('"') {
-        let end_quote = rest.find('"').ok_or_else(|| "Unclosed quote in group ID".to_string())?;
-        rest[..end_quote].to_string()
-    } else {
-        // Unquoted - take until space
-        let end_pos = after_group.find(char::is_whitespace).unwrap_or(after_group.len());
-        after_group[..end_pos].to_string()
-    };
-
-    Ok(group_id)
-}
-
-fn extract_reset_group_id(sql: &str) -> Result<String, String> {
-    let sql_upper = sql.to_uppercase();
-    let prefix = "RESET CONSUMER GROUP ";
-    let group_pos = sql_upper
-        .find(prefix)
-        .ok_or_else(|| "RESET CONSUMER GROUP keyword not found".to_string())?;
-    let after_group = &sql[group_pos + prefix.len()..];
-
-    if let Some(rest) = after_group.strip_prefix('\'') {
-        let end_quote = rest.find('\'').ok_or_else(|| "Unclosed quote in group ID".to_string())?;
-        return Ok(rest[..end_quote].to_string());
-    }
-
-    if let Some(rest) = after_group.strip_prefix('"') {
-        let end_quote = rest.find('"').ok_or_else(|| "Unclosed quote in group ID".to_string())?;
-        return Ok(rest[..end_quote].to_string());
-    }
-
-    let group_id = after_group
-        .split_whitespace()
-        .next()
-        .ok_or_else(|| "Missing consumer group ID".to_string())?;
-    Ok(group_id.to_string())
-}
-
-fn extract_reset_topic_name(sql: &str) -> Result<String, String> {
-    let sql_upper = sql.to_uppercase();
-    let on_pos = sql_upper.find(" ON ").ok_or_else(|| "RESET requires ON <topic>".to_string())?;
-    let after_on = &sql[on_pos + 4..];
-    let topic_name = after_on
-        .split_whitespace()
-        .next()
-        .ok_or_else(|| "Missing topic name after ON".to_string())?
-        .trim_end_matches(';');
-
-    if topic_name.is_empty() {
-        return Err("Missing topic name after ON".to_string());
-    }
-
-    Ok(topic_name.to_string())
-}
-
-fn extract_reset_next_offset(sql: &str) -> Result<u64, String> {
-    let sql_upper = sql.to_uppercase();
-    let to_pos = sql_upper.find(" TO ").ok_or_else(|| "RESET requires TO <offset>".to_string())?;
-    let after_to = sql[to_pos + 4..].trim();
-    let offset_str = after_to
-        .split_whitespace()
-        .next()
-        .ok_or_else(|| "Missing offset after TO".to_string())?
-        .trim_end_matches(';');
-
-    offset_str
-        .parse::<u64>()
-        .map_err(|_| format!("Invalid offset '{}'. Must be a non-negative integer", offset_str))
-}
-
-fn parse_consume_position_from_sql(sql: &str) -> Result<ConsumePosition, String> {
-    let sql_upper = sql.to_uppercase();
-
-    // Find the second FROM (first is "CONSUME FROM")
-    let first_from_pos = sql_upper.find(" FROM ").ok_or_else(|| "FROM not found".to_string())?;
-    let remaining = &sql_upper[first_from_pos + 6..];
-    let second_from_pos = remaining.find(" FROM ");
-
-    if let Some(pos) = second_from_pos {
-        let after_from = remaining[pos + 6..].trim();
-        let position_word = after_from
-            .split_whitespace()
-            .next()
-            .ok_or_else(|| "Missing position after FROM".to_string())?;
-
-        match position_word {
-            "EARLIEST" => Ok(ConsumePosition::Earliest),
-            "LATEST" => Ok(ConsumePosition::Latest),
-            num => {
-                let offset = num
-                    .parse::<u64>()
-                    .map_err(|_| format!("Invalid offset '{}'. Must be a number", num))?;
-                Ok(ConsumePosition::Offset(offset))
-            },
-        }
-    } else {
-        Ok(ConsumePosition::Latest)
+fn parse_consume_position(tokens: &SqlTokens<'_>, at: usize) -> Result<ConsumePosition, String> {
+    let position = tokens.value(at).ok_or_else(|| "Missing position after FROM".to_string())?;
+    match position.to_ascii_uppercase().as_str() {
+        "EARLIEST" => Ok(ConsumePosition::Earliest),
+        "LATEST" => Ok(ConsumePosition::Latest),
+        offset => offset
+            .parse()
+            .map(ConsumePosition::Offset)
+            .map_err(|_| format!("Invalid offset '{offset}'. Must be a number")),
     }
 }
 
@@ -969,5 +790,105 @@ mod tests {
         assert_eq!(stmt.group_id, "ai-service");
         assert_eq!(stmt.partition_id, 2);
         assert_eq!(stmt.next_offset, 500);
+    }
+
+    #[test]
+    fn topic_filter_text_is_preserved() {
+        for filter in [
+            "body = 'مرحبا  بالعالم'",
+            "body = 'שלום' AND id > 1",
+            "body = '你好  WITH (payload = ''key'') WHERE x'",
+            "body = '🎉 it''s  ON DELETE -- not a comment'",
+            "body = 'İstanbul ŉ ß ſ' AND \"with\" = 1",
+        ] {
+            let stmt = parse_alter_topic_add_source(&format!(
+                "alter topic app.events\n add source app.messages on insert\n where   {filter}\n \
+                 with (payload = 'diff');"
+            ))
+            .unwrap();
+            assert_eq!(stmt.filter_expr.as_deref(), Some(filter));
+            assert_eq!(stmt.operation, TopicOp::Insert);
+            assert_eq!(stmt.payload_mode, PayloadMode::Diff);
+        }
+    }
+
+    #[test]
+    fn topic_keywords_in_names_and_values_are_not_clauses() {
+        let stmt = parse_create_topic("CREATE TOPIC app.partitions").unwrap();
+        assert_eq!((stmt.topic_name.as_str(), stmt.partitions), ("app.partitions", None));
+
+        let stmt =
+            parse_consume("CONSUME FROM app.group GROUP 'ŉ a FROM 5 LIMIT 9' LIMIT 3").unwrap();
+        assert_eq!(stmt.group_id.as_deref(), Some("ŉ a FROM 5 LIMIT 9"));
+        assert_eq!(stmt.position, ConsumePosition::Latest);
+        assert_eq!(stmt.limit, Some(3));
+
+        let stmt = parse_ack(
+            "ACK app.messages GROUP 'it''s  PARTITION 7 你好' /* PARTITION 8 */ UPTO OFFSET 5",
+        )
+        .unwrap();
+        assert_eq!(stmt.group_id, "it's  PARTITION 7 你好");
+        assert_eq!((stmt.partition_id, stmt.upto_offset), (0, 5));
+
+        let stmt =
+            parse_reset_consumer_group("RESET CONSUMER GROUP 'ŉ ON x TO 1' ON app.messages TO 9")
+                .unwrap();
+        assert_eq!(stmt.group_id, "ŉ ON x TO 1");
+        assert_eq!((stmt.topic_name.as_str(), stmt.next_offset), ("app.messages", 9));
+    }
+
+    #[test]
+    fn malformed_topic_commands_return_errors() {
+        for sql in [
+            "CREATE TOPIC",
+            "CREATE TOPIC IF é",
+            "CREATE TOPIC a PARTITIONS",
+            "CREATE TOPIC a WITH é",
+        ] {
+            assert!(parse_create_topic(sql).is_err(), "{sql}");
+        }
+        for sql in [
+            "DROP TOPIC",
+            "DROP TOPIC IF EXISTS",
+            "DROP TOPIC 'é",
+            "DROP ŉTOPIC x",
+        ] {
+            assert!(parse_drop_topic(sql).is_err(), "{sql}");
+        }
+        // `é` straddles the byte length of IF EXISTS.
+        assert_eq!(parse_drop_topic("DROP TOPIC abcdefghé").unwrap().topic_name, "abcdefghé");
+        for sql in [
+            "ALTER TOPIC a ADD SOURCE",
+            "ALTER TOPIC a ADD SOURCE t ON",
+            "ALTER TOPIC a ADD SOURCE t ON INSERT WHERE",
+            "ALTER TOPIC a ADD SOURCE t ON INSERT WHERE x = 'é",
+            "ALTER TOPIC a ADD SOURCE t ON INSERT WITH (payload",
+            "ALTER TOPIC a ADD SOURCE t ON INSERT WITH (payload = é)",
+        ] {
+            assert!(parse_alter_topic_add_source(sql).is_err(), "{sql}");
+        }
+        for sql in [
+            "CONSUME FROM",
+            "CONSUME FROM a GROUP",
+            "CONSUME FROM a FROM",
+            "CONSUME FROM a FROM é",
+        ] {
+            assert!(parse_consume(sql).is_err(), "{sql}");
+        }
+        for sql in [
+            "ACK",
+            "ACK a GROUP",
+            "ACK a GROUP 'g' UPTO OFFSET",
+            "ACK a GROUP 'g UPTO OFFSET 1",
+        ] {
+            assert!(parse_ack(sql).is_err(), "{sql}");
+        }
+        for sql in [
+            "RESET CONSUMER GROUP",
+            "RESET CONSUMER GROUP 'g' ON",
+            "RESET CONSUMER GROUP 'g' ON a TO é",
+        ] {
+            assert!(parse_reset_consumer_group(sql).is_err(), "{sql}");
+        }
     }
 }

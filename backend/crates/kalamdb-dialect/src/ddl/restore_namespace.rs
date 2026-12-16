@@ -6,7 +6,10 @@
 //! Restores the entire database from either a backup directory or a `.tar.gz`
 //! / `.tgz` archive.
 
-use crate::ddl::DdlResult;
+use crate::ddl::{
+    parsing::{parse_quoted_value, strip_keyword_ci},
+    DdlResult,
+};
 
 /// RESTORE DATABASE statement
 ///
@@ -28,34 +31,12 @@ impl RestoreDatabaseStatement {
     /// Supports syntax:
     /// - RESTORE DATABASE FROM 'path'
     pub fn parse(sql: &str) -> DdlResult<Self> {
-        let sql_trimmed = sql.trim();
-        let sql_upper = sql_trimmed.to_uppercase();
-
-        if !sql_upper.starts_with("RESTORE DATABASE") {
-            return Err("Expected RESTORE DATABASE statement".to_string());
-        }
-
-        // Strip the prefix (case-insensitive)
-        let remaining = &sql_trimmed["RESTORE DATABASE".len()..];
-        let remaining = remaining.trim();
-
-        // Expect FROM keyword
-        let remaining_upper = remaining.to_uppercase();
-        if !remaining_upper.starts_with("FROM") {
-            return Err("Expected FROM clause in RESTORE DATABASE".to_string());
-        }
-
-        let path_part = remaining["FROM".len()..].trim();
-
-        // Extract path from quotes (single or double)
-        let backup_path = if path_part.len() >= 2
-            && ((path_part.starts_with('\'') && path_part.ends_with('\''))
-                || (path_part.starts_with('"') && path_part.ends_with('"')))
-        {
-            path_part[1..path_part.len() - 1].to_string()
-        } else {
-            return Err("Backup path must be quoted".to_string());
-        };
+        let rest = strip_keyword_ci(sql, "RESTORE DATABASE")
+            .ok_or_else(|| "Expected RESTORE DATABASE statement".to_string())?;
+        let path = strip_keyword_ci(rest, "FROM")
+            .ok_or_else(|| "Expected FROM clause in RESTORE DATABASE".to_string())?;
+        let backup_path =
+            parse_quoted_value(path).map_err(|_| "Backup path must be quoted".to_string())?;
 
         if backup_path.is_empty() {
             return Err("Backup path cannot be empty".to_string());

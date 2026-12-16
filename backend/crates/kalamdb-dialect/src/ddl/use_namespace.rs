@@ -31,7 +31,7 @@ impl UseSchemaStatement {
     /// - USE NAMESPACE namespace_name
     /// - SET NAMESPACE namespace_name
     pub fn parse(sql: &str) -> DdlResult<Self> {
-        let sql_upper = sql.trim().to_uppercase();
+        let sql_upper = sql.trim().to_ascii_uppercase();
         let words: Vec<&str> = sql.split_whitespace().collect();
 
         // Match patterns: USE <name>, USE NAMESPACE <name>, SET NAMESPACE <name>

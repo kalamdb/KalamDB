@@ -85,7 +85,7 @@ impl CompactAllTablesStatement {
         let namespace = parsing::parse_optional_in_clause(&normalized, "STORAGE COMPACT ALL")?
             .ok_or_else(|| ERR_EXPECTED_NAMESPACE.to_string())?;
 
-        let normalized_upper = normalized.to_uppercase();
+        let normalized_upper = normalized.to_ascii_uppercase();
         let has_namespace_keyword = normalized_upper.contains(" IN NAMESPACE ");
         let expected_tokens = if has_namespace_keyword { 6 } else { 5 };
         let command_for_error = if has_namespace_keyword {

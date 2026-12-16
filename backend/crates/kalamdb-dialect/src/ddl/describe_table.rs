@@ -8,7 +8,10 @@
 
 use kalamdb_commons::models::{SchemaId, TableName};
 
-use crate::ddl::DdlResult;
+use crate::{
+    ddl::{parsing::parse_table_reference, DdlResult},
+    parser::utils::sql_tokens::SqlTokens,
+};
 
 /// DESCRIBE TABLE statement
 #[derive(Debug, Clone, PartialEq)]
@@ -37,82 +40,44 @@ impl DescribeTableStatement {
 
     /// Parse DataFusion-style `DESCRIBE namespace.table` / `DESC table` (without `TABLE`).
     pub fn parse_shorthand(sql: &str) -> DdlResult<Self> {
-        use crate::ddl::parsing;
+        let tokens = SqlTokens::tokenize(sql)?;
+        let describe = tokens.strip_prefix("DESCRIBE");
+        let rest = describe
+            .or_else(|| tokens.strip_prefix("DESC"))
+            .ok_or_else(|| "Expected DESCRIBE or DESC".to_string())?;
+        if tokens.match_phrase("TABLE", rest).is_some()
+            || (describe.is_some() && tokens.match_phrase("NAMESPACE", rest).is_some())
+        {
+            return Err("Expected DESCRIBE <table> or DESCRIBE TABLE <table>".to_string());
+        }
+        Self::parse_table(&tokens, rest)
+    }
 
-        let sql_trimmed = sql.trim().trim_end_matches(';');
-        let sql_upper = sql_trimmed.to_uppercase();
+    fn parse_with_table_keyword(sql: &str) -> DdlResult<Self> {
+        let tokens = SqlTokens::tokenize(sql)?;
+        let rest = tokens
+            .strip_prefix("DESCRIBE TABLE")
+            .or_else(|| tokens.strip_prefix("DESC TABLE"))
+            .ok_or_else(|| "Expected DESCRIBE TABLE or DESC TABLE".to_string())?;
+        Self::parse_table(&tokens, rest)
+    }
 
-        let prefix_len = if sql_upper.starts_with("DESCRIBE ") {
-            let remainder = sql_trimmed[9..].trim();
-            let first = remainder.split_whitespace().next().unwrap_or("").to_uppercase();
-            if first == "TABLE" || first == "NAMESPACE" {
-                return Err("Expected DESCRIBE <table> or DESCRIBE TABLE <table>".to_string());
-            }
-            9
-        } else if sql_upper.starts_with("DESC ") {
-            let remainder = sql_trimmed[5..].trim();
-            let first = remainder.split_whitespace().next().unwrap_or("").to_uppercase();
-            if first == "TABLE" {
-                return Err("Expected DESC <table> or DESC TABLE <table>".to_string());
-            }
-            5
-        } else {
-            return Err("Expected DESCRIBE or DESC".to_string());
-        };
-
-        let remainder = sql_trimmed[prefix_len..].trim();
-        let remainder_upper = remainder.to_uppercase();
-        let (table_ref, show_history) = if remainder_upper.ends_with(" HISTORY") {
-            (remainder[..remainder.len() - 8].trim(), true)
-        } else {
-            (remainder, false)
-        };
-
+    /// Parse `<table> [HISTORY]` starting at token `from`.
+    fn parse_table(tokens: &SqlTokens<'_>, from: usize) -> DdlResult<Self> {
+        let history = tokens
+            .find("HISTORY", from + 1)
+            .filter(|clause| clause.end == tokens.len())
+            .map(|clause| clause.start);
+        let table_ref = tokens.text(from..history.unwrap_or(tokens.len()));
         if table_ref.is_empty() {
             return Err("Expected table name after DESCRIBE".to_string());
         }
 
-        let (namespace, table) = parsing::parse_table_reference(table_ref)?;
-
+        let (namespace, table) = parse_table_reference(table_ref)?;
         Ok(Self {
             namespace_id: namespace.map(|ns| SchemaId::new(&ns)),
             table_name: TableName::new(&table),
-            show_history,
-        })
-    }
-
-    fn parse_with_table_keyword(sql: &str) -> DdlResult<Self> {
-        use crate::ddl::parsing;
-
-        let sql_trimmed = sql.trim().trim_end_matches(';');
-        let sql_upper = sql_trimmed.to_uppercase();
-
-        // Determine which prefix is used
-        let prefix_len = if sql_upper.starts_with("DESCRIBE TABLE ") {
-            15
-        } else if sql_upper.starts_with("DESC TABLE ") {
-            11
-        } else {
-            return Err("Expected DESCRIBE TABLE or DESC TABLE".to_string());
-        };
-
-        // Extract remainder after prefix
-        let remainder = sql_trimmed[prefix_len..].trim();
-
-        // Check for HISTORY keyword at the end
-        let remainder_upper = remainder.to_uppercase();
-        let (table_ref, show_history) = if remainder_upper.ends_with(" HISTORY") {
-            (remainder[..remainder.len() - 8].trim(), true)
-        } else {
-            (remainder, false)
-        };
-
-        let (namespace, table) = parsing::parse_table_reference(table_ref)?;
-
-        Ok(Self {
-            namespace_id: namespace.map(|ns| SchemaId::new(&ns)),
-            table_name: TableName::new(&table),
-            show_history,
+            show_history: history.is_some(),
         })
     }
 }

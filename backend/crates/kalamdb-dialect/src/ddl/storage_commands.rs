@@ -10,6 +10,8 @@ use kalamdb_commons::models::StorageType;
 use kalamdb_commons::StorageId;
 use serde::{Deserialize, Serialize};
 
+use crate::parser::utils::{normalize_sql, sql_tokens::SqlTokens};
+
 /// CREATE STORAGE command
 ///
 /// Syntax:
@@ -69,25 +71,27 @@ pub struct CreateStorageStatement {
 impl CreateStorageStatement {
     /// Parse CREATE STORAGE from SQL
     ///
-    /// This is a simple keyword-based parser since sqlparser-rs doesn't support custom DDL.
+    /// sqlparser has no grammar for this statement, so clauses are located on its token stream.
     pub fn parse(sql: &str) -> Result<Self, String> {
-        use crate::parser::utils::{
-            extract_identifier, extract_keyword_value, extract_quoted_keyword_value, normalize_sql,
+        let tokens = SqlTokens::tokenize(sql)?;
+        let id_at = tokens
+            .strip_prefix("CREATE STORAGE")
+            .ok_or_else(|| "SQL must start with CREATE STORAGE".to_string())?;
+        let (storage_id, clauses) = tokens
+            .word(id_at)
+            .ok_or_else(|| "Expected storage identifier after CREATE STORAGE".to_string())?;
+        let optional = |keyword: &str| tokens.string_clause(keyword, clauses);
+        let required = |keyword: &str| {
+            optional(keyword)?.ok_or_else(|| format!("{keyword} keyword not found"))
         };
 
-        // Normalize SQL: remove extra whitespace and newlines
-        let normalized = normalize_sql(sql);
-        let sql_upper = normalized.to_uppercase();
-
-        if !sql_upper.starts_with("CREATE STORAGE") {
-            return Err("SQL must start with CREATE STORAGE".to_string());
-        }
-
-        // Extract storage_id (first token after CREATE STORAGE)
-        let storage_id = extract_identifier(&normalized, 2)?;
-
-        // Extract TYPE (unquoted keyword)
-        let storage_type = extract_keyword_value(&normalized, "TYPE")?;
+        // TYPE accepts both 'filesystem' and filesystem
+        let type_clause = tokens
+            .find("TYPE", clauses)
+            .ok_or_else(|| "TYPE keyword not found".to_string())?;
+        let storage_type = tokens
+            .value(type_clause.end)
+            .ok_or_else(|| "Missing value after TYPE".to_string())?;
         match storage_type.as_str() {
             "filesystem" | "s3" | "gcs" | "azure" => {},
             other => {
@@ -98,49 +102,26 @@ impl CreateStorageStatement {
             },
         }
 
-        // Extract NAME (optional); default to storage_id when omitted
-        let storage_name = extract_quoted_keyword_value(&normalized, "NAME")
-            .unwrap_or_else(|_| storage_id.clone());
+        // NAME defaults to the storage id
+        let storage_name = optional("NAME")?.unwrap_or_else(|| storage_id.to_string());
+        let description = optional("DESCRIPTION")?;
 
-        // Extract DESCRIPTION (optional)
-        let description = extract_quoted_keyword_value(&normalized, "DESCRIPTION").ok();
-
-        // Extract BASE_DIRECTORY - support PATH (filesystem), BUCKET (S3), or BASE_DIRECTORY
-        let base_directory = if storage_type == "filesystem" {
-            // For filesystem, try PATH first, then BASE_DIRECTORY
-            extract_quoted_keyword_value(&normalized, "PATH")
-                .or_else(|_| extract_quoted_keyword_value(&normalized, "BASE_DIRECTORY"))?
-        } else if storage_type == "s3" {
-            // For S3, try BUCKET+REGION first, then BASE_DIRECTORY
-            match extract_quoted_keyword_value(&normalized, "BUCKET") {
-                Ok(bucket) => {
-                    // REGION is optional and informational
-                    let _region = extract_quoted_keyword_value(&normalized, "REGION").ok();
-                    // Ensure bucket has s3:// prefix
-                    if bucket.starts_with("s3://") {
-                        bucket
-                    } else {
-                        format!("s3://{}", bucket)
-                    }
-                },
-                Err(_) => {
-                    // Fall back to BASE_DIRECTORY
-                    extract_quoted_keyword_value(&normalized, "BASE_DIRECTORY")?
-                },
-            }
-        } else {
-            extract_quoted_keyword_value(&normalized, "BASE_DIRECTORY")?
+        // PATH (filesystem) and BUCKET (S3) are aliases for BASE_DIRECTORY
+        let base_directory = match storage_type.as_str() {
+            "filesystem" => match optional("PATH")? {
+                Some(path) => path,
+                None => required("BASE_DIRECTORY")?,
+            },
+            "s3" => match optional("BUCKET")? {
+                Some(bucket) if bucket.starts_with("s3://") => bucket,
+                Some(bucket) => format!("s3://{bucket}"),
+                None => required("BASE_DIRECTORY")?,
+            },
+            _ => required("BASE_DIRECTORY")?,
         };
 
-        // Extract SHARED_TABLES_TEMPLATE (optional)
-        let shared_tables_template =
-            extract_quoted_keyword_value(&normalized, "SHARED_TABLES_TEMPLATE")
-                .unwrap_or_else(|_| "".to_string());
-
-        // Extract USER_TABLES_TEMPLATE (optional)
-        let user_tables_template =
-            extract_quoted_keyword_value(&normalized, "USER_TABLES_TEMPLATE")
-                .unwrap_or_else(|_| "".to_string());
+        let shared_tables_template = optional("SHARED_TABLES_TEMPLATE")?.unwrap_or_default();
+        let user_tables_template = optional("USER_TABLES_TEMPLATE")?.unwrap_or_default();
 
         Ok(CreateStorageStatement {
             storage_id: StorageId::new(storage_id),
@@ -150,8 +131,8 @@ impl CreateStorageStatement {
             base_directory,
             shared_tables_template,
             user_tables_template,
-            credentials: extract_quoted_keyword_value(&normalized, "CREDENTIALS").ok(),
-            config_json: extract_quoted_keyword_value(&normalized, "CONFIG").ok(),
+            credentials: optional("CREDENTIALS")?,
+            config_json: optional("CONFIG")?,
         })
     }
 }
@@ -197,52 +178,23 @@ pub struct AlterStorageStatement {
 impl AlterStorageStatement {
     /// Parse ALTER STORAGE from SQL
     pub fn parse(sql: &str) -> Result<Self, String> {
-        use crate::parser::utils::{extract_identifier, normalize_sql};
-
-        // Normalize SQL: remove extra whitespace and newlines
-        let normalized = normalize_sql(sql);
-        let sql_upper = normalized.to_uppercase();
-
-        if !sql_upper.starts_with("ALTER STORAGE") {
-            return Err("SQL must start with ALTER STORAGE".to_string());
-        }
-
-        // Extract storage_id
-        let storage_id = extract_identifier(&normalized, 2)?;
-
-        // Extract optional SET clauses (need special handling for SET keyword)
-        let storage_name = Self::extract_set_value(&normalized, "NAME").ok();
-        let description = Self::extract_set_value(&normalized, "DESCRIPTION").ok();
-        let shared_tables_template =
-            Self::extract_set_value(&normalized, "SHARED_TABLES_TEMPLATE").ok();
-        let user_tables_template =
-            Self::extract_set_value(&normalized, "USER_TABLES_TEMPLATE").ok();
-        let config_json = Self::extract_set_value(&normalized, "CONFIG").ok();
+        let tokens = SqlTokens::tokenize(sql)?;
+        let id_at = tokens
+            .strip_prefix("ALTER STORAGE")
+            .ok_or_else(|| "SQL must start with ALTER STORAGE".to_string())?;
+        let (storage_id, clauses) = tokens
+            .word(id_at)
+            .ok_or_else(|| "Expected storage identifier after ALTER STORAGE".to_string())?;
+        let set_value = |clause: &str| tokens.string_clause(clause, clauses);
 
         Ok(AlterStorageStatement {
-            storage_id: StorageId::from(storage_id.as_str()),
-            storage_name,
-            description,
-            shared_tables_template,
-            user_tables_template,
-            config_json,
+            storage_id: StorageId::from(storage_id),
+            storage_name: set_value("SET NAME")?,
+            description: set_value("SET DESCRIPTION")?,
+            shared_tables_template: set_value("SET SHARED_TABLES_TEMPLATE")?,
+            user_tables_template: set_value("SET USER_TABLES_TEMPLATE")?,
+            config_json: set_value("SET CONFIG")?,
         })
-    }
-
-    fn extract_set_value(sql: &str, keyword: &str) -> Result<String, String> {
-        use crate::parser::utils::extract_quoted_keyword_value;
-
-        // For SET clauses, we need to find "SET KEYWORD" pattern
-        let pattern = format!("SET {}", keyword.to_uppercase());
-        // ASCII uppercasing keeps byte offsets valid for slicing `sql`
-        let sql_upper = sql.to_ascii_uppercase();
-
-        let start_pos =
-            sql_upper.find(&pattern).ok_or_else(|| format!("SET {} not found", keyword))?;
-
-        // Extract from position after "SET "
-        let after_set = &sql[start_pos + 4..]; // Skip "SET "
-        extract_quoted_keyword_value(after_set, keyword)
     }
 }
 
@@ -270,10 +222,8 @@ pub struct DropStorageStatement {
 impl DropStorageStatement {
     /// Parse DROP STORAGE from SQL
     pub fn parse(sql: &str) -> Result<Self, String> {
-        use crate::parser::utils::normalize_sql;
-
         let normalized = normalize_sql(sql);
-        let sql_upper = normalized.to_uppercase();
+        let sql_upper = normalized.to_ascii_uppercase();
 
         if !sql_upper.starts_with("DROP STORAGE") {
             return Err("SQL must start with DROP STORAGE".to_string());
@@ -321,7 +271,7 @@ pub struct ShowStoragesStatement;
 impl ShowStoragesStatement {
     /// Parse SHOW STORAGES from SQL
     pub fn parse(sql: &str) -> Result<Self, String> {
-        let sql_upper = sql.trim().to_uppercase();
+        let sql_upper = sql.trim().to_ascii_uppercase();
 
         if sql_upper != "SHOW STORAGES" && sql_upper != "SHOW STORAGES;" {
             return Err("SQL must be 'SHOW STORAGES'".to_string());
@@ -356,10 +306,8 @@ pub struct CheckStorageStatement {
 impl CheckStorageStatement {
     /// Parse STORAGE CHECK from SQL
     pub fn parse(sql: &str) -> Result<Self, String> {
-        use crate::parser::utils::normalize_sql;
-
         let normalized = normalize_sql(sql);
-        let sql_upper = normalized.to_uppercase();
+        let sql_upper = normalized.to_ascii_uppercase();
 
         if !sql_upper.starts_with("STORAGE CHECK") {
             return Err("SQL must start with STORAGE CHECK".to_string());
@@ -547,5 +495,83 @@ mod tests {
         let stmt = CheckStorageStatement::parse(sql).unwrap();
         assert_eq!(stmt.storage_id.as_str(), "my_s3_storage");
         assert!(stmt.extended);
+    }
+
+    #[test]
+    fn create_storage_preserves_quoted_values() {
+        for text in [
+            "مخزن  الإنتاج",
+            "אחסון ראשי",
+            "生产存储",
+            "🚀 fast  👩‍💻",
+            "İstanbul ŉ ß ſ",
+            "é NAME x PATH '/etc' CONFIG '{}' -- /* TYPE s3 */ ;",
+        ] {
+            let sql = format!(
+                "create storage foo type filesystem description '{}' path '/tmp' config \
+                 '{{\"k\":  \"a\\\"b\"}}'",
+                text.replace('\'', "''")
+            );
+            let stmt = CreateStorageStatement::parse(&sql).unwrap();
+            assert_eq!(stmt.storage_name, "foo");
+            assert_eq!(stmt.description.as_deref(), Some(text));
+            assert_eq!(stmt.base_directory, "/tmp");
+            assert_eq!(stmt.config_json.as_deref(), Some(r#"{"k":  "a\"b"}"#));
+        }
+    }
+
+    #[test]
+    fn create_storage_ignores_clauses_in_comments() {
+        let stmt = CreateStorageStatement::parse(
+            "CREATE STORAGE foo -- NAME 'wrong'\n TYPE filesystem /* PATH '/wrong' */ PATH '/tmp'",
+        )
+        .unwrap();
+        assert_eq!(stmt.storage_name, "foo");
+        assert_eq!(stmt.base_directory, "/tmp");
+    }
+
+    #[test]
+    fn create_storage_id_may_match_a_clause_keyword() {
+        let stmt = CreateStorageStatement::parse("CREATE STORAGE name TYPE filesystem PATH '/tmp'")
+            .unwrap();
+        assert_eq!(stmt.storage_id.as_str(), "name");
+        assert_eq!(stmt.storage_name, "name");
+    }
+
+    #[test]
+    fn alter_storage_preserves_quoted_values() {
+        let stmt = AlterStorageStatement::parse(
+            "ALTER STORAGE local\n  SET DESCRIPTION 'ŉ it''s  SET NAME ''x'' 你好'\n  \
+             SET CONFIG '{\"a\":  1}'",
+        )
+        .unwrap();
+        assert_eq!(stmt.storage_name, None);
+        assert_eq!(stmt.description.as_deref(), Some("ŉ it's  SET NAME 'x' 你好"));
+        assert_eq!(stmt.config_json.as_deref(), Some("{\"a\":  1}"));
+    }
+
+    #[test]
+    fn malformed_storage_commands_return_errors() {
+        for sql in [
+            "",
+            "CREATE STORAGE",
+            "CREATE STORAGE é",
+            "CREATE STORAGE foo TYPE",
+            "CREATE STORAGE foo TYPE filesystem PATH",
+            "CREATE STORAGE foo TYPE filesystem PATH '/tmp' NAME",
+            "CREATE STORAGE foo TYPE filesystem PATH '/tmp' NAME é",
+            "CREATE STORAGE foo TYPE filesystem PATH '/tmp' DESCRIPTION 'é",
+            "CREATE STORAGE foo TYPE filesystem PATH '/tmp' /* é",
+        ] {
+            assert!(CreateStorageStatement::parse(sql).is_err(), "{sql}");
+        }
+        for sql in [
+            "ALTER STORAGE",
+            "ALTER STORAGE local SET NAME",
+            "ALTER STORAGE local SET NAME 'é",
+            "ALTER ſTORAGE local SET NAME 'x'",
+        ] {
+            assert!(AlterStorageStatement::parse(sql).is_err(), "{sql}");
+        }
     }
 }
