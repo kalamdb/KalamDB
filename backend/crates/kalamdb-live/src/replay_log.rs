@@ -33,6 +33,9 @@ const MAX_SCOPES: usize = 64;
 
 /// One budget across tables and devices. Eviction only costs a fresh snapshot.
 const MAX_SYNC_RECEIPTS: usize = 1024;
+// A single valid query can be several MiB. Bound retained SQL across all
+// receipts independently of their count, including disconnected clients.
+const MAX_SYNC_QUERY_BYTES: usize = 4 * 1024 * 1024;
 
 /// Bound the allocations made for a replay delivery, even for a large request.
 const MAX_REPLAY_PAGE_EVENTS: usize = 128;
@@ -233,7 +236,8 @@ impl ScopeLog {
 
 struct ReplayState {
     receipts: HashMap<ScopeKey, HashMap<Arc<str>, SyncReceipt>>,
-    receipt_order: VecDeque<(ScopeKey, Arc<str>)>,
+    receipt_order: VecDeque<(ScopeKey, Arc<str>, usize)>,
+    receipt_query_bytes: usize,
     scopes: HashMap<ScopeKey, ScopeLog>,
     lru: VecDeque<ScopeKey>,
 }
@@ -243,6 +247,7 @@ impl ReplayState {
         Self {
             receipts: HashMap::new(),
             receipt_order: VecDeque::new(),
+            receipt_query_bytes: 0,
             scopes: HashMap::new(),
             lru: VecDeque::new(),
         }
@@ -312,6 +317,10 @@ impl ReplayLog {
         from: Option<VersionId>,
         receipt: SyncReceipt,
     ) -> bool {
+        let query_bytes = receipt.query.len();
+        if query_bytes > MAX_SYNC_QUERY_BYTES {
+            return false;
+        }
         let key = ScopeKey::new(user_id, table_id);
         let prior = {
             let mut inner = self.inner.lock();
@@ -320,19 +329,22 @@ impl ReplayLog {
                 .filter(|r| r.checkpoint.is_some() && r.checkpoint == from && r.matches(&receipt))
                 .map(|r| r.authorization.clone());
 
-            // Invalidations can remove a receipt ahead of its FIFO entry.
-            // Never scan other users' checkpoints on the insert path.
-            if inner.receipt_order.len() >= MAX_SYNC_RECEIPTS {
-                if let Some((scope, token)) = inner.receipt_order.pop_front() {
-                    if let Some(entries) = inner.receipts.get_mut(&scope) {
-                        entries.remove(&token);
-                        if entries.is_empty() {
-                            inner.receipts.remove(&scope);
-                        }
+            // Charge invalidated receipts until their FIFO entry is retired.
+            // This keeps writes independent of other users' checkpoints.
+            while inner.receipt_order.len() >= MAX_SYNC_RECEIPTS
+                || inner.receipt_query_bytes + query_bytes > MAX_SYNC_QUERY_BYTES
+            {
+                let (scope, token, bytes) = inner.receipt_order.pop_front().expect("nonempty FIFO");
+                inner.receipt_query_bytes -= bytes;
+                if let Some(entries) = inner.receipts.get_mut(&scope) {
+                    entries.remove(&token);
+                    if entries.is_empty() {
+                        inner.receipts.remove(&scope);
                     }
                 }
             }
-            inner.receipt_order.push_back((key.clone(), receipt.token.clone()));
+            inner.receipt_query_bytes += query_bytes;
+            inner.receipt_order.push_back((key.clone(), receipt.token.clone(), query_bytes));
             inner.receipts.entry(key).or_default().insert(receipt.token.clone(), receipt);
             prior
         };
@@ -413,7 +425,8 @@ impl ReplayLog {
         // or an RLS policy. In those cases require a fresh authorized set.
         if version.is_none() || notification.change_type == ChangeType::Delete {
             inner.receipts.remove(&key);
-        } else if notification.change_type == ChangeType::Update || notification.old_data.is_some() {
+        } else if notification.change_type == ChangeType::Update || notification.old_data.is_some()
+        {
             if let Some(entries) = inner.receipts.get_mut(&key) {
                 entries.retain(|_, r| !r.filtered && r.authorization.is_none());
                 if entries.is_empty() {

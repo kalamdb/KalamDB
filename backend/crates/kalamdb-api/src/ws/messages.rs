@@ -52,7 +52,10 @@ pub(super) async fn handle_text_message(
     ) {
         Ok(msg) => msg,
         Err(error) => {
-            let SyncCommand::Sync { subscription, sync_token } = kalamdb_serialization::decode_bounded_json_as(
+            let SyncCommand::Sync {
+                subscription,
+                sync_token,
+            } = kalamdb_serialization::decode_bounded_json_as(
                 bytes,
                 kalamdb_serialization::DomainDecodeBudget::default(),
             )

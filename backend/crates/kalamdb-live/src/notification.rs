@@ -36,8 +36,8 @@ use super::{
 };
 use crate::{
     error::LiveError,
-    replay_log::version_of,
     fanout::{CommitSideEffectPlan, FanoutOwnerScope},
+    replay_log::version_of,
 };
 
 /// Number of sharded notification workers.
@@ -1009,8 +1009,13 @@ mod tests {
             new.clone(),
             keys.clone(),
         );
-        dispatch_change_chunk(vec![handle.clone()], &update, Some(VersionId::try_from_i64(11).unwrap()), 0)
-            .unwrap();
+        dispatch_change_chunk(
+            vec![handle.clone()],
+            &update,
+            Some(VersionId::try_from_i64(11).unwrap()),
+            0,
+        )
+        .unwrap();
         assert!(rx.try_recv().is_err());
         assert_eq!(flow.finish(&handle.notification_tx).unwrap(), 1);
         let upsert = rx.try_recv().unwrap();

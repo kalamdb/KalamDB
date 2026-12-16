@@ -628,6 +628,14 @@ impl ConnectionState {
         self.subscriptions.read().get(subscription_id).cloned()
     }
 
+    /// Share the active query with its checkpoint without cloning the load state.
+    pub(crate) fn subscription_query(&self, id: &str) -> Option<Arc<str>> {
+        self.subscriptions
+            .read()
+            .get(id)
+            .map(|sub| Arc::clone(&sub.runtime_metadata.query))
+    }
+
     /// Iterate all subscriptions, calling `f` for each.
     pub fn for_each_subscription<F>(&self, mut f: F)
     where

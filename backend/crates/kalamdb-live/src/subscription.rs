@@ -139,7 +139,10 @@ impl SubscriptionService {
             table_id: table_id.clone(),
             initial_load: flow_control.as_ref().map(|flow_control| {
                 Box::new(InitialLoadState {
-                    cursor: LoadCursor::Snapshot { through: None, predicate: None },
+                    cursor: LoadCursor::Snapshot {
+                        through: None,
+                        predicate: None,
+                    },
                     projections: projections_arc.clone(),
                     batch_size,
                     current_batch_num: 0,

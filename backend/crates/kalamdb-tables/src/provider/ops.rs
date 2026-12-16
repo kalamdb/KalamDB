@@ -76,6 +76,18 @@ impl KalamTableProvider {
         self.as_shared().map(SharedTableProvider::store)
     }
 
+    pub async fn sync_version_bound(
+        &self,
+        actor: &UserId,
+        window: Option<(Option<VersionId>, usize)>,
+    ) -> Result<Option<VersionId>, KalamDbError> {
+        if let Some(user) = self.as_user() {
+            user.sync_version_bound(actor, window).await
+        } else {
+            self.as_shared().ok_or_else(not_shared)?.sync_version_bound(actor, window).await
+        }
+    }
+
     pub fn is_auto_increment_pk(&self) -> bool {
         self.as_user().is_some_and(UserTableProvider::is_auto_increment_pk)
             || self.as_shared().is_some_and(SharedTableProvider::is_auto_increment_pk)

@@ -305,23 +305,68 @@ impl InitialDataFetcher {
         batch_size: usize,
         projections: Option<&[String]>,
     ) -> Result<InitialDataResult, LiveError> {
-        // No MAX means no matching row at registration. Do not accidentally
-        // start an unfenced scan if new writes arrive after that empty read.
-        let limit = if sync.through.is_some() { batch_size } else { 0 };
-        let mut options = InitialDataOptions::batch(sync.next_after, sync.through, limit);
-        options.include_deleted = false;
-        let mut page = self
-            .fetch_initial_data(
-                live_id,
-                role,
-                table_id,
-                sync.table.table_type,
-                options.clone(),
-                sync.predicate.as_deref(),
-                projections,
-            )
-            .await?;
-        validate_sync_versions(&mut page, &options)?;
+        let mut page = InitialDataResult {
+            replay_notifications: None,
+            rows: Vec::new(),
+            last_seq: sync.next_after,
+            has_more: false,
+            snapshot_end_seq: sync.through,
+        };
+        let Some(through) = sync.through else {
+            return Ok(page);
+        };
+        let mut after = sync.next_after;
+        // A window can contain no authorized rows. Advance only the
+        // internal scan until we see one visible row beyond the page.
+        while after < Some(through) {
+            let remaining = batch_size - page.rows.len();
+            let window_size = remaining.saturating_add(1).clamp(128, 4096);
+            let end = self
+                .schema_lookup
+                .sync_version_bound(table_id, live_id.user_id(), Some((after, window_size)))
+                .await?
+                .unwrap_or(through)
+                .min(through);
+            if Some(end) <= after {
+                return Err(LiveError::InvalidOperation("Non-advancing sync window".into()));
+            }
+            let mut options = InitialDataOptions::batch(after, Some(end), remaining.max(1));
+            options.include_deleted = false;
+            let mut chunk = self
+                .fetch_initial_data(
+                    live_id,
+                    role,
+                    table_id,
+                    sync.table.table_type,
+                    options.clone(),
+                    sync.predicate.as_deref(),
+                    projections,
+                )
+                .await?;
+            validate_sync_versions(&mut chunk, &options)?;
+            if !chunk.rows.is_empty() {
+                if remaining == 0 {
+                    page.has_more = true;
+                    break;
+                }
+                page.last_seq = chunk.last_seq;
+                if page.rows.is_empty() {
+                    page.rows = chunk.rows;
+                } else {
+                    page.rows.append(&mut chunk.rows);
+                }
+                if chunk.has_more {
+                    page.has_more = true;
+                    break;
+                }
+                // SQL result limits can trim the lookahead (e.g. 1,001
+                // requested, 1,000 returned). Never skip the unobserved
+                // suffix, even when this is the very last storage window.
+                after = page.last_seq;
+            } else {
+                after = Some(end);
+            }
+        }
         Ok(page)
     }
 
@@ -448,15 +493,16 @@ impl InitialDataFetcher {
     }
 }
 
-/// Check strict progress before exposing a cursor. JSON must preserve all 63 bits.
+/// Check strict progress before exposing a cursor. The JSON writer already
+/// serializes Int64 as a decimal string, so keep the scalar until delivery.
 fn validate_sync_versions(
     page: &mut InitialDataResult,
     options: &InitialDataOptions,
 ) -> Result<(), LiveError> {
     let invalid = || LiveError::InvalidOperation("Invalid storage sync version range".into());
     let mut last = None;
-    for row in &mut page.rows {
-        let cell = row.values.get_mut(SystemColumnNames::VERSION).ok_or_else(invalid)?;
+    for row in &page.rows {
+        let cell = row.values.get(SystemColumnNames::VERSION).ok_or_else(invalid)?;
         let ScalarValue::Int64(Some(raw)) = cell else {
             return Err(invalid());
         };
@@ -464,7 +510,6 @@ fn validate_sync_versions(
         if Some(version) <= last.or(options.since_seq) || Some(version) > options.until_seq {
             return Err(invalid());
         }
-        *cell = ScalarValue::Utf8(Some(version.to_decimal_string()));
         last = Some(version);
     }
     page.last_seq = last.or(options.since_seq);
@@ -481,11 +526,11 @@ async fn materialize_initial_rows(
         return materialize_initial_rows_sync(batches, capacity_hint);
     }
 
-    tokio::task::spawn_blocking(move || {
-        materialize_initial_rows_sync(batches, capacity_hint)
-    })
-    .await
-    .map_err(|err| LiveError::Other(format!("initial data materialization task failed: {err}")))?
+    tokio::task::spawn_blocking(move || materialize_initial_rows_sync(batches, capacity_hint))
+        .await
+        .map_err(|err| {
+            LiveError::Other(format!("initial data materialization task failed: {err}"))
+        })?
 }
 
 fn materialize_initial_rows_sync(
@@ -529,10 +574,7 @@ fn materialize_initial_rows_sync(
     Ok(rows_with_seq)
 }
 
-fn sort_initial_rows(
-    rows_with_seq: &mut [(VersionId, Row)],
-    options: &InitialDataOptions,
-) {
+fn sort_initial_rows(rows_with_seq: &mut [(VersionId, Row)], options: &InitialDataOptions) {
     if options.fetch_last {
         rows_with_seq.sort_unstable_by_key(|row| std::cmp::Reverse(row.0));
     } else {
@@ -762,10 +804,12 @@ mod tests {
             replay_notifications: None,
             rows: versions
                 .iter()
-                .map(|v| Row::new(BTreeMap::from([(
-                    SystemColumnNames::VERSION.to_string(),
-                    ScalarValue::Int64(Some(*v)),
-                )])))
+                .map(|v| {
+                    Row::new(BTreeMap::from([(
+                        SystemColumnNames::VERSION.to_string(),
+                        ScalarValue::Int64(Some(*v)),
+                    )]))
+                })
                 .collect(),
             last_seq: None,
             has_more: false,
@@ -776,10 +820,7 @@ mod tests {
         assert_eq!(mixed.rows.len(), 3);
         assert_eq!(mixed.last_seq, Some(VersionId::try_from_i64(34).unwrap()));
         assert!(!mixed.has_more);
-        assert_eq!(
-            mixed.rows[1].values[SystemColumnNames::VERSION],
-            ScalarValue::Utf8(Some("15".to_string()))
-        );
+        assert_eq!(mixed.rows[1].values[SystemColumnNames::VERSION], ScalarValue::Int64(Some(15)));
         for bad in [&[9, 10], &[13, 13], &[16, 14], &[44, 51]] {
             assert!(validate_sync_versions(&mut page(bad), &options).is_err());
         }

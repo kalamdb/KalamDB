@@ -20,9 +20,9 @@ The subscription acknowledgement includes a fresh `sync_token`, a `sync_mode` an
 - When `has_more` is true, send `next_batch` with the subscription ID and the exact `last_seq_id`. Discard incomplete staging on failure. A delivery gap requires a new sync.
 - Commit the completed rows together with the token, domain and final cursor. Resume by setting top-level `sync_token`, `subscription.options.from` and, when present, `subscription.options.version_domain`. Keep the completed checkpoint while consuming subsequent live changes. Reapplying an upsert must be idempotent.
 
-Each page reads the authorized SQL result above the previous version and through a fixed upper version, ordered ascending with one lookahead row. There is no total row or elapsed-history limit in this path. A change after the boundary is queued for live delivery. The existing live queue is bounded and can report a gap. Sync returns current rows and cannot reconstruct every intermediate change or content removed by retention.
+Each page reads the authorized SQL result above the previous version and through a fixed upper version, ordered ascending with one lookahead row. The server captures the upper version from hot storage and the Parquet manifest. It scans hot keys in bounded ranges, continuing past ranges with no visible rows. Only a delivered row can advance the client cursor. The total result can exceed the event log and the per-scan hot row limit. A change after the boundary is queued for live delivery. The existing live queue is bounded and can report a gap. Sync returns current rows and cannot reconstruct every intermediate change or content removed by retention.
 
-The node keeps bounded continuity metadata for completed checkpoints. A restart, eviction, different identity or query, untrusted cursor, observed delete, visibility-changing update or stale RLS binding forces replacement. A schema or visibility change during paging aborts the load. No new historical event cache or tombstone retention is required.
+The node tracks up to 1,024 checkpoints with a shared budget of 4 MiB for their SQL text. New checkpoints evict the oldest when either limit is reached. A restart, eviction, different identity or query, untrusted cursor, observed delete, visibility-changing update or stale RLS binding forces replacement. A schema or visibility change during paging aborts the load. No new historical event cache or tombstone retention is required.
 
 ## Checks
 
@@ -31,7 +31,7 @@ node --test backend/tests/chat_sync/sync-state.test.mjs
 node backend/tests/chat_sync/check.mjs /path/to/kalamdb-server --storage-sync
 ```
 
-The first command checks the reference client using synthetic pages. The second starts an isolated loopback server, tests 100,000 offline inserts and incremental paging, restarts on the same storage and checks a full replacement, edits, deletes, predicate exits, membership changes and live handoff.
+The first command checks the reference client using synthetic pages. The second starts an isolated loopback server. It checks USER isolation, empty resumes and offline mutations. On SHARED tables it checks cursor and query mismatches, missing domains, hidden rows, Parquet edits, deletes, predicate exits and membership changes. It then verifies 100,000 offline inserts in 100 pages, restarts on the same storage and checks a full replacement and live handoff.
 
 ## Concurrent subscriptions
 

@@ -199,11 +199,8 @@ async fn subscribe(
                 let mut ack = serde_json::to_value(&ack)
                     .map_err(|_| "Failed to encode sync acknowledgement".to_string())?;
                 ack["sync_token"] = token.into();
-                ack["sync_mode"] = serde_json::Value::from(if result.replace {
-                    "replace"
-                } else {
-                    "merge"
-                });
+                ack["sync_mode"] =
+                    serde_json::Value::from(if result.replace { "replace" } else { "merge" });
                 send_json(session, &ack, compression_enabled).await
             } else {
                 send_message(session, &ack, ser, compression_enabled).await

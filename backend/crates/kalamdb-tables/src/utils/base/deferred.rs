@@ -308,7 +308,7 @@ where
             }
         }
 
-        let (since_seq, _until_seq) = if let Some(expr) = filter {
+        let (since_seq, until_seq) = if let Some(expr) = filter {
             extract_seq_bounds_from_filter(expr)
         } else {
             (None, None)
@@ -318,6 +318,7 @@ where
             since_seq.is_some() || filter.map(filter_uses_deleted_column).unwrap_or(false);
         if unanswered_pk.is_none()
             && since_seq.is_none()
+            && until_seq.is_none()
             && !self.requires_row_authorization(scan_context)
         {
             if let Some((mut batches, hot_rows_scanned)) = self
