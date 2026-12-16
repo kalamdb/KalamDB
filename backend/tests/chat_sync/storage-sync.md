@@ -1,6 +1,6 @@
 # Live SQL result sync
 
-Use the authenticated JSON WebSocket command below to keep one local result per user and query. It works for USER and SHARED tables. Include the primary key in the projection. Existing event replay through `subscribe` and topic consumers keep their own contracts.
+Use the authenticated WebSocket command below to keep one local result per user and query. It works for USER and SHARED tables. Include the primary key in the projection. Existing event replay through `subscribe` and topic consumers keep their own contracts.
 
 ```json
 {
@@ -12,6 +12,8 @@ Use the authenticated JSON WebSocket command below to keep one local result per 
   }
 }
 ```
+
+The JSON example and binary sync command use the same subscription handler. The server advertises binary sync with `KalamDB-Sync: domain` on the WebSocket upgrade. A JSON registration on a domain connection receives a text acknowledgement for compatibility. Initial pages, continuations and live changes always follow the negotiated codec.
 
 The subscription acknowledgement includes a fresh `sync_token`, a `sync_mode` and the usual batch control. Stage the result until the final ready data batch arrives.
 

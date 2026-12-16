@@ -9,13 +9,16 @@ use kalamdb_commons::{
     websocket::{
         BatchControl, BatchStatus, SubscriptionOptions, SubscriptionRequest, MAX_ROWS_PER_BATCH,
     },
-    WebSocketMessage,
+    ServerMessage,
 };
 use kalamdb_live::{InitialDataOptions, LiveQueryManager, SharedConnectionState};
 use log::{debug, error, warn};
 
-use super::{batch::deliver_page, send_error, send_json, send_message};
-use crate::{limiter::RateLimiter, ws::models::WsErrorCode};
+use super::{batch::deliver_page, send_error, send_message};
+use crate::{
+    limiter::RateLimiter,
+    ws::{models::WsErrorCode, pending_sync::PendingSync},
+};
 
 /// Handle subscription request
 ///
@@ -23,55 +26,14 @@ use crate::{limiter::RateLimiter, ws::models::WsErrorCode};
 /// which handles all SQL parsing, permission checks, and registration.
 ///
 /// Uses connection_id from SharedConnectionState, no separate parameter needed.
-pub async fn handle_subscribe(
+pub(in crate::ws) async fn handle_subscribe(
     connection_state: &SharedConnectionState,
     subscription: SubscriptionRequest,
     session: &mut Session,
     rate_limiter: &Arc<RateLimiter>,
     live_query_manager: &Arc<LiveQueryManager>,
     compression_enabled: bool,
-) -> Result<(), String> {
-    subscribe(
-        connection_state,
-        subscription,
-        session,
-        rate_limiter,
-        live_query_manager,
-        compression_enabled,
-        None,
-    )
-    .await
-}
-
-pub(crate) async fn handle_storage_sync(
-    connection_state: &SharedConnectionState,
-    subscription: SubscriptionRequest,
-    previous: Option<&str>,
-    session: &mut Session,
-    rate_limiter: &Arc<RateLimiter>,
-    live_query_manager: &Arc<LiveQueryManager>,
-    compression_enabled: bool,
-) -> Result<(), String> {
-    subscribe(
-        connection_state,
-        subscription,
-        session,
-        rate_limiter,
-        live_query_manager,
-        compression_enabled,
-        Some((uuid::Uuid::new_v4().simple().to_string(), previous)),
-    )
-    .await
-}
-
-async fn subscribe(
-    connection_state: &SharedConnectionState,
-    subscription: SubscriptionRequest,
-    session: &mut Session,
-    rate_limiter: &Arc<RateLimiter>,
-    live_query_manager: &Arc<LiveQueryManager>,
-    compression_enabled: bool,
-    sync: Option<(String, Option<&str>)>,
+    sync: Option<PendingSync>,
 ) -> Result<(), String> {
     let user_id = connection_state.user_id().cloned().ok_or("Not authenticated")?;
 
@@ -117,11 +79,11 @@ async fn subscribe(
     }
 
     let subscription_id = subscription.id.clone();
-    let subscription_options = subscription.options.clone();
+    let subscription_options = subscription.options.as_ref();
 
-    let batch_size = subscription_batch_size(subscription_options.as_ref());
+    let batch_size = subscription_batch_size(subscription_options);
 
-    if let Err(message) = validate_subscription_options(subscription_options.as_ref(), batch_size) {
+    if let Err(message) = validate_subscription_options(subscription_options, batch_size) {
         let _ = send_error(
             session,
             &subscription_id,
@@ -133,27 +95,21 @@ async fn subscribe(
         return Ok(());
     }
 
-    // Create initial data options respecting all three options:
-    // - from: Resume from a specific sequence ID
-    // - last_rows: Fetch the last N rows
-    // - batch_size: Hint for server-side batch sizing
-    let initial_opts = subscription_options.map(|options| {
-        if let Some(from_seq) = options.from {
-            InitialDataOptions::batch(Some(from_seq), None, batch_size)
-        } else if let Some(n) = options.last_rows {
-            InitialDataOptions::last(n as usize)
-        } else {
-            InitialDataOptions::batch(None, None, batch_size)
-        }
-    });
-
-    // Register subscription with initial data fetch
-    // LiveQueryManager handles all SQL parsing, permission checks, and registration internally
-    let registration = if let Some((token, previous)) = &sync {
+    let registration = if let Some(pending) = &sync {
         live_query_manager
-            .register_storage_sync(connection_state, &subscription, token, *previous)
+            .register_storage_sync(
+                connection_state,
+                &subscription,
+                &pending.token,
+                pending.previous.as_deref(),
+            )
             .await
     } else {
+        let initial_opts =
+            subscription_options.map(|options| match (options.from, options.last_rows) {
+                (None, Some(n)) => InitialDataOptions::last(n as usize),
+                (from, _) => InitialDataOptions::batch(from, None, batch_size),
+            });
         live_query_manager
             .register_subscription_with_initial_data(connection_state, &subscription, initial_opts)
             .await
@@ -188,24 +144,20 @@ async fn subscribe(
             {
                 batch_control.status = BatchStatus::ReplayLoading;
             }
-            let ack = WebSocketMessage::subscription_ack(
-                subscription_id.clone(),
-                0,
-                batch_control.clone(),
-                result.schema,
-            );
-            let ser = connection_state.serialization_type();
-            if let Some((token, _)) = sync {
-                let mut ack = serde_json::to_value(&ack)
-                    .map_err(|_| "Failed to encode sync acknowledgement".to_string())?;
-                ack["sync_token"] = token.into();
-                ack["sync_mode"] =
-                    serde_json::Value::from(if result.replace { "replace" } else { "merge" });
-                send_json(session, &ack, compression_enabled).await
-            } else {
-                send_message(session, &ack, ser, compression_enabled).await
-            }
-            .map_err(|_| "Failed to send subscription acknowledgement".to_string())?;
+            // A legacy JSON sync on a domain socket needs a text ack. Binary
+            // frames on that connection are reserved for the negotiated codec.
+            let codec = connection_state.serialization_type();
+            let ack_codec = sync.as_ref().map_or(codec, |pending| pending.encoding);
+            let ack = ServerMessage::SubscriptionAck {
+                subscription_id: subscription_id.clone(),
+                total_rows: 0,
+                batch_control: batch_control.clone(),
+                schema: result.schema,
+                sync: sync.map(|pending| pending.acknowledge(result.replace)),
+            };
+            send_message(session, &ack, ack_codec, compression_enabled && ack_codec == codec)
+                .await
+                .map_err(|_| "Failed to send subscription acknowledgement".to_string())?;
 
             if let Some(initial) = result.initial_data {
                 deliver_page(

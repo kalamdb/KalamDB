@@ -21,7 +21,7 @@ pub mod unsubscribe;
 use actix_ws::{CloseCode, CloseReason, Session};
 use kalamdb_commons::{
     websocket::{ChangeType, RowData, SerializationType},
-    WebSocketMessage,
+    ServerMessage,
 };
 use kalamdb_observability::record_subscription_delivery;
 use serde_json::Value as JsonValue;
@@ -36,7 +36,7 @@ pub struct WsSendError;
 
 /// Send auth error and close (takes ownership of session to close it)
 pub async fn send_auth_error(mut session: Session, message: &str) -> Result<(), WsSendError> {
-    let msg = WebSocketMessage::AuthError {
+    let msg = ServerMessage::AuthError {
         message: message.to_string(),
     };
     if let Ok(json) = serde_json::to_vec(&msg) {
@@ -160,8 +160,11 @@ pub async fn send_replay_page(
     } else {
         BatchStatus::ReplayReady
     };
-    let marker =
-        WebSocketMessage::initial_data_batch(subscription_id.to_string(), Vec::new(), control);
+    let marker = ServerMessage::InitialDataBatch {
+        subscription_id: subscription_id.to_owned(),
+        rows: Vec::new(),
+        batch_control: control,
+    };
     send_message(session, &marker, serialization, compress)
         .await
         .map_err(|_| "Failed to send replay page marker".to_string())
@@ -250,16 +253,15 @@ fn estimate_json_value_bytes(value: &JsonValue) -> usize {
 /// and the negotiated `CompressionType`.
 pub async fn send_message(
     session: &mut Session,
-    msg: &WebSocketMessage,
+    msg: &ServerMessage,
     serialization: SerializationType,
     compress: bool,
 ) -> Result<(), WsSendError> {
     match serialization {
         SerializationType::Json => send_json(session, msg, compress).await,
         SerializationType::Domain => {
-            let server = msg.to_server_message();
             let bytes =
-                kalamdb_serialization::encode_server_message(&server).map_err(|_| WsSendError)?;
+                kalamdb_serialization::encode_server_message(msg).map_err(|_| WsSendError)?;
             send_data_binary(session, bytes, compress).await
         },
     }

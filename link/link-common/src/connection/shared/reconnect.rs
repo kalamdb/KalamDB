@@ -15,11 +15,12 @@ use tokio_tungstenite::tungstenite::{client::IntoClientRequest, protocol::Messag
 use super::{
     registry::{
         advance_entry_progress, cache_entry_seq, clear_startup_deadline, effective_entry_seq,
-        merge_resume_from, next_startup_deadline, register_subscription_entry,
+        merge_resume_from, next_startup_deadline, now_ms, register_subscription_entry,
         remove_subscription_entry, reset_startup_deadline, should_send_subscription_options,
         snapshot_subscriptions, take_acknowledged_next_batch, ConnCmd, ResumeCache, SubEntry,
     },
     routing::{deliver_snapshot_reset, route_event, send_subscribe, send_unsubscribe},
+    sync_entry::SyncEntry,
 };
 use crate::{
     auth::{exchange_login_credentials, AuthProvider, ResolvedAuth},
@@ -32,10 +33,10 @@ use crate::{
     },
     error::{KalamLinkError, Result},
     event_handlers::{ConnectionError, DisconnectReason, EventHandlers},
-    models::SubscriptionOptions,
     models::{
         ChangeEvent, CompressionType, ConnectionOptions, SerializationType, SubscriptionAckMode,
     },
+    models::{ClientMessage, ServerMessage, SubscriptionInfo, SubscriptionOptions},
     realtime::{resume_from, RetryBackoff},
     subscription::SubscriptionDelivery,
     timeouts::KalamLinkTimeouts,
@@ -47,7 +48,7 @@ fn decode_subscription_frame(
     frame: &Message,
     serialization: SerializationType,
     handlers: &EventHandlers,
-) -> Result<Option<ChangeEvent>> {
+) -> Result<Option<ServerMessage>> {
     match frame {
         Message::Text(text) => {
             if text.len() > crate::connection::MAX_WS_TEXT_MESSAGE_BYTES {
@@ -170,7 +171,7 @@ async fn establish_ws(
     timeouts: &KalamLinkTimeouts,
     connection_options: &ConnectionOptions,
     event_handlers: &EventHandlers,
-) -> Result<(WebSocketStream, SerializationType)> {
+) -> Result<(WebSocketStream, SerializationType, SerializationType)> {
     log::debug!("[kalam-sdk] Establishing WebSocket connection to {}", base_url);
     let resolved = resolved_auth.read().unwrap().clone();
     let auth = async {
@@ -236,8 +237,8 @@ async fn establish_ws(
         .await)
     };
 
-    let mut ws_stream = match connect_result {
-        Ok(Ok((stream, _))) => stream,
+    let (mut ws_stream, response) = match connect_result {
+        Ok(Ok(connection)) => connection,
         Ok(Err(tokio_tungstenite::tungstenite::error::Error::Http(response))) => {
             let status = response.status();
             let body_text = response
@@ -308,7 +309,14 @@ async fn establish_ws(
         uses_header_auth
     );
 
-    Ok((ws_stream, serialization))
+    // A missing or stripped capability header means text registration. The
+    // connection and all pages and changes still use the negotiated codec.
+    let sync_encoding = if response.headers().get("kalamdb-sync").is_some_and(|v| v == "domain") {
+        serialization
+    } else {
+        SerializationType::Json
+    };
+    Ok((ws_stream, serialization, sync_encoding))
 }
 
 fn http_base_url(base_url: &str) -> String {
@@ -675,11 +683,13 @@ pub(super) async fn connection_task(
     resume_cache: Arc<ResumeCache>,
 ) {
     let mut subs: HashMap<String, SubEntry> = HashMap::new();
+    let mut syncs: HashMap<String, SyncEntry> = HashMap::new();
     let mut ws_stream: Option<WebSocketStream> = None;
     let mut shutdown_requested = false;
     let mut shutdown_completed: Option<oneshot::Sender<()>> = None;
     let mut next_generation: u64 = 1;
     let mut negotiated_ser = SerializationType::Json;
+    let mut sync_encoding = SerializationType::Json;
     let mut retry = RetryBackoff::default();
     let mut replay_pages_capability: Option<bool> = None;
     let (discovery_tx, mut discovery_rx) = mpsc::unbounded_channel::<(u64, Result<bool>)>();
@@ -716,7 +726,8 @@ pub(super) async fn connection_task(
         ) => result,
     };
     match initial {
-        Ok((stream, serialization)) => {
+        Ok((stream, serialization, sync_codec)) => {
+            sync_encoding = sync_codec;
             ws_stream = Some(stream);
             negotiated_ser = serialization;
             mark_connected(&connected, &event_handlers);
@@ -731,7 +742,7 @@ pub(super) async fn connection_task(
     'connection: loop {
         if shutdown_requested {
             if let Some(ref mut ws) = ws_stream {
-                for id in subs.keys() {
+                for id in subs.keys().chain(syncs.keys()) {
                     let _ = send_unsubscribe(ws, id, negotiated_ser).await;
                 }
                 let _ = ws.close(None).await;
@@ -855,7 +866,44 @@ pub(super) async fn connection_task(
 
                 cmd = cmd_rx.recv() => {
                     match cmd {
+                        Some(ConnCmd::StartSync {subscription, sync_token, events, started}) => {
+                            let id = subscription.id.clone();
+                            if started.is_closed() { continue; }
+                            if subs.contains_key(&id) || syncs.contains_key(&id)
+                                || waiting_subscribes.iter().any(|entry| entry.id == id) {
+                                let _ = started.send(Err(KalamLinkError::ConfigurationError(
+                                    format!("Subscription id already in use: {id}"))));
+                                continue;
+                            }
+                            let query = subscription.sql.clone();
+                            let message = ClientMessage::Sync { subscription, sync_token };
+                            if let Err(error) = send_client_message(ws, &message, sync_encoding).await {
+                                let _ = started.send(Err(error));
+                                continue;
+                            }
+                            let generation = next_generation;
+                            next_generation += 1;
+                            if started.send(Ok(generation)).is_err() {
+                                let _ = send_unsubscribe(ws, &id, negotiated_ser).await;
+                                continue;
+                            }
+                            let info = SubscriptionInfo { id: id.clone(), query, last_seq_id: None,
+                                last_event_time_ms: None, created_at_ms: now_ms(), closed: false };
+                            syncs.insert(id, SyncEntry {generation, info, events});
+                        },
+                        Some(ConnCmd::NextSyncPage {id, generation, cursor}) => {
+                            if syncs.get(&id).is_some_and(|entry| entry.generation == generation)
+                                && send_next_batch_request_with_format(ws, &id, Some(cursor), negotiated_ser).await.is_err() {
+                                syncs.remove(&id);
+                                let _ = send_unsubscribe(ws, &id, negotiated_ser).await;
+                            }
+                        },
                         Some(ConnCmd::Subscribe { id, sql, options, request_initial_data, ack_mode, event_tx, result_tx }) => {
+                            if syncs.contains_key(&id) {
+                                let _ = result_tx.send(Err(KalamLinkError::ConfigurationError(
+                                    format!("Subscription id already in use: {id}"))));
+                                continue;
+                            }
                             if subs.contains_key(&id) {
                                 log::debug!("[kalam-sdk] Replacing existing subscription '{}'", id);
                                 let _ = send_unsubscribe(ws, &id, negotiated_ser).await;
@@ -917,6 +965,11 @@ pub(super) async fn connection_task(
                             }
                         },
                         Some(ConnCmd::Unsubscribe { id, generation }) => {
+                            if syncs.get(&id).is_some_and(|entry| generation.is_none_or(|g| g == entry.generation)) {
+                                syncs.remove(&id);
+                                let _ = send_unsubscribe(ws, &id, negotiated_ser).await;
+                                continue;
+                            }
                             // A generation-specific close belongs to an earlier
                             // registered subscription. A queued replacement has
                             // no generation yet and must stay in the wait list.
@@ -988,7 +1041,9 @@ pub(super) async fn connection_task(
                             }
                         },
                         Some(ConnCmd::ListSubscriptions { result_tx }) => {
-                            let _ = result_tx.send(snapshot_subscriptions(&subs, &resume_cache));
+                            let mut entries = snapshot_subscriptions(&subs, &resume_cache);
+                            entries.extend(syncs.values().map(|entry|entry.info.clone()));
+                            let _ = result_tx.send(entries);
                         },
                         Some(ConnCmd::Shutdown { completed }) => {
                             fail_pending_subscribes(
@@ -1040,7 +1095,18 @@ pub(super) async fn connection_task(
                     match frame {
                         Some(Ok(frame @ (Message::Text(_) | Message::Binary(_)))) => {
                             let delivery = match decode_subscription_frame(&frame, negotiated_ser, &event_handlers) {
-                                Ok(Some(event)) => {
+                                Ok(Some(message)) => {
+                                    if let Some(entry) = message.subscription_id().and_then(|id| syncs.get_mut(id)) {
+                                        entry.info.last_event_time_ms = Some(now_ms());
+                                        if entry.events.try_send(message).is_err() {
+                                            // A blocked consumer must never stall its peers.
+                                            let id = entry.info.id.clone();
+                                            syncs.remove(&id);
+                                            let _ = send_unsubscribe(ws, &id, negotiated_ser).await;
+                                        }
+                                        continue;
+                                    }
+                                    let Some(event) = ChangeEvent::from_server_message(message) else { continue };
                                     route_event(
                                         event,
                                         ws,
@@ -1116,6 +1182,9 @@ pub(super) async fn connection_task(
                 mark_connected(&connected, &event_handlers);
             }
         } else {
+            // A new sync must reopen from the caller's durable receipt.
+            // Never turn a sync into ordinary event replay on reconnect.
+            syncs.clear();
             fail_pending_subscribes(
                 &mut waiting_subscribes,
                 "Capability discovery stopped because the WebSocket disconnected",
@@ -1168,6 +1237,11 @@ pub(super) async fn connection_task(
                     _ = route_changed(&mut routes) => continue 'connection,
                     cmd = cmd_rx.recv() => {
                         match cmd {
+                            Some(ConnCmd::StartSync {started, ..}) => {
+                                let _ = started.send(Err(KalamLinkError::WebSocketError(
+                                    "DELIVERY_GAP: sync socket offline".into())));
+                            },
+                            Some(ConnCmd::NextSyncPage {..}) => {},
                             Some(ConnCmd::Subscribe { id, sql, options, request_initial_data, ack_mode, event_tx, result_tx }) => {
                                 if subs.contains_key(&id) {
                                     if let Some(mut old_entry) =
@@ -1299,7 +1373,8 @@ pub(super) async fn connection_task(
                 _ = route_changed(&mut routes) => continue,
                 result = dial => result,
             } {
-                Ok((mut stream, serialization)) => {
+                Ok((mut stream, serialization, sync_codec)) => {
+                    sync_encoding = sync_codec;
                     negotiated_ser = serialization;
                     if let Err(error) = tokio::select! {
                         biased;

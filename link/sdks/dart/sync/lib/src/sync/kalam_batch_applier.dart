@@ -16,6 +16,12 @@ Future<int> applyKalamBatch({
   required KalamRemoteBatch batch,
   bool Function(int applied)? shouldAcknowledge,
 }) async {
+  final result = batch.result;
+  if (result != null) {
+    final count = await result.stage.apply(result.page, context);
+    if (shouldAcknowledge?.call(count) ?? true) await batch.acknowledge();
+    return count;
+  }
   var changes = batch.changes;
   final checkpoint = batch.checkpoint;
   if (changes.isEmpty) {
@@ -59,6 +65,7 @@ Future<int> applyKalamBatch({
     accountKey: accountKey,
     subscriptionId: consumer.id,
     seq: checkpoint,
+    syncToken: batch.syncToken,
     apply: (committed) async {
       var appliedThrough = committed?.seq;
       for (final change in changes) {

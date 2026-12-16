@@ -11,10 +11,12 @@
 //!
 //! - client auth: credentials composite, protocol composite
 //! - subscribe: id, sql, optional options
+//! - sync: subscribe slots plus optional token (4)
 //! - unsubscribe: id
 //! - next batch: id, optional version
 //! - server auth: variant `1` success (user, role, protocol) or `2` error (message)
 //! - ack: id, total rows, batch control, schema
+//! - sync ack: ack slots plus token (5) and mode (6)
 //! - snapshot: id, rows, batch control
 //! - change: id, change type, optional rows, optional old values
 //! - error: id, code, message
@@ -25,8 +27,8 @@ use kalamdb_commons::ids::{VersionDomain, VersionId};
 use kalamdb_commons::models::{KalamCellValue, KalamDataType, Role, SchemaField, SchemaId, UserId};
 use kalamdb_commons::websocket_auth::WsAuthCredentials;
 use kalamdb_commons::websocket_messages::{
-    BatchControl, BatchStatus, ChangeTypeRaw, ClientMessage, ServerMessage, SubscriptionOptions,
-    SubscriptionRequest,
+    BatchControl, BatchStatus, ChangeTypeRaw, ClientMessage, ServerFrame, ServerMessage,
+    SubscriptionOptions, SubscriptionRequest, SyncAck, SyncMode,
 };
 use kalamdb_commons::websocket_protocol::{CompressionType, ProtocolOptions, SerializationType};
 use kalamdb_commons::{FieldFlag, TableId, TableName};
@@ -58,8 +60,15 @@ pub fn encode_client_message(message: &ClientMessage) -> Result<Vec<u8>> {
             ]),
         ),
         ClientMessage::Subscribe { subscription } => {
-            (DomainMessageKind::WsSubscribe, subscription_to_domain(subscription)?)
+            (DomainMessageKind::WsSubscribe, subscription_to_domain(subscription, None)?)
         },
+        ClientMessage::Sync {
+            subscription,
+            sync_token,
+        } => (
+            DomainMessageKind::WsSync,
+            subscription_to_domain(subscription, sync_token.as_deref())?,
+        ),
         ClientMessage::Unsubscribe { subscription_id } => {
             (DomainMessageKind::WsUnsubscribe, composite(vec![(1, utf8(subscription_id))]))
         },
@@ -97,6 +106,10 @@ pub fn decode_client_message(bytes: &[u8]) -> Result<ClientMessage> {
         DomainMessageKind::WsSubscribe => ClientMessage::Subscribe {
             subscription: subscription_from_domain(&mut slots)?,
         },
+        DomainMessageKind::WsSync => ClientMessage::Sync {
+            subscription: subscription_from_domain(&mut slots)?,
+            sync_token: slots.optional(4).map(owned_utf8).transpose()?,
+        },
         DomainMessageKind::WsUnsubscribe => ClientMessage::Unsubscribe {
             subscription_id: owned_utf8(slots.take(1)?)?,
         },
@@ -123,6 +136,13 @@ pub fn encode_server_message(message: &ServerMessage) -> Result<Vec<u8>> {
 
 /// Decode one server live-query message from a current-epoch WebSocket frame.
 pub fn decode_server_message(bytes: &[u8]) -> Result<ServerMessage> {
+    decode_server_message_as(bytes)
+}
+
+/// Construct the receiver's cell type directly, without rebuilding each row map.
+pub fn decode_server_message_as<Cell: From<serde_json::Value>>(
+    bytes: &[u8],
+) -> Result<ServerFrame<Cell>> {
     let frame = decode_frame(bytes)?;
     require_current_descriptor(frame.descriptor_short_id)?;
     decode_server_frame(frame.kind, &frame.payload)
@@ -199,15 +219,31 @@ fn server_payload(message: &ServerMessage) -> Result<(DomainMessageKind, DomainV
             total_rows,
             batch_control,
             schema,
-        } => (
-            DomainMessageKind::WsAck,
-            composite(vec![
+            sync,
+        } => {
+            let mut fields = vec![
                 (1, utf8(subscription_id)),
                 (2, DomainValue::UInt32(*total_rows)),
                 (3, batch_control_to_domain(batch_control)?),
                 (4, schema_to_domain(schema)?),
-            ]),
-        ),
+            ];
+            // Keep existing subscribe/ack frames byte-compatible. A peer
+            // without sync support must reject these distinct frame kinds.
+            let kind = if let Some(sync) = sync {
+                fields.push((5, utf8(&sync.sync_token)));
+                fields.push((
+                    6,
+                    DomainValue::UInt8(match sync.sync_mode {
+                        SyncMode::Replace => 1,
+                        SyncMode::Merge => 2,
+                    }),
+                ));
+                DomainMessageKind::WsSyncAck
+            } else {
+                DomainMessageKind::WsAck
+            };
+            (kind, composite(fields))
+        },
         ServerMessage::InitialDataBatch {
             subscription_id,
             rows,
@@ -253,43 +289,58 @@ fn server_payload(message: &ServerMessage) -> Result<(DomainMessageKind, DomainV
     })
 }
 
-fn decode_server_frame(kind: DomainMessageKind, payload: &DomainValue) -> Result<ServerMessage> {
+fn decode_server_frame<Cell: From<serde_json::Value>>(
+    kind: DomainMessageKind,
+    payload: &DomainValue,
+) -> Result<ServerFrame<Cell>> {
     if kind == DomainMessageKind::WsPing {
         return Err(decode("ping is not a server message"));
     }
     let mut slots = Slots::parse(payload)?;
     let message = match kind {
         DomainMessageKind::WsAuth => match as_u8(slots.take(1)?)? {
-            1 => ServerMessage::AuthSuccess {
+            1 => ServerFrame::AuthSuccess {
                 user: UserId::new(owned_utf8(slots.take(2)?)?),
                 role: role_from_name(&owned_utf8(slots.take(3)?)?)?,
                 protocol: protocol_from_domain(slots.take(4)?)?,
             },
-            2 => ServerMessage::AuthError {
+            2 => ServerFrame::AuthError {
                 message: owned_utf8(slots.take(2)?)?,
             },
             other => return Err(decode(format!("unknown auth variant {other}"))),
         },
-        DomainMessageKind::WsAck => ServerMessage::SubscriptionAck {
+        DomainMessageKind::WsAck | DomainMessageKind::WsSyncAck => ServerFrame::SubscriptionAck {
             subscription_id: owned_utf8(slots.take(1)?)?,
             total_rows: as_u32(slots.take(2)?)?,
             batch_control: batch_control_from_domain(slots.take(3)?)?,
             schema: schema_from_domain(slots.take(4)?)?,
+            sync: if kind == DomainMessageKind::WsSyncAck {
+                Some(SyncAck {
+                    sync_token: owned_utf8(slots.take(5)?)?,
+                    sync_mode: match as_u8(slots.take(6)?)? {
+                        1 => SyncMode::Replace,
+                        2 => SyncMode::Merge,
+                        _ => return Err(decode("invalid sync mode")),
+                    },
+                })
+            } else {
+                None
+            },
         },
         DomainMessageKind::WsSnapshotBegin
         | DomainMessageKind::WsSnapshotBatch
-        | DomainMessageKind::WsSnapshotEnd => ServerMessage::InitialDataBatch {
+        | DomainMessageKind::WsSnapshotEnd => ServerFrame::InitialDataBatch {
             subscription_id: owned_utf8(slots.take(1)?)?,
             rows: rows_from_domain(slots.take(2)?)?,
             batch_control: batch_control_from_domain(slots.take(3)?)?,
         },
-        DomainMessageKind::WsChanges => ServerMessage::Change {
+        DomainMessageKind::WsChanges => ServerFrame::Change {
             subscription_id: owned_utf8(slots.take(1)?)?,
             change_type: change_type_from_name(&owned_utf8(slots.take(2)?)?)?,
             rows: optional_rows(&mut slots, 3)?,
             old_values: optional_rows(&mut slots, 4)?,
         },
-        DomainMessageKind::WsError => ServerMessage::Error {
+        DomainMessageKind::WsError => ServerFrame::Error {
             subscription_id: owned_utf8(slots.take(1)?)?,
             code: owned_utf8(slots.take(2)?)?,
             message: owned_utf8(slots.take(3)?)?,
@@ -320,10 +371,16 @@ fn decode_frame(bytes: &[u8]) -> Result<crate::DomainFrame> {
     )
 }
 
-fn subscription_to_domain(subscription: &SubscriptionRequest) -> Result<DomainValue> {
+fn subscription_to_domain(
+    subscription: &SubscriptionRequest,
+    sync_token: Option<&str>,
+) -> Result<DomainValue> {
     let mut fields = vec![(1, utf8(&subscription.id)), (2, utf8(&subscription.sql))];
     if let Some(options) = &subscription.options {
         fields.push((3, options_to_domain(options)?));
+    }
+    if let Some(token) = sync_token {
+        fields.push((4, utf8(token)));
     }
     Ok(composite(fields))
 }
@@ -579,7 +636,9 @@ fn rows_to_domain(rows: &[HashMap<String, KalamCellValue>]) -> Result<DomainValu
     Ok(DomainValue::Array(encoded))
 }
 
-fn rows_from_domain(value: &DomainValue) -> Result<Vec<HashMap<String, KalamCellValue>>> {
+fn rows_from_domain<Cell: From<serde_json::Value>>(
+    value: &DomainValue,
+) -> Result<Vec<HashMap<String, Cell>>> {
     let DomainValue::Array(rows) = value else {
         return Err(decode("rows must be an array"));
     };
@@ -592,7 +651,7 @@ fn rows_from_domain(value: &DomainValue) -> Result<Vec<HashMap<String, KalamCell
             for field in fields {
                 let mut slots = Slots::parse(field)?;
                 let name = owned_utf8(slots.take(1)?)?;
-                let cell = cell_from_domain(slots.take(2)?)?;
+                let cell = Cell::from(domain_to_json(slots.take(2)?)?);
                 slots.finish()?;
                 match decoded.entry(name) {
                     Entry::Vacant(entry) => {
@@ -608,10 +667,10 @@ fn rows_from_domain(value: &DomainValue) -> Result<Vec<HashMap<String, KalamCell
         .collect()
 }
 
-fn optional_rows(
+fn optional_rows<Cell: From<serde_json::Value>>(
     slots: &mut Slots<'_>,
     slot: u16,
-) -> Result<Option<Vec<HashMap<String, KalamCellValue>>>> {
+) -> Result<Option<Vec<HashMap<String, Cell>>>> {
     match slots.optional(slot) {
         Some(value) => Ok(Some(rows_from_domain(value)?)),
         None => Ok(None),
@@ -656,10 +715,6 @@ fn json_to_domain(value: &serde_json::Value) -> Result<DomainValue> {
             Ok(composite(vec![(1, utf8("object")), (2, DomainValue::Array(pairs))]))
         },
     }
-}
-
-fn cell_from_domain(value: &DomainValue) -> Result<KalamCellValue> {
-    Ok(KalamCellValue::from_json(domain_to_json(value)?))
 }
 
 fn domain_to_json(value: &DomainValue) -> Result<serde_json::Value> {
@@ -987,6 +1042,52 @@ mod tests {
         }
         let error = decode_client_message(&[0x82, 0xa4]).expect_err("msgpack");
         assert!(matches!(error, SerializationError::UnsupportedFormat(_)));
+    }
+
+    #[test]
+    fn sync_roundtrips_both_codecs_without_changing_ordinary_frames() {
+        let subscription = SubscriptionRequest {
+            id: "notes".into(),
+            sql: "SELECT * FROM app.notes".into(),
+            options: Some(SubscriptionOptions::new().with_from(version())),
+        };
+        for token in [None, Some("previous".to_owned())] {
+            let request = ClientMessage::Sync {
+                subscription: subscription.clone(),
+                sync_token: token,
+            };
+            let bytes = encode_client_message(&request).unwrap();
+            assert_eq!(decode_frame(&bytes).unwrap().kind, DomainMessageKind::WsSync);
+            assert_eq!(decode_client_message(&bytes).unwrap(), request);
+            let json = serde_json::to_value(&request).unwrap();
+            assert_eq!(json["type"], "sync");
+            assert_eq!(serde_json::from_value::<ClientMessage>(json).unwrap(), request);
+        }
+        for mode in [None, Some(SyncMode::Replace), Some(SyncMode::Merge)] {
+            let ack = ServerMessage::SubscriptionAck {
+                subscription_id: subscription.id.clone(),
+                total_rows: 0,
+                batch_control: BatchControl::first(true),
+                schema: Vec::new(),
+                sync: mode.map(|sync_mode| SyncAck {
+                    sync_token: "receipt".into(),
+                    sync_mode,
+                }),
+            };
+            let bytes = encode_server_message(&ack).unwrap();
+            let kind = if mode.is_some() {
+                DomainMessageKind::WsSyncAck
+            } else {
+                DomainMessageKind::WsAck
+            };
+            assert_eq!(decode_frame(&bytes).unwrap().kind, kind);
+            assert_eq!(decode_server_message(&bytes).unwrap(), ack);
+            let json = serde_json::to_value(&ack).unwrap();
+            assert_eq!(json["type"], "subscription_ack");
+            assert_eq!(json.get("sync_token").is_some(), mode.is_some());
+            assert_eq!(json.get("sync_mode").is_some(), mode.is_some());
+            assert_eq!(serde_json::from_value::<ServerMessage>(json).unwrap(), ack);
+        }
     }
 
     #[test]

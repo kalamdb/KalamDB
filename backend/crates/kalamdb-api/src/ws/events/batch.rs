@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use actix_ws::Session;
-use kalamdb_commons::{ids::VersionId, websocket::BatchControl, WebSocketMessage};
+use kalamdb_commons::{ids::VersionId, websocket::BatchControl, ServerMessage};
 use kalamdb_core::providers::arrow_json_conversion::row_into_json_map;
 use kalamdb_live::{InitialDataResult, LiveQueryManager, SharedConnectionState};
 use kalamdb_observability::record_subscription_delivery;
@@ -118,7 +118,11 @@ pub(super) async fn deliver_page(
         }
         let count = rows.len() as u64;
         let bytes = estimate_rows_payload_bytes(&rows);
-        let message = WebSocketMessage::initial_data_batch(id.to_owned(), rows, control);
+        let message = ServerMessage::InitialDataBatch {
+            subscription_id: id.to_owned(),
+            rows,
+            batch_control: control,
+        };
         send_message(session, &message, serialization, compress)
             .await
             .map_err(|_| "Failed to deliver subscription batch".to_string())?;

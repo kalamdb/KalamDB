@@ -15,6 +15,7 @@ import 'models/kalam_sync_state.dart';
 import 'store/kalam_sync_store.dart';
 import 'sync/kalam_batch_applier.dart';
 import 'sync/kalam_consume_context.dart';
+import 'sync/kalam_consumer_stream.dart';
 import 'sync/kalam_event_consumer.dart';
 import 'sync/kalam_sync_coordinator.dart';
 import 'sync/kalam_sync_subscription.dart';
@@ -25,12 +26,10 @@ import 'transport/kalam_remote_batch.dart';
 import 'transport/kalam_sync_transport.dart';
 
 typedef KalamTransportFactory = Future<KalamSyncTransport> Function();
-typedef KalamDatabaseConstructor = GeneratedDatabase Function(
-  QueryExecutor executor,
-);
-typedef KalamExecutorOpener = Future<QueryExecutor> Function(
-  KalamAccountIdentity identity,
-);
+typedef KalamDatabaseConstructor =
+    GeneratedDatabase Function(QueryExecutor executor);
+typedef KalamExecutorOpener =
+    Future<QueryExecutor> Function(KalamAccountIdentity identity);
 
 /// Selects how a bounded catch-up gets its initial data.
 enum KalamCatchUpMode {
@@ -118,8 +117,9 @@ final class Kalam {
     }
   }
 
-  /// Bounded catch-up for headless isolates using the same live query as
-  /// foreground subscribe (`from:` + `batchSize`), then disconnects.
+  /// Bounded catch-up for headless isolates. A result projection publishes
+  /// only on ready. If it exceeds [rowLimit], retry with a larger budget
+  /// or use a foreground subscription. Event consumers use [mode].
   static Future<KalamCatchUpResult> catchUp({
     required String url,
     required String subject,
@@ -205,7 +205,8 @@ final class Kalam {
         // a fair share for each remaining consumer without opening a socket
         // or buffering a stream per consumer.
         final slots = pendingConsumers.length - index;
-        final deadline = elapsed +
+        final deadline =
+            elapsed +
             Duration(microseconds: max(1, remaining.inMicroseconds ~/ slots));
         final result = await _catchUpConsumer(
           accountKey: identity.accountKey,
@@ -307,6 +308,7 @@ final class Kalam {
     KalamRowWatch<T>? watchLocal,
     KalamRowUpsert<T>? upsertLocal,
     KalamRowDelete? deleteLocal,
+    Future<void> Function()? clearLocal,
   }) {
     return KalamTableBinding(
       spec: spec,
@@ -315,6 +317,7 @@ final class Kalam {
       watchLocal: watchLocal,
       upsertLocal: upsertLocal,
       deleteLocal: deleteLocal,
+      clearLocal: clearLocal,
     );
   }
 
@@ -436,10 +439,12 @@ Future<_CatchUpConsumerResult> _catchUpConsumer({
   }
 
   final batchSize = min(consumer.batchSize ?? rowLimit, rowLimit);
-  bool isComplete(KalamRemoteBatch batch) => switch (mode) {
-    KalamCatchUpMode.replay => batch.replayComplete,
-    KalamCatchUpMode.snapshot => batch.snapshotComplete,
-  };
+  bool isComplete(KalamRemoteBatch batch) => batch.result != null
+      ? batch.snapshotComplete
+      : switch (mode) {
+          KalamCatchUpMode.replay => batch.replayComplete,
+          KalamCatchUpMode.snapshot => batch.snapshotComplete,
+        };
   if (batchSize <= 0) throw ArgumentError.value(batchSize, 'batchSize');
   var applied = 0;
   var hasMore = false;
@@ -460,21 +465,29 @@ Future<_CatchUpConsumerResult> _catchUpConsumer({
     if (!done.isCompleted) done.complete();
   }
 
-  subscription = transport
-      .subscribe(
-        sql: consumer.sql,
-        subscriptionId: consumer.id,
-        from: mode == KalamCatchUpMode.snapshot ? null : checkpoint?.seq,
+  subscription =
+      openConsumerStream(
+        transport: transport,
+        store: store,
+        accountKey: accountKey,
+        consumer: consumer,
+        checkpoint: checkpoint,
         batchSize: batchSize,
-        params: consumer.params,
-      )
-      .listen(
+        snapshot: mode == KalamCatchUpMode.snapshot,
+      ).listen(
         (batch) async {
           if (stopped) return;
           subscription.pause();
           final work = Completer<void>();
           inFlight = work;
           try {
+            final result = batch.result;
+            if (result != null &&
+                result.stage.received + result.page.rows.length > rowLimit) {
+              hasMore = true;
+              await stop();
+              return;
+            }
             applied += await applyKalamBatch(
               accountKey: accountKey,
               store: store,
@@ -493,7 +506,7 @@ Future<_CatchUpConsumerResult> _catchUpConsumer({
               await stop();
               return;
             }
-            if (applied >= rowLimit) {
+            if ((result?.stage.received ?? applied) >= rowLimit) {
               hasMore = true;
               await stop();
               return;

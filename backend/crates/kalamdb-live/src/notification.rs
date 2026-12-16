@@ -289,22 +289,19 @@ fn visible_change<'a>(
             match (row_is_visible(handle, old_row), row_is_visible(handle, new_row)) {
                 (false, false) => None,
                 (false, true) => Some((VisibleChange::Insert, new_row, None)),
-                // A write can replace an unread hot row while its page is in
-                // flight. A sync client needs a complete upsert, not a delta
-                // against a baseline it may never have seen.
-                (true, true) if handle.runtime_metadata.storage_sync => {
-                    Some((VisibleChange::Insert, new_row, None))
-                },
-                (true, true) => Some((VisibleChange::Update, new_row, Some(old_row))),
+                (true, true) => Some((wire_change(handle, change_type), new_row, Some(old_row))),
                 (true, false) => Some((VisibleChange::Revoke, new_row, Some(old_row))),
             }
         },
     }
 }
 
-fn as_visible_change(change_type: &ChangeType) -> VisibleChange {
+/// A sync can miss the previous row if a write replaces it while its page is
+/// in flight. Deliver a complete upsert for that update, even on the fast path.
+fn wire_change(handle: &SubscriptionHandle, change_type: &ChangeType) -> VisibleChange {
     match change_type {
         ChangeType::Insert => VisibleChange::Insert,
+        ChangeType::Update if handle.runtime_metadata.storage_sync => VisibleChange::Insert,
         ChangeType::Update => VisibleChange::Update,
         ChangeType::Delete => VisibleChange::Delete,
     }
@@ -712,19 +709,17 @@ fn dispatch_chunk(
     seq_value: Option<VersionId>,
     delivery_timestamp_ms: u64,
 ) -> Result<usize, LiveError> {
+    let Some(first) = handles.first() else {
+        return Ok(0);
+    };
+    let common = wire_change(first, change_type);
     if handles.iter().all(|handle| {
-        !handle.runtime_metadata.storage_sync
+        wire_change(handle, change_type) == common
             && handle.authorization.is_none()
             && handle.filter_expr.is_none()
             && handle.projections.is_none()
     }) {
-        let payload = Arc::new(build_shared_payload(
-            as_visible_change(change_type),
-            new_row,
-            old_row,
-            pk_columns,
-            &None,
-        )?);
+        let payload = Arc::new(build_shared_payload(common, new_row, old_row, pk_columns, &None)?);
         let mut count = 0usize;
 
         for handle in handles {
@@ -990,6 +985,33 @@ mod tests {
                 1,
             )),
         }
+    }
+
+    #[test]
+    fn mixed_subscriptions_share_inserts_and_keep_distinct_update_shapes() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let flow = Arc::new(SubscriptionFlowControl::new());
+        flow.mark_initial_complete();
+        let ordinary = make_shared_handle("events", tx.clone(), Arc::clone(&flow), None, None);
+        let mut sync = make_shared_handle("sync", tx, flow, None, None);
+        Arc::get_mut(&mut sync.runtime_metadata).unwrap().storage_sync = true;
+
+        let old = make_row(7, "original", 9);
+        let new = make_row(7, "edited", 11);
+        let keys = vec!["id".to_owned()];
+        let handles = vec![sync.clone(), ordinary];
+        dispatch_chunk(handles.clone(), &old, None, &ChangeType::Insert, &keys, None, 0).unwrap();
+        let a = rx.try_recv().unwrap();
+        let b = rx.try_recv().unwrap();
+        assert!(Arc::ptr_eq(&a.payload, &b.payload));
+
+        dispatch_chunk(handles, &new, Some(&old), &ChangeType::Update, &keys, None, 0).unwrap();
+        let upsert = rx.try_recv().unwrap();
+        let delta = rx.try_recv().unwrap();
+        assert_eq!(upsert.payload.change_type, ChangeType::Insert);
+        assert!(upsert.payload.old_values.is_none());
+        assert_eq!(delta.payload.change_type, ChangeType::Update);
+        assert!(delta.payload.old_values.is_some());
     }
 
     #[test]
