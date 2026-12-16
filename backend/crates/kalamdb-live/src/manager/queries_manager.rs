@@ -221,7 +221,7 @@ impl LiveQueryManager {
         self.register_with_load(connection_state, request, initial_data_options, None).await
     }
 
-    /// Reconcile a device's last committed result against current authorized
+    /// Page a device's live query result from current authorized
     /// storage. This mode never looks up or populates the event replay cache.
     pub async fn register_storage_sync(
         &self,
@@ -566,8 +566,7 @@ impl LiveQueryManager {
         }
 
         // The SQL reader applies the authenticated role and RLS to each
-        // storage page. Reject a changed binding even
-        // when the page has no rows on which to run a visibility predicate.
+        // storage page. Reject a changed binding even on an empty page.
         let validate = || -> Result<(), LiveError> {
             let current = self.schema_lookup.get_table_definition(table_id).ok_or_else(stale)?;
             if current.table_type != sync.table.table_type
@@ -937,6 +936,10 @@ mod tests {
         let mut other = receipt("other");
         other.user = UserId::new("other");
         assert!(!log.begin_sync(None, &table, Some("first"), Some(from), other));
+        for device in 0..16 {
+            let hint = receipt(&format!("device-{device}"));
+            assert!(!log.begin_sync(None, &table, None, None, hint));
+        }
         assert!(log.begin_sync(None, &table, Some("first"), Some(from), receipt("next")));
         let delete = ChangeNotification::delete_soft(table.clone(), row(100_011));
         log.record(None, &table, Arc::new(delete));

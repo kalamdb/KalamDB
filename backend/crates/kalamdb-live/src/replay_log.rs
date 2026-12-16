@@ -31,6 +31,9 @@ const MAX_EVENTS_PER_SCOPE: usize = 16_384;
 /// Table scopes that keep a resume log. Idle scopes are evicted first.
 const MAX_SCOPES: usize = 64;
 
+/// One budget across tables and devices. Eviction only costs a fresh snapshot.
+const MAX_SYNC_RECEIPTS: usize = 1024;
+
 /// Bound the allocations made for a replay delivery, even for a large request.
 const MAX_REPLAY_PAGE_EVENTS: usize = 128;
 const MAX_REPLAY_PAGE_BYTES: usize = 2 * 1024 * 1024;
@@ -219,7 +222,8 @@ impl ScopeLog {
 }
 
 struct ReplayState {
-    receipts: HashMap<ScopeKey, VecDeque<SyncReceipt>>,
+    receipts: HashMap<ScopeKey, HashMap<String, SyncReceipt>>,
+    receipt_order: VecDeque<(ScopeKey, String)>,
     scopes: HashMap<ScopeKey, ScopeLog>,
     lru: VecDeque<ScopeKey>,
 }
@@ -228,6 +232,7 @@ impl ReplayState {
     fn new() -> Self {
         Self {
             receipts: HashMap::new(),
+            receipt_order: VecDeque::new(),
             scopes: HashMap::new(),
             lru: VecDeque::new(),
         }
@@ -300,25 +305,31 @@ impl ReplayLog {
         from: Option<VersionId>,
         receipt: SyncReceipt,
     ) -> bool {
-        let key = ScopeKey { user_id: user_id.cloned(), table_id: table_id.clone() };
+        let key = ScopeKey {
+            user_id: user_id.cloned(),
+            table_id: table_id.clone(),
+        };
         let prior = {
             let mut inner = self.inner.lock();
-            if inner.receipts.len() >= 256 && !inner.receipts.contains_key(&key) {
-                if let Some(victim) = inner.receipts.keys().next().cloned() {
-                    inner.receipts.remove(&victim);
+            let prior = previous_token
+                .and_then(|token| inner.receipts.get(&key)?.get(token))
+                .filter(|r| r.checkpoint.is_some() && r.checkpoint == from && r.matches(&receipt))
+                .map(|r| r.authorization.clone());
+
+            // Invalidations can remove a receipt ahead of its FIFO entry.
+            // Never scan other users' checkpoints on the insert path.
+            if inner.receipt_order.len() >= MAX_SYNC_RECEIPTS {
+                if let Some((scope, token)) = inner.receipt_order.pop_front() {
+                    if let Some(entries) = inner.receipts.get_mut(&scope) {
+                        entries.remove(&token);
+                        if entries.is_empty() {
+                            inner.receipts.remove(&scope);
+                        }
+                    }
                 }
             }
-            let entries = inner.receipts.entry(key).or_default();
-            let prior = entries.iter().find(|r| {
-                Some(r.token.as_str()) == previous_token
-                    && r.checkpoint.is_some()
-                    && r.checkpoint == from
-                    && r.matches(&receipt)
-            }).map(|r| r.authorization.clone());
-            if entries.len() >= 4 {
-                entries.pop_front();
-            }
-            entries.push_back(receipt);
+            inner.receipt_order.push_back((key.clone(), receipt.token.clone()));
+            inner.receipts.entry(key).or_default().insert(receipt.token.clone(), receipt);
             prior
         };
         prior.is_some_and(|auth| auth.is_none_or(|binding| binding.is_current()))
@@ -333,10 +344,13 @@ impl ReplayLog {
         token: &str,
         checkpoint: Option<VersionId>,
     ) {
-        let key = ScopeKey { user_id: user_id.cloned(), table_id: table_id.clone() };
+        let key = ScopeKey {
+            user_id: user_id.cloned(),
+            table_id: table_id.clone(),
+        };
         let mut inner = self.inner.lock();
         if let Some(entries) = inner.receipts.get_mut(&key) {
-            if let Some(entry) = entries.iter_mut().find(|entry| entry.token == token) {
+            if let Some(entry) = entries.get_mut(token) {
                 entry.checkpoint = checkpoint;
             }
         }
@@ -348,15 +362,23 @@ impl ReplayLog {
         table_id: &TableId,
         token: &str,
     ) -> bool {
-        self.inner.lock().receipts.get(&ScopeKey {
+        let key = ScopeKey {
             user_id: user_id.cloned(),
             table_id: table_id.clone(),
-        }).is_some_and(|entries| entries.iter().any(|entry| entry.token == token))
+        };
+        self.inner
+            .lock()
+            .receipts
+            .get(&key)
+            .is_some_and(|entries| entries.contains_key(token))
     }
 
     pub(crate) fn tracking(&self, user_id: Option<&UserId>, table_id: &TableId) -> bool {
         let inner = self.inner.lock();
-        let key = ScopeKey { user_id: user_id.cloned(), table_id: table_id.clone() };
+        let key = ScopeKey {
+            user_id: user_id.cloned(),
+            table_id: table_id.clone(),
+        };
         inner.scopes.contains_key(&key) || inner.receipts.contains_key(&key)
     }
 
@@ -407,7 +429,7 @@ impl ReplayLog {
             inner.receipts.remove(&key);
         } else if notification.change_type == ChangeType::Update || notification.old_data.is_some() {
             if let Some(entries) = inner.receipts.get_mut(&key) {
-                entries.retain(|r| !r.filtered && r.authorization.is_none());
+                entries.retain(|_, r| !r.filtered && r.authorization.is_none());
                 if entries.is_empty() {
                     inner.receipts.remove(&key);
                 }

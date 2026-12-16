@@ -1,5 +1,6 @@
 // node backend/tests/chat_sync/check.mjs <kalamdb-server> --storage-sync
 import assert from 'node:assert/strict';
+import { readdirSync } from 'node:fs';
 import { connect, sql, thread, waitFor } from './fixture.mjs';
 import { beginSync, stagePage } from './sync-state.mjs';
 
@@ -34,12 +35,17 @@ async function sync(client, id, query, saved, batchSize, onFirst) {
   }
 }
 
-export async function checkStorageSync({ restart }) {
+export async function checkStorageSync({ restart, scratch }) {
   const first = await connect('alice');
   const bob = await connect('bob');
   const insert = (values) => sql(
     'INSERT INTO masky.shared_messages (message_id, conversation_id, body, message_revision) VALUES ' + values);
   await insert("('edited','group1','original',1),('gone','group1','remove',1),('moved','group1','move',1)");
+  // Leave the original values in Parquet, then overwrite/delete them in hot storage.
+  await sql('STORAGE FLUSH TABLE masky.shared_messages');
+  await waitFor(() => readdirSync(scratch, { recursive: true }).some(path =>
+    path.includes('masky') && path.includes('shared_messages') && path.endsWith('.parquet')),
+    'cold shared_messages parquet', 60000);
   const saved = await sync(first, 'before', thread, null, 2);
   const priorBob = await sync(bob, 'before', thread, null, 2);
   assert.equal(saved.rows.size, 4);
@@ -66,7 +72,18 @@ export async function checkStorageSync({ restart }) {
   assert.equal(replaced.rows.get('edited').body, 'final');
   assert.ok(!replaced.rows.has('gone') && !replaced.rows.has('moved'));
   afterDelete.socket.close();
+  const member = await connect('bob');
+  const beforeRevoke = await sync(member, 'member', thread, priorBob, 2);
+  assert.equal(beforeRevoke.rows.size, 3);
+  member.socket.close();
+  await waitFor(() => member.socket.readyState === WebSocket.CLOSED, 'member offline');
   await sql("DELETE FROM masky.shared_conversation_users WHERE conversation_id='group1' AND user_id='bob'");
+  // No message write or server restart can mask a missed RLS-only invalidation here.
+  const removed = await connect('bob');
+  const noAccess = await sync(removed, 'no-access', thread, beforeRevoke, 2);
+  assert.equal(noAccess.mode, 'replace');
+  assert.equal(noAccess.rows.size, 0);
+  removed.socket.close();
   await insert("('private','other','hidden',1),('outside','direct','outside',1)");
   // Establish a checkpoint under the current policy generation.
   const beforeBulk = await connect('alice');
