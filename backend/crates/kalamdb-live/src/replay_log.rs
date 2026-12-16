@@ -1,9 +1,8 @@
 //! Bounded per-scope change log for live-query resume.
 //!
 //! One log is shared by every subscriber of a user table or a shared table.
-//! It keeps the newest changes only. A resume cursor is replayable when every
-//! commit after that cursor is still in the log. Otherwise the caller must
-//! take a fresh snapshot.
+//! The cache retains recent changes. A second, constant-size watermark tracks
+//! the append-only suffix that can also be read from the table itself.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -19,7 +18,7 @@ use kalamdb_commons::{
     conversions::estimate_scalar_value_size,
     ids::{VersionDomain, VersionId},
     models::{rows::Row, TableId, UserId},
-    websocket::ChangeNotification,
+    websocket::{ChangeNotification, ChangeType},
 };
 use parking_lot::Mutex;
 
@@ -36,12 +35,68 @@ const MAX_RETAINED_SCOPE_BYTES: usize = 8 * 1024 * 1024;
 
 static NEXT_SCOPE_GENERATION: AtomicU64 = AtomicU64::new(1);
 
+/// Storage only needs the missing prefix. Resume from memory once caught up.
+pub(crate) struct InsertWindow {
+    pub(crate) generation: u64,
+    pub(crate) through: VersionId,
+    pub(crate) read_until: VersionId,
+    pub(crate) limit: usize,
+    pub(crate) domain: Option<VersionDomain>,
+}
+
 pub(crate) struct ReplayPage {
     pub(crate) generation: u64,
     pub(crate) through: VersionId,
     pub(crate) next_after: VersionId,
     pub(crate) has_more: bool,
     pub(crate) events: Vec<Arc<ChangeNotification>>,
+}
+
+impl ReplayPage {
+    /// Storage supplies up to one page plus a lookahead (reported by has_more).
+    /// Leave any byte-budget overflow for the next exclusive keyset read.
+    pub(crate) fn from_inserts(
+        table_id: &TableId,
+        window: &InsertWindow,
+        from: VersionId,
+        rows: Vec<Row>,
+        mut has_more: bool,
+    ) -> Option<Self> {
+        let through = window.through;
+        let generation = window.generation;
+        let mut events = Vec::with_capacity(rows.len());
+        let mut bytes = 0usize;
+        let mut next_after = from;
+        for row in rows {
+            let event = ChangeNotification::insert(table_id.clone(), row);
+            let version = version_of(&event)?;
+            if version <= next_after || version > window.read_until {
+                return None;
+            }
+            bytes = bytes.saturating_add(estimated_event_bytes(&event));
+            if !events.is_empty() && bytes > MAX_REPLAY_PAGE_BYTES {
+                has_more = true;
+                break;
+            }
+            events.push(Arc::new(event));
+            next_after = version;
+        }
+        if has_more && (events.is_empty() || next_after == window.read_until) {
+            return None;
+        }
+        // RLS may hide the tail or the entire range.
+        if !has_more {
+            next_after = window.read_until;
+            has_more = next_after < through;
+        }
+        Some(Self {
+            generation,
+            through,
+            next_after,
+            has_more,
+            events,
+        })
+    }
 }
 
 fn estimated_row_bytes(row: &Row) -> usize {
@@ -78,6 +133,9 @@ struct ScopeLog {
     /// Exclusive resume floor. A cursor `from` is covered when `from >= covered_from`
     /// and every later commit is still queued.
     covered_from: Option<VersionId>,
+    /// Exclusive lower bound of the continuously observed insert-only suffix.
+    /// Unlike covered_from, evicting a cached row does not advance this floor.
+    insert_floor: Option<VersionId>,
     /// Front of the log has been dropped, or an event arrived without a version.
     discarded: bool,
     /// Snapshot saw no row, so the first recorded version is a valid floor.
@@ -92,6 +150,7 @@ impl ScopeLog {
             retained_bytes: 0,
             domain: None,
             covered_from: None,
+            insert_floor: None,
             discarded: false,
             empty_snapshot: false,
             events: VecDeque::new(),
@@ -107,6 +166,7 @@ impl ScopeLog {
         // Never claim coverage of an earlier prefix we did not retain.
         if self.covered_from.is_none() {
             self.covered_from = Some(snapshot);
+            self.insert_floor = Some(self.insert_floor.map_or(snapshot, |v| v.max(snapshot)));
         }
     }
 
@@ -126,6 +186,7 @@ impl ScopeLog {
         self.retained_bytes = 0;
         self.generation = NEXT_SCOPE_GENERATION.fetch_add(1, Ordering::Relaxed);
         self.covered_from = None;
+        self.insert_floor = None;
         self.discarded = true;
         self.empty_snapshot = false;
     }
@@ -133,6 +194,7 @@ impl ScopeLog {
     fn push(&mut self, version: VersionId, notification: Arc<ChangeNotification>) {
         if self.covered_from.is_none() && self.empty_snapshot && !self.discarded {
             self.covered_from = Some(version);
+            self.insert_floor = Some(version);
         }
         // A decreasing version invalidates the ordered replay prefix.
         if self.events.back().is_some_and(|last| last.version >= version) {
@@ -143,6 +205,13 @@ impl ScopeLog {
         if estimated_bytes > MAX_RETAINED_SCOPE_BYTES {
             self.invalidate();
             return;
+        }
+        // An edit can erase an earlier version from a current-row scan, even
+        // if the edit is newer than the fence of a replay already in flight.
+        if !matches!(notification.change_type, ChangeType::Insert)
+            || notification.old_data.is_some()
+        {
+            self.insert_floor = Some(self.insert_floor.map_or(version, |floor| floor.max(version)));
         }
         self.retained_bytes = self.retained_bytes.saturating_add(estimated_bytes);
         self.events.push_back(ReplayEvent {
@@ -379,6 +448,41 @@ impl ReplayLog {
             .page_after(from, through, limit)
     }
 
+    /// Only valid for an uninterrupted scope. Never infer coverage from the
+    /// presence of a row in storage or from a cursor supplied by the client.
+    pub(crate) fn insert_window(
+        &self,
+        user_id: Option<&UserId>,
+        table_id: &TableId,
+        from: VersionId,
+        through: Option<VersionId>,
+    ) -> Option<InsertWindow> {
+        let inner = self.inner.lock();
+        let scope = inner.scopes.get(&ScopeKey {
+            user_id: user_id.cloned(),
+            table_id: table_id.clone(),
+        })?;
+        // A mutation can arrive during the initial snapshot. Do not enable
+        // storage reads until this scope actually has a snapshot boundary.
+        let floor = scope.covered_from?;
+        let latest = scope.events.back()?.version;
+        let through = through.unwrap_or(latest);
+        let read_until = floor.min(through);
+        if from < scope.insert_floor? || from >= read_until || through > latest {
+            return None;
+        }
+        // Estimate a suitable SQL limit for wide rows. The page builder
+        // enforces the actual delivery budget even if older rows are wider.
+        let mean = scope.retained_bytes / scope.events.len();
+        Some(InsertWindow {
+            generation: scope.generation,
+            through,
+            read_until,
+            limit: (MAX_REPLAY_PAGE_BYTES / mean.max(1)).clamp(1, MAX_REPLAY_PAGE_EVENTS),
+            domain: scope.domain.clone(),
+        })
+    }
+
     pub(crate) fn changes_after(
         &self,
         user_id: Option<&UserId>,
@@ -579,6 +683,105 @@ mod tests {
     }
 
     #[test]
+    fn insert_replay_crosses_cache_capacity_and_returns_to_memory_in_order() {
+        let log = ReplayLog::new();
+        let table = table();
+        let start = VersionId::from(1);
+        let end = VersionId::from(50_001);
+        log.note_snapshot(None, &table, start);
+        for version in 2..=50_001 {
+            log.record(None, &table, change(version));
+        }
+        assert!(log.page_after(None, &table, start, None, 128).is_none());
+        let window = log.insert_window(None, &table, start, None).unwrap();
+        assert_eq!(window.through, end);
+        log.record(None, &table, change(50_002));
+        let mut cursor = start;
+        let mut storage_pages = 0;
+        let mut memory_pages = 0;
+        loop {
+            let page = if let Some(page) = log.page_after(None, &table, cursor, Some(end), 128) {
+                memory_pages += 1;
+                page
+            } else {
+                storage_pages += 1;
+                let range = log.insert_window(None, &table, cursor, Some(end)).unwrap();
+                assert_eq!(range.generation, window.generation);
+                assert_eq!(range.through, end);
+                // Model the scoped reader's exclusive version predicate and lookahead.
+                let last = (cursor.as_i64() + range.limit as i64).min(range.read_until.as_i64());
+                let rows = (cursor.as_i64() + 1..=last)
+                    .map(|id| change(id).row_data.clone())
+                    .collect();
+                let more = last < range.read_until.as_i64();
+                ReplayPage::from_inserts(&table, &range, cursor, rows, more).unwrap()
+            };
+            assert!(page.events.len() <= 128);
+            for event in &page.events {
+                cursor = VersionId::from(cursor.as_i64() + 1);
+                assert_eq!(version_of(event), Some(cursor));
+            }
+            assert_eq!(page.next_after, cursor);
+            if !page.has_more {
+                break;
+            }
+        }
+        assert_eq!(cursor, end);
+        assert!(storage_pages > 0 && memory_pages > 0);
+    }
+
+    #[test]
+    fn inserts_cannot_reconstruct_an_edit_or_delete_even_beyond_the_fence() {
+        let table = table();
+        for kind in [ChangeType::Update, ChangeType::Delete] {
+            let log = ReplayLog::new();
+            let from = VersionId::from(5);
+            log.note_snapshot(None, &table, from);
+            for id in 6..=16_400 {
+                log.record(None, &table, change(id));
+            }
+            let end = log.insert_window(None, &table, from, None).unwrap().through;
+            let mut event = change(16_401);
+            Arc::get_mut(&mut event).unwrap().change_type = kind;
+            log.record(None, &table, event);
+            assert!(log.insert_window(None, &table, from, Some(end)).is_none());
+            assert!(log.page_after(None, &table, end, None, 10).is_some());
+            for id in 16_402..=33_000 {
+                log.record(None, &table, change(id));
+            }
+            assert!(log.insert_window(None, &table, from, None).is_none());
+            assert!(log.insert_window(None, &table, VersionId::from(16_401), None).is_some());
+        }
+    }
+
+    #[test]
+    fn storage_pages_obey_byte_budget_and_reject_invalid_versions() {
+        let table = table();
+        let from = VersionId::from(1);
+        let end = VersionId::from(4);
+        let window = InsertWindow {
+            generation: 1,
+            through: end,
+            read_until: end,
+            limit: 128,
+            domain: None,
+        };
+        let page = |rows| ReplayPage::from_inserts(&table, &window, from, rows, false);
+        let mut wide = change(2).row_data.clone();
+        wide.values.insert(
+            "body".into(),
+            ScalarValue::Utf8(Some("x".repeat(MAX_REPLAY_PAGE_BYTES))),
+        );
+        let first = page(vec![wide, change(3).row_data.clone()]).unwrap();
+        assert!(first.has_more);
+        assert_eq!(first.next_after, VersionId::from(2));
+        assert!(page(vec![change(2).row_data.clone(), change(2).row_data.clone()]).is_none());
+        assert!(page(vec![change(1).row_data.clone()]).is_none());
+        assert!(page(vec![change(5).row_data.clone()]).is_none());
+        assert_eq!(page(vec![]).unwrap().next_after, end);
+    }
+
+    #[test]
     fn restrictive_snapshot_does_not_expand_history_coverage_backwards() {
         let log = ReplayLog::new();
         let table = table();
@@ -586,6 +789,8 @@ mod tests {
         log.note_snapshot(None, &table, floor);
         log.note_snapshot(None, &table, VersionId::from(10));
         assert!(log.page_after(None, &table, VersionId::from(50), None, 10).is_none());
+        log.record(None, &table, change(101));
+        assert!(log.insert_window(None, &table, VersionId::from(50), None).is_none());
         assert!(log.page_after(None, &table, floor, None, 10).is_some());
     }
 

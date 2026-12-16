@@ -18,7 +18,7 @@ use kalamdb_commons::{
     models::{ConnectionId, LiveQueryId, SchemaId, TableId, TableName, UserId},
     schemas::{SchemaField, TableDefinition},
     websocket::SubscriptionRequest,
-    NodeId, Role,
+    NodeId, Role, TableType,
 };
 use kalamdb_row_filter::{parse_where_clause, RowFilter};
 use kalamdb_sql::parser::query_parser::QueryParser;
@@ -32,6 +32,7 @@ use crate::{
     helpers::initial_data::{InitialDataFetcher, InitialDataOptions, InitialDataResult},
     manager::ConnectionsManager,
     models::{LiveRoute, SharedConnectionState, SubscriptionResult},
+    replay_log::ReplayPage,
     subscription::SubscriptionService,
     traits::{LiveApplyBarrier, LiveAuthorizationBinder, LiveSchemaLookup},
 };
@@ -345,16 +346,18 @@ impl LiveQueryManager {
                     if request.options.as_ref().and_then(|options| options.replay_pages)
                         == Some(true)
                     {
-                        return self.replay_page(
-                            connection_state,
-                            &live_id,
-                            &table_id,
-                            scope_user.as_ref(),
-                            from,
-                            None,
-                            None,
-                            batch_size,
-                        );
+                        return self
+                            .replay_page(
+                                connection_state,
+                                &live_id,
+                                &table_id,
+                                scope_user.as_ref(),
+                                from,
+                                None,
+                                None,
+                                batch_size,
+                            )
+                            .await;
                     }
                     return self.resume_from_replay(
                         connection_state,
@@ -502,7 +505,7 @@ impl LiveQueryManager {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn replay_page(
+    async fn replay_page(
         &self,
         connection_state: &SharedConnectionState,
         live_id: &LiveQueryId,
@@ -513,15 +516,53 @@ impl LiveQueryManager {
         generation: Option<u64>,
         batch_size: usize,
     ) -> Result<InitialDataResult, LiveError> {
-        let page = self
-            .registry
-            .replay()
-            .page_after(scope_user, table_id, from, through, batch_size)
-            .ok_or_else(|| {
-                LiveError::InvalidOperation(
-                    "stale resume cursor: complete-event history expired during replay".into(),
-                )
-            })?;
+        let log = self.registry.replay();
+        let expired = || {
+            LiveError::InvalidOperation(
+                "stale resume cursor: complete-event history expired during replay".into(),
+            )
+        };
+        let cached = log.page_after(scope_user, table_id, from, through, batch_size);
+        let page = if let Some(page) = cached {
+            page
+        } else {
+            // Only an observed insert-only suffix can be reconstructed from
+            // current rows. A cold scope or a lost edit/delete remains a gap.
+            let window = log
+                .insert_window(scope_user, table_id, from, through)
+                .ok_or_else(expired)?;
+            if generation.is_some_and(|expected| expected != window.generation) {
+                return Err(expired());
+            }
+            let table = self.schema_lookup.get_table_definition(table_id).ok_or_else(expired)?;
+            if !matches!(table.table_type, TableType::Shared | TableType::User)
+                || table.shared_version_domain() != window.domain
+            {
+                return Err(expired());
+            }
+            let role = connection_state.user_role().ok_or_else(expired)?;
+            let mut options = InitialDataOptions::batch(
+                Some(from),
+                Some(window.read_until),
+                batch_size.clamp(1, window.limit),
+            );
+            options.include_deleted = false;
+            // The existing scoped reader uses _version > from AND _version <= end
+            // ORDER BY _version ASC LIMIT n+1. Read complete rows for live RLS,
+            // predicate and projection evaluation below. No log lock spans I/O.
+            let result = self
+                .initial_data_fetcher
+                .fetch_initial_data(live_id, role, table_id, table.table_type, options, None, None)
+                .await?;
+            let current = log
+                .insert_window(scope_user, table_id, from, Some(window.through))
+                .ok_or_else(expired)?;
+            if current.generation != window.generation {
+                return Err(expired());
+            }
+            ReplayPage::from_inserts(table_id, &window, from, result.rows, result.has_more)
+                .ok_or_else(expired)?
+        };
         if generation.is_some_and(|expected| expected != page.generation) {
             return Err(LiveError::InvalidOperation(
                 "stale resume cursor: replay scope was replaced".into(),
@@ -534,13 +575,16 @@ impl LiveQueryManager {
         .ok_or_else(|| {
             LiveError::NotFound(format!("Subscription not found during replay: {}", live_id))
         })?;
+        if handle.authorization.as_ref().is_some_and(|auth| !auth.is_current()) {
+            return Err(expired());
+        }
+        let notifications = crate::notification::project_resume_page(&handle, &page.events)?;
         connection_state.set_replay_window(
             live_id.subscription_id(),
             page.generation,
             page.through,
             page.has_more.then_some(page.next_after),
         );
-        let notifications = crate::notification::project_resume_page(&handle, &page.events)?;
         Ok(InitialDataResult {
             replay_notifications: Some(notifications),
             rows: Vec::new(),
@@ -586,16 +630,18 @@ impl LiveQueryManager {
             } else {
                 Some(sub_state.live_id.user_id())
             };
-            return self.replay_page(
-                connection_state,
-                &sub_state.live_id,
-                &sub_state.table_id,
-                scope_user,
-                from,
-                Some(window.through),
-                Some(window.generation),
-                initial_load.batch_size,
-            );
+            return self
+                .replay_page(
+                    connection_state,
+                    &sub_state.live_id,
+                    &sub_state.table_id,
+                    scope_user,
+                    from,
+                    Some(window.through),
+                    Some(window.generation),
+                    initial_load.batch_size,
+                )
+                .await;
         }
 
         let user_role = connection_state.user_role().ok_or_else(|| {
