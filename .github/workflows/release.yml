@@ -2780,7 +2780,7 @@ jobs:
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Build and push Docker image candidate (linux/amd64)
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: docker/build/Dockerfile.prebuilt
@@ -2802,7 +2802,7 @@ jobs:
             ${{ steps.vars.outputs.docker_repo }}:${{ steps.vars.outputs.docker_validate_tag_amd64 }}
 
       - name: Build and push Docker image candidate (linux/arm64)
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: docker/build/Dockerfile.prebuilt
@@ -3073,7 +3073,7 @@ jobs:
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Build and push PG image candidate (amd64)
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: pg-ext-amd64
           file: pg/docker/Dockerfile.release-pg
