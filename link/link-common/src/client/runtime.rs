@@ -235,7 +235,9 @@ impl KalamLinkClient {
             .await
     }
 
-    pub(super) async fn ensure_connection(&self) -> Result<Arc<crate::connection::SharedConnection>> {
+    pub(super) async fn ensure_connection(
+        &self,
+    ) -> Result<Arc<crate::connection::SharedConnection>> {
         let _gate = self.connection_gate.lock().await;
         if let Some(conn) = self.connection.lock().await.as_ref().filter(|conn| conn.is_active()) {
             return Ok(Arc::clone(conn));
