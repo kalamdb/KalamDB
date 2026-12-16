@@ -19,9 +19,15 @@ export default function Header() {
         return;
       }
 
+      // The search box is hidden on narrow screens. Leave the browser shortcut alone there.
+      const search = searchRef.current;
+      if (!search || search.getClientRects().length === 0) {
+        return;
+      }
+
       event.preventDefault();
-      searchRef.current?.focus();
-      searchRef.current?.select();
+      search.focus();
+      search.select();
     }
 
     window.addEventListener("keydown", focusSearch);

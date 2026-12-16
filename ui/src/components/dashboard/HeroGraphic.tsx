@@ -19,7 +19,7 @@ const HERO_LINKS: HeroLink[] = [
   { name: "SQL", href: "/sql", icon: SquareTerminal, position: "left-[68px] top-[104px]" },
   { name: "Live updates", href: "/live-queries", icon: Radio, position: "left-[378px] top-[48px]" },
   { name: "Table changes", href: "/streaming/topics", icon: Share2, position: "left-[378px] top-[104px]" },
-  { name: "Save result", href: "/functions", icon: Braces, position: "left-[378px] top-[180px]" },
+  { name: "Functions", href: "/functions", icon: Braces, position: "left-[378px] top-[180px]" },
 ];
 
 interface Arrow {

@@ -25,6 +25,12 @@ vi.mock("@/store/apiSlice", () => ({
   useCheckStorageHealthMutation: () => mockCheckStorageHealthMutation(),
 }));
 
+vi.mock("@/components/ui/number-ticker", () => ({
+  NumberTicker: ({ value, decimalPlaces = 0 }: { value: number; decimalPlaces?: number }) => (
+    <span>{value.toFixed(decimalPlaces)}</span>
+  ),
+}));
+
 vi.mock("@/components/dashboard/MetricsChart", () => ({
   MetricsChart: ({ data, trailingPanel }: { data: unknown[]; trailingPanel?: React.ReactNode }) => (
     <>
@@ -49,6 +55,11 @@ vi.mock("@/components/dashboard/ClusterOverview", () => ({
     <div>Cluster overview {nodes.length}</div>
   ),
 }));
+
+/** The figure and its suffix are separate text nodes, so compare the whole value. */
+function heroMetricValue(label: string): string | null | undefined {
+  return screen.getByText(label).closest("[data-slot=hero-metric]")?.querySelector("p")?.textContent;
+}
 
 describe("Dashboard page", () => {
   beforeEach(() => {
@@ -201,8 +212,8 @@ describe("Dashboard page", () => {
       </MemoryRouter>,
     );
 
-    expect(screen.getByText("Dashboard")).toBeTruthy();
-    expect(screen.getByText("Welcome back, root")).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "KalamDB for AI Agents" })).toBeTruthy();
+    expect(screen.getByText(/^Welcome back, root\./)).toBeTruthy();
     expect(screen.getByText("1h 10m")).toBeTruthy();
     expect(screen.getByText("42")).toBeTruthy();
     expect(screen.getByText("9")).toBeTruthy();
@@ -215,10 +226,7 @@ describe("Dashboard page", () => {
     expect(within(connectionsPanel).getByText("7")).toBeTruthy();
     expect(screen.getByText("Peak Subscriptions")).toBeTruthy();
 
-    const connectionsTile = screen
-      .getByText("Active Connections")
-      .closest("[data-slot=card]") as HTMLElement;
-    expect(within(connectionsTile).getByText("/ 6")).toBeTruthy();
+    expect(heroMetricValue("Active Connections")).toBe("3/ 6");
     expect(screen.getByText("9.50")).toBeTruthy();
     const pubSubTitle = screen
       .getAllByText("Pub/Sub")
@@ -229,8 +237,8 @@ describe("Dashboard page", () => {
     expect(screen.getByText("Active Consumers")).toBeTruthy();
     expect(screen.getByText("8")).toBeTruthy();
     expect(screen.getByText("12")).toBeTruthy();
-    expect(screen.getByText("1.25 QPS")).toBeTruthy();
-    expect(screen.getByText("4.50 ms")).toBeTruthy();
+    expect(heroMetricValue("Throughput")).toBe("1.25 QPS");
+    expect(heroMetricValue("Avg Latency")).toBe("4.50 ms");
     expect(screen.getByText("Slow query widget 1")).toBeTruthy();
     expect(screen.getByText("Cluster overview 1")).toBeTruthy();
 

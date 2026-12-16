@@ -24,7 +24,12 @@ interface HeroMetricStripProps {
 }
 
 function DeltaBadge({ delta, goodWhen }: { delta: number; goodWhen: "up" | "down" }) {
-  const isUp = delta >= 0;
+  const label = Math.abs(delta).toFixed(Math.abs(delta) >= 10 ? 0 : 1);
+  if (Number(label) === 0) {
+    return null;
+  }
+
+  const isUp = delta > 0;
   const isGood = goodWhen === "up" ? isUp : !isUp;
   const Icon = isUp ? ArrowUp : ArrowDown;
 
@@ -35,7 +40,7 @@ function DeltaBadge({ delta, goodWhen }: { delta: number; goodWhen: "up" | "down
     >
       <Icon data-icon="inline-start" />
       {isUp ? "+" : "−"}
-      {Math.abs(delta).toFixed(Math.abs(delta) >= 10 ? 0 : 1)}%
+      {label}%
     </Badge>
   );
 }
@@ -44,7 +49,7 @@ export function HeroMetricStrip({ metrics, isLoading }: HeroMetricStripProps) {
   return (
     <div className="relative grid gap-px border-t bg-border/60 sm:grid-cols-2 xl:grid-cols-4">
       {metrics.map((metric) => (
-        <div key={metric.label} className="bg-[var(--kdb-strip)] px-5 py-3.5 lg:px-6">
+        <div key={metric.label} data-slot="hero-metric" className="bg-[var(--kdb-strip)] px-5 py-3.5 lg:px-6">
           <div className="flex items-center gap-1.5">
             <metric.icon className="size-3.5 shrink-0 text-[var(--kdb-accent-strong)]" />
             <span className="shrink-0 text-xs font-medium text-muted-foreground">{metric.label}</span>

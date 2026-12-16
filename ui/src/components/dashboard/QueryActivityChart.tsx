@@ -14,22 +14,14 @@ interface QueryActivityChartProps {
   className?: string;
 }
 
-const RATE_KEYS = [
-  "select_queries_per_second",
-  "insert_queries_per_second",
-  "update_queries_per_second",
-  "delete_queries_per_second",
-];
-
 function formatRate(value: number): string {
   return value.toLocaleString(undefined, { maximumFractionDigits: 2 });
 }
 
-export function totalQueryRate(sample: DashboardMetricSample): number {
-  return RATE_KEYS.reduce((total, key) => {
-    const value = Number(sample[key]);
-    return Number.isFinite(value) ? total + value : total;
-  }, 0);
+/** Counts every statement, DDL included, so the chart agrees with the Throughput tile. */
+export function queryRate(sample: DashboardMetricSample): number {
+  const value = Number(sample.queries_per_second);
+  return Number.isFinite(value) ? value : 0;
 }
 
 export function QueryActivityChart({ data, isLoading, className }: QueryActivityChartProps) {
@@ -37,7 +29,7 @@ export function QueryActivityChart({ data, isLoading, className }: QueryActivity
     () =>
       [...data]
         .sort((a, b) => a.sampled_at - b.sampled_at)
-        .map((sample) => ({ timestamp: sample.sampled_at, rate: totalQueryRate(sample) })),
+        .map((sample) => ({ timestamp: sample.sampled_at, rate: queryRate(sample) })),
     [data],
   );
   const timeLabels = useMemo(
