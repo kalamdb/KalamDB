@@ -44,7 +44,7 @@ impl SetSearchPathStatement {
                 continue;
             }
             let name = parse_search_path_entry(part)?;
-            schemas.push(SchemaId::new(name));
+            schemas.push(SchemaId::try_from_raw(name).map_err(|e| e.to_string())?);
         }
         if schemas.is_empty() {
             return Err("SET search_path requires at least one schema".to_string());

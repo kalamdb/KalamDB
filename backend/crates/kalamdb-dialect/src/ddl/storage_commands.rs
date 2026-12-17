@@ -124,7 +124,7 @@ impl CreateStorageStatement {
         let user_tables_template = optional("USER_TABLES_TEMPLATE")?.unwrap_or_default();
 
         Ok(CreateStorageStatement {
-            storage_id: StorageId::new(storage_id),
+            storage_id: StorageId::try_new(storage_id).map_err(|e| e.to_string())?,
             storage_type: StorageType::from(storage_type.as_str()),
             storage_name,
             description,

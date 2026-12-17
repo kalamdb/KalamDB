@@ -64,20 +64,19 @@ impl DescribeTableStatement {
 
     /// Parse `<table> [HISTORY]` starting at token `from`.
     fn parse_table(tokens: &SqlTokens<'_>, from: usize) -> DdlResult<Self> {
-        let history = tokens
-            .find("HISTORY", from + 1)
-            .filter(|clause| clause.end == tokens.len())
-            .map(|clause| clause.start);
-        let table_ref = tokens.text(from..history.unwrap_or(tokens.len()));
-        if table_ref.is_empty() {
-            return Err("Expected table name after DESCRIBE".to_string());
+        let (table_ref, end) = tokens
+            .object_name(from)
+            .ok_or_else(|| "Expected table name after DESCRIBE".to_string())?;
+        let show_history = end < tokens.len();
+        if show_history && tokens.match_phrase("HISTORY", end) != Some(tokens.len()) {
+            return Err(format!("Unexpected text after table name: {}", tokens.text_from(end)));
         }
 
-        let (namespace, table) = parse_table_reference(table_ref)?;
+        let (namespace, table) = parse_table_reference(&table_ref)?;
         Ok(Self {
             namespace_id: namespace.map(|ns| SchemaId::new(&ns)),
             table_name: TableName::new(&table),
-            show_history: history.is_some(),
+            show_history,
         })
     }
 }

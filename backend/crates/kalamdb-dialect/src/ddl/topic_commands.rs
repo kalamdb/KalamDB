@@ -203,7 +203,7 @@ pub fn parse_create_topic(sql: &str) -> Result<CreateTopicStatement, String> {
             .ok_or_else(|| "Expected IF NOT EXISTS after CREATE TOPIC".to_string())?;
     }
     let (topic_name, clauses) = tokens
-        .word(name_at)
+        .object_name(name_at)
         .ok_or_else(|| "Topic name required after CREATE TOPIC".to_string())?;
 
     // Optional: PARTITIONS <count>
@@ -220,7 +220,7 @@ pub fn parse_create_topic(sql: &str) -> Result<CreateTopicStatement, String> {
     };
 
     Ok(CreateTopicStatement {
-        topic_name: topic_name.to_string(),
+        topic_name,
         if_not_exists,
         partitions,
         retention_seconds,
@@ -314,9 +314,9 @@ pub fn parse_alter_topic_add_source(sql: &str) -> Result<AddTopicSourceStatement
         .find("ADD SOURCE", clauses)
         .ok_or_else(|| "Expected ADD SOURCE".to_string())?;
     let (table_str, after_table) = tokens
-        .word(source.end)
+        .object_name(source.end)
         .ok_or_else(|| "Missing value after SOURCE".to_string())?;
-    let (table_id, table_name_qualified) = parse_table_id(table_str)?;
+    let (table_id, table_name_qualified) = parse_table_id(&table_str)?;
 
     let on = tokens
         .find("ON", after_table)
@@ -444,10 +444,7 @@ pub fn parse_reset_consumer_group(sql: &str) -> Result<ResetConsumerGroupStateme
 
 /// Topic name at `at` and the position after it.
 fn parse_topic_name(tokens: &SqlTokens<'_>, at: usize) -> Result<(String, usize), String> {
-    tokens
-        .word(at)
-        .map(|(name, end)| (name.to_string(), end))
-        .ok_or_else(|| "Expected topic name".to_string())
+    tokens.object_name(at).ok_or_else(|| "Expected topic name".to_string())
 }
 
 /// Topic name after ALTER TOPIC and the position after it.
@@ -571,23 +568,31 @@ fn parse_nullable_i64(value: &str) -> Result<Option<i64>, String> {
     Ok(Some(parsed))
 }
 
-/// Parse `payload = <mode>` from the options after WITH.
+/// Parse `(payload = <mode>)` after WITH.
 fn parse_payload_mode(tokens: &SqlTokens<'_>, from: usize) -> Result<PayloadMode, String> {
-    let payload = (from..tokens.len())
-        .find(|at| {
-            matches!(tokens.token(*at), Some(Token::Word(word))
-                if word.value.eq_ignore_ascii_case("payload"))
-        })
-        .ok_or_else(|| "Expected 'payload' parameter in WITH clause".to_string())?;
-    if tokens.token(payload + 1) != Some(&Token::Eq) {
+    if tokens.token(from) != Some(&Token::LParen) {
+        return Err("WITH clause must be parenthesized".to_string());
+    }
+    let is_payload = matches!(tokens.token(from + 1), Some(Token::Word(word))
+        if word.value.eq_ignore_ascii_case("payload"));
+    if !is_payload {
+        return Err("Expected 'payload' parameter in WITH clause".to_string());
+    }
+    if tokens.token(from + 2) != Some(&Token::Eq) {
         return Err("Expected '=' after 'payload'".to_string());
     }
 
-    let mode = match tokens.token(payload + 2) {
+    let mode = match tokens.token(from + 3) {
         Some(Token::Word(word)) => word.value.as_str(),
         Some(token) => string_literal(token).unwrap_or_default(),
         None => "",
     };
+    if tokens.token(from + 4) != Some(&Token::RParen) || from + 5 != tokens.len() {
+        return Err(format!(
+            "Invalid payload option '{}'. Expected (payload = 'key' | 'full' | 'diff')",
+            tokens.text_from(from)
+        ));
+    }
     match mode.to_ascii_lowercase().as_str() {
         "key" => Ok(PayloadMode::Key),
         "full" => Ok(PayloadMode::Full),
@@ -864,6 +869,10 @@ mod tests {
             "ALTER TOPIC a ADD SOURCE t ON INSERT WHERE x = 'é",
             "ALTER TOPIC a ADD SOURCE t ON INSERT WITH (payload",
             "ALTER TOPIC a ADD SOURCE t ON INSERT WITH (payload = é)",
+            "ALTER TOPIC a ADD SOURCE t ON INSERT WITH (payload = key-extra)",
+            "ALTER TOPIC a ADD SOURCE t ON INSERT WITH (payload = 'key'",
+            "ALTER TOPIC a ADD SOURCE t ON INSERT WITH payload = 'key'",
+            "ALTER TOPIC a ADD SOURCE t ON INSERT WITH (payload = 'key') extra",
         ] {
             assert!(parse_alter_topic_add_source(sql).is_err(), "{sql}");
         }

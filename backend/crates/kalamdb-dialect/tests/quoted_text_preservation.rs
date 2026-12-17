@@ -3,7 +3,7 @@
 
 use kalamdb_commons::{models::SchemaId, schemas::ColumnDefault};
 use kalamdb_dialect::{
-    contracts::{compile_contract_sql, ContractTypeKind},
+    contracts::{compile_contract_sql, ContractTableKind, ContractTypeKind},
     ddl::{
         alter_namespace::AlterSchemaStatement,
         backup_namespace::BackupDatabaseStatement,
@@ -11,9 +11,13 @@ use kalamdb_dialect::{
         create_table::CreateTableStatement,
         describe_table::DescribeTableStatement,
         job_commands::{parse_job_command, JobCommand},
+        parsing::parse_optional_in_clause,
         restore_namespace::RestoreDatabaseStatement,
         set_search_path::SetSearchPathStatement,
+        show_table_stats::ShowTableStatsStatement,
+        storage_commands::CreateStorageStatement,
         subscribe_commands::SubscribeStatement,
+        topic_commands::parse_create_topic,
     },
 };
 use serde_json::Value as JsonValue;
@@ -182,4 +186,84 @@ fn malformed_commands_return_errors() {
     ] {
         assert!(SubscribeStatement::parse(sql).is_err(), "{sql}");
     }
+}
+
+#[test]
+fn clauses_after_names_spelled_like_keywords_are_found() {
+    let stmt =
+        CreateTableStatement::parse("CREATE TABLE using (id INT) USING kalamdb", &ns()).unwrap();
+    assert_eq!(stmt.table_name.as_str(), "using");
+
+    for (sql, table, history) in [
+        ("DESCRIBE TABLE app . history HISTORY", "history", true),
+        ("DESCRIBE TABLE app . history", "history", false),
+        ("DESCRIBE TABLE history", "history", false),
+        ("DESCRIBE TABLE app.t /* c */ HISTORY;", "t", true),
+    ] {
+        let stmt = DescribeTableStatement::parse(sql).unwrap();
+        assert_eq!((stmt.table_name.as_str(), stmt.show_history), (table, history), "{sql}");
+    }
+    assert!(DescribeTableStatement::parse("DESCRIBE TABLE app.t HISTORY extra").is_err());
+}
+
+#[test]
+fn qualified_names_are_read_across_comments() {
+    for sql in [
+        "SHOW STATS FOR TABLE app.messages",
+        "SHOW STATS FOR TABLE app./*c*/messages",
+        "SHOW STATS FOR TABLE app/*c*/.messages",
+    ] {
+        let stmt = ShowTableStatsStatement::parse(sql).unwrap();
+        assert_eq!(stmt.namespace_id.unwrap().as_str(), "app", "{sql}");
+        assert_eq!(stmt.table_name.as_str(), "messages", "{sql}");
+    }
+    assert_eq!(parse_create_topic("CREATE TOPIC app./*c*/t").unwrap().topic_name, "app.t");
+
+    let namespace = parse_optional_in_clause("SHOW TABLES IN foo", "SHOW TABLES").unwrap();
+    assert_eq!(namespace.as_deref(), Some("foo"));
+    for sql in ["SHOW TABLES IN foo.bar", "SHOW TABLES IN foo/*c*/.bar"] {
+        assert!(parse_optional_in_clause(sql, "SHOW TABLES").is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn invalid_ids_return_errors() {
+    for sql in ["SET search_path TO 'a/b,c'", "SET search_path TO \"a/b,c\""] {
+        assert!(SetSearchPathStatement::parse(sql).is_err(), "{sql}");
+    }
+    let stmt = SetSearchPathStatement::parse("SET search_path TO 'a,b', app").unwrap();
+    assert_eq!(stmt.schemas[0].as_str(), "a,b");
+    assert_eq!(stmt.schemas[1].as_str(), "app");
+
+    let storage = |id: &str| {
+        CreateStorageStatement::parse(&format!(
+            "CREATE /* note */ STORAGE {id} TYPE filesystem PATH '/tmp'"
+        ))
+    };
+    assert!(storage("\"bad id\"").is_err());
+    assert_eq!(storage("name").unwrap().storage_id.as_str(), "name");
+}
+
+#[test]
+fn contract_compiler_matches_the_runtime_parser() {
+    let snapshot = compile_contract_sql(
+        "CREATE SCHEMA app; CREATE TABLE app.t (id BIGINT PRIMARY KEY, a INT DEFAULT (NULL), b INT \
+         DEFAULT (1 + 2) NOT NULL, c INT DEFAULT NULL) WITH (TYPE='USER', TYPE='SHARED');",
+        "app",
+    )
+    .unwrap();
+    assert_eq!(snapshot.tables["app.t"].kind, ContractTableKind::Shared);
+    let ContractTypeKind::ImplicitTableRow { fields, .. } = &snapshot.types["app.t"].kind else {
+        panic!("app.t must have an implicit row type");
+    };
+    let defaults: Vec<_> = fields[1..].iter().map(|f| f.default_expr.as_deref()).collect();
+    assert_eq!(defaults, [Some("(NULL)"), Some("(1 + 2)"), Some("NULL")]);
+
+    let topic = "CREATE SCHEMA app; CREATE TABLE app.t (id BIGINT PRIMARY KEY, body TEXT); CREATE \
+                 TOPIC app.events;";
+    let compile = |alter: &str| compile_contract_sql(&format!("{topic} {alter};"), "app");
+    assert!(compile("ALTER TOPIC app.events SET RETENTION (retention_seconds = 5)").is_ok());
+    assert!(compile("ALTER TOPIC app.events ADD SOURCE app.t ON INSERT WHERE body = 'x'").is_ok());
+    let invalid = "ALTER TOPIC app.events ADD SOURCE app.t ON INSERT WHERE body = E'\\uZZZZ'";
+    assert!(compile(invalid).is_err());
 }

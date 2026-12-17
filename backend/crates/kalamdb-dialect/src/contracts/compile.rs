@@ -375,10 +375,11 @@ fn apply_statement(
         ingest_create_topic(sql, &current, topics).map_err(err(path))?;
         return Ok(());
     }
-    if starts_ci(sql, "ALTER TOPIC")
-        && SqlTokens::tokenize(sql).is_ok_and(|tokens| tokens.contains("ADD SOURCE"))
-    {
-        ingest_topic_source(sql, &current, topics).map_err(err(path))?;
+    if starts_ci(sql, "ALTER TOPIC") {
+        let tokens = SqlTokens::tokenize(sql).map_err(err(path))?;
+        if tokens.contains("ADD SOURCE") {
+            ingest_topic_source(sql, &current, topics).map_err(err(path))?;
+        }
         return Ok(());
     }
     Ok(())
@@ -849,7 +850,12 @@ fn extract_column_default_expr(constraints: &SqlTokens<'_>) -> Option<String> {
         }
         search_from = default.end;
     };
-    // The expression has at least one token, so `DEFAULT NULL` keeps its NULL.
+    // The expression has at least one token, so `DEFAULT NULL` keeps its NULL. An opening
+    // parenthesis stays in the scan so `DEFAULT (NULL)` is skipped as one group.
+    let scan_from = match constraints.token(start) {
+        Some(Token::LParen) => start,
+        _ => start + 1,
+    };
     let end = [
         "NOT NULL",
         "NULL",
@@ -859,7 +865,7 @@ fn extract_column_default_expr(constraints: &SqlTokens<'_>) -> Option<String> {
         "REFERENCES",
     ]
     .into_iter()
-    .filter_map(|keyword| constraints.find(keyword, start + 1))
+    .filter_map(|keyword| constraints.find(keyword, scan_from))
     .map(|clause| clause.start)
     .min()
     .unwrap_or(constraints.len());
@@ -903,7 +909,9 @@ fn table_kind_from_sql(sql: &str) -> ContractTableKind {
 fn using_kalamdb_kind(sql: &str) -> Option<ContractTableKind> {
     let tokens = SqlTokens::tokenize(sql).ok()?;
     let options = tokens.find("WITH", 0).map_or(tokens.len(), |clause| clause.end);
+    // The last TYPE wins, as in `CreateTableStatement::parse`.
     let kind = (options..tokens.len())
+        .rev()
         .filter(|at| tokens.match_phrase("TYPE", *at).is_some())
         .filter(|at| tokens.token(at + 1) == Some(&Token::Eq))
         .find_map(|at| match tokens.value(at + 2)?.trim().to_ascii_uppercase().as_str() {

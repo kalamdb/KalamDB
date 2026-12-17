@@ -154,6 +154,22 @@ impl<'a> SqlTokens<'a> {
         (at < self.tokens.len()).then(|| (self.text(at..end), end))
     }
 
+    /// Dotted name at `at` without the whitespace or comments around its dots, and the position
+    /// after it.
+    pub(crate) fn object_name(&self, at: usize) -> Option<(String, usize)> {
+        let (first, mut end) = self.word(at)?;
+        let mut name = first.to_string();
+        while self.tokens[end - 1].token == Token::Period || self.token(end) == Some(&Token::Period)
+        {
+            let Some((part, next)) = self.word(end) else {
+                break;
+            };
+            name.push_str(part);
+            end = next;
+        }
+        Some((name, end))
+    }
+
     /// Value after a keyword: an unescaped string literal, a double-quoted word, or a bare word.
     pub(crate) fn value(&self, at: usize) -> Option<String> {
         match self.token(at)? {
@@ -266,6 +282,25 @@ mod tests {
             let tokens = SqlTokens::tokenize(sql).unwrap();
             assert_eq!(tokens.string_clause("NAME", 0).unwrap().as_deref(), Some("y"), "{sql}");
         }
+    }
+
+    #[test]
+    fn object_name_joins_parts_across_gaps() {
+        for sql in [
+            "app.events x",
+            "app./*c*/events x",
+            "app/*c*/.events x",
+            "app . events x",
+            "app -- c\n . -- c\n events x",
+        ] {
+            let tokens = SqlTokens::tokenize(sql).unwrap();
+            let (name, end) = tokens.object_name(0).unwrap();
+            assert_eq!(name, "app.events", "{sql}");
+            assert_eq!(tokens.text_from(end), "x", "{sql}");
+        }
+        let tokens = SqlTokens::tokenize("app.").unwrap();
+        assert_eq!(tokens.object_name(0), Some(("app.".to_string(), 2)));
+        assert_eq!(tokens.object_name(2), None);
     }
 
     #[test]

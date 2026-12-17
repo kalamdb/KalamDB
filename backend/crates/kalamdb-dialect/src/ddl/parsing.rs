@@ -357,9 +357,9 @@ pub fn parse_optional_in_clause(sql: &str, command: &str) -> DdlResult<Option<St
     // Support optional "NAMESPACE" keyword: "IN NAMESPACE <ns>"
     let name_at = tokens.match_phrase("NAMESPACE", in_clause.end).unwrap_or(in_clause.end);
     let (name, _) = tokens
-        .word(name_at)
+        .object_name(name_at)
         .ok_or_else(|| "Namespace name required after IN".to_string())?;
-    Ok(Some(parse_one_identifier(name)?))
+    Ok(Some(parse_one_identifier(&name)?))
 }
 
 /// Parse CREATE/DROP statement with optional IF [NOT] EXISTS clause (optimized)
@@ -573,10 +573,9 @@ pub fn extract_after_prefix(sql: &str, prefix: &str) -> DdlResult<String> {
         .strip_prefix(prefix)
         .ok_or_else(|| format!("Expected {} statement", prefix))?;
 
-    // The first word may contain dots for qualified names
     tokens
-        .word(argument_at)
-        .map(|(argument, _)| argument.to_string())
+        .object_name(argument_at)
+        .map(|(argument, _)| argument)
         .ok_or_else(|| format!("Missing argument after {}", prefix))
 }
 

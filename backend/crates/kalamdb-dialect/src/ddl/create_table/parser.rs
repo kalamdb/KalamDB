@@ -540,11 +540,16 @@ fn strip_using_access_method(sql: &str) -> Option<String> {
         return None;
     }
     let tokens = SqlTokens::tokenize(sql).ok()?;
-    let using = tokens.find("USING", 0)?;
-    let after_columns = using.start > 0 && tokens.token(using.start - 1) == Some(&Token::RParen);
-    if !after_columns || !matches!(tokens.token(using.end), Some(Token::Word(_))) {
-        return None;
-    }
+    let mut search_from = 0;
+    let using = loop {
+        let using = tokens.find("USING", search_from)?;
+        let after_columns =
+            using.start > 0 && tokens.token(using.start - 1) == Some(&Token::RParen);
+        if after_columns && matches!(tokens.token(using.end), Some(Token::Word(_))) {
+            break using;
+        }
+        search_from = using.end;
+    };
     let clause = tokens.span(using.start..using.end + 1);
     Some(format!("{}{}", &sql[..clause.start], &sql[clause.end..]))
 }
