@@ -1,17 +1,23 @@
 //! Typed DDL handler for ALTER TABLE statements
 
-use std::sync::Arc;
+use std::{
+    collections::{BTreeMap, HashSet},
+    sync::Arc,
+};
 
+use datafusion::dataframe::DataFrame;
 // Note: table_registration moved to unified applier commands
 use kalamdb_commons::constants::SystemColumnNames;
 use kalamdb_commons::{
+    ids::VersionId,
     models::{
         datatypes::KalamDataType,
+        rows::Row,
         schemas::{
             ColumnDefinition, ForeignKeyAction, ForeignKeyDefinition, ScalarIndexDefinition,
             TableDefinition,
         },
-        BuiltinDefault, ColumnId, ReadContext, SchemaId, TableId, TableName, UserId,
+        ColumnId, ReadContext, SchemaId, TableId, TableName, TransactionId, UserId,
     },
     schemas::{ColumnDefault, TableOptions, TableType},
     Role,
@@ -21,7 +27,7 @@ use kalamdb_core::{
     error::KalamDbError,
     sql::{
         context::{ExecutionContext, ExecutionResult, ScalarValue},
-        executor::handlers::TypedStatementHandler,
+        executor::{handlers::TypedStatementHandler, ColumnDefaultEvaluator},
     },
 };
 use kalamdb_sql::ddl::{
@@ -29,6 +35,7 @@ use kalamdb_sql::ddl::{
 };
 use kalamdb_store::{EntityStore, Partition};
 use kalamdb_system::{VectorEngine, VectorIndexState, VectorMetric};
+use kalamdb_tables::utils::datafusion_dml::stage_field_update;
 use kalamdb_vector::{
     invalidate_hot_query_cache_for_table, new_indexed_shared_vector_hot_store,
     new_indexed_user_vector_hot_store, normalize_vector_column_name,
@@ -37,6 +44,9 @@ use kalamdb_vector::{
 };
 
 use crate::helpers::guards::block_system_namespace_modification;
+
+/// Flushed rows written in one Raft entry when ADD COLUMN stores a volatile default.
+const FLUSHED_BACKFILL_BATCH: usize = 1_000;
 
 /// Typed handler for ALTER TABLE statements
 pub struct AlterTableHandler {
@@ -1010,17 +1020,20 @@ impl AlterTableHandler {
 
         // Only apply changes if something actually changed
         if changed {
+            let mut flushed_values = Vec::new();
             if let Some(ref prev_def) = prev_table_def {
                 for operation in alter_operations(&statement.operation) {
-                    apply_alter_data_migrations(
-                        &self.app_context,
-                        context,
-                        &table_id,
-                        prev_def,
-                        &mut table_def,
-                        operation,
-                    )
-                    .await?;
+                    flushed_values.extend(
+                        apply_alter_data_migrations(
+                            &self.app_context,
+                            context,
+                            &table_id,
+                            prev_def,
+                            &mut table_def,
+                            operation,
+                        )
+                        .await?,
+                    );
                 }
             }
 
@@ -1034,6 +1047,13 @@ impl AlterTableHandler {
                 .alter_table(table_id.clone(), table_def.clone())
                 .await
                 .map_err(|e| KalamDbError::ExecutionError(format!("ALTER TABLE failed: {}", e)))?;
+            apply_flushed_column_values(
+                &self.app_context,
+                &table_id,
+                table_def.table_type,
+                flushed_values,
+            )
+            .await?;
 
             let stores = self.app_context.system_tables().catalog_stores();
             if let Ok(Some(implicit_type_id)) =
@@ -2009,6 +2029,17 @@ fn is_metadata_only_widening(
     }
 }
 
+/// Values of an added column for the flushed rows of one scope.
+struct FlushedColumnValues {
+    user_id: UserId,
+    /// Primary key and the value of the new column.
+    updates: Vec<(String, ScalarValue)>,
+    column_name: String,
+}
+
+/// Prepare existing rows for `operation` before the new definition is published.
+///
+/// Returns the writes that need the new definition, for [`apply_flushed_column_values`].
 async fn apply_alter_data_migrations(
     app_context: &Arc<AppContext>,
     context: &ExecutionContext,
@@ -2016,7 +2047,7 @@ async fn apply_alter_data_migrations(
     prev_def: &TableDefinition,
     new_def: &mut TableDefinition,
     operation: &ColumnOperation,
-) -> Result<(), KalamDbError> {
+) -> Result<Vec<FlushedColumnValues>, KalamDbError> {
     let stores = app_context.system_tables().catalog_stores();
     let new_arrow_schema = app_context
         .schema_registry()
@@ -2030,131 +2061,79 @@ async fn apply_alter_data_migrations(
                 .iter()
                 .position(|c| c.column_name.eq_ignore_ascii_case(column_name))
             else {
-                return Ok(());
+                return Ok(Vec::new());
             };
             let new_field = new_arrow_schema
                 .field_with_name(&new_def.columns[col_idx].column_name)
                 .map_err(|e| KalamDbError::ExecutionError(e.to_string()))?;
 
             let default_val = new_def.columns[col_idx].default_value.clone();
-            match &default_val {
-                ColumnDefault::None => {
-                    if !new_field.is_nullable() {
-                        if let Some(domain_default) =
-                            kalamdb_commons::conversions::materialize_domain_default_for_field(
-                                new_field,
-                            )
-                            .map_err(KalamDbError::InvalidOperation)?
-                        {
-                            if domain_default.is_null() {
-                                reject_nulls_in_existing_rows(
-                                    app_context,
-                                    context,
-                                    table_id,
-                                    prev_def,
-                                    column_name,
-                                )
-                                .await?;
-                                new_def.columns[col_idx].missing_default =
-                                    unread_column_filler(new_field, &new_def.columns[col_idx]);
-                                return Ok(());
-                            }
-                            let json_val = kalamdb_commons::conversions::scalar_to_json_for_column(
-                                &domain_default,
-                                &new_def.columns[col_idx].data_type(),
-                            )
-                            .map_err(KalamDbError::InvalidOperation)?;
-                            new_def.columns[col_idx].missing_default =
-                                Some(ColumnDefault::Literal(json_val));
-                        } else {
-                            reject_nulls_in_existing_rows(
-                                app_context,
-                                context,
-                                table_id,
-                                prev_def,
-                                column_name,
-                            )
-                            .await?;
-                            new_def.columns[col_idx].missing_default =
-                                unread_column_filler(new_field, &new_def.columns[col_idx]);
-                        }
-                    }
-                },
-                ColumnDefault::Literal(json_val) => {
-                    let scalar = kalamdb_commons::conversions::json_value_to_scalar(json_val);
-                    if scalar.is_null() && !new_field.is_nullable() {
-                        reject_nulls_in_existing_rows(
+            if let ColumnDefault::FunctionCall(call) = &default_val {
+                if is_default_call_volatile(app_context, call)? {
+                    return backfill_volatile_added_column(BackfillVolatileAddedColumnParams {
+                        app_context,
+                        context,
+                        table_id,
+                        prev_def,
+                        new_def,
+                        new_arrow_schema: &new_arrow_schema,
+                        col_name: &new_def.columns[col_idx].column_name,
+                        new_field,
+                        default: ColumnDefaultEvaluator::prepare(
+                            &default_val,
                             app_context,
                             context,
                             table_id,
-                            prev_def,
-                            column_name,
-                        )
-                        .await?;
-                        new_def.columns[col_idx].missing_default =
-                            unread_column_filler(new_field, &new_def.columns[col_idx]);
-                        return Ok(());
-                    }
-                    kalamdb_commons::conversions::coerce_scalar_to_field(scalar, new_field)
-                        .map_err(KalamDbError::InvalidOperation)?;
-                    new_def.columns[col_idx].missing_default =
-                        Some(ColumnDefault::Literal(json_val.clone()));
-                },
-                ColumnDefault::FunctionCall(call) => {
-                    let is_volatile = is_default_call_volatile(app_context, call)?;
-                    if !is_volatile {
-                        let scalar =
-                            evaluate_default_function_call(app_context, context, call).await?;
-                        if scalar.is_null() && !new_field.is_nullable() {
-                            reject_nulls_in_existing_rows(
-                                app_context,
-                                context,
-                                table_id,
-                                prev_def,
-                                column_name,
-                            )
-                            .await?;
-                            new_def.columns[col_idx].missing_default =
-                                unread_column_filler(new_field, &new_def.columns[col_idx]);
-                            return Ok(());
-                        }
-                        let coerced =
-                            kalamdb_commons::conversions::coerce_scalar_to_field(scalar, new_field)
-                                .map_err(KalamDbError::InvalidOperation)?;
-                        let json_val = kalamdb_commons::conversions::scalar_to_json_for_column(
-                            &coerced,
-                            &new_def.columns[col_idx].data_type(),
-                        )
-                        .map_err(KalamDbError::InvalidOperation)?;
-                        new_def.columns[col_idx].missing_default =
-                            Some(ColumnDefault::Literal(json_val));
-                    } else {
-                        // The backfill rewrites hot rows only, so check flushed rows here.
-                        if !new_field.is_nullable()
-                            && table_has_live_flushed_rows(app_context, context, table_id, prev_def)
-                                .await?
-                            && evaluate_default_function_call(app_context, context, call)
-                                .await?
-                                .is_null()
-                        {
-                            return Err(null_in_existing_rows(table_id, column_name));
-                        }
-                        let col_name = new_def.columns[col_idx].column_name.clone();
-                        backfill_volatile_added_column(BackfillVolatileAddedColumnParams {
-                            app_context,
-                            context,
-                            table_id,
-                            prev_def,
-                            new_def,
-                            new_arrow_schema: &new_arrow_schema,
-                            col_name: &col_name,
-                            new_field,
-                            call,
-                        })
-                        .await?;
-                    }
-                },
+                        )?,
+                    })
+                    .await;
+                }
             }
+
+            // Every existing row shares this value, so it is stored once on the column.
+            let value = match &default_val {
+                ColumnDefault::None => {
+                    kalamdb_commons::conversions::materialize_domain_default_for_field(new_field)
+                        .map_err(KalamDbError::InvalidOperation)?
+                },
+                ColumnDefault::Literal(_) | ColumnDefault::FunctionCall(_) => Some(
+                    ColumnDefaultEvaluator::prepare(&default_val, app_context, context, table_id)?
+                        .next_value()
+                        .await?,
+                ),
+            };
+            if value.as_ref().is_none_or(ScalarValue::is_null) && !new_field.is_nullable() {
+                reject_nulls_in_existing_rows(
+                    app_context,
+                    context,
+                    table_id,
+                    prev_def,
+                    column_name,
+                )
+                .await?;
+                new_def.columns[col_idx].missing_default = None;
+                return Ok(Vec::new());
+            }
+            let missing_default = match (default_val, value) {
+                (_, None) => None,
+                (literal @ ColumnDefault::Literal(_), Some(value)) => {
+                    kalamdb_commons::conversions::coerce_scalar_to_field(value, new_field)
+                        .map_err(KalamDbError::InvalidOperation)?;
+                    Some(literal)
+                },
+                (_, Some(value)) => {
+                    let coerced =
+                        kalamdb_commons::conversions::coerce_scalar_to_field(value, new_field)
+                            .map_err(KalamDbError::InvalidOperation)?;
+                    let json = kalamdb_commons::conversions::scalar_to_json_for_column(
+                        &coerced,
+                        &new_def.columns[col_idx].data_type(),
+                    )
+                    .map_err(KalamDbError::InvalidOperation)?;
+                    Some(ColumnDefault::Literal(json))
+                },
+            };
+            new_def.columns[col_idx].missing_default = missing_default;
         },
         ColumnOperation::Modify {
             column_name,
@@ -2166,14 +2145,14 @@ async fn apply_alter_data_migrations(
                 .iter()
                 .find(|c| c.column_name.eq_ignore_ascii_case(column_name))
             else {
-                return Ok(());
+                return Ok(Vec::new());
             };
             let Some(new_col_idx) = new_def
                 .columns
                 .iter()
                 .position(|c| c.column_name.eq_ignore_ascii_case(column_name))
             else {
-                return Ok(());
+                return Ok(Vec::new());
             };
             let new_field = new_arrow_schema
                 .field_with_name(&new_def.columns[new_col_idx].column_name)
@@ -2205,7 +2184,7 @@ async fn apply_alter_data_migrations(
                 using_expr,
             ) && (!old_col.is_nullable || new_field.is_nullable())
             {
-                return Ok(());
+                return Ok(Vec::new());
             }
 
             rewrite_table_column_for_type_change(
@@ -2237,7 +2216,7 @@ async fn apply_alter_data_migrations(
         _ => {},
     }
 
-    Ok(())
+    Ok(Vec::new())
 }
 
 fn null_in_existing_rows(table_id: &TableId, column_name: &str) -> KalamDbError {
@@ -2285,134 +2264,52 @@ fn is_default_call_volatile(
     Ok(true)
 }
 
-async fn evaluate_default_function_call(
+/// Users whose flushed rows DDL must read. A shared table has one scope, read as the caller.
+fn flushed_scopes(
     app_context: &Arc<AppContext>,
     context: &ExecutionContext,
-    call: &kalamdb_commons::models::RoutineCall,
-) -> Result<ScalarValue, KalamDbError> {
-    if let Some(builtin) = call.builtin_default() {
-        return match builtin {
-            BuiltinDefault::Now => Ok(ScalarValue::TimestampMicrosecond(
-                Some(chrono::Utc::now().timestamp_micros()),
-                None,
-            )),
-            BuiltinDefault::CurrentUser => {
-                Ok(ScalarValue::Utf8(Some(context.user_id().as_str().to_string())))
-            },
-            BuiltinDefault::CurrentRole => {
-                Ok(ScalarValue::Utf8(Some(context.user_role().as_str().to_string())))
-            },
-            BuiltinDefault::CurrentSchema => {
-                Ok(ScalarValue::Utf8(Some(context.default_namespace().as_str().to_string())))
-            },
-            BuiltinDefault::CurrentDatabase => {
-                let session = context.create_session_with_user();
-                let name = session.state().config().options().catalog.default_catalog.clone();
-                let name = if name.is_empty() {
-                    "kalam".to_string()
-                } else {
-                    name
-                };
-                Ok(ScalarValue::Utf8(Some(name)))
-            },
-            BuiltinDefault::UuidV7 => Ok(ScalarValue::Utf8(Some(uuid::Uuid::now_v7().to_string()))),
-            BuiltinDefault::Ulid => {
-                let func = kalamdb_core::sql::functions::UlidFunction::new();
-                let args = datafusion::logical_expr::ScalarFunctionArgs {
-                    args: Vec::new(),
-                    arg_fields: Vec::new(),
-                    number_rows: 1,
-                    return_field: std::sync::Arc::new(datafusion::arrow::datatypes::Field::new(
-                        "ulid",
-                        datafusion::arrow::datatypes::DataType::Utf8,
-                        false,
-                    )),
-                    config_options: std::sync::Arc::new(
-                        datafusion::config::ConfigOptions::default(),
-                    ),
-                };
-                use datafusion::logical_expr::ScalarUDFImpl;
-                let col = func
-                    .invoke_with_args(args)
-                    .map_err(|e| KalamDbError::ExecutionError(e.to_string()))?;
-                col.into_array(1)
-                    .and_then(|arr| ScalarValue::try_from_array(&arr, 0))
-                    .map_err(|e| KalamDbError::ExecutionError(e.to_string()))
-            },
-            BuiltinDefault::SnowflakeId => {
-                Ok(ScalarValue::Int64(Some(chrono::Utc::now().timestamp_micros())))
-            },
-            BuiltinDefault::SerialId => Err(KalamDbError::InvalidOperation(
-                "Unsupported default function 'serial_id'".to_string(),
-            )),
-        };
+    table_id: &TableId,
+    table_type: TableType,
+) -> Result<Vec<UserId>, KalamDbError> {
+    match table_type {
+        TableType::Shared => Ok(vec![context.user_id().clone()]),
+        TableType::User => app_context
+            .manifest_service()
+            .get_manifest_user_ids(table_id)
+            .map_err(|e| KalamDbError::ExecutionError(e.to_string())),
+        TableType::Stream | TableType::System => Ok(Vec::new()),
     }
-    kalamdb_core::functions::FunctionService::execute_routine_call(
-        Arc::clone(app_context),
-        context,
-        call,
-    )
-    .await
 }
 
-/// Non-null `missing_default` for a NOT NULL column that no visible row reads.
-///
-/// Flushed files can still hold rows that were deleted later. A scan adds the new column to them
-/// before it drops them, and a null there fails the scan.
-fn unread_column_filler(
-    field: &datafusion::arrow::datatypes::Field,
-    column: &ColumnDefinition,
-) -> Option<ColumnDefault> {
-    let json = match field.data_type() {
-        datafusion::arrow::datatypes::DataType::FixedSizeBinary(16) => {
-            serde_json::Value::String("00000000-0000-0000-0000-000000000000".to_string())
-        },
-        data_type => kalamdb_commons::conversions::scalar_to_json_for_column(
-            &ScalarValue::new_default(data_type).ok()?,
-            &column.data_type(),
-        )
-        .ok()?,
-    };
-    let stored = kalamdb_commons::conversions::coerce_scalar_to_field(
-        kalamdb_commons::conversions::json_value_to_scalar(&json),
-        field,
-    )
-    .ok()?;
-    (!stored.is_null()).then_some(ColumnDefault::Literal(json))
+/// Visible rows of one scope. The table provider merges hot and cold versions, so a flushed row
+/// that was deleted later is not returned.
+fn scope_rows(
+    app_context: &Arc<AppContext>,
+    table_id: &TableId,
+    user_id: UserId,
+    columns: &[&str],
+) -> Result<DataFrame, KalamDbError> {
+    let provider = app_context.schema_registry().get_provider(table_id).ok_or_else(|| {
+        KalamDbError::NotFound(format!("Table '{}' not found", table_id.full_name()))
+    })?;
+    let session = ExecutionContext::new(user_id, Role::System, app_context.base_session_context())
+        .with_read_context(ReadContext::Internal)
+        .create_session_with_user();
+    Ok(session.read_table(provider)?.select_columns(columns)?)
 }
 
 /// True when a flushed scope of the table still has a visible row.
-///
-/// The table provider merges hot and cold versions, so a flushed row that was deleted later does
-/// not count. DDL covers every user, so each flushed user scope is read as that user.
 async fn table_has_live_flushed_rows(
     app_context: &Arc<AppContext>,
     context: &ExecutionContext,
     table_id: &TableId,
     table_def: &TableDefinition,
 ) -> Result<bool, KalamDbError> {
-    let scopes = match table_def.table_type {
-        TableType::Shared => vec![context.user_id().clone()],
-        TableType::User => app_context
-            .manifest_service()
-            .get_manifest_user_ids(table_id)
-            .map_err(|e| KalamDbError::ExecutionError(e.to_string()))?,
-        TableType::Stream | TableType::System => return Ok(false),
-    };
     let Some(pk_col) = table_def.columns.iter().find(|c| c.is_primary_key) else {
         return Ok(false);
     };
-    let provider = app_context.schema_registry().get_provider(table_id).ok_or_else(|| {
-        KalamDbError::NotFound(format!("Table '{}' not found", table_id.full_name()))
-    })?;
-    for user_id in scopes {
-        let session =
-            ExecutionContext::new(user_id, Role::System, app_context.base_session_context())
-                .with_read_context(ReadContext::Internal)
-                .create_session_with_user();
-        let batches = session
-            .read_table(provider.clone())?
-            .select_columns(&[pk_col.column_name.as_str()])?
+    for user_id in flushed_scopes(app_context, context, table_id, table_def.table_type)? {
+        let batches = scope_rows(app_context, table_id, user_id, &[&pk_col.column_name])?
             .limit(0, Some(1))?
             .collect()
             .await?;
@@ -2508,22 +2405,130 @@ struct BackfillVolatileAddedColumnParams<'a> {
     new_arrow_schema: &'a datafusion::arrow::datatypes::SchemaRef,
     col_name: &'a str,
     new_field: &'a datafusion::arrow::datatypes::Field,
-    call: &'a kalamdb_commons::models::RoutineCall,
+    default: ColumnDefaultEvaluator<'a>,
 }
 
+impl BackfillVolatileAddedColumnParams<'_> {
+    /// Evaluate the default for one existing row.
+    async fn next_value(&self) -> Result<ScalarValue, KalamDbError> {
+        let value = self.default.next_value().await?;
+        if value.is_null() && !self.new_field.is_nullable() {
+            return Err(null_in_existing_rows(self.table_id, self.col_name));
+        }
+        kalamdb_commons::conversions::coerce_scalar_to_field(value, self.new_field)
+            .map_err(KalamDbError::InvalidOperation)
+    }
+
+    /// Evaluate the default for each visible row that has no version in `hot`.
+    async fn flushed_values(
+        &self,
+        pk_col: &str,
+        hot: &HashSet<(UserId, VersionId)>,
+    ) -> Result<Vec<FlushedColumnValues>, KalamDbError> {
+        let mut values = Vec::new();
+        for user_id in
+            flushed_scopes(self.app_context, self.context, self.table_id, self.prev_def.table_type)?
+        {
+            let batches = scope_rows(
+                self.app_context,
+                self.table_id,
+                user_id.clone(),
+                &[pk_col, SystemColumnNames::VERSION],
+            )?
+            .collect()
+            .await?;
+            let mut updates = Vec::new();
+            for batch in &batches {
+                for row in 0..batch.num_rows() {
+                    let ScalarValue::Int64(Some(version)) =
+                        ScalarValue::try_from_array(batch.column(1), row)?
+                    else {
+                        return Err(KalamDbError::ExecutionError(format!(
+                            "row without a version in {}",
+                            self.table_id.full_name()
+                        )));
+                    };
+                    let version = VersionId::try_from_i64(version)
+                        .map_err(|e| KalamDbError::ExecutionError(e.to_string()))?;
+                    if hot.contains(&(user_id.clone(), version)) {
+                        continue;
+                    }
+                    let pk = ScalarValue::try_from_array(batch.column(0), row)?;
+                    let pk = kalamdb_commons::conversions::scalar_to_pk_string(&pk)
+                        .map_err(KalamDbError::InvalidOperation)?;
+                    updates.push((pk, self.next_value().await?));
+                }
+            }
+            if !updates.is_empty() {
+                values.push(FlushedColumnValues {
+                    user_id,
+                    updates,
+                    column_name: self.col_name.to_string(),
+                });
+            }
+        }
+        Ok(values)
+    }
+}
+
+/// Store the added column on flushed rows.
+///
+/// Parquet segments are immutable, so each row gets a new hot version, as UPDATE does. The write is
+/// replicated and takes its versions from the Raft log, which keeps them above the flushed ones.
+async fn apply_flushed_column_values(
+    app_context: &Arc<AppContext>,
+    table_id: &TableId,
+    table_type: TableType,
+    values: Vec<FlushedColumnValues>,
+) -> Result<(), KalamDbError> {
+    for scope in values {
+        for chunk in scope.updates.chunks(FLUSHED_BACKFILL_BATCH) {
+            let transaction_id = TransactionId::fresh();
+            let mut staged = Vec::with_capacity(chunk.len());
+            for (pk, value) in chunk {
+                stage_field_update(
+                    &mut staged,
+                    transaction_id.clone(),
+                    table_id,
+                    table_type,
+                    scope.user_id.clone(),
+                    pk.clone(),
+                    Row::new(BTreeMap::from([(scope.column_name.clone(), value.clone())])),
+                );
+            }
+            for (order, mutation) in staged.iter_mut().enumerate() {
+                mutation.mutation_order = order as u64;
+            }
+            app_context.applier().commit_transaction(transaction_id, staged).await.map_err(
+                |e| {
+                    KalamDbError::ExecutionError(format!(
+                        "column '{}' was added to {}, but its default was not stored on every \
+                         flushed row: {e}",
+                        scope.column_name,
+                        table_id.full_name()
+                    ))
+                },
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Write the default to hot rows and return the values for flushed rows.
+///
+/// All values are evaluated before the first write, so a null default on a NOT NULL column leaves
+/// the table unchanged.
 async fn backfill_volatile_added_column(
     params: BackfillVolatileAddedColumnParams<'_>,
-) -> Result<(), KalamDbError> {
+) -> Result<Vec<FlushedColumnValues>, KalamDbError> {
     let BackfillVolatileAddedColumnParams {
         app_context,
-        context,
         table_id,
         prev_def,
         new_def,
         new_arrow_schema,
         col_name,
-        new_field,
-        call,
+        ..
     } = params;
     let Some(pk_col) = prev_def
         .columns
@@ -2531,7 +2536,7 @@ async fn backfill_volatile_added_column(
         .find(|c| c.is_primary_key)
         .map(|c| c.column_name.as_str())
     else {
-        return Ok(());
+        return Ok(Vec::new());
     };
     let stores = app_context.system_tables().catalog_stores();
     let old_arrow_schema = app_context
@@ -2568,25 +2573,21 @@ async fn backfill_volatile_added_column(
                 .scan_all_typed(None, None, None)
                 .map_err(|e| KalamDbError::ExecutionError(e.to_string()))?;
             let mut staged = Vec::with_capacity(entries.len());
+            let mut hot = HashSet::with_capacity(entries.len());
             for (key, mut row) in entries {
+                hot.insert((params.context.user_id().clone(), row._version));
                 if !row._deleted {
-                    let raw_val =
-                        evaluate_default_function_call(app_context, context, call).await?;
-                    if raw_val.is_null() && !new_field.is_nullable() {
-                        return Err(null_in_existing_rows(table_id, col_name));
-                    }
-                    let coerced =
-                        kalamdb_commons::conversions::coerce_scalar_to_field(raw_val, new_field)
-                            .map_err(KalamDbError::InvalidOperation)?;
-                    row.fields.values.insert(col_name.to_string(), coerced);
+                    row.fields.values.insert(col_name.to_string(), params.next_value().await?);
                 }
                 staged.push((key, row));
             }
+            let flushed = params.flushed_values(pk_col, &hot).await?;
             for (key, row) in staged {
                 new_store
                     .insert(&key, &row)
                     .map_err(|e| KalamDbError::ExecutionError(e.to_string()))?;
             }
+            Ok(flushed)
         },
         TableType::User => {
             let old_store = kalamdb_tables::new_indexed_user_table_store(
@@ -2609,29 +2610,24 @@ async fn backfill_volatile_added_column(
                 .scan_all_typed(None, None, None)
                 .map_err(|e| KalamDbError::ExecutionError(e.to_string()))?;
             let mut staged = Vec::with_capacity(entries.len());
+            let mut hot = HashSet::with_capacity(entries.len());
             for (key, mut row) in entries {
+                hot.insert((row.user_id.clone(), row._version));
                 if !row._deleted {
-                    let raw_val =
-                        evaluate_default_function_call(app_context, context, call).await?;
-                    if raw_val.is_null() && !new_field.is_nullable() {
-                        return Err(null_in_existing_rows(table_id, col_name));
-                    }
-                    let coerced =
-                        kalamdb_commons::conversions::coerce_scalar_to_field(raw_val, new_field)
-                            .map_err(KalamDbError::InvalidOperation)?;
-                    row.fields.values.insert(col_name.to_string(), coerced);
+                    row.fields.values.insert(col_name.to_string(), params.next_value().await?);
                 }
                 staged.push((key, row));
             }
+            let flushed = params.flushed_values(pk_col, &hot).await?;
             for (key, row) in staged {
                 new_store
                     .insert(&key, &row)
                     .map_err(|e| KalamDbError::ExecutionError(e.to_string()))?;
             }
+            Ok(flushed)
         },
-        TableType::Stream | TableType::System => {},
+        TableType::Stream | TableType::System => Ok(Vec::new()),
     }
-    Ok(())
 }
 
 fn validate_existing_rows_not_null(

@@ -135,17 +135,18 @@ pub(crate) fn staged_mutation_user_id(
     }
 }
 
-enum PreparedDefaultValue {
+pub(super) enum PreparedDefaultValue {
     Constant(ScalarValue),
     Volatile(VolatileDefaultFunction),
     Procedure(kalamdb_commons::RoutineCall),
 }
 
-enum VolatileDefaultFunction {
+pub(super) enum VolatileDefaultFunction {
     SnowflakeId,
     SerialId,
     UuidV7,
     Ulid,
+    Random,
 }
 
 enum InsertValuesRowsError {
@@ -1097,7 +1098,7 @@ pub(crate) fn build_on_conflict_staged_mutation(
     }
 }
 
-fn prepare_default_template(
+pub(super) fn prepare_default_template(
     default_value: &ColumnDefault,
 ) -> Result<FastInsertDefaultTemplate, KalamDbError> {
     match default_value {
@@ -1130,6 +1131,7 @@ fn prepare_default_template(
                     BuiltinDefault::SerialId => FastInsertDefaultTemplate::SerialId,
                     BuiltinDefault::UuidV7 => FastInsertDefaultTemplate::UuidV7,
                     BuiltinDefault::Ulid => FastInsertDefaultTemplate::Ulid,
+                    BuiltinDefault::Random => FastInsertDefaultTemplate::Random,
                 })
             } else {
                 Ok(FastInsertDefaultTemplate::Procedure(call.clone()))
@@ -1138,7 +1140,7 @@ fn prepare_default_template(
     }
 }
 
-fn prepare_statement_default(
+pub(super) fn prepare_statement_default(
     default_template: &FastInsertDefaultTemplate,
     exec_ctx: &ExecutionContext,
 ) -> Result<PreparedDefaultValue, KalamDbError> {
@@ -1183,13 +1185,16 @@ fn prepare_statement_default(
         FastInsertDefaultTemplate::Ulid => {
             Ok(PreparedDefaultValue::Volatile(VolatileDefaultFunction::Ulid))
         },
+        FastInsertDefaultTemplate::Random => {
+            Ok(PreparedDefaultValue::Volatile(VolatileDefaultFunction::Random))
+        },
         FastInsertDefaultTemplate::Procedure(call) => {
             Ok(PreparedDefaultValue::Procedure(call.clone()))
         },
     }
 }
 
-async fn materialize_prepared_default(
+pub(super) async fn materialize_prepared_default(
     prepared_default: &PreparedDefaultValue,
     exec_ctx: &ExecutionContext,
     app_context: &Arc<AppContext>,
@@ -1214,6 +1219,9 @@ async fn materialize_prepared_default(
         },
         PreparedDefaultValue::Volatile(VolatileDefaultFunction::Ulid) => {
             Ok(ScalarValue::Utf8(Some(Ulid::generate().to_string())))
+        },
+        PreparedDefaultValue::Volatile(VolatileDefaultFunction::Random) => {
+            Ok(ScalarValue::Float64(Some(rand::random())))
         },
         PreparedDefaultValue::Procedure(call) => {
             FunctionService::execute_routine_call(Arc::clone(app_context), exec_ctx, call).await

@@ -14,6 +14,7 @@ pub(super) use crate::test_support;
 // Schema Tests
 mod test_alter_table;
 mod test_alter_table_after_flush;
+mod test_alter_table_existing_row_defaults;
 mod test_alter_table_not_null_default;
 mod test_column_id_stability;
 mod test_column_ordering;

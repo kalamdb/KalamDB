@@ -7,7 +7,7 @@ use kalam_client::{models::ResponseStatus, parse_i64};
 
 use super::test_support::{consolidated_helpers, fixtures, flush_helpers, TestServer};
 
-const USER: &str = "alter_user";
+pub(super) const USER: &str = "alter_user";
 
 /// Column definitions whose value for an existing row is null.
 const NULL_FILLED: &[&str] = &[
@@ -18,12 +18,12 @@ const NULL_FILLED: &[&str] = &[
     "INT NOT NULL DEFAULT {ns}.null_volatile()",
 ];
 
-async fn run(server: &TestServer, sql: &str) {
+pub(super) async fn run(server: &TestServer, sql: &str) {
     let resp = server.execute_sql(sql).await;
     assert_eq!(resp.status, ResponseStatus::Success, "{sql}: {:?}", resp.error);
 }
 
-async fn run_as_user(server: &TestServer, sql: &str) {
+pub(super) async fn run_as_user(server: &TestServer, sql: &str) {
     let resp = server.execute_sql_as_user(sql, USER).await;
     assert_eq!(resp.status, ResponseStatus::Success, "{sql}: {:?}", resp.error);
 }
@@ -35,7 +35,7 @@ async fn assert_rejected_for_nulls(server: &TestServer, sql: &str) {
     assert!(message.contains("contains null values"), "{sql}: {message}");
 }
 
-async fn setup(name: &str) -> (TestServer, String) {
+pub(super) async fn setup(name: &str) -> (TestServer, String) {
     let server = TestServer::new_shared().await;
     let ns = consolidated_helpers::unique_namespace(name);
     fixtures::create_namespace(&server, &ns).await;
@@ -57,7 +57,7 @@ async fn setup(name: &str) -> (TestServer, String) {
     (server, ns)
 }
 
-async fn create_table(server: &TestServer, table: &str, table_type: &str) {
+pub(super) async fn create_table(server: &TestServer, table: &str, table_type: &str) {
     run(
         server,
         &format!(
@@ -68,7 +68,7 @@ async fn create_table(server: &TestServer, table: &str, table_type: &str) {
 }
 
 /// Insert into `table` as the owner of its rows.
-async fn insert(server: &TestServer, table: &str, table_type: &str, id: i64) {
+pub(super) async fn insert(server: &TestServer, table: &str, table_type: &str, id: i64) {
     let sql = format!("INSERT INTO {table} (id, body) VALUES ({id}, 'row')");
     if table_type == "USER" {
         run_as_user(server, &sql).await;
@@ -77,7 +77,7 @@ async fn insert(server: &TestServer, table: &str, table_type: &str, id: i64) {
     }
 }
 
-async fn flush(server: &TestServer, ns: &str, name: &str, table_type: &str) {
+pub(super) async fn flush(server: &TestServer, ns: &str, name: &str, table_type: &str) {
     let result = if table_type == "USER" {
         flush_helpers::execute_flush_synchronously(server, ns, name).await
     } else {
@@ -180,6 +180,9 @@ async fn rows_deleted_after_a_flush_do_not_block_the_column() {
             "TIMESTAMP",
             "DATE",
             "DECIMAL(10, 2)",
+            "JSON",
+            "BYTES",
+            "EMBEDDING(3)",
         ]
         .iter()
         .enumerate()
@@ -201,6 +204,31 @@ async fn rows_deleted_after_a_flush_do_not_block_the_column() {
             assert_eq!(resp.status, ResponseStatus::Success, "{column_type}: {:?}", resp.error);
             assert!(resp.rows_as_maps().is_empty(), "{column_type}");
         }
+    }
+}
+
+#[actix_web::test]
+async fn deleted_hot_rows_do_not_block_the_column() {
+    let (server, ns) = setup("alter_nn_hot_deleted").await;
+    for table_type in ["SHARED", "USER"] {
+        let table = format!("{ns}.hot_gone_{}", table_type.to_lowercase());
+        create_table(&server, &table, table_type).await;
+        insert(&server, &table, table_type, 1).await;
+        let delete = format!("DELETE FROM {table} WHERE id = 1");
+        if table_type == "USER" {
+            run_as_user(&server, &delete).await;
+        } else {
+            run(&server, &delete).await;
+        }
+        run(&server, &format!("ALTER TABLE {table} ADD COLUMN extra INT NOT NULL")).await;
+        let select = format!("SELECT id, extra FROM {table}");
+        let resp = if table_type == "USER" {
+            server.execute_sql_as_user(&select, USER).await
+        } else {
+            server.execute_sql(&select).await
+        };
+        assert_eq!(resp.status, ResponseStatus::Success, "{:?}", resp.error);
+        assert!(resp.rows_as_maps().is_empty());
     }
 }
 

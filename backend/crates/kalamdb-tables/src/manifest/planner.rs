@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use datafusion::{
     arrow::{
+        array::{Array, FixedSizeListArray},
         compute::cast,
         datatypes::{DataType, Schema, SchemaRef},
         record_batch::RecordBatch,
@@ -185,7 +186,7 @@ impl SchemaAdaptPlan {
                     datafusion::arrow::array::new_null_array(data_type, batch.num_rows())
                 },
                 AdaptedColumn::Filled(data_type) => {
-                    non_null_missing_column(data_type, batch.num_rows())
+                    non_null_missing_column(data_type, batch.num_rows())?
                 },
             };
             projected.push(array);
@@ -216,27 +217,29 @@ pub(crate) fn concat_cold_batches(
 #[derive(Debug, Default)]
 pub struct ManifestAccessPlanner;
 
+/// Physical values for a NOT NULL column that older files do not have.
+///
+/// ALTER TABLE rejects such a column while a visible row lacks a value, so only rows that were
+/// deleted after the flush reach this. They are decoded before version resolution drops them, and
+/// Arrow does not accept nulls here.
 fn non_null_missing_column(
-    data_type: &datafusion::arrow::datatypes::DataType,
+    data_type: &DataType,
     len: usize,
-) -> Arc<dyn datafusion::arrow::array::Array> {
-    use datafusion::arrow::{
-        array::{ArrayRef, BooleanArray, Int32Array, Int64Array, StringArray},
-        datatypes::DataType,
-    };
-
-    let array: ArrayRef = match data_type {
-        DataType::Boolean => Arc::new(BooleanArray::from(vec![false; len])),
-        DataType::Int32 => Arc::new(Int32Array::from(vec![0_i32; len])),
-        DataType::Int64 => Arc::new(Int64Array::from(vec![0_i64; len])),
-        DataType::Utf8 => Arc::new(StringArray::from(vec![""; len])),
-        _ => datafusion::arrow::array::new_empty_array(data_type),
-    };
-    if array.len() == len {
-        array
-    } else {
-        datafusion::arrow::array::new_null_array(data_type, len)
+) -> Result<Arc<dyn Array>, KalamDbError> {
+    // `ScalarValue::new_default` loses the list size of an embedding.
+    if let DataType::FixedSizeList(item, size) = data_type {
+        let values = non_null_missing_column(item.data_type(), len * *size as usize)?;
+        let array = FixedSizeListArray::try_new(Arc::clone(item), *size, values, None)
+            .into_arrow_error_ctx("Failed to fill missing embedding column")?;
+        return Ok(Arc::new(array));
     }
+    ScalarValue::new_default(data_type)
+        .and_then(|value| value.to_array_of_size(len))
+        .map_err(|error| {
+            KalamDbError::InvalidOperation(format!(
+                "Failed to fill missing {data_type:?} column: {error}"
+            ))
+        })
 }
 
 impl ManifestAccessPlanner {
