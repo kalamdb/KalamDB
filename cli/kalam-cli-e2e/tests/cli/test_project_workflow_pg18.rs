@@ -71,6 +71,11 @@ export default async function(_ctx, s) {
 $fn$;
 "#;
     fs::write(project_dir.join("schema.sql"), initial_schema).expect("write initial schema.sql");
+    // Mixed init scaffolds Saved Messages procedures. This schema replaces them.
+    let functions_src = project_dir.join("functions/src");
+    if functions_src.exists() {
+        fs::remove_dir_all(&functions_src).expect("remove starter function sources");
+    }
 
     // 3. Generate SDK types & procedure bindings from PG18 schema
     let mut gen_cmd = create_isolated_cli_std_command(&isolated_home, &credentials_path);

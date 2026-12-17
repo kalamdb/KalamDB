@@ -343,6 +343,10 @@ fn first_run_sql_uses_the_project_namespace_password_and_generated_names() {
         "CREATE TABLE users (\n  id INTEGER PRIMARY KEY,\n  email TEXT NOT NULL\n);\n",
     )
     .expect("schema.sql");
+    let functions_src = project.dir.join("functions/src");
+    if functions_src.exists() {
+        fs::remove_dir_all(&functions_src).expect("remove starter function sources");
+    }
     let (generated_ok, generated_text) = run(&project, &["schema", "gen"]);
     assert_success(generated_ok, &generated_text, "schema gen");
     let schema =

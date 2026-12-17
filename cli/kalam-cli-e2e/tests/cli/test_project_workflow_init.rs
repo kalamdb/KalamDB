@@ -130,7 +130,13 @@ fn test_project_workflow_init_scaffolds_project() {
     );
     assert!(kalam_toml.contains("[schema.targets.typescript]"));
     assert!(kalam_toml.contains("[schema.targets.dart]"));
-    assert_kalam_toml_scaffolds_dev_process(&kalam_toml, &project_dir.join("kalam.toml"));
+    let config = KalamProjectConfig::load_from_path(&project_dir.join("kalam.toml"))
+        .expect("load kalam.toml");
+    assert_eq!(
+        config.dev.processes.get("app").map(String::as_str),
+        Some("flutter run"),
+        "mixed init should launch the Flutter app\n{kalam_toml}"
+    );
     assert!(kalam_toml.contains("kalam dev"));
     assert!(!kalam_toml.contains("&quot;"));
     assert!(!kalam_toml.contains("path = \".kalam/logs/kalam.log\""));
