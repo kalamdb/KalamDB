@@ -10,7 +10,10 @@ import 'actions/kalam_action_runner.dart';
 import 'actions/kalam_dml_action.dart';
 import 'flutter/kalam_database_factory.dart';
 import 'models/kalam_account_identity.dart';
+import 'models/kalam_action_record.dart';
 import 'models/kalam_catch_up_result.dart';
+import 'models/kalam_id.dart';
+import 'models/kalam_optimistic_mutation.dart';
 import 'models/kalam_sync_state.dart';
 import 'store/kalam_sync_store.dart';
 import 'sync/kalam_batch_applier.dart';
@@ -59,6 +62,7 @@ final class Kalam {
   final KalamSyncTransport transport;
   final KalamSyncStore store;
   final KalamActionRunner actions;
+  KalamActionRunner get outbox => actions;
   final KalamSyncCoordinator sync;
   final bool _ownsDatabase;
   bool _disposed = false;
@@ -68,14 +72,18 @@ final class Kalam {
 
   static Future<void> ensureInitialized() => KalamClient.init();
 
-  /// Opens local storage immediately. Auth and the shared socket stay lazy
-  /// until a consumer subscribes or an action is queued.
+  /// Opens the account's local database without waiting for server data.
+  ///
+  /// [syncTables] keeps the selected SDK-owned tables current for the session,
+  /// including while no UI is listening. Read them with watch() or getById().
+  /// Omit it to keep the connection lazy until a listener or write needs it.
   static Future<Kalam> open({
     required String url,
     required String subject,
     AuthProvider authProvider = _anonymousAuth,
     String namespace = 'default',
     Iterable<KalamActionDefinition<dynamic>> actionDefinitions = const [],
+    Iterable<KalamTableSpec<dynamic>> syncTables = const [],
     KalamDatabaseFactory databaseFactory = const KalamFlutterDatabaseFactory(),
     KalamTransportFactory? transportFactory,
     Duration? keepaliveInterval,
@@ -83,7 +91,15 @@ final class Kalam {
     KalamDatabaseConstructor? databaseConstructor,
     KalamExecutorOpener? openExecutor,
   }) async {
-    await ensureInitialized();
+    final tables = syncTables.toSet();
+    final ids = <String>{};
+    final caches = <String>{};
+    for (final table in tables) {
+      if (!ids.add(table.subscriptionId) || !caches.add(table.tableId)) {
+        throw ArgumentError('Conflicting sync table: ${table.tableId}');
+      }
+    }
+    if (transportFactory == null) await ensureInitialized();
     final identity = KalamAccountIdentity(
       serverUrl: url,
       subject: subject,
@@ -96,23 +112,37 @@ final class Kalam {
       databaseFactory: databaseFactory,
       openExecutor: openExecutor,
     );
+    Kalam? session;
+    KalamSyncTransport? transport;
     try {
-      final transport = transportFactory != null
+      transport = transportFactory != null
           ? await transportFactory()
           : KalamLinkTransport.deferred(
               url: url,
               authProvider: authProvider,
               keepaliveInterval: keepaliveInterval,
             );
-      return Kalam.fromComponents(
+      session = Kalam.fromComponents(
         identity: identity,
         database: opened.database,
         transport: transport,
         actionDefinitions: actionDefinitions,
         ownsDatabase: opened.owned,
       );
+      for (final table in tables) {
+        await session.sync.keepSynced(table.consumerFor(session));
+      }
+      return session;
     } catch (_) {
-      if (opened.owned) await opened.database.close();
+      if (session != null) {
+        await session.dispose();
+      } else {
+        try {
+          await transport?.dispose();
+        } finally {
+          if (opened.owned) await opened.database.close();
+        }
+      }
       rethrow;
     }
   }
@@ -178,7 +208,10 @@ final class Kalam {
       actions = KalamActionRunner(
         accountKey: identity.accountKey,
         store: store,
-        registry: KalamActionRegistry.of(actionDefinitions),
+        registry: KalamActionRegistry.of([
+          if (resolveClient != null) kalamDmlAction(resolveClient),
+          ...actionDefinitions,
+        ]),
         resolveClient: resolveClient,
       );
       var appliedCount = 0;
@@ -228,8 +261,16 @@ final class Kalam {
         if (result.timedOut) timedOut = true;
       }
 
-      if (flushOutbox && !timedOut && budget.elapsed < timeout) {
-        await actions.flush();
+      if (flushOutbox && !timedOut) {
+        if (budget.elapsed < timeout) {
+          await actions.flush(shouldContinue: () => budget.elapsed < timeout);
+        }
+        // Drain work already started. A deadline never cancels a remote
+        // request midway through recording its durable receipt.
+        if (budget.elapsed >= timeout) {
+          timedOut = true;
+          hasMore = true;
+        }
       }
 
       return KalamCatchUpResult(
@@ -299,6 +340,43 @@ final class Kalam {
     );
   }
 
+  /// The session-owned Link client for direct online calls.
+  Future<KalamClient> get client {
+    if (_disposed) throw StateError('Kalam is disposed.');
+    final link = transport;
+    if (link is KalamLinkTransport) return link.ensureClient();
+    throw StateError('The custom transport does not expose a Link client.');
+  }
+
+  /// Persist a typed request. The returned receipt confirms local storage.
+  /// Generated commands are registered by kalamSchema.open. An optional
+  /// [optimistic] row commits with the request, without a second server write.
+  Future<KalamActionRecord> enqueue<T>(
+    KalamActionDefinition<T> action,
+    T request, {
+    String? actionId,
+    String? orderingKey,
+    KalamOptimisticMutation? optimistic,
+  }) {
+    if (_disposed) throw StateError('Kalam is disposed.');
+    if (!actions.registry.contains(action.key) ||
+        !identical(actions.registry[action.key], action)) {
+      if (action.key.startsWith('kalam.routine.')) {
+        throw StateError(
+          'Open with kalamSchema.open() to queue ${action.key}.',
+        );
+      }
+      throw ArgumentError('Use the registered definition for ${action.key}.');
+    }
+    return actions.enqueue(
+      actionKey: action.key,
+      actionId: actionId ?? Kalam.id(),
+      payload: request,
+      orderingKey: orderingKey,
+      optimistic: optimistic,
+    );
+  }
+
   Future<KalamSyncSubscription> subscribe(KalamEventConsumer consumer) {
     return sync.subscribe(consumer);
   }
@@ -314,6 +392,7 @@ final class Kalam {
       spec: spec,
       accountKey: identity.accountKey,
       store: store,
+      coordinator: sync,
       watchLocal: watchLocal,
       upsertLocal: upsertLocal,
       deleteLocal: deleteLocal,
@@ -340,18 +419,7 @@ final class Kalam {
   }
 
   /// Generates a cryptographically random RFC 4122 version 4 identifier.
-  static String id() {
-    final random = Random.secure();
-    final bytes = List<int>.generate(16, (_) => random.nextInt(256));
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    final hex = bytes
-        .map((byte) => byte.toRadixString(16).padLeft(2, '0'))
-        .join();
-    return '${hex.substring(0, 8)}-${hex.substring(8, 12)}-'
-        '${hex.substring(12, 16)}-${hex.substring(16, 20)}-'
-        '${hex.substring(20)}';
-  }
+  static String id() => newKalamId();
 }
 
 Future<Auth> _anonymousAuth() async => const Auth.none();

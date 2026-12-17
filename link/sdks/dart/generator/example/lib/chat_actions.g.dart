@@ -65,6 +65,7 @@ List<KalamActionDefinition<dynamic>> chatActionsDefinitions(
 
 final class ChatActionsQueue {
   const ChatActionsQueue(this._runner);
+  ChatActionsQueue.forDatabase(Kalam db) : this(db.outbox);
 
   final KalamActionRunner _runner;
 

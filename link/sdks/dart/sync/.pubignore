@@ -9,3 +9,4 @@ pubspec_overrides.yaml
 example/pubspec_overrides.yaml
 example/backend/
 publish.sh
+*.log

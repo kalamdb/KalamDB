@@ -442,12 +442,20 @@ jobs:
           chmod +x ./publish.sh
           ./publish.sh
 
+      - name: Publish kalam_sync_generator
+        shell: bash
+        working-directory: link/sdks/dart/generator
+        run: |
+          set -euo pipefail
+          chmod +x ./publish.sh
+          ./publish.sh
+
       - name: Record published Dart SDK versions
         if: github.ref == 'refs/heads/main'
         shell: bash
         run: |
           set -euo pipefail
-          python3 scripts/versions.py mark-published --group dart --package kalam_link --package kalam_sync --write
+          python3 scripts/versions.py mark-published --group dart --package kalam_link --package kalam_sync --package kalam_sync_generator --write
           if git diff --quiet -- versions.json; then
             echo "published versions already recorded"
             exit 0

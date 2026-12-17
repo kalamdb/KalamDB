@@ -95,6 +95,7 @@ $definitions
 
 final class ${moduleName}Queue {
   const ${moduleName}Queue(this._runner);
+  ${moduleName}Queue.forDatabase(Kalam db) : this(db.outbox);
 
   final KalamActionRunner _runner;
 

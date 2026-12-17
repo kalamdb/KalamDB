@@ -13,6 +13,8 @@ final class KalamActionRegistry {
 
   final Map<String, KalamActionDefinition<Object?>> _actions;
 
+  bool contains(String key) => _actions.containsKey(key);
+
   KalamActionDefinition<Object?> operator [](String key) {
     final action = _actions[key];
     if (action == null) {

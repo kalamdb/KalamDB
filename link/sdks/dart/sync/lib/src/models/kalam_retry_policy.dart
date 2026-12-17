@@ -27,7 +27,9 @@ final class KalamRetryPolicy {
 
 /// Marks an action error as non-retryable.
 final class KalamPermanentActionException implements Exception {
-  const KalamPermanentActionException(this.message);
+  const KalamPermanentActionException(this.message, {this.code});
+
+  final String? code;
 
   final String message;
 

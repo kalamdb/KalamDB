@@ -1,7 +1,9 @@
 import 'package:kalam_link/kalam_link.dart';
 
+import '../kalam.dart';
 import '../models/kalam_change.dart';
 import '../models/kalam_sync_mode.dart';
+import '../sync/kalam_event_consumer.dart';
 import '../transport/kalam_remote_change.dart';
 
 /// Generated metadata and codecs for one Drift-owned application table.
@@ -26,6 +28,9 @@ final class KalamTableSpec<T> {
 
   /// `SELECT *` for this subscription. Drift SQL is never used here.
   String get liveSql => 'SELECT * FROM ${quoteKalamTable(tableId)}';
+
+  /// Retain the concrete row type when opening a heterogeneous list of tables.
+  KalamEventConsumer consumerFor(Kalam db) => db.table<T>(this).consumer();
 
   /// Reuses the generated codecs and key for remote queries and live views.
   KalamTableClient<T> bind(KalamClient client) => KalamRemoteTable<T>(
