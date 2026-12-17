@@ -127,42 +127,55 @@ impl TableProvider for StreamTableEngine {
         let (user_id, _role) =
             extract_user_context(state).map_err(|e| DataFusionError::Execution(e.to_string()))?;
 
-        let pk_column = self.primary_key_field_name().to_string();
+        // This path changes only the local log. Replicas would keep the events, so
+        // refuse before any event is removed.
+        if self.core.services.cluster_coordinator.is_cluster_mode().await {
+            return Err(DataFusionError::Plan(
+                "DELETE with a SQL predicate is not supported for STREAM tables in cluster mode"
+                    .to_string(),
+            ));
+        }
+
+        // `_version` names one event. The primary key does not: it can repeat in a
+        // stream, and a stream can have none.
         let schema = self.schema_ref();
         let projection = kalamdb_datafusion_sources::dml::dml_scan_projection(
             &schema,
             &filters,
             &[],
-            &[&pk_column],
+            &[SystemColumnNames::VERSION],
         )?;
-        let pk_values = crate::utils::datafusion_dml::collect_matching_primary_keys(
+        let mut versions = HashSet::new();
+        crate::utils::datafusion_dml::visit_matching_batches(
             self,
             state,
             &filters,
             projection.as_deref(),
-            &pk_column,
+            |batch| {
+                let column = batch
+                    .column_by_name(SystemColumnNames::VERSION)
+                    .and_then(|column| column.as_any().downcast_ref::<Int64Array>())
+                    .ok_or_else(|| {
+                        DataFusionError::Execution(
+                            "Stream scan did not return the event version".to_string(),
+                        )
+                    })?;
+                for version in column.iter().flatten() {
+                    versions.insert(
+                        VersionId::try_from_i64(version)
+                            .map_err(|error| DataFusionError::Execution(error.to_string()))?,
+                    );
+                }
+                Ok(())
+            },
         )
         .await?;
-        if pk_values.is_empty() {
-            return kalamdb_datafusion_sources::dml::rows_affected_plan(state, 0).await;
-        }
 
-        let mut deleted: u64 = 0;
-        for pk_value in pk_values {
-            if self
-                .delete_by_pk_value(
-                    user_id,
-                    &pk_value,
-                    VersionId::try_from_i64(1).expect("placeholder"),
-                )
-                .await
-                .map_err(crate::error::into_datafusion)?
-            {
-                deleted += 1;
-            }
-        }
-
-        kalamdb_datafusion_sources::dml::rows_affected_plan(state, deleted).await
+        let deleted = self
+            .delete_events(user_id, versions)
+            .await
+            .map_err(crate::error::into_datafusion)?;
+        kalamdb_datafusion_sources::dml::rows_affected_plan(state, deleted as u64).await
     }
 
     async fn update(

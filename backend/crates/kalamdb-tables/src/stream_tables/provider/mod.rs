@@ -12,13 +12,14 @@
 //! - TTL-based eviction in scan operations
 
 use std::{
+    collections::HashSet,
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use async_trait::async_trait;
 use datafusion::{
-    arrow::{datatypes::SchemaRef, record_batch::RecordBatch},
+    arrow::{array::Int64Array, datatypes::SchemaRef, record_batch::RecordBatch},
     catalog::Session,
     datasource::TableProvider,
     error::{DataFusionError, Result as DataFusionResult},
@@ -30,10 +31,12 @@ use datafusion::{
 // Arrow <-> JSON helpers
 use kalamdb_commons::models::rows::Row;
 use kalamdb_commons::{
+    constants::SystemColumnNames,
     conversions::{arrow_json_conversion::coerce_scalar_for_arrow_field, scalar_to_pk_string},
     ids::{StreamTableRowId, VersionId},
     models::UserId,
     websocket::ChangeNotification,
+    TableType,
 };
 use kalamdb_datafusion_sources::{
     exec::{
@@ -46,6 +49,8 @@ use kalamdb_datafusion_sources::{
     },
 };
 use kalamdb_session_datafusion::{check_user_table_write_access, session_error_to_datafusion};
+use kalamdb_store::StorageError;
+use kalamdb_system::{live_notify_scope, publish_live_table_change};
 use tracing::Instrument;
 
 use crate::{

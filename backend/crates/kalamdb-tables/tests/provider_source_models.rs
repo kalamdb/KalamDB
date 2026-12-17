@@ -1,27 +1,32 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc,
+        Arc, Mutex,
     },
 };
 
 use async_trait::async_trait;
 use datafusion::{
-    arrow::{array::StringArray, datatypes::SchemaRef, record_batch::RecordBatch},
+    arrow::{
+        array::{StringArray, UInt64Array},
+        datatypes::SchemaRef,
+        record_batch::RecordBatch,
+    },
     datasource::TableProvider,
     execution::context::SessionContext,
-    logical_expr::{col, lit},
+    logical_expr::{col, lit, Expr},
     physical_plan::{collect, displayable},
     scalar::ScalarValue,
 };
 use kalamdb_commons::{
-    ids::{UserTableRowId, VersionId},
+    constants::SystemColumnNames,
+    ids::{StreamTableRowId, UserTableRowId, VersionId},
     models::{
         datatypes::KalamDataType,
         rows::Row,
         schemas::{ColumnDefinition, ScalarIndexDefinition, TableDefinition, TableOptions},
-        ColumnId, ReadContext, Role, SchemaId, StorageId, TableId, TableName,
+        ColumnId, ReadContext, Role, SchemaId, StorageId, StreamTableRow, TableId, TableName,
     },
     schemas::ColumnDefault,
     websocket::ChangeNotification,
@@ -223,13 +228,37 @@ impl NotificationService for NoopNotificationService {
     }
 }
 
+#[derive(Default)]
+struct RecordingNotificationService {
+    sent: Mutex<Vec<(Option<UserId>, ChangeNotification)>>,
+}
+
+impl NotificationService for RecordingNotificationService {
+    type Notification = ChangeNotification;
+
+    fn has_subscribers(&self, _user_id: Option<&UserId>, _table_id: &TableId) -> bool {
+        true
+    }
+
+    fn notify_table_change(
+        &self,
+        user_id: Option<UserId>,
+        _table_id: TableId,
+        notification: Self::Notification,
+    ) {
+        self.sent.lock().expect("notification lock").push((user_id, notification));
+    }
+}
+
 #[derive(Debug, Default)]
-struct NoopClusterCoordinator;
+struct NoopClusterCoordinator {
+    cluster_mode: bool,
+}
 
 #[async_trait]
 impl ClusterCoordinator for NoopClusterCoordinator {
     async fn is_cluster_mode(&self) -> bool {
-        false
+        self.cluster_mode
     }
 
     async fn is_meta_leader(&self) -> bool {
@@ -377,6 +406,15 @@ fn build_services(
     table_def: Arc<TableDefinition>,
     backend: Arc<dyn StorageBackend>,
 ) -> OwnedServices {
+    build_services_with(table_def, backend, Arc::new(NoopNotificationService), false)
+}
+
+fn build_services_with(
+    table_def: Arc<TableDefinition>,
+    backend: Arc<dyn StorageBackend>,
+    notifications: Arc<dyn NotificationService<Notification = ChangeNotification>>,
+    cluster_mode: bool,
+) -> OwnedServices {
     let schema = table_def.to_arrow_schema().expect("build arrow schema");
     let temp_dir = tempfile::tempdir().expect("create temp dir");
     let storage_registry = build_storage_registry(backend, &temp_dir);
@@ -391,8 +429,8 @@ fn build_services(
         Arc::new(SystemColumnsService::new(1)),
         Some(storage_registry),
         Arc::new(NoopManifestService),
-        Arc::new(NoopNotificationService),
-        Arc::new(NoopClusterCoordinator),
+        notifications,
+        Arc::new(NoopClusterCoordinator { cluster_mode }),
         Arc::new(TestCommitSequence::default()),
         None,
     ));
@@ -475,30 +513,40 @@ fn build_stream_table_definition_with_pk(
     table_id: &TableId,
     pk_type: KalamDataType,
 ) -> Arc<TableDefinition> {
-    Arc::new(
-        TableDefinition::new(
-            table_id.namespace_id().clone(),
-            table_id.table_name().clone(),
-            TableType::Stream,
-            vec![
-                ColumnDefinition::new(
-                    1,
-                    "event_id".to_string(),
-                    1,
-                    pk_type,
-                    false,
-                    true,
-                    false,
-                    ColumnDefault::None,
-                    None,
-                ),
-                ColumnDefinition::simple(2, "payload", 2, KalamDataType::Text),
-            ],
-            TableOptions::stream(3_600),
-            None,
-        )
-        .expect("build stream table definition"),
+    stream_table_definition(table_id, pk_type, true)
+}
+
+fn stream_table_definition(
+    table_id: &TableId,
+    event_id_type: KalamDataType,
+    has_primary_key: bool,
+) -> Arc<TableDefinition> {
+    let mut table_def = TableDefinition::new(
+        table_id.namespace_id().clone(),
+        table_id.table_name().clone(),
+        TableType::Stream,
+        vec![
+            ColumnDefinition::new(
+                1,
+                "event_id".to_string(),
+                1,
+                event_id_type,
+                false,
+                has_primary_key,
+                false,
+                ColumnDefault::None,
+                None,
+            ),
+            ColumnDefinition::simple(2, "payload", 2, KalamDataType::Text),
+        ],
+        TableOptions::stream(3_600),
+        None,
     )
+    .expect("build stream table definition");
+    SystemColumnsService::new(1)
+        .add_system_columns(&mut table_def)
+        .expect("add stream system columns");
+    Arc::new(table_def)
 }
 
 fn overlay_context(
@@ -678,7 +726,17 @@ async fn stream_provider_delete_matches_every_primary_key_type() {
                 .unwrap_or_else(|error| panic!("delete {case}: {error}"));
             collect(delete, state.task_ctx()).await.expect("collect delete result");
 
-            let plan = provider.scan(&state, None, &[], None).await.expect("build stream scan");
+            // Memory mode keeps a null `_timestamp` from the insert, so read only `payload`.
+            let projection = match storage_mode {
+                StreamTableStorageMode::Memory => {
+                    Some(vec![services.schema.index_of("payload").expect("payload column")])
+                },
+                StreamTableStorageMode::File => None,
+            };
+            let plan = provider
+                .scan(&state, projection.as_deref(), &[], None)
+                .await
+                .expect("build stream scan");
             let batches = collect(plan, state.task_ctx()).await.expect("collect stream rows");
             let payloads: Vec<String> = batches
                 .iter()
@@ -690,6 +748,352 @@ async fn stream_provider_delete_matches_every_primary_key_type() {
                 .collect();
             assert_eq!(payloads, ["keep"], "{case}");
         }
+    }
+}
+
+const STREAM_STORAGE_MODES: [StreamTableStorageMode; 2] =
+    [StreamTableStorageMode::Memory, StreamTableStorageMode::File];
+
+fn text_value(value: &str) -> ScalarValue {
+    ScalarValue::Utf8(Some(value.to_string()))
+}
+
+struct StreamFixture {
+    engine: StreamTableEngine,
+    notifications: Arc<RecordingNotificationService>,
+    services: OwnedServices,
+    table_def: Arc<TableDefinition>,
+    table_id: TableId,
+    storage_mode: StreamTableStorageMode,
+}
+
+impl StreamFixture {
+    fn new(storage_mode: StreamTableStorageMode) -> Self {
+        Self::with_options(storage_mode, true, false)
+    }
+
+    fn with_options(
+        storage_mode: StreamTableStorageMode,
+        has_primary_key: bool,
+        cluster_mode: bool,
+    ) -> Self {
+        let table_id = TableId::new(SchemaId::new("app"), TableName::new("events_exact"));
+        let table_def = stream_table_definition(&table_id, KalamDataType::Text, has_primary_key);
+        let notifications = Arc::new(RecordingNotificationService::default());
+        let recorder: Arc<dyn NotificationService<Notification = ChangeNotification>> =
+            notifications.clone();
+        let services = build_services_with(
+            Arc::clone(&table_def),
+            Arc::new(InMemoryBackend::new()),
+            recorder,
+            cluster_mode,
+        );
+        let engine = Self::open(&services, &table_def, &table_id, storage_mode);
+        Self {
+            engine,
+            notifications,
+            services,
+            table_def,
+            table_id,
+            storage_mode,
+        }
+    }
+
+    fn open(
+        services: &OwnedServices,
+        table_def: &Arc<TableDefinition>,
+        table_id: &TableId,
+        storage_mode: StreamTableStorageMode,
+    ) -> StreamTableEngine {
+        let key = table_def
+            .columns
+            .iter()
+            .find(|column| column.is_primary_key)
+            .map(|column| column.column_name.clone())
+            .unwrap_or_else(|| SystemColumnNames::VERSION.to_string());
+        let store = Arc::new(new_stream_table_store(
+            table_id,
+            StreamTableStoreConfig {
+                base_dir: services._temp_dir.path().join("streams").join("events_exact"),
+                max_rows_per_user: 10_000,
+                shard_router: ShardRouter::default_config(),
+                ttl_seconds: Some(3_600),
+                storage_mode,
+            },
+            storage_schema_for_table(table_def).expect("stream storage schema"),
+        ));
+        StreamTableEngine::new(
+            Arc::new(TableProviderCore::new(
+                Arc::clone(table_def),
+                Arc::clone(&services.services),
+                key,
+                Arc::clone(&services.schema),
+                HashMap::new(),
+            )),
+            store,
+            Some(3_600),
+        )
+    }
+
+    fn reopen(&mut self) {
+        self.engine =
+            Self::open(&self.services, &self.table_def, &self.table_id, self.storage_mode);
+    }
+
+    async fn insert(&self, user_id: &UserId, events: &[(i64, &str, &str)]) {
+        let rows = events
+            .iter()
+            .map(|(_, id, payload)| {
+                row(vec![
+                    ("event_id", text_value(id)),
+                    ("payload", text_value(payload)),
+                ])
+            })
+            .collect();
+        let versions: Vec<_> =
+            events.iter().map(|(version, ..)| VersionId::from(*version)).collect();
+        self.engine.insert_batch(user_id, rows, &versions).await.expect("insert events");
+        self.notifications.sent.lock().expect("notification lock").clear();
+    }
+
+    async fn delete(&self, user_id: &UserId, filters: Vec<Expr>) -> u64 {
+        delete_stream_events(&self.engine, user_id, filters).await
+    }
+
+    async fn versions(&self, user_id: &UserId) -> Vec<i64> {
+        self.engine
+            .store_arc()
+            .scan_user(user_id, None, usize::MAX)
+            .expect("scan events")
+            .into_iter()
+            .map(|(key, _)| key.version().as_i64())
+            .collect()
+    }
+}
+
+async fn delete_stream_events(
+    engine: &StreamTableEngine,
+    user_id: &UserId,
+    filters: Vec<Expr>,
+) -> u64 {
+    let state = session_with_role(user_id, Role::User).state();
+    let plan = engine.delete_from(&state, filters).await.expect("plan stream delete");
+    let batches = collect(plan, state.task_ctx()).await.expect("collect delete count");
+    batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<UInt64Array>()
+        .expect("delete count")
+        .value(0)
+}
+
+#[tokio::test]
+async fn stream_delete_removes_only_matched_events_with_the_same_key() {
+    for mode in STREAM_STORAGE_MODES {
+        let fixture = StreamFixture::new(mode);
+        let user = UserId::new("owner");
+        fixture
+            .insert(
+                &user,
+                &[
+                    (1, "a", "drop"),
+                    (2, "a", "keep"),
+                    (3, "a", "drop"),
+                    (4, "b", "keep"),
+                ],
+            )
+            .await;
+
+        let filter = vec![col("payload").eq(lit("drop"))];
+        assert_eq!(fixture.delete(&user, filter.clone()).await, 2, "{mode:?}");
+        assert_eq!(fixture.versions(&user).await, [2, 4], "{mode:?}");
+        assert_eq!(fixture.delete(&user, filter).await, 0, "repeated delete in {mode:?}");
+
+        let by_version = vec![col(SystemColumnNames::VERSION).eq(lit(2_i64))];
+        assert_eq!(fixture.delete(&user, by_version).await, 1, "{mode:?}");
+        assert_eq!(fixture.versions(&user).await, [4], "{mode:?}");
+    }
+}
+
+#[tokio::test]
+async fn stream_delete_works_without_a_primary_key_or_a_filter() {
+    for mode in STREAM_STORAGE_MODES {
+        let fixture = StreamFixture::with_options(mode, false, false);
+        let user = UserId::new("owner");
+        fixture
+            .insert(&user, &[(1, "a", "drop"), (2, "a", "keep"), (3, "a", "keep")])
+            .await;
+
+        let filter = vec![col("payload").eq(lit("drop"))];
+        assert_eq!(fixture.delete(&user, filter).await, 1, "{mode:?}");
+        let by_key = fixture.engine.delete_events_by_pk_value(&user, "2").await;
+        assert_eq!(by_key.expect("delete by event version"), 1, "{mode:?}");
+        assert!(fixture.engine.delete_events_by_pk_value(&user, "not-a-version").await.is_err());
+        assert_eq!(fixture.versions(&user).await, [3], "{mode:?}");
+        assert_eq!(fixture.delete(&user, Vec::new()).await, 1, "{mode:?}");
+        assert!(fixture.versions(&user).await.is_empty(), "{mode:?}");
+    }
+}
+
+#[tokio::test]
+async fn stream_key_delete_counts_every_event_with_that_key() {
+    for mode in STREAM_STORAGE_MODES {
+        let fixture = StreamFixture::new(mode);
+        let user = UserId::new("owner");
+        fixture.insert(&user, &[(1, "a", "x"), (2, "a", "y"), (3, "b", "z")]).await;
+
+        let deleted = fixture.engine.delete_events_by_pk_value(&user, "a").await;
+        assert_eq!(deleted.expect("delete by key"), 2, "{mode:?}");
+        assert_eq!(fixture.versions(&user).await, [3], "{mode:?}");
+        let repeated = fixture.engine.delete_events_by_pk_value(&user, "a").await;
+        assert_eq!(repeated.expect("repeat delete by key"), 0, "{mode:?}");
+    }
+}
+
+#[tokio::test]
+async fn stream_delete_stays_inside_the_effective_user() {
+    for mode in STREAM_STORAGE_MODES {
+        let fixture = StreamFixture::new(mode);
+        let (alice, bob) = (UserId::new("alice"), UserId::new("bob"));
+        fixture.insert(&alice, &[(1, "a", "same")]).await;
+        fixture.insert(&bob, &[(1, "a", "same")]).await;
+
+        let filter = vec![col("payload").eq(lit("same"))];
+        assert_eq!(fixture.delete(&alice, filter).await, 1, "{mode:?}");
+        assert!(fixture.versions(&alice).await.is_empty(), "{mode:?}");
+        assert_eq!(fixture.versions(&bob).await, [1], "{mode:?}");
+        let sent = fixture.notifications.sent.lock().expect("notification lock");
+        assert!(sent.iter().all(|(scope, _)| scope.as_ref() == Some(&alice)), "{mode:?}");
+    }
+}
+
+#[tokio::test]
+async fn stream_delete_publishes_the_removed_event() {
+    for mode in STREAM_STORAGE_MODES {
+        let fixture = StreamFixture::new(mode);
+        let user = UserId::new("owner");
+        fixture.insert(&user, &[(1, "a", "drop"), (2, "a", "keep")]).await;
+        let filter = vec![col("payload").eq(lit("drop"))];
+        fixture.delete(&user, filter.clone()).await;
+        fixture.delete(&user, filter).await;
+
+        let sent = fixture.notifications.sent.lock().expect("notification lock");
+        assert_eq!(sent.len(), 1, "only the delete that removed the event reports it: {mode:?}");
+        let change = &sent[0].1;
+        assert_eq!(change.row_id.as_deref(), Some("owner:1"));
+        assert_eq!(change.row_data.values.get("payload"), Some(&text_value("drop")));
+        assert!(!change.row_data.values.contains_key(SystemColumnNames::VERSION));
+        let original = change.old_data.as_ref().expect("removed row");
+        assert_eq!(
+            original.values.get(SystemColumnNames::VERSION),
+            Some(&ScalarValue::Int64(Some(1)))
+        );
+    }
+}
+
+#[tokio::test]
+async fn stream_delete_is_rejected_in_cluster_mode_before_mutation() {
+    for mode in STREAM_STORAGE_MODES {
+        let fixture = StreamFixture::with_options(mode, true, true);
+        let user = UserId::new("owner");
+        fixture.insert(&user, &[(1, "a", "drop")]).await;
+        let state = session_with_role(&user, Role::User).state();
+        let error = fixture
+            .engine
+            .delete_from(&state, Vec::new())
+            .await
+            .expect_err("clustered predicate delete");
+        assert!(error.to_string().contains("cluster mode"), "{error}");
+        assert_eq!(fixture.versions(&user).await, [1], "{mode:?}");
+        assert!(fixture.notifications.sent.lock().expect("notification lock").is_empty());
+    }
+}
+
+#[tokio::test]
+async fn stream_delete_ignores_expired_events() {
+    for mode in STREAM_STORAGE_MODES {
+        let fixture = StreamFixture::new(mode);
+        let user = UserId::new("owner");
+        let version = VersionId::from(1_i64);
+        fixture
+            .engine
+            .store_arc()
+            .put(
+                &StreamTableRowId::new(user.clone(), version),
+                &StreamTableRow {
+                    user_id: user.clone(),
+                    _version: version,
+                    _timestamp: 1_700_000_000_000,
+                    fields: row(vec![
+                        ("event_id", text_value("a")),
+                        ("payload", text_value("old")),
+                    ]),
+                },
+            )
+            .expect("seed expired event");
+        fixture.insert(&user, &[(2, "a", "new")]).await;
+
+        assert_eq!(fixture.delete(&user, Vec::new()).await, 1, "{mode:?}");
+        assert_eq!(fixture.versions(&user).await, [1], "TTL cleanup owns it: {mode:?}");
+    }
+}
+
+#[tokio::test]
+async fn stream_delete_survives_a_reopen() {
+    let mut fixture = StreamFixture::new(StreamTableStorageMode::File);
+    let user = UserId::new("owner");
+    fixture.insert(&user, &[(1, "a", "drop"), (2, "a", "keep")]).await;
+    assert_eq!(fixture.delete(&user, vec![col("payload").eq(lit("drop"))]).await, 1);
+    fixture.reopen();
+    assert_eq!(fixture.versions(&user).await, [2]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_stream_deletes_count_each_event_once() {
+    const EVENTS: i64 = 200;
+    for mode in STREAM_STORAGE_MODES {
+        let fixture = StreamFixture::new(mode);
+        let user = UserId::new("owner");
+        let events: Vec<_> = (1..=EVENTS).map(|version| (version, "a", "old")).collect();
+        fixture.insert(&user, &events).await;
+
+        let deletes: Vec<_> = (0..4)
+            .map(|_| {
+                let (engine, user) = (fixture.engine.clone(), user.clone());
+                tokio::spawn(async move {
+                    delete_stream_events(&engine, &user, vec![col("payload").eq(lit("old"))]).await
+                })
+            })
+            .collect();
+        let inserts = {
+            let (engine, user) = (fixture.engine.clone(), user.clone());
+            tokio::spawn(async move {
+                for version in EVENTS + 1..=EVENTS + 50 {
+                    let event = row(vec![
+                        ("event_id", text_value("a")),
+                        ("payload", text_value("new")),
+                    ]);
+                    engine
+                        .insert_batch(&user, vec![event], &[VersionId::from(version)])
+                        .await
+                        .expect("insert while deleting");
+                }
+            })
+        };
+        let mut deleted = 0;
+        for delete in deletes {
+            deleted += delete.await.expect("delete task");
+        }
+        inserts.await.expect("insert task");
+
+        assert_eq!(deleted, EVENTS as u64, "{mode:?}");
+        let expected: Vec<_> = (EVENTS + 1..=EVENTS + 50).collect();
+        assert_eq!(fixture.versions(&user).await, expected, "{mode:?}");
+        let sent = fixture.notifications.sent.lock().expect("notification lock");
+        let reported: Vec<_> =
+            sent.iter().filter_map(|(_, change)| change.row_id.clone()).collect();
+        assert_eq!(reported.len(), EVENTS as usize, "{mode:?}");
+        assert_eq!(reported.iter().collect::<HashSet<_>>().len(), EVENTS as usize, "{mode:?}");
     }
 }
 

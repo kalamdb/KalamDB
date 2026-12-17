@@ -93,6 +93,7 @@
 //! ```
 
 use crate::{
+    constants::SystemColumnNames,
     models::{rows::Row, KalamCellValue, UserId},
     schemas::SchemaField,
 };
@@ -108,7 +109,7 @@ pub use crate::{
     },
 };
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 use datafusion_common::ScalarValue;
 use serde::{Deserialize, Serialize};
@@ -288,7 +289,7 @@ pub struct ChangeNotification {
     pub table_id: crate::models::TableId,
     pub row_data: Row,
     pub old_data: Option<Row>,   // For UPDATE notifications
-    pub row_id: Option<String>,  // For DELETE notifications (hard delete)
+    pub row_id: Option<String>,  // For DELETE of one stream event
     pub pk_columns: Vec<String>, // Primary key column name(s) for UPDATE delta
     /// Acting user for topic publish. Live fanout still uses the owner scope.
     #[serde(default, skip_serializing)]
@@ -349,16 +350,28 @@ impl ChangeNotification {
         }
     }
 
-    /// Create a DELETE notification (hard delete, row_id only)
-    pub fn delete_hard(table_id: crate::models::TableId, row_id: String) -> Self {
-        let mut values = BTreeMap::new();
-        values.insert("row_id".to_string(), ScalarValue::Utf8(Some(row_id.clone())));
+    /// Create a DELETE notification for one hard-deleted stream event.
+    ///
+    /// `event` is the removed row with its own `_version`. Subscription filters read
+    /// it from `old_data`. The published row leaves `_version` out: that is the
+    /// insert's version, and clients and the replay log would treat the delete as a
+    /// change they already have. Without a version, the replay log drops its resume
+    /// window and a resuming client takes a new snapshot.
+    ///
+    /// `row_id` (`user:version`) names the removed event, because a stream key can
+    /// repeat or be absent.
+    pub fn delete_event(table_id: crate::models::TableId, event: Row, row_id: String) -> Self {
+        let mut values = event.values.clone();
+        values.remove(SystemColumnNames::VERSION);
+        let identity = ScalarValue::Utf8(Some(row_id.clone()));
+        values.entry("row_id".to_string()).or_insert_with(|| identity.clone());
+        values.insert(SystemColumnNames::ROW_ID.to_string(), identity);
 
         Self {
             change_type: ChangeType::Delete,
             table_id,
             row_data: Row::new(values),
-            old_data: None,
+            old_data: Some(event),
             row_id: Some(row_id),
             pk_columns: vec![],
             actor_user_id: None,

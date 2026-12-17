@@ -628,4 +628,23 @@ mod tests {
         log.record(None, &table(), bare);
         assert!(!log.covers(None, &table(), VersionId::try_from_i64(4).unwrap()));
     }
+
+    #[test]
+    fn stream_event_delete_forces_a_new_snapshot_on_resume() {
+        let log = ReplayLog::new();
+        let user = UserId::new("user-a");
+        let from = VersionId::try_from_i64(10).unwrap();
+        log.note_snapshot(Some(&user), &table(), from);
+        log.record(Some(&user), &table(), change(11));
+        assert!(log.changes_after(Some(&user), &table(), from).is_some());
+
+        // The removed event is older than the cursor. Replay cannot order it.
+        let event = change(5).row_data.clone();
+        log.record(
+            Some(&user),
+            &table(),
+            Arc::new(ChangeNotification::delete_event(table(), event, "user-a:5".to_string())),
+        );
+        assert!(log.changes_after(Some(&user), &table(), from).is_none());
+    }
 }

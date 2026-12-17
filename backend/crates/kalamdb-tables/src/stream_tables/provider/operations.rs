@@ -87,13 +87,140 @@ impl StreamTableEngine {
         BaseTableProvider::update(self, user_id, key, updates, version).await
     }
 
-    pub async fn delete_by_id_field(
+    /// Hard-delete every visible event of `user_id` whose primary key is `pk_value`.
+    ///
+    /// A stream key is not unique, so this can remove several events. A stream
+    /// without a declared primary key is keyed by `_version`, which names one event.
+    /// Returns the number of removed events.
+    pub async fn delete_events_by_pk_value(
         &self,
         user_id: &UserId,
-        id_value: &str,
-        version: VersionId,
-    ) -> Result<bool, KalamDbError> {
-        BaseTableProvider::delete_by_id_field(self, user_id, id_value, version).await
+        pk_value: &str,
+    ) -> Result<usize, KalamDbError> {
+        let pk_name = self.core.primary_key_field_name();
+        if pk_name == SystemColumnNames::VERSION {
+            let version = VersionId::from_decimal_str(pk_value)
+                .into_invalid_operation("Invalid stream event version")?;
+            return self.delete_events(user_id, HashSet::from([version])).await;
+        }
+
+        let schema = self.schema_ref();
+        let pk_index =
+            schema.index_of(pk_name).into_invalid_operation("Failed to resolve stream primary key")?;
+        let ttl_ms = self.ttl_seconds.map(|seconds| seconds * 1000);
+        let now_ms = Self::now_millis()?;
+        let store = Arc::clone(&self.store);
+        let scan_user = user_id.clone();
+        let target = pk_value.to_string();
+        let versions = tokio::task::spawn_blocking(move || {
+            let pk_field = schema.field(pk_index);
+            let mut versions = HashSet::new();
+            store.for_each_user_streaming_page(
+                &scan_user,
+                None,
+                ttl_ms,
+                now_ms,
+                8_192,
+                None,
+                |page| {
+                    for (key, entity) in page {
+                        let Some(value) = entity.fields.get(pk_field.name()) else {
+                            continue;
+                        };
+                        if value.is_null() {
+                            continue;
+                        }
+                        // File-backed rows decode UUIDs as plain Binary, so restore the
+                        // column type before comparing.
+                        let key_text = coerce_scalar_for_arrow_field(value.clone(), pk_field)
+                            .and_then(|value| scalar_to_pk_string(&value))
+                            .map_err(|error| {
+                                StorageError::SerializationError(format!(
+                                    "stream event {} has an unreadable primary key: {error}",
+                                    key.version().as_i64()
+                                ))
+                            })?;
+                        if key_text == target {
+                            versions.insert(key.version());
+                        }
+                    }
+                    Ok(true)
+                },
+            )?;
+            Ok::<_, StorageError>(versions)
+        })
+        .await
+        .into_invalid_operation("Stream key scan task failed")?
+        .into_invalid_operation("Failed to scan stream table keys")?;
+
+        self.delete_events(user_id, versions).await
+    }
+
+    /// Hard-delete exactly the events in `versions`, then publish one DELETE for each.
+    ///
+    /// Returns the number of events that this call removed. Events that expired, or
+    /// that a concurrent delete removed first, are not counted or published.
+    async fn delete_events(
+        &self,
+        user_id: &UserId,
+        versions: HashSet<VersionId>,
+    ) -> Result<usize, KalamDbError> {
+        if versions.is_empty() {
+            return Ok(0);
+        }
+        let ttl_ms = self.ttl_seconds.map(|seconds| seconds * 1000);
+        let now_ms = Self::now_millis()?;
+        let engine = self.clone();
+        let user_id = user_id.clone();
+        // Publishing stays in the same task as the removal. A cancelled request then
+        // cannot remove events without telling their subscribers.
+        tokio::task::spawn_blocking(move || {
+            let mut removed = Vec::new();
+            let outcome =
+                engine.store.remove_events(&user_id, &versions, ttl_ms, now_ms, &mut removed);
+            engine.publish_deleted_events(&user_id, &removed);
+            outcome.map(|()| removed.len())
+        })
+        .await
+        .into_invalid_operation("Stream delete task failed")?
+        .into_invalid_operation("Failed to delete stream events")
+    }
+
+    fn publish_deleted_events(
+        &self,
+        user_id: &UserId,
+        removed: &[(StreamTableRowId, StreamTableRow)],
+    ) {
+        let table_id = self.core.table_id();
+        let service = &self.core.services.notification_service;
+        let scope = live_notify_scope(TableType::Stream, Some(user_id));
+        if removed.is_empty() || !service.has_subscribers(scope.as_ref(), table_id) {
+            return;
+        }
+        let schema = self.schema_ref();
+        for (key, entity) in removed {
+            // Subscription filters compare typed values, and file-backed rows lose
+            // some types (UUID reads back as Binary).
+            let fields = match crate::versioned::coerce_row_batch(
+                vec![entity.fields.clone()],
+                &schema,
+            ) {
+                Ok(mut rows) => rows.pop().unwrap_or_else(|| entity.fields.clone()),
+                Err(error) => {
+                    log::error!("Deleted stream event published with stored types: {error}");
+                    entity.fields.clone()
+                },
+            };
+            let event = crate::utils::base::build_stream_notification_row(&fields, entity._version);
+            let row_id = format!("{}:{}", key.user_id().as_str(), key.version().as_i64());
+            publish_live_table_change(
+                Some(service.as_ref()),
+                TableType::Stream,
+                Some(user_id),
+                table_id,
+                ChangeNotification::delete_event(table_id.clone(), event, row_id),
+            );
+        }
     }
 }
 
@@ -140,7 +267,7 @@ impl BaseTableProvider<StreamTableRowId, StreamTableRow> for StreamTableEngine {
     }
 
     /// Stream tables are append-only and do not support UPDATE-by-key lookups.
-    /// Hard delete by PK is handled by a scan in `delete_by_pk_value`.
+    /// Hard delete by PK is handled by a scan in `delete_events_by_pk_value`.
     async fn find_row_key_by_id_field(
         &self,
         _user_id: &UserId,
@@ -294,68 +421,7 @@ impl BaseTableProvider<StreamTableRowId, StreamTableRow> for StreamTableEngine {
         pk_value: &str,
         _version: VersionId,
     ) -> Result<bool, KalamDbError> {
-        // STREAM tables support DELETE by PK value for hard delete
-        // PK column is typically an auto-generated ID (e.g., ULID(), event_id, etc.)
-
-        // Scan all rows for this user to find matching PK values
-        // Note: This is O(n) but STREAM tables are typically append-only with TTL eviction
-        let rows = self.store.scan_user(user_id, None, usize::MAX).map_err(|e| {
-            KalamDbError::InvalidOperation(format!("Failed to scan stream table keys: {}", e))
-        })?;
-
-        let pk_name = self.primary_key_field_name();
-        let pk_field = self
-            .core
-            .schema()
-            .field_with_name(pk_name)
-            .into_invalid_operation("Failed to resolve stream primary key")?;
-        let mut deleted_count = 0;
-
-        for (key, entity) in rows {
-            // Check if PK column matches the target value
-            if let Some(row_pk_value) = entity.fields.get(pk_name) {
-                // File-backed rows decode UUIDs as plain Binary, so restore the column type first
-                let Ok(row_pk_str) = coerce_scalar_for_arrow_field(row_pk_value.clone(), pk_field)
-                    .and_then(|value| scalar_to_pk_string(&value))
-                else {
-                    continue;
-                };
-
-                if row_pk_str == pk_value {
-                    // Delete this row
-                    self.store.delete(&key).map_err(|e| {
-                        KalamDbError::InvalidOperation(format!(
-                            "Failed to delete stream event: {}",
-                            e
-                        ))
-                    })?;
-
-                    deleted_count += 1;
-
-                    let notification_service = self.core.services.notification_service.clone();
-                    let table_id = self.core.table_id().clone();
-                    let scope = kalamdb_system::live_notify_scope(
-                        kalamdb_commons::TableType::Stream,
-                        Some(user_id),
-                    );
-                    if notification_service.has_subscribers(scope.as_ref(), &table_id) {
-                        let row_id_str =
-                            format!("{}:{}", key.user_id().as_str(), key.version().as_i64());
-                        let notification =
-                            ChangeNotification::delete_hard(table_id.clone(), row_id_str);
-                        kalamdb_system::publish_live_table_change(
-                            Some(notification_service.as_ref()),
-                            kalamdb_commons::TableType::Stream,
-                            Some(user_id),
-                            &table_id,
-                            notification,
-                        );
-                    }
-                }
-            }
-        }
-
-        Ok(deleted_count > 0)
+        Ok(self.delete_events_by_pk_value(user_id, pk_value).await? > 0)
     }
 
     async fn scan_with_version_resolution_to_kvs_async(
