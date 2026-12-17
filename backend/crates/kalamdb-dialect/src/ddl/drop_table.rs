@@ -59,7 +59,7 @@ impl DropTableStatement {
     pub fn parse(sql: &str, current_namespace: &SchemaId) -> DdlResult<Self> {
         use crate::ddl::parsing;
 
-        let sql_upper = sql.trim().to_uppercase();
+        let sql_upper = sql.trim().to_ascii_uppercase();
 
         if !sql_upper.starts_with("DROP") {
             return Err("Expected DROP TABLE statement".to_string());

@@ -74,7 +74,7 @@ fn extract_identifier(token: &Token) -> Option<String> {
 
 /// Check if token matches a keyword (case-insensitive)
 fn is_keyword(token: &Token, keyword: &str) -> bool {
-    matches!(token, Token::Word(w) if w.value.to_uppercase() == keyword)
+    matches!(token, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(keyword))
 }
 
 /// Tokenize SQL with the shared Kalam parser.

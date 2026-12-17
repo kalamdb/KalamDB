@@ -3,7 +3,8 @@
 use kalamdb_commons::models::{RoutineCall, RoutineId, SchemaId};
 
 use crate::ddl::{
-    column_default::parse_call_argument_sql, create_type::split_qualified_ident, DdlResult,
+    column_default::parse_call_argument_sql, create_type::split_qualified_ident,
+    parsing::starts_with_ci, DdlResult,
 };
 
 /// Parsed `CALL schema.name(args...)`. Same `RoutineCall` as column `DEFAULT fn(...)`.
@@ -143,7 +144,7 @@ fn strip_gui_limit_offset(rest: &str) -> DdlResult<&str> {
 }
 
 fn consume_limit_or_offset<'a>(rest: &'a str, keyword: &str) -> DdlResult<&'a str> {
-    if rest.len() < keyword.len() || !rest[..keyword.len()].eq_ignore_ascii_case(keyword) {
+    if !starts_with_ci(rest, keyword) {
         return Ok(rest);
     }
     if rest.len() > keyword.len() {
@@ -167,6 +168,13 @@ mod tests {
     use kalamdb_commons::{CallArgument, KalamDataType};
 
     use super::*;
+
+    #[test]
+    fn trailing_non_ascii_text_is_not_a_paging_clause() {
+        // The second emoji straddles the byte length of LIMIT and OFFSET.
+        assert_eq!(strip_gui_limit_offset("🎉🎉"), Ok("🎉🎉"));
+        assert_eq!(strip_gui_limit_offset("LIMIT 1 OFFSET 0 🎉🎉"), Ok("🎉🎉"));
+    }
 
     #[test]
     fn parse_call_positional_and_placeholder() {

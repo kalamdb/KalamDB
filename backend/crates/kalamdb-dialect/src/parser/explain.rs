@@ -12,6 +12,8 @@
 
 use std::fmt::{Display, Formatter};
 
+use crate::ddl::parsing::starts_with_ci;
+
 /// Output format requested by a PostgreSQL-style `EXPLAIN`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PostgresExplainFormat {
@@ -96,8 +98,7 @@ struct ParsedExplainOptions {
 }
 
 fn strip_explain_keyword(sql: &str) -> Result<Option<&str>, String> {
-    let bytes = sql.as_bytes();
-    if bytes.len() < 7 || !sql[..7].eq_ignore_ascii_case("explain") {
+    if !starts_with_ci(sql, "explain") {
         return Ok(None);
     }
     let rest = &sql[7..];
@@ -411,6 +412,13 @@ fn bool_option(name: &str, value: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strip_explain_keyword_handles_non_ascii_text() {
+        // The emoji straddles the byte length of EXPLAIN.
+        assert_eq!(strip_explain_keyword("SHOW 🎉"), Ok(None));
+        assert_eq!(strip_explain_keyword("EXPLAIN 🎉"), Ok(Some(" 🎉")));
+    }
 
     #[test]
     fn rewrites_jdbc_explain_option_list() {

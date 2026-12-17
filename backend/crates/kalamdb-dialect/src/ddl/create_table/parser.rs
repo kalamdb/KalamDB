@@ -15,13 +15,19 @@ use kalamdb_commons::{
 };
 use once_cell::sync::Lazy;
 use regex::Regex;
-use sqlparser::ast::{ColumnOption, CreateTable, ObjectNamePart, Statement, TableConstraint};
+use sqlparser::{
+    ast::{ColumnOption, CreateTable, ObjectNamePart, Statement, TableConstraint},
+    tokenizer::Token,
+};
 
 use super::types::CreateTableStatement;
 use crate::{
     compatibility::{character_maximum_length, map_sql_type_to_kalam, sql_type_to_type_reference},
     ddl::column_default::expr_to_column_default,
-    parser::{utils::format_span, KalamParser},
+    parser::{
+        utils::{format_span, sql_tokens::SqlTokens},
+        KalamParser,
+    },
     validation::validate_column_name,
 };
 
@@ -30,10 +36,6 @@ static CREATE_USER_TABLE_PREFIX_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?i)^\s*CREATE\s+USER\s+TABLE\b").unwrap());
 static CREATE_TYPED_PREFIX_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?i)^\s*CREATE\s+(SHARED|STREAM)\s+TABLE").unwrap());
-/// Matches `USING <identifier>` clause after the closing paren of column definitions.
-/// PostgreSQL uses this for table access methods, e.g. `CREATE TABLE t (...) USING kalamdb`.
-static USING_ACCESS_METHOD_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)\)\s*USING\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*").unwrap());
 
 fn object_name_ident(part: &ObjectNamePart) -> Result<&str, String> {
     match part {
@@ -520,15 +522,9 @@ fn normalize_create_table_sql(sql: &str) -> (Cow<'_, str>, Option<TableType>) {
     // `CURRENT_USER()` is a zero-argument function in `KalamDbDialect::parse_prefix`.
     // The statement is parsed as written.
     let with_defaults = rewrite_auto_increment(sql);
-    let without_using = if find_ci(with_defaults.as_ref(), "using") {
-        let replaced = USING_ACCESS_METHOD_RE.replace(with_defaults.as_ref(), ") ").into_owned();
-        if replaced == with_defaults.as_ref() {
-            with_defaults
-        } else {
-            Cow::Owned(replaced)
-        }
-    } else {
-        with_defaults
+    let without_using = match strip_using_access_method(with_defaults.as_ref()) {
+        Some(stripped) => Cow::Owned(stripped),
+        None => with_defaults,
     };
 
     if let Some(caps) = CREATE_TYPED_PREFIX_RE.captures(without_using.as_ref()) {
@@ -543,51 +539,55 @@ fn normalize_create_table_sql(sql: &str) -> (Cow<'_, str>, Option<TableType>) {
     }
 }
 
-/// MySQL `AUTO_INCREMENT` becomes `DEFAULT SNOWFLAKE_ID()` in one scan.
+/// Remove the `USING <identifier>` clause after the closing paren of column definitions.
 ///
-/// SQL keywords are case-insensitive. A space or an underscore both count.
-fn rewrite_auto_increment(sql: &str) -> Cow<'_, str> {
-    let bytes = sql.as_bytes();
-    let mut out = String::new();
-    let mut copied = 0;
-    let mut index = 0;
-    let mut changed = false;
-    while index < bytes.len() {
-        if let Some(len) = auto_increment_len(bytes, index) {
-            if !changed {
-                out.reserve(sql.len() + 8);
-            }
-            out.push_str(&sql[copied..index]);
-            out.push_str("DEFAULT SNOWFLAKE_ID()");
-            index += len;
-            copied = index;
-            changed = true;
-            continue;
+/// PostgreSQL uses this for table access methods, e.g. `CREATE TABLE t (...) USING kalamdb`.
+fn strip_using_access_method(sql: &str) -> Option<String> {
+    if !find_ci(sql, "using") {
+        return None;
+    }
+    let tokens = SqlTokens::tokenize(sql).ok()?;
+    let mut search_from = 0;
+    let using = loop {
+        let using = tokens.find("USING", search_from)?;
+        let after_columns =
+            using.start > 0 && tokens.token(using.start - 1) == Some(&Token::RParen);
+        if after_columns && matches!(tokens.token(using.end), Some(Token::Word(_))) {
+            break using;
         }
-        index += 1;
-    }
-    if !changed {
-        Cow::Borrowed(sql)
-    } else {
-        out.push_str(&sql[copied..]);
-        Cow::Owned(out)
-    }
+        search_from = using.end;
+    };
+    let clause = tokens.span(using.start..using.end + 1);
+    Some(format!("{}{}", &sql[..clause.start], &sql[clause.end..]))
 }
 
-fn auto_increment_len(bytes: &[u8], index: usize) -> Option<usize> {
-    const UNDERSCORE: &[u8] = b"auto_increment";
-    const SPACED: &[u8] = b"auto increment";
-    if bytes[index..].len() >= UNDERSCORE.len()
-        && bytes[index..index + UNDERSCORE.len()].eq_ignore_ascii_case(UNDERSCORE)
-    {
-        return Some(UNDERSCORE.len());
+/// MySQL `AUTO_INCREMENT` becomes `DEFAULT SNOWFLAKE_ID()`.
+///
+/// SQL keywords are case-insensitive. A space or an underscore both count. Quoted text and
+/// comments are left as written.
+fn rewrite_auto_increment(sql: &str) -> Cow<'_, str> {
+    if !find_ci(sql, "auto_increment") && !find_ci(sql, "auto increment") {
+        return Cow::Borrowed(sql);
     }
-    if bytes[index..].len() >= SPACED.len()
-        && bytes[index..index + SPACED.len()].eq_ignore_ascii_case(SPACED)
-    {
-        return Some(SPACED.len());
+    // SQL that does not tokenize is rejected by the parser with the original text.
+    let Ok(tokens) = SqlTokens::tokenize(sql) else {
+        return Cow::Borrowed(sql);
+    };
+    let mut out = String::with_capacity(sql.len() + 8);
+    let mut copied = 0;
+    for at in 0..tokens.len() {
+        let end = tokens
+            .match_phrase("AUTO_INCREMENT", at)
+            .or_else(|| tokens.match_phrase("AUTO INCREMENT", at));
+        if let Some(end) = end {
+            let keyword = tokens.span(at..end);
+            out.push_str(&sql[copied..keyword.start]);
+            out.push_str("DEFAULT SNOWFLAKE_ID()");
+            copied = keyword.end;
+        }
     }
-    None
+    out.push_str(&sql[copied..]);
+    Cow::Owned(out)
 }
 
 fn find_ci(haystack: &str, needle: &str) -> bool {

@@ -3,7 +3,7 @@ use kalamdb_session::is_admin_role;
 
 use crate::{
     classifier::types::{SqlStatement, SqlStatementKind, StatementClassificationError},
-    ddl::*,
+    ddl::{topic_commands::alter_topic_has_clause, *},
     parser::{utils::tokens_to_words, KalamParser},
 };
 
@@ -769,14 +769,12 @@ impl SqlStatement {
                             .to_string(),
                     ));
                 }
-                if word_refs.get(3) == Some(&"SET") && word_refs.get(4) == Some(&"RETENTION") {
+                if alter_topic_has_clause(sql, "SET RETENTION") {
                     Self::wrap(sql, || {
                         crate::ddl::topic_commands::parse_alter_topic_set_retention(sql)
                             .map(SqlStatementKind::AlterTopicRetention)
                     })
-                } else if word_refs.get(3) == Some(&"CLEAR")
-                    && word_refs.get(4) == Some(&"RETENTION")
-                {
+                } else if alter_topic_has_clause(sql, "CLEAR RETENTION") {
                     Self::wrap(sql, || {
                         crate::ddl::topic_commands::parse_alter_topic_clear_retention(sql)
                             .map(SqlStatementKind::ClearTopicRetention)
@@ -1337,6 +1335,34 @@ mod tests {
             let stmt = SqlStatement::classify_and_parse(sql, &namespace, Role::User)
                 .expect("statement should classify before central authorization check");
             assert!(stmt.check_authorization(Role::User).is_err(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn classify_alter_topic_by_clause_after_the_name() {
+        let classify = |sql: &str| {
+            SqlStatement::classify_and_parse(sql, &SchemaId::new("default"), Role::Dba)
+                .unwrap_or_else(|error| panic!("{sql}: {error}"))
+                .name()
+                .to_string()
+        };
+        for topic in ["events", "app.events", "app.retention"] {
+            assert_eq!(
+                classify(&format!(
+                    "ALTER TOPIC {topic} SET RETENTION WITH (retention_seconds = 60)"
+                )),
+                "ALTER TOPIC SET RETENTION"
+            );
+            assert_eq!(
+                classify(&format!("ALTER TOPIC {topic} CLEAR RETENTION")),
+                "ALTER TOPIC CLEAR RETENTION"
+            );
+            assert_eq!(
+                classify(&format!(
+                    "ALTER TOPIC {topic} ADD SOURCE app.t ON INSERT WHERE body = 'x SET RETENTION y'"
+                )),
+                "ALTER TOPIC ADD SOURCE"
+            );
         }
     }
 
