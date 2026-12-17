@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import Dashboard from "@/pages/Dashboard";
 
@@ -23,6 +23,12 @@ vi.mock("@/store/apiSlice", () => ({
   useGetStoragesQuery: () => mockGetStoragesQuery(),
   useGetClusterSnapshotQuery: () => mockGetClusterSnapshotQuery(),
   useCheckStorageHealthMutation: () => mockCheckStorageHealthMutation(),
+}));
+
+vi.mock("@/components/ui/number-ticker", () => ({
+  NumberTicker: ({ value, decimalPlaces = 0 }: { value: number; decimalPlaces?: number }) => (
+    <span>{value.toFixed(decimalPlaces)}</span>
+  ),
 }));
 
 vi.mock("@/components/dashboard/MetricsChart", () => ({
@@ -49,6 +55,11 @@ vi.mock("@/components/dashboard/ClusterOverview", () => ({
     <div>Cluster overview {nodes.length}</div>
   ),
 }));
+
+/** The figure and its suffix are separate text nodes, so compare the whole value. */
+function heroMetricValue(label: string): string | null | undefined {
+  return screen.getByText(label).closest("[data-slot=hero-metric]")?.querySelector("p")?.textContent;
+}
 
 describe("Dashboard page", () => {
   beforeEach(() => {
@@ -201,24 +212,33 @@ describe("Dashboard page", () => {
       </MemoryRouter>,
     );
 
-    expect(screen.getByText("Dashboard")).toBeTruthy();
-    expect(screen.getByText("Welcome back, root")).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "KalamDB for AI Agents" })).toBeTruthy();
+    expect(screen.getByText(/^Welcome back, root\./)).toBeTruthy();
     expect(screen.getByText("1h 10m")).toBeTruthy();
     expect(screen.getByText("42")).toBeTruthy();
     expect(screen.getByText("9")).toBeTruthy();
-    expect(screen.getByText("3")).toBeTruthy();
-    expect(screen.getByText("6")).toBeTruthy();
-    expect(screen.getByText("2")).toBeTruthy();
+    const connectionsPanel = screen
+      .getByText("Connections & Subscriptions")
+      .closest("[data-slot=card]") as HTMLElement;
+    expect(within(connectionsPanel).getByText("3")).toBeTruthy();
+    expect(within(connectionsPanel).getByText("6")).toBeTruthy();
+    expect(within(connectionsPanel).getByText("2")).toBeTruthy();
+    expect(within(connectionsPanel).getByText("7")).toBeTruthy();
     expect(screen.getByText("Peak Subscriptions")).toBeTruthy();
+
+    expect(heroMetricValue("Active Connections")).toBe("3/ 6");
     expect(screen.getByText("9.50")).toBeTruthy();
-    expect(screen.getByText("Pub/Sub")).toBeTruthy();
+    const pubSubTitle = screen
+      .getAllByText("Pub/Sub")
+      .find((element) => element.closest("[data-slot=card]"));
+    expect(pubSubTitle).toBeTruthy();
     expect(screen.getByText("1.2k")).toBeTruthy();
     expect(screen.getByText("Consumer Groups")).toBeTruthy();
     expect(screen.getByText("Active Consumers")).toBeTruthy();
     expect(screen.getByText("8")).toBeTruthy();
     expect(screen.getByText("12")).toBeTruthy();
-    expect(screen.getByText("1.25")).toBeTruthy();
-    expect(screen.getByText("4.50 ms")).toBeTruthy();
+    expect(heroMetricValue("Throughput")).toBe("1.25 QPS");
+    expect(heroMetricValue("Avg Latency")).toBe("4.50 ms");
     expect(screen.getByText("Slow query widget 1")).toBeTruthy();
     expect(screen.getByText("Cluster overview 1")).toBeTruthy();
 
@@ -231,7 +251,7 @@ describe("Dashboard page", () => {
     });
   });
 
-  it("renders metric charts above storage and cluster health", async () => {
+  it("renders storage and cluster health above the detailed metric charts", async () => {
     render(
       <MemoryRouter>
         <Dashboard />
@@ -241,8 +261,8 @@ describe("Dashboard page", () => {
     const metricsChart = await screen.findByText("Metrics chart 1");
     const storageWidget = screen.getByText("Storage usage local");
 
-    const metricsPosition = metricsChart.compareDocumentPosition(storageWidget);
-    expect(metricsPosition & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    const storagePosition = storageWidget.compareDocumentPosition(metricsChart);
+    expect(storagePosition & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
   it("refreshes dashboard queries and rechecks storage health", async () => {
