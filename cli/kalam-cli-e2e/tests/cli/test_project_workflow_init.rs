@@ -115,7 +115,7 @@ fn test_project_workflow_init_scaffolds_project() {
     assert!(project_dir.join("lib/main.dart").is_file(), "flutter main missing");
     let generated_dart = fs::read_to_string(project_dir.join("lib/generated/kalam.dart"))
         .expect("read generated dart");
-    assert!(generated_dart.contains("KalamTableSpec<Users>"));
+    assert!(generated_dart.contains("KalamTableSpec<Messages>"));
     assert!(!generated_dart.to_lowercase().contains("placeholder"));
     assert!(project_dir.join(".env.example").is_file(), ".env.example missing");
 
@@ -274,7 +274,7 @@ fn test_project_workflow_init_scaffolds_dart_flutter_project() {
     assert!(pubspec.contains("name: demo_flutter"));
 
     let main_dart = fs::read_to_string(project_dir.join("lib/main.dart")).expect("read main");
-    assert!(main_dart.contains("Kalam.open"));
+    assert!(main_dart.contains("kalamSchema.open"));
     assert!(main_dart.contains("KalamTables.users"));
 
     let generated =

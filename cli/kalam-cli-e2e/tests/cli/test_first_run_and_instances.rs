@@ -787,8 +787,30 @@ fn several_local_servers_do_not_share_a_port_namespace_or_password() {
 fn simple_live_template_keeps_running_after_a_duplicate_primary_key() {
     let root = TempDir::new().expect("temp");
     let home = root.path().join("home");
-    let project = init_project(&home, root.path(), "shop-template", Some("simple-live"));
-    let source = fs::read_to_string(project.dir.join("src/index.ts")).expect("starter");
+    // Mixed TypeScript and Dart init uses Saved Messages. This check is the
+    // TypeScript simple-live starter, which keeps running after a duplicate key.
+    let dir = root.path().join("shop-template");
+    fs::create_dir_all(&dir).expect("project dir");
+    fs::create_dir_all(home.join(".kalam")).expect("home");
+    let credentials_path = home.join(".kalam/credentials.toml");
+    let mut init = cli(&home, &credentials_path);
+    init.current_dir(&dir).args([
+        "init",
+        "--yes",
+        "--name",
+        "shop-template",
+        "--schema-mode",
+        "sql",
+        "--languages",
+        "typescript",
+        "--server-mode",
+        "local",
+        "--template",
+        "simple-live",
+    ]);
+    let output = init.output().expect("init");
+    assert!(output.status.success(), "init shop-template failed\n{}", output_text(&output));
+    let source = fs::read_to_string(dir.join("src/index.ts")).expect("starter");
     assert!(
         source.contains("already exists|Primary key violation"),
         "the starter should keep serving after the demo row already exists\n{source}"
