@@ -201,7 +201,7 @@ def compatible_core_track(core_version: str) -> str:
 
 
 def numeric_version(version: str) -> tuple[int, int, int]:
-    core = version.split("-", 1)[0]
+    core = version.split("-", 1)[0].split("+", 1)[0]
     parts = core.split(".")
     if len(parts) != 3 or any(not part.isdigit() for part in parts):
         raise VersionError(f"Unsupported version format: {version}")

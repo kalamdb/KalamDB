@@ -329,21 +329,21 @@ packages:
       path: "../../link"
       relative: true
     source: path
-    version: "0.9.3"
+    version: "0.9.2+2"
   kalam_sync:
     dependency: "direct main"
     description:
       path: "../../sync"
       relative: true
     source: path
-    version: "0.9.3"
+    version: "0.9.2+2"
   kalam_sync_generator:
     dependency: "direct dev"
     description:
       path: ".."
       relative: true
     source: path
-    version: "0.9.3"
+    version: "0.9.2+2"
   listen:
     dependency: transitive
     description:

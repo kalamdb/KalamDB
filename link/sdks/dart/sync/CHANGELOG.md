@@ -1,4 +1,4 @@
-## 0.9.3
+## 0.9.2+2
 
 - The updated CLI generates editable local Dart handlers for `db.local`. Return one pending row change and the Sync outbox saves it with the backend request. Regeneration preserves existing handlers.
 

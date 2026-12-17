@@ -32,7 +32,7 @@ final remaining = await KalamFunctions(client).shop.countItems(
 ```bash
 mkdir shop && cd shop
 kalam init --yes --name shop --languages dart --template simple-live
-flutter pub add kalam_sync:^0.9.3
+flutter pub add kalam_sync:^0.9.2+2
 ```
 
 For an existing Kalam project, keep your `kalam.toml`. These examples assume the `shop` namespace.

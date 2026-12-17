@@ -1,6 +1,6 @@
-## 0.9.3
+## 0.9.2+2
 
-- Point SQL queue setup at the editable local Dart handlers. Require kalam_sync 0.9.3 or later in the 0.9 series.
+- Point SQL queue setup at the editable local Dart handlers. Require kalam_sync 0.9.2+2 or later in the 0.9 series.
 
 ## 0.9.2
 
