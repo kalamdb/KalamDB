@@ -296,16 +296,15 @@ impl UsersTableProvider {
 
         if let Some(previous) = &existing_user.auth_data {
             if let Some(next) = &user.auth_data {
-                if previous.binding_revision != 0 || next.binding_revision != 0 {
-                    if next.binding_revision < previous.binding_revision
+                if (previous.binding_revision != 0 || next.binding_revision != 0)
+                    && (next.binding_revision < previous.binding_revision
                         || (next.binding_revision == previous.binding_revision
                             && previous.identities().ne(next.identities()))
-                        || existing_user.deleted_at.is_some()
-                    {
-                        return Err(SystemError::InvalidOperation(
-                            "Stale OIDC binding revision".into(),
-                        ));
-                    }
+                        || existing_user.deleted_at.is_some())
+                {
+                    return Err(SystemError::InvalidOperation(
+                        "Stale OIDC binding revision".into(),
+                    ));
                 }
             } else if previous.binding_revision != 0 {
                 return Err(SystemError::InvalidOperation("Missing OIDC binding revision".into()));
