@@ -520,6 +520,11 @@ impl OperationExecutor for OperationService {
     }
 
     async fn execute_insert(&self, mut request: InsertRequest) -> Result<MutationResult, Status> {
+        if request.table_type == TableType::Stream
+            && self.active_transaction_for_session(request.session_id.as_deref())?.is_some()
+        {
+            return Err(Status::failed_precondition("STREAM requires autocommit"));
+        }
         let (owner, role) = self.typed_writer(
             &request.table_id,
             request.table_type,
