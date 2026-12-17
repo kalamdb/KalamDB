@@ -2,12 +2,11 @@
 
 Advanced demo: `kalam_sync` + generated actions + a small Dart REST engine.
 
-**New to KalamDB?** Start with [Saved Messages](example.md). Its send procedure and durable queue come directly from `schema.sql`. This advanced example uses `kalam_sync_generator` for an external REST service. Use separate projects for the two chat schemas.
+**New to KalamDB?** Start with [Saved Messages](example.md). Its `db.local.chat.sendMessage` call runs an editable Dart handler and queues the server procedure generated from `schema.sql`. This advanced example uses `kalam_sync_generator` for an external REST service. Use separate projects for the two chat schemas.
 
 ```bash
-kalam init --yes --name chat --languages dart --template simple-live
-# Follow example.md to replace the starter schema and screen.
-kalam schema gen --languages dart
+mkdir chat && cd chat
+kalam init --yes --name chat --languages dart,typescript
 kalam dev
 ```
 

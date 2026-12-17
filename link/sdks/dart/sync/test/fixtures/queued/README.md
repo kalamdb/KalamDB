@@ -1,6 +1,6 @@
 # Generated queue tests
 
-This is the Saved Messages schema from the [package example](../../../example/example.md). From this directory, run `kalam schema gen --languages dart --check` to detect stale generated code. To regenerate, omit `--check`.
+This is the Saved Messages schema from the [package example](../../../example/example.md). The CLI writes `kalam.dart`. The editable `kalam_local/chat/send_message.dart` implements the local mutation. The count stub intentionally remains unimplemented to test the failure path. From this directory, run `kalam schema gen --languages dart --check` to detect stale generated code. To regenerate, omit `--check`.
 
 From the `sync` package directory, `flutter test test/reliability/schema_queue_test.dart` exercises SQLite, restart, shared subscriptions and the custom action generator without a server.
 

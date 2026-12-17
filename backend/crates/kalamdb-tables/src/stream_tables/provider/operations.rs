@@ -11,6 +11,7 @@ impl StreamTableEngine {
         ttl_seconds: Option<u64>,
     ) -> Self {
         Self {
+            authorization: TableAuthorization::new(),
             core,
             store,
             ttl_seconds,
@@ -32,7 +33,57 @@ impl StreamTableEngine {
             .map(|d| d.as_millis() as u64)
     }
 
-    /// Expose the underlying store (used by maintenance jobs such as stream eviction)
+    /// Hard deletes remove every event for a key. Recheck all matching
+    /// images so an allowed duplicate cannot delete a hidden event.
+    pub async fn check_delete_keys(
+        &self,
+        user_id: &UserId,
+        role: Role,
+        keys: &[String],
+    ) -> Result<(), KalamDbError> {
+        let policies = self.authorization.bind_policies(
+            &self.core,
+            user_id,
+            role,
+            PolicyCommand::Delete,
+            false,
+        )?;
+        if policies.bypasses_rls() {
+            return Ok(());
+        }
+        let denied =
+            || KalamDbError::InvalidOperation("row-level security denied STREAM DELETE".into());
+        if policies.is_default_deny() {
+            return Err(denied());
+        }
+        let auth = self.authorization.bind_authorization(&self.core, &policies, None).await?;
+        let store = self.store_arc();
+        let user = user_id.clone();
+        let pk_column = self.primary_key_field_name().to_owned();
+        let keys: HashSet<String> = keys.iter().cloned().collect();
+        let now = Self::now_millis()?;
+        let allowed = tokio::task::spawn_blocking(move || {
+            let mut allowed = true;
+            store
+                .for_each_user_streaming_page(&user, None, None, now, 8192, None, |page| {
+                    allowed = auth.authorizes_all(page.iter().filter_map(|(_, row)| {
+                        let key = row.fields.get(&pk_column)?;
+                        keys.contains(&key.to_string()).then_some(&row.fields)
+                    }));
+                    Ok(allowed)
+                })
+                .map(|()| allowed)
+        })
+        .await
+        .map_err(|error| KalamDbError::InvalidOperation(error.to_string()))?
+        .map_err(|error| KalamDbError::InvalidOperation(error.to_string()))?;
+        if !allowed {
+            return Err(denied());
+        }
+        Ok(())
+    }
+
+    /// Expose the underlying store for maintenance jobs such as stream eviction.
     pub fn store_arc(&self) -> Arc<StreamTableStore> {
         self.store.clone()
     }
@@ -401,7 +452,10 @@ impl BaseTableProvider<StreamTableRowId, StreamTableRow> for StreamTableEngine {
             },
         }
         .map_err(|e| {
-            KalamDbError::InvalidOperation(format!("Failed to scan stream table hot storage: {}", e))
+            KalamDbError::InvalidOperation(format!(
+                "Failed to scan stream table hot storage: {}",
+                e
+            ))
         })?;
 
         // TODO(phase 13.6): Apply filter expression for simple predicates if provided

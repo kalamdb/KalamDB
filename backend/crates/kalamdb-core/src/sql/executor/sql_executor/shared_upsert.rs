@@ -1,4 +1,4 @@
-//! Statement-scoped RLS checks for regular-user upserts on SHARED tables.
+//! Statement-scoped RLS checks for upserts on versioned tables.
 
 use datafusion::{arrow::datatypes::SchemaRef, datasource::TableProvider};
 use kalamdb_commons::{
@@ -19,14 +19,14 @@ use crate::{
     },
 };
 
-pub(super) struct SharedUpsertAuthorization {
+pub(super) struct UpsertAuthorization {
     schema: SchemaRef,
     insert: BoundAuthorization,
     update: Option<(BoundAuthorization, BoundAuthorization)>,
     returning: Option<BoundAuthorization>,
 }
 
-impl SharedUpsertAuthorization {
+impl UpsertAuthorization {
     pub(super) async fn bind(
         provider: &KalamTableProvider,
         ctx: &ExecutionContext,
@@ -49,9 +49,13 @@ impl SharedUpsertAuthorization {
             }
         }
         let bind = |command, check| {
-            provider.bind_shared_authorization(
+            provider.bind_authorization(
                 ctx.user_id(),
-                ctx.user_role(),
+                if provider.is_user() && command != PolicyCommand::Select {
+                    ctx.authenticated_role()
+                } else {
+                    ctx.user_role()
+                },
                 command,
                 check,
                 snapshot,

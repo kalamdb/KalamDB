@@ -393,6 +393,11 @@ display_name = "Dex"
 issuer = "http://127.0.0.1:5556"
 client_id = "client"
 scopes = ["openid", "email", "profile"]
+# Set mapped_user_ids = true with auto_provision = false for explicit
+# CREATE USER bindings to independent application IDs (ROLE user).
+mapped_user_ids = false
+# For mapped bearer logins, add each URL to auth.jwt_trusted_issuers too.
+# additional_issuers = { "https://issuer.example" = "client-id" }
 auto_provision = true
 default_role = "user"
 broker_device_flow_enabled = false

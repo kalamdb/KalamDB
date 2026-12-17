@@ -7,7 +7,7 @@ use crate::{
     pubsub_metrics::pubsub_metrics_snapshot,
     query_metrics::query_metrics_snapshot,
     runtime_metrics::{
-        collect_runtime_metrics, BUILD_DATE, GIT_BRANCH, GIT_COMMIT_HASH, SERVER_VERSION,
+        build_date, collect_runtime_metrics, git_branch, git_commit_hash, SERVER_VERSION,
     },
     storage_metrics::storage_metrics_snapshot,
 };
@@ -189,9 +189,9 @@ pub fn collect_system_stats(source: &impl SystemStatsSource) -> Vec<(String, Str
 
     push_metric(&mut metrics, "node_id", server.node_id);
     push_metric(&mut metrics, "server_version", SERVER_VERSION);
-    push_metric(&mut metrics, "server_build_date", BUILD_DATE);
-    push_metric(&mut metrics, "server_git_branch", GIT_BRANCH);
-    push_metric(&mut metrics, "server_git_commit", GIT_COMMIT_HASH);
+    push_metric(&mut metrics, "server_build_date", build_date());
+    push_metric(&mut metrics, "server_git_branch", git_branch());
+    push_metric(&mut metrics, "server_git_commit", git_commit_hash());
     push_metric(&mut metrics, "cluster_mode", server.cluster.is_some());
 
     if let Some(cluster) = server.cluster {

@@ -50,6 +50,8 @@ pub fn init_auth_config(auth: &kalamdb_configs::AuthSettings) {
         auth.oidc.enabled && auth.oidc.auto_provision,
         oidc_default_role,
     );
+    // Previously accepted tokens may now belong to a retired issuer.
+    bearer_session_cache::clear_bearer_session_cache();
 }
 
 /// Authenticate a request using the unified authentication flow.

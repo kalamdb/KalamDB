@@ -135,10 +135,11 @@ name = "test_integration"
 path = "tests/integration_tests/test_integration.rs"
 
 [build-dependencies]
-chrono = { workspace = true }
 cc = { workspace = true }
 
 [dev-dependencies]
+kalamdb-backend = { workspace = true }
+tonic = { workspace = true }
 # Internal crates (needed for tests)
 kalamdb-core = { path = "crates/kalamdb-core" }
 kalamdb-api = { path = "crates/kalamdb-api", default-features = false }

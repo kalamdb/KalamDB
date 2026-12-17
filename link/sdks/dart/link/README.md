@@ -32,7 +32,7 @@ final remaining = await KalamFunctions(client).shop.countItems(
 ```bash
 mkdir shop && cd shop
 kalam init --yes --name shop --languages dart --template simple-live
-flutter pub add kalam_sync:^0.9.2
+flutter pub add kalam_sync:^0.9.3
 ```
 
 For an existing Kalam project, keep your `kalam.toml`. These examples assume the `shop` namespace.
@@ -82,7 +82,7 @@ typedef CountItemsResult = int?;
 // ShopFunctions exposes Future<CountItemsResult> countItems(CountItemsRequest input).
 ```
 
-Need to send a command offline? The same CLI generates `kalamSchema.open` and `db.queue` for application routines. [Save a message and its API request together](https://pub.dev/packages/kalam_sync#send-a-message-offline). Use direct calls for results you need immediately.
+Need to send a command offline? The same CLI generates `kalamSchema.open`, `db.queue` and editable `db.local` handlers for application routines. [Save a message and its API request together](https://pub.dev/packages/kalam_sync#send-a-message-offline). Use direct calls for results you need immediately.
 
 After changing SQL, regenerate and check affected call sites with `flutter analyze`. In CI, `kalam schema gen --languages dart --check` detects stale generated code without rewriting it.
 
@@ -170,6 +170,7 @@ final names = result.rows.map((row) => row['name']?.asString());
 
 - Supply a fresh JWT from your auth provider. `Auth.basic(user, password)` exchanges credentials for a JWT. Use `refreshAuth()` when credentials rotate.
 - With a configured OIDC issuer, call `await client.exchangeOidcToken(idToken)`. See [Authentication](https://kalamdb.org/docs/dart-sdk/auth) and [Keycloak](https://kalamdb.org/docs/server/integrations/keycloak).
+- On iOS, Flutter can use Swift Package Manager or CocoaPods. Both use the bundled arm64 library for iPhone and Apple Silicon simulators. If Xcode has cached the old package layout after an upgrade, run `flutter clean` and `flutter pub get`.
 - Android and iOS are the supported Flutter plugin platforms. `KalamClient.isSupportedPlatform` reports support. `KalamClient.init(timeout: ...)` can be retried after a failed load.
 - Hybrid X25519MLKEM768 depends on the packaged native TLS provider and the server or reverse proxy.
 

@@ -1,9 +1,11 @@
-use std::{env, fmt::Write as _, path::PathBuf, time::Duration};
+use std::{env, fmt::Write as _, fs, path::PathBuf, time::Duration};
 
 use colored::Colorize;
 use kalam_cli::{
-    config::expand_config_path, terminal_ui, workflow::target::DEFAULT_LOCAL_URL, CLIConfiguration,
-    CLIError, FileCredentialStore, Result,
+    config::expand_config_path,
+    terminal_ui,
+    workflow::{project::KalamProjectConfig, target::DEFAULT_LOCAL_URL},
+    CLIConfiguration, CLIError, FileCredentialStore, Result,
 };
 use kalam_client::{credentials::CredentialStore, KalamLinkClient};
 use serde::Serialize;
@@ -56,6 +58,47 @@ impl DoctorCheck {
     }
 }
 
+fn check_flutter_project(checks: &mut Vec<DoctorCheck>) {
+    let Ok(cwd) = env::current_dir() else { return };
+    let Ok((root, project)) = KalamProjectConfig::discover(&cwd, None) else {
+        return;
+    };
+    let Some(target) = project.schema.targets.get("dart") else {
+        return;
+    };
+    let generated = root.join(&target.output);
+    match fs::read_to_string(generated) {
+        Ok(source) if source.contains("class KalamTables") => {
+            checks.push(DoctorCheck::ok("dart_models", "Generated table registry found"))
+        },
+        _ => checks.push(DoctorCheck::warn(
+            "dart_models",
+            "Check primary keys and CLI version, then run kalam schema gen --languages dart",
+        )),
+    }
+    if ["android", "ios"].iter().any(|platform| root.join(platform).is_dir()) {
+        checks.push(DoctorCheck::ok("flutter_mobile", "Mobile platform directory found"));
+    } else {
+        checks.push(DoctorCheck::warn(
+            "flutter_mobile",
+            "For mobile apps run flutter create . --platforms android,ios",
+        ));
+    }
+    let resolved = fs::read_to_string(root.join(".dart_tool/package_config.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .is_some_and(|config| {
+            config["packages"].as_array().is_some_and(|packages| {
+                packages.iter().any(|package| package["name"] == "kalam_sync")
+            })
+        });
+    checks.push(if resolved {
+        DoctorCheck::ok("kalam_sync", "Package resolved")
+    } else {
+        DoctorCheck::warn("kalam_sync", "Run flutter pub add kalam_sync or flutter pub get")
+    });
+}
+
 pub async fn handle_doctor(
     cli: &Cli,
     credential_store_result: std::result::Result<FileCredentialStore, String>,
@@ -65,6 +108,7 @@ pub async fn handle_doctor(
     checks.push(DoctorCheck::ok("version", crate::args::version_report()));
     checks.push(binary_check());
     checks.push(path_check());
+    check_flutter_project(&mut checks);
 
     let config_path = expand_config_path(&cli.config);
     let config_result = CLIConfiguration::load_existing(&cli.config);

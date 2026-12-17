@@ -6,13 +6,13 @@ use datafusion::scalar::ScalarValue;
 use kalamdb_commons::{
     models::{rows::row::Row, OperationKind, TableId, TransactionId, UserId},
     schemas::TableType,
-    try_pk_bucket_key, PkBucketKey, Role,
+    try_pk_bucket_key, PkBucketKey, PolicyCommand, Role,
 };
 use kalamdb_tables::{utils::base::transaction_snapshot_bound, KalamTableProvider};
 use sqlparser::ast::Statement;
 use uuid::Uuid;
 
-use super::shared_upsert::SharedUpsertAuthorization;
+use super::shared_upsert::UpsertAuthorization;
 use crate::{
     error::KalamDbError,
     sql::{
@@ -103,6 +103,59 @@ impl SqlExecutor {
         };
 
         let cached_table = self.app_context.schema_registry().get(table_id);
+        if insert_rows.table_type == TableType::System {
+            return Ok(None);
+        }
+        let provider = cached_table
+            .as_ref()
+            .and_then(|cached| cached.get_kalam_provider())
+            .or_else(|| self.app_context.schema_registry().get_kalam_provider(table_id))
+            .ok_or_else(|| {
+                KalamDbError::InvalidOperation(format!("Table provider missing for {table_id}"))
+            })?;
+        let snapshot = active_tx
+            .as_ref()
+            .and_then(|id| self.app_context.transaction_coordinator().get_handle(id))
+            .and_then(|handle| handle.snapshot_commit_seq())
+            .and_then(transaction_snapshot_bound);
+        let role = if provider.is_shared() {
+            exec_ctx.user_role()
+        } else {
+            exec_ctx.authenticated_role()
+        };
+        let allowed = kalamdb_observability::kdb_await_in_info_span!(
+            provider.rows_authorized(
+                exec_ctx.user_id(),
+                role,
+                PolicyCommand::Insert,
+                true,
+                &insert_rows.rows,
+                snapshot
+            ),
+            "table.rls_insert"
+        )?;
+        if !allowed {
+            return Err(KalamDbError::PermissionDenied(format!(
+                "row-level security WITH CHECK policy denied INSERT on {table_id}"
+            )));
+        }
+        if !provider.is_shared()
+            && insert_rows.returning.is_some()
+            && !provider
+                .rows_authorized(
+                    exec_ctx.user_id(),
+                    exec_ctx.user_role(),
+                    PolicyCommand::Select,
+                    false,
+                    &insert_rows.rows,
+                    snapshot,
+                )
+                .await?
+        {
+            return Err(KalamDbError::PermissionDenied(format!(
+                "row-level security denied RETURNING on {table_id}"
+            )));
+        }
         let foreign_keys = if let Some(cached) = cached_table.as_ref() {
             if cached.table.foreign_keys.is_empty() {
                 Vec::new()
@@ -138,48 +191,6 @@ impl SqlExecutor {
             let Some(pk_column) = insert_rows.primary_key_column.as_deref() else {
                 return Ok(None);
             };
-            if insert_rows.table_type == TableType::Shared {
-                let provider = cached_table
-                    .as_ref()
-                    .and_then(|cached| cached.get_kalam_provider())
-                    .or_else(|| self.app_context.schema_registry().get_kalam_provider(table_id))
-                    .ok_or_else(|| {
-                        KalamDbError::InvalidOperation(format!(
-                            "Table provider not found for RLS check: {}",
-                            table_id
-                        ))
-                    })?;
-                if !provider.is_shared() {
-                    return Err(KalamDbError::InvalidOperation(format!(
-                        "Shared table provider type mismatch for RLS check: {}",
-                        table_id
-                    )));
-                }
-                let snapshot_commit_seq = self
-                    .app_context
-                    .transaction_coordinator()
-                    .get_handle(&transaction_id)
-                    .and_then(|handle| handle.snapshot_commit_seq())
-                    .and_then(|log_index| {
-                        kalamdb_commons::ids::RaftVersionId::try_new(
-                            log_index,
-                            kalamdb_commons::ids::MAX_ORDINAL,
-                        )
-                        .ok()
-                        .map(|packed| packed.version())
-                    });
-                kalamdb_observability::kdb_await_in_info_span!(
-                    provider.check_shared_rows_authorized(
-                        exec_ctx.user_id(),
-                        exec_ctx.user_role(),
-                        kalamdb_commons::PolicyCommand::Insert,
-                        true,
-                        &insert_rows.rows,
-                        snapshot_commit_seq,
-                    ),
-                    "table.rls_insert"
-                )?;
-            }
             let rows_affected = insert_rows.rows.len();
             let returning = insert_rows.returning.clone();
             let returning_rows = returning.as_ref().map(|_| insert_rows.rows.clone());
@@ -242,7 +253,7 @@ impl SqlExecutor {
         }
     }
 
-    pub(super) async fn insert_literal_rows_via_applier(
+    async fn insert_literal_rows_via_applier(
         &self,
         table_type: TableType,
         table_id: &TableId,
@@ -251,35 +262,6 @@ impl SqlExecutor {
     ) -> Result<Option<usize>, KalamDbError> {
         if table_type == TableType::System {
             return Ok(None);
-        }
-
-        if table_type == TableType::Shared {
-            let provider =
-                self.app_context.schema_registry().get_kalam_provider(table_id).ok_or_else(
-                    || {
-                        KalamDbError::InvalidOperation(format!(
-                            "Table provider not found for RLS check: {}",
-                            table_id
-                        ))
-                    },
-                )?;
-            if !provider.is_shared() {
-                return Err(KalamDbError::InvalidOperation(format!(
-                    "Shared table provider type mismatch for RLS check: {}",
-                    table_id
-                )));
-            }
-            kalamdb_observability::kdb_await_in_info_span!(
-                provider.check_shared_rows_authorized(
-                    exec_ctx.user_id(),
-                    exec_ctx.user_role(),
-                    kalamdb_commons::PolicyCommand::Insert,
-                    true,
-                    &rows,
-                    None,
-                ),
-                "table.rls_insert"
-            )?;
         }
 
         let applier = self.app_context.applier();
@@ -447,7 +429,17 @@ impl SqlExecutor {
             TableType::System => unreachable!("system tables rejected above"),
         };
 
-        let authorization = if provider_arc.is_shared() && exec_ctx.user_role() == Role::User {
+        let authorization = if (provider_arc.is_shared() && exec_ctx.user_role() == Role::User)
+            || (provider_arc.is_user()
+                && !provider_arc
+                    .bind_policies(
+                        exec_ctx.user_id(),
+                        exec_ctx.authenticated_role(),
+                        PolicyCommand::Insert,
+                        true,
+                    )?
+                    .bypasses_rls())
+        {
             let snapshot = self
                 .app_context
                 .transaction_coordinator()
@@ -455,13 +447,8 @@ impl SqlExecutor {
                 .and_then(|handle| handle.snapshot_commit_seq())
                 .and_then(transaction_snapshot_bound);
             Some(
-                SharedUpsertAuthorization::bind(
-                    &provider_arc,
-                    exec_ctx,
-                    snapshot,
-                    on_conflict_rows,
-                )
-                .await?,
+                UpsertAuthorization::bind(&provider_arc, exec_ctx, snapshot, on_conflict_rows)
+                    .await?,
             )
         } else {
             None

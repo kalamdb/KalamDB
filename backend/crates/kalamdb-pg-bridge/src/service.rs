@@ -70,64 +70,93 @@ impl OperationService {
         SessionContext::new_with_state(state)
     }
 
-    /// Bind the typed-path role from table type.
-    ///
-    /// User/Stream tables use `Role::User`. Shared tables use `Role::Service`,
-    /// which is still subject to FORCE RLS (PUBLIC policies include Service).
-    fn role_for_table_type(table_type: TableType) -> Role {
-        match table_type {
-            TableType::User | TableType::Stream => Role::User,
-            _ => Role::Service,
-        }
-    }
-
-    /// Resolve the principal for typed PG RPCs.
-    ///
-    /// Preference order:
-    /// 1. Explicit `user_id` on the request (`kalam.user_id` / RPC field) → table-type role
-    /// 2. Authenticated backend session (account_login bridge) → keep System/DBA role so FORCE RLS
-    ///    bypasses for DBA connections that omit `kalam.user_id`
-    /// 3. Shared tables without either → unauthenticated
+    /// Resolve partition identity separately from the role granting writes.
+    /// Explicit owner IDs without a session only receive ordinary user access.
     fn resolve_typed_principal(
         &self,
         table_type: TableType,
         request_user_id: Option<UserId>,
         session_id: Option<&str>,
+        write: bool,
     ) -> Result<(Option<UserId>, Role), Status> {
-        if let Some(user_id) = request_user_id {
-            return Ok((Some(user_id), Self::role_for_table_type(table_type)));
-        }
-
-        if let Some(session_id) = session_id.map(str::trim).filter(|id| !id.is_empty()) {
-            if let Some(manager) = self.app_context.try_backend_session_manager() {
-                if let Some(snapshot) = manager.get_snapshot(session_id) {
-                    if let Some(user_id) = snapshot.authenticated_user_id {
-                        let role =
-                            if matches!(snapshot.authenticated_role, Role::System | Role::Dba) {
-                                snapshot.authenticated_role
-                            } else {
-                                Self::role_for_table_type(table_type)
-                            };
-                        return Ok((Some(user_id), role));
-                    }
+        let session = session_id
+            .and_then(|id| self.app_context.try_backend_session_manager()?.get_snapshot(id.trim()));
+        let actor = session.as_ref().and_then(|s| s.authenticated_user_id.as_ref());
+        let role = session.as_ref().map(|s| s.authenticated_role);
+        if matches!(table_type, TableType::User | TableType::Stream) {
+            if let (Some(actor), Some(owner)) = (actor, request_user_id.as_ref()) {
+                if actor != owner && !matches!(role, Some(Role::Service | Role::Dba | Role::System))
+                {
+                    return Err(Status::permission_denied(
+                        "cannot select another user's partition",
+                    ));
                 }
             }
+            let scoped_role = if write || request_user_id.is_none() {
+                role.unwrap_or(Role::User)
+            } else {
+                Role::User
+            };
+            return Ok((request_user_id.or_else(|| actor.cloned()), scoped_role));
         }
-
+        if let Some(user_id) = request_user_id {
+            return Ok((Some(user_id), Role::Service));
+        }
+        if let Some(actor) = actor {
+            let role =
+                role.filter(|r| matches!(r, Role::System | Role::Dba)).unwrap_or(Role::Service);
+            return Ok((Some(actor.clone()), role));
+        }
         if table_type == TableType::Shared {
             return Err(Status::unauthenticated(
                 "shared-table operations require an authenticated principal",
             ));
         }
-
-        Ok((None, Self::role_for_table_type(table_type)))
+        Ok((None, Role::Service))
     }
 
-    /// Evaluate a typed shared-table mutation against FORCE RLS.
-    ///
-    /// Typed shared writes fail closed without a principal or a matching policy.
-    /// System/DBA principals bypass FORCE RLS.
-    async fn authorize_typed_shared_rows(
+    fn typed_writer(
+        &self,
+        table_id: &TableId,
+        table_type: TableType,
+        user_id: Option<UserId>,
+        session_id: Option<&str>,
+        command: PolicyCommand,
+    ) -> Result<(UserId, Role), Status> {
+        if table_type == TableType::System {
+            return Err(Status::permission_denied("cannot mutate system tables"));
+        }
+        let (owner, role) = self.resolve_typed_principal(table_type, user_id, session_id, true)?;
+        let owner = require_user_id(owner, "mutations")?;
+        let table = self
+            .app_context
+            .schema_registry()
+            .get(table_id)
+            .ok_or_else(|| Status::not_found(format!("table {table_id} not found")))?;
+        if table.table.table_type != table_type {
+            return Err(Status::failed_precondition("table type mismatch"));
+        }
+        if matches!(table_type, TableType::User | TableType::Stream) {
+            self.app_context
+                .check_server_writer(Some(table_id), role)
+                .map_err(|error| Status::permission_denied(error.to_string()))?;
+            let provider = self
+                .app_context
+                .schema_registry()
+                .get_kalam_provider(table_id)
+                .ok_or_else(|| Status::not_found(format!("table {table_id} not found")))?;
+            let policies = provider
+                .bind_policies(&owner, role, command, command == PolicyCommand::Insert)
+                .map_err(|error| Status::permission_denied(error.to_string()))?;
+            if policies.is_default_deny() {
+                return Err(Status::permission_denied("row-level security denied mutation"));
+            }
+        }
+        Ok((owner, role))
+    }
+
+    /// Apply the same policies to typed mutations before staging or direct apply.
+    async fn authorize_typed_rows(
         &self,
         table_id: &TableId,
         user_id: &UserId,
@@ -140,37 +169,34 @@ impl OperationService {
             .app_context
             .schema_registry()
             .get_kalam_provider(table_id)
-            .ok_or_else(|| Status::not_found(format!("shared table {table_id} not found")))?;
-        if !provider.is_shared() {
-            return Err(Status::failed_precondition(format!("{table_id} is not a shared table")));
-        }
-        provider
-            .check_shared_rows_authorized(user_id, role, command, check, rows, None)
+            .ok_or_else(|| Status::not_found(format!("table {table_id} not found")))?;
+        let allowed = provider
+            .rows_authorized(user_id, role, command, check, rows, None)
             .await
-            .map_err(|error| Status::permission_denied(error.to_string()))
+            .map_err(|error| Status::permission_denied(error.to_string()))?;
+        if !allowed {
+            return Err(Status::permission_denied("row-level security denied mutation"));
+        }
+        Ok(())
     }
 
-    async fn authorize_typed_shared_insert(
+    async fn current_versioned_row(
         &self,
         table_id: &TableId,
         user_id: &UserId,
-        role: Role,
-        rows: &[Row],
-    ) -> Result<(), Status> {
-        self.authorize_typed_shared_rows(table_id, user_id, role, PolicyCommand::Insert, true, rows)
-            .await
-    }
-
-    async fn current_shared_row(
-        &self,
-        table_id: &TableId,
         pk_value: &str,
     ) -> Result<Option<Row>, Status> {
         let provider = self
             .app_context
             .schema_registry()
             .get_kalam_provider(table_id)
-            .ok_or_else(|| Status::not_found(format!("shared table {table_id} not found")))?;
+            .ok_or_else(|| Status::not_found(format!("table {table_id} not found")))?;
+        if provider.is_user() {
+            return provider
+                .user_row_by_pk_value(user_id, pk_value)
+                .await
+                .map_err(|error| Status::internal(error.to_string()));
+        }
         if !provider.is_shared() {
             return Err(Status::failed_precondition(format!("{table_id} is not a shared table")));
         }
@@ -180,7 +206,7 @@ impl OperationService {
             .map_err(|error| Status::internal(error.to_string()))
     }
 
-    async fn authorize_typed_shared_update(
+    async fn authorize_typed_update(
         &self,
         table_id: &TableId,
         user_id: &UserId,
@@ -188,9 +214,9 @@ impl OperationService {
         pk_value: &str,
         updates: &[Row],
     ) -> Result<(), Status> {
-        let current = self.current_shared_row(table_id, pk_value).await?;
+        let current = self.current_versioned_row(table_id, user_id, pk_value).await?;
         if let Some(old_row) = current.as_ref() {
-            self.authorize_typed_shared_rows(
+            self.authorize_typed_rows(
                 table_id,
                 user_id,
                 role,
@@ -207,7 +233,7 @@ impl OperationService {
                 new_row.values.insert(column.clone(), value.clone());
             }
         }
-        self.authorize_typed_shared_rows(
+        self.authorize_typed_rows(
             table_id,
             user_id,
             role,
@@ -218,17 +244,28 @@ impl OperationService {
         .await
     }
 
-    async fn authorize_typed_shared_delete(
+    async fn authorize_typed_delete(
         &self,
         table_id: &TableId,
         user_id: &UserId,
         role: Role,
         pk_value: &str,
     ) -> Result<(), Status> {
-        let Some(old_row) = self.current_shared_row(table_id, pk_value).await? else {
+        let provider = self
+            .app_context
+            .schema_registry()
+            .get_kalam_provider(table_id)
+            .ok_or_else(|| Status::not_found(format!("table {table_id} not found")))?;
+        if let Some(stream) = provider.as_stream() {
+            return stream
+                .check_delete_keys(user_id, role, &[pk_value.to_owned()])
+                .await
+                .map_err(|error| Status::permission_denied(error.to_string()));
+        }
+        let Some(old_row) = self.current_versioned_row(table_id, user_id, pk_value).await? else {
             return Ok(());
         };
-        self.authorize_typed_shared_rows(
+        self.authorize_typed_rows(
             table_id,
             user_id,
             role,
@@ -456,7 +493,13 @@ impl OperationExecutor for OperationService {
             request.table_type,
             request.user_id.clone(),
             request.session_id.as_deref(),
+            false,
         )?;
+        if let Some(table) = self.app_context.schema_registry().get(&request.table_id) {
+            if table.table.table_type != request.table_type {
+                return Err(Status::failed_precondition("table type mismatch"));
+            }
+        }
         // Non-transactional scans pay only the idle-session lookup above. The
         // transaction query extension is attached only when a live transaction exists.
         let transaction_query_context =
@@ -476,43 +519,46 @@ impl OperationExecutor for OperationService {
         Ok(ScanResult { batches })
     }
 
-    async fn execute_insert(&self, request: InsertRequest) -> Result<MutationResult, Status> {
-        let (resolved_user_id, role) = self.resolve_typed_principal(
+    async fn execute_insert(&self, mut request: InsertRequest) -> Result<MutationResult, Status> {
+        let (owner, role) = self.typed_writer(
+            &request.table_id,
             request.table_type,
             request.user_id.clone(),
             request.session_id.as_deref(),
+            PolicyCommand::Insert,
         )?;
-        if request.table_type == TableType::Shared {
-            let user_id = resolved_user_id.as_ref().ok_or_else(|| {
-                Status::permission_denied(
-                    "typed shared-table writes require an authenticated principal and WITH CHECK \
-                     policy; use SQL",
-                )
-            })?;
-            self.authorize_typed_shared_insert(&request.table_id, user_id, role, &request.rows)
-                .await?;
-        }
-        // Autocommit requests pay only the owner-key lookup here; we do not allocate
-        // transaction overlays or staged write buffers unless an explicit transaction is active.
+        self.authorize_typed_rows(
+            &request.table_id,
+            &owner,
+            role,
+            PolicyCommand::Insert,
+            true,
+            &request.rows,
+        )
+        .await?;
         if let Some(transaction_id) =
             self.active_transaction_for_session(request.session_id.as_deref())?
         {
+            if request.table_type == TableType::Stream {
+                return Err(Status::failed_precondition("STREAM requires autocommit"));
+            }
+            if request.table_type == TableType::User {
+                request.user_id = Some(owner);
+            }
             return self.stage_insert(&transaction_id, request).await;
         }
-
         let applier = self.app_context.applier();
         let affected = match request.table_type {
             TableType::User | TableType::Stream => {
-                let user_id = require_user_id(resolved_user_id, "inserts")?;
                 let resp = applier
-                    .insert_user_data(request.table_id, user_id, request.rows)
+                    .insert_user_data(request.table_id, owner, request.rows)
                     .await
                     .map_err(|e| Status::internal(e.to_string()))?;
                 resp.rows_affected()
             },
             TableType::Shared => {
                 let resp = applier
-                    .insert_shared_data(request.table_id, resolved_user_id, request.rows)
+                    .insert_shared_data(request.table_id, Some(owner), request.rows)
                     .await
                     .map_err(|e| Status::internal(e.to_string()))?;
                 resp.rows_affected()
@@ -526,43 +572,46 @@ impl OperationExecutor for OperationService {
         })
     }
 
-    async fn execute_update(&self, request: UpdateRequest) -> Result<MutationResult, Status> {
-        let (resolved_user_id, role) = self.resolve_typed_principal(
+    async fn execute_update(&self, mut request: UpdateRequest) -> Result<MutationResult, Status> {
+        let (owner, role) = self.typed_writer(
+            &request.table_id,
             request.table_type,
             request.user_id.clone(),
             request.session_id.as_deref(),
+            PolicyCommand::Update,
         )?;
-        if request.table_type == TableType::Shared {
-            let user_id = resolved_user_id.as_ref().ok_or_else(|| {
-                Status::permission_denied(
-                    "typed shared-table writes require an authenticated principal and WITH CHECK \
-                     policy; use SQL",
-                )
-            })?;
-            self.authorize_typed_shared_update(
-                &request.table_id,
-                user_id,
-                role,
-                &request.pk_value,
-                &request.updates,
-            )
-            .await?;
+        if request.table_type == TableType::Stream {
+            return Err(Status::failed_precondition("UPDATE is not supported for STREAM tables"));
         }
-        // Preserve the autocommit fast path: one presence check, then go straight to the applier.
+        if request.updates.len() != 1 {
+            return Err(Status::invalid_argument("expected a single update row"));
+        }
+        self.authorize_typed_update(
+            &request.table_id,
+            &owner,
+            role,
+            &request.pk_value,
+            &request.updates,
+        )
+        .await?;
         if let Some(transaction_id) =
             self.active_transaction_for_session(request.session_id.as_deref())?
         {
+            if request.table_type == TableType::Stream {
+                return Err(Status::failed_precondition("STREAM requires autocommit"));
+            }
+            if request.table_type == TableType::User {
+                request.user_id = Some(owner);
+            }
             return self.stage_update(&transaction_id, request).await;
         }
-
         let applier = self.app_context.applier();
         let affected = match request.table_type {
             TableType::User | TableType::Stream => {
-                let user_id = require_user_id(resolved_user_id, "updates")?;
                 let resp = applier
                     .update_user_data(
                         request.table_id,
-                        user_id,
+                        owner,
                         request.updates,
                         Some(request.pk_value),
                     )
@@ -574,7 +623,7 @@ impl OperationExecutor for OperationService {
                 let resp = applier
                     .update_shared_data(
                         request.table_id,
-                        resolved_user_id,
+                        Some(owner),
                         request.updates,
                         Some(request.pk_value),
                     )
@@ -591,46 +640,39 @@ impl OperationExecutor for OperationService {
         })
     }
 
-    async fn execute_delete(&self, request: DeleteRequest) -> Result<MutationResult, Status> {
-        let (resolved_user_id, role) = self.resolve_typed_principal(
+    async fn execute_delete(&self, mut request: DeleteRequest) -> Result<MutationResult, Status> {
+        let (owner, role) = self.typed_writer(
+            &request.table_id,
             request.table_type,
             request.user_id.clone(),
             request.session_id.as_deref(),
+            PolicyCommand::Delete,
         )?;
-        if request.table_type == TableType::Shared {
-            let user_id = resolved_user_id.as_ref().ok_or_else(|| {
-                Status::permission_denied(
-                    "typed shared-table writes require an authenticated principal and WITH CHECK \
-                     policy; use SQL",
-                )
-            })?;
-            self.authorize_typed_shared_delete(&request.table_id, user_id, role, &request.pk_value)
-                .await?;
-        }
-        // Preserve the autocommit fast path: avoid transaction-specific allocations when absent.
+        self.authorize_typed_delete(&request.table_id, &owner, role, &request.pk_value)
+            .await?;
         if let Some(transaction_id) =
             self.active_transaction_for_session(request.session_id.as_deref())?
         {
+            if request.table_type == TableType::Stream {
+                return Err(Status::failed_precondition("STREAM requires autocommit"));
+            }
+            if request.table_type == TableType::User {
+                request.user_id = Some(owner);
+            }
             return self.stage_delete(&transaction_id, request).await;
         }
-
         let applier = self.app_context.applier();
         let affected = match request.table_type {
             TableType::User | TableType::Stream => {
-                let user_id = require_user_id(resolved_user_id, "deletes")?;
                 let resp = applier
-                    .delete_user_data(request.table_id, user_id, Some(vec![request.pk_value]))
+                    .delete_user_data(request.table_id, owner, Some(vec![request.pk_value]))
                     .await
                     .map_err(|e| Status::internal(e.to_string()))?;
                 resp.rows_affected()
             },
             TableType::Shared => {
                 let resp = applier
-                    .delete_shared_data(
-                        request.table_id,
-                        resolved_user_id,
-                        Some(vec![request.pk_value]),
-                    )
+                    .delete_shared_data(request.table_id, Some(owner), Some(vec![request.pk_value]))
                     .await
                     .map_err(|e| Status::internal(e.to_string()))?;
                 resp.rows_affected()

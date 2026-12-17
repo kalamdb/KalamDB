@@ -1,3 +1,10 @@
 __pycache__/
 *.pyc
 .venv/
+/generated/
+/.kalam/
+/.env
+/kalam/server/
+/kalam/cli/
+/kalam/.schema-baseline.sql
+/kalam/migrations/_draft.sql

@@ -1,0 +1,15 @@
+// ignore: deprecated_member_use
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+import 'package:{{namespace}}/main.dart';
+
+void main() {
+  testWidgets('development login keeps the password hidden', (tester) async {
+    await tester.pumpWidget(const MaterialApp(home: Starter()));
+    final field = find.byType(TextField);
+    expect(tester.widget<TextField>(field).obscureText, isTrue);
+    await tester.enterText(field, 'demo');
+    expect(find.text('Saved Messages'), findsNothing);
+  });
+}

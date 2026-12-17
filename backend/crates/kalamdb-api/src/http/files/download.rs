@@ -116,11 +116,11 @@ pub async fn download_file(
     }
     let relative_path = format!("{}/{}", subfolder, stored_name);
 
-    if table_type == TableType::Shared && !shared_file_download_bypasses_rls(session.role()) {
+    if !shared_file_download_bypasses_rls(session.role()) {
         match app_context
-            .shared_select_authorizes_file(
+            .select_authorizes_file(
                 &table_id,
-                session.user_id(),
+                user_id.as_ref().unwrap_or_else(|| session.user_id()),
                 session.role(),
                 &subfolder,
                 &stored_name,
@@ -131,7 +131,7 @@ pub async fn download_file(
             Ok(false) => return file_not_found(),
             Err(error) => {
                 log::warn!(
-                    "Shared file visibility check failed: table={}, file={}: {}",
+                    "File visibility check failed: table={}, file={}: {}",
                     table_id,
                     stored_name,
                     error

@@ -1,4 +1,7 @@
-use std::{sync::Mutex, time::Instant};
+use std::{
+    sync::{Mutex, OnceLock},
+    time::Instant,
+};
 
 use sysinfo::{MemoryRefreshKind, ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System};
 
@@ -469,17 +472,31 @@ pub(crate) fn current_process_physical_footprint_bytes(_pid: Option<u32>) -> Opt
     None
 }
 
-// Public constants for server version info (used by compute_metrics and potentially other modules)
+// Package version is stable across commits. Commit identity is installed by the
+// server binary so a new git hash does not invalidate this crate.
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const BUILD_DATE: &str = match option_env!("BUILD_DATE") {
-    Some(v) => v,
-    None => "unknown",
-};
-pub const GIT_BRANCH: &str = match option_env!("GIT_BRANCH") {
-    Some(v) => v,
-    None => "unknown",
-};
-pub const GIT_COMMIT_HASH: &str = match option_env!("GIT_COMMIT_HASH") {
-    Some(v) => v,
-    None => "unknown",
-};
+
+#[derive(Debug, Clone, Copy)]
+pub struct BuildStamp {
+    pub date: &'static str,
+    pub branch: &'static str,
+    pub commit: &'static str,
+}
+
+static BUILD_STAMP: OnceLock<BuildStamp> = OnceLock::new();
+
+pub fn install_build_stamp(stamp: BuildStamp) {
+    let _ = BUILD_STAMP.set(stamp);
+}
+
+pub fn build_date() -> &'static str {
+    BUILD_STAMP.get().map(|stamp| stamp.date).unwrap_or("unknown")
+}
+
+pub fn git_branch() -> &'static str {
+    BUILD_STAMP.get().map(|stamp| stamp.branch).unwrap_or("unknown")
+}
+
+pub fn git_commit_hash() -> &'static str {
+    BUILD_STAMP.get().map(|stamp| stamp.commit).unwrap_or("unknown")
+}

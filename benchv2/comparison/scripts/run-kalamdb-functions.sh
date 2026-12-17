@@ -43,9 +43,10 @@ for _ in $(seq 1 400); do
   fi
   sleep 0.05
 done
-curl -sf "http://127.0.0.1:${PORT}/health" >/dev/null
+HEALTH="$(curl -sf "http://127.0.0.1:${PORT}/health")"
 startup_finish
 startup_only_exit kalamdb-functions
+KALAM_VERSION="$(printf '%s' "$HEALTH" | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])')"
 
 cd "$ROOT"
 cargo build --release -p comparison_kalamdb_functions
@@ -65,6 +66,7 @@ memory_mark_ready "$SERVER_PID"
   echo "# setup_sql=CREATE TABLE + CREATE PROCEDURE only (not on the timed path)"
   echo "# nested_sql=ABI v2 ctx.db.execute/query(\$n, named input) (plan-cache binds)"
   echo "# durability=RocksDB synchronous WAL"
+  echo "# version=v${KALAM_VERSION}"
   echo "# http2_prior_knowledge=${KALAMDB_HTTP2:-0}"
   echo "# started=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   startup_header

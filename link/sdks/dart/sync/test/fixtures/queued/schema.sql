@@ -3,7 +3,7 @@ CREATE TABLE messages (
   body TEXT NOT NULL
 ) WITH (TYPE='USER');
 
-CREATE PROCEDURE chat.send_message(message_id TEXT, content TEXT)
+CREATE PROCEDURE chat.send_message(message_id TEXT NOT NULL, content TEXT NOT NULL)
 LANGUAGE SQL
 AS $$
   INSERT INTO chat.messages (id, body) VALUES (message_id, content)

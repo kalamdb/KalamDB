@@ -338,19 +338,19 @@
     },
     "dart": {
       "kalam_link": {
-        "version": "0.9.2",
+        "version": "0.9.3",
         "published": "0.9.2",
         "compatible_core": "0.9.x",
         "protocol": "v1"
       },
       "kalam_sync": {
-        "version": "0.9.2",
+        "version": "0.9.3",
         "published": "0.9.2",
         "compatible_core": "0.9.x",
         "protocol": "v1"
       },
       "kalam_sync_generator": {
-        "version": "0.9.2",
+        "version": "0.9.3",
         "published": "0.9.2",
         "compatible_core": "0.9.x",
         "protocol": "v1"

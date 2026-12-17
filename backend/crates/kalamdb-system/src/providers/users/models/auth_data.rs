@@ -1,17 +1,24 @@
 //! Type-safe authentication data for User entities.
 //!
 //! Replaces the raw `Option<String>` JSON blob previously stored in `User::auth_data`.
-//! Stores one external OIDC identity link as an issuer URL plus subject claim.
+//! Stores the primary OIDC identity as an issuer URL plus subject claim.
 
 use serde::{Deserialize, Serialize};
 
 // ---------------------------------------------------------------------------
-// AuthData — one external identity link
+// AuthData — primary identity and optional linked credentials
 // ---------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct OidcLink {
+    pub issuer: String,
+    pub subject: String,
+}
 
 /// Type-safe authentication data stored per-user.
 ///
-/// Represents a single OIDC identity linked to a KalamDB user.
+/// Stores one user’s revisioned OIDC identities. Legacy rows have revision zero.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct AuthData {
     /// The issuer URL verbatim from the OIDC token `iss` claim
@@ -20,6 +27,11 @@ pub struct AuthData {
 
     /// The provider-side user identifier — the `sub` claim value.
     pub subject: String,
+
+    #[serde(default)]
+    pub binding_revision: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<OidcLink>,
 
     /// The user's display name at the provider, if available
     /// (e.g. `preferred_username` or `name` claim).
@@ -57,6 +69,11 @@ pub struct AuthData {
 }
 
 impl AuthData {
+    pub fn identities(&self) -> impl Iterator<Item = (&str, &str)> {
+        std::iter::once((self.issuer.as_str(), self.subject.as_str()))
+            .chain(self.links.iter().map(|link| (link.issuer.as_str(), link.subject.as_str())))
+    }
+
     /// Create a minimal `AuthData` from issuer and subject.
     pub fn new(issuer: impl Into<String>, subject: impl Into<String>) -> Self {
         Self {
@@ -68,6 +85,8 @@ impl AuthData {
             groups: None,
             tenant_id: None,
             linked_at: None,
+            binding_revision: 0,
+            links: Vec::new(),
             metadata: None,
         }
     }
@@ -92,6 +111,8 @@ mod tests {
             groups: None,
             tenant_id: None,
             linked_at: Some(1700000000000),
+            binding_revision: 0,
+            links: Vec::new(),
             metadata: None,
         };
 

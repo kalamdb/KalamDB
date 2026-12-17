@@ -26,6 +26,7 @@ pub struct JwtConfig {
     pub secret: String,
     pub trusted_issuers: Vec<String>,
     pub issuer_audiences: HashMap<String, String>,
+    pub oidc_mapped_user_ids: bool,
     pub oidc_auto_provision: bool,
     pub oidc_default_role: Role,
 
@@ -65,6 +66,7 @@ pub fn init_jwt_config(
         secret: secret.to_string(),
         trusted_issuers: parse_trusted_issuers(trusted_issuers),
         issuer_audiences,
+        oidc_mapped_user_ids: oidc_settings.is_some_and(|s| s.enabled && s.mapped_user_ids),
         oidc_auto_provision,
         oidc_default_role,
         oidc_configs,
@@ -85,6 +87,7 @@ fn default_jwt_config() -> JwtConfig {
             &kalamdb_configs::defaults::default_auth_jwt_trusted_issuers(),
         ),
         issuer_audiences: HashMap::new(),
+        oidc_mapped_user_ids: false,
         oidc_auto_provision: false,
         oidc_default_role: Role::User,
         oidc_configs: HashMap::new(),
@@ -99,6 +102,7 @@ impl JwtConfig {
             secret: "test-secret".to_string(),
             trusted_issuers: vec![jwt_auth::KALAMDB_ISSUER.to_string()],
             issuer_audiences: HashMap::new(),
+            oidc_mapped_user_ids: false,
             oidc_auto_provision,
             oidc_default_role,
             oidc_configs: HashMap::new(),
@@ -190,6 +194,21 @@ fn build_oidc_config_maps(
 
     issuer_audiences.insert(issuer.to_string(), audience.to_string());
     oidc_configs.insert(issuer.to_string(), settings.clone());
+    if settings.mapped_user_ids {
+        for (url, client) in &settings.additional_issuers {
+            // Never share a confidential client secret or device endpoint across issuers.
+            let provider = kalamdb_configs::AuthOidcSettings {
+                enabled: true,
+                mapped_user_ids: true,
+                auto_provision: false,
+                issuer: Some(url.clone()),
+                client_id: Some(client.clone()),
+                ..Default::default()
+            };
+            issuer_audiences.insert(url.clone(), client.clone());
+            oidc_configs.insert(url.clone(), provider);
+        }
+    }
 
     (issuer_audiences, oidc_configs)
 }

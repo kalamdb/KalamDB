@@ -95,8 +95,7 @@ impl DevSchemaLoop {
 
         self.last_state = run_initial_schema_pipeline(ctx, output, self.force, None).await?;
         self.refresh_schema_mtime(ctx);
-        self.build_and_activate_functions(ctx, output).await;
-        self.prompt_pending_draft(ctx, output).await
+        self.finish_schema_update(ctx, output).await
     }
 
     async fn handle_watch_tick(
@@ -122,8 +121,22 @@ impl DevSchemaLoop {
         self.last_state =
             run_initial_schema_pipeline(ctx, output, self.force, Some(message)).await?;
         self.schema_mtime = schema_file_mtime(&path).or(stable_mtime);
-        self.build_and_activate_functions(ctx, output).await;
-        self.prompt_pending_draft(ctx, output).await
+        self.finish_schema_update(ctx, output).await
+    }
+
+    async fn finish_schema_update(
+        &mut self,
+        ctx: &WorkflowContext,
+        output: &WorkflowOutput,
+    ) -> Result<DevLoopAction> {
+        // A new module can only activate once its declarations exist in the catalog.
+        let action = self.prompt_pending_draft(ctx, output).await?;
+        if matches!(action, DevLoopAction::Continue)
+            && matches!(self.last_state, SchemaPipelineState::Synced | SchemaPipelineState::Idle)
+        {
+            self.build_and_activate_functions(ctx, output).await;
+        }
+        Ok(action)
     }
 
     async fn handle_functions_watch_tick(

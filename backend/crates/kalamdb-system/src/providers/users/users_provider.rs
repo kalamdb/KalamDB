@@ -21,6 +21,7 @@ use kalamdb_store::{entity_store::EntityStore, IndexedEntityStore, StorageBacken
 use parking_lot::{Mutex, RwLock};
 
 use super::users_indexes::create_users_indexes;
+
 use crate::{
     error::{SystemError, SystemResultExt},
     providers::{keyed_provider::KeyedTableProvider, users::models::User},
@@ -28,6 +29,8 @@ use crate::{
     system_row_mapper::{model_to_system_row, system_row_to_model},
     NotificationService, SystemTable,
 };
+
+type OidcOwners = HashMap<(String, String), UserId>;
 
 /// Live fanout installed after the process notification service exists.
 #[derive(Clone)]
@@ -82,6 +85,8 @@ pub struct UsersTableProvider {
     sql: KeyedTableProvider<UserId, SystemTableRow>,
     privileged_roles: Arc<RwLock<HashMap<UserId, Role>>>,
     user_write_lock: Arc<Mutex<()>>,
+    // The durable authority is system.users. Build once on first mapped use.
+    oidc_owners: Arc<RwLock<Option<OidcOwners>>>,
     direct_write_notifier: DirectWriteNotifier,
 }
 
@@ -112,6 +117,7 @@ impl UsersTableProvider {
                 PRIVILEGED_ROLE_CACHE_INITIAL_CAPACITY,
             ))),
             user_write_lock: Arc::new(Mutex::new(())),
+            oidc_owners: Arc::default(),
             direct_write_notifier: DirectWriteNotifier::new(),
         };
         provider
@@ -139,6 +145,7 @@ impl UsersTableProvider {
     /// Result indicating success or failure
     pub fn create_user(&self, user: User) -> Result<(), SystemError> {
         let write_guard = self.user_write_lock.lock();
+        self.check_oidc_owner(&user)?;
         if let Some(existing_row) = self.sql.store().get(&user.user_id)? {
             let existing_user = Self::decode_user_row(&existing_row)?;
             if existing_user.deleted_at.is_none() {
@@ -154,6 +161,7 @@ impl UsersTableProvider {
                 .store()
                 .update_with_old(&user.user_id, Some(&existing_row), &row)
                 .into_system_error("reactivate user error")?;
+            self.update_oidc_owner(Some(&existing_user), &user);
             drop(write_guard);
             self.update_role_caches_for_user(&user);
             self.notify_persisted_user(ChangeNotification::update(
@@ -171,6 +179,7 @@ impl UsersTableProvider {
             .store()
             .insert(&user.user_id, &row)
             .into_system_error("insert user error")?;
+        self.update_oidc_owner(None, &user);
         drop(write_guard);
         self.update_role_caches_for_user(&user);
         self.notify_persisted_user(ChangeNotification::insert(
@@ -285,12 +294,31 @@ impl UsersTableProvider {
             ));
         }
 
+        if let Some(previous) = &existing_user.auth_data {
+            if let Some(next) = &user.auth_data {
+                if previous.binding_revision != 0 || next.binding_revision != 0 {
+                    if next.binding_revision < previous.binding_revision
+                        || (next.binding_revision == previous.binding_revision
+                            && previous.identities().ne(next.identities()))
+                        || existing_user.deleted_at.is_some()
+                    {
+                        return Err(SystemError::InvalidOperation(
+                            "Stale OIDC binding revision".into(),
+                        ));
+                    }
+                }
+            } else if previous.binding_revision != 0 {
+                return Err(SystemError::InvalidOperation("Missing OIDC binding revision".into()));
+            }
+        }
+        self.check_oidc_owner(&user)?;
         // Use update_with_old for efficiency (we already have old entity)
         let new_row = Self::encode_user_row(&user)?;
         self.sql
             .store()
             .update_with_old(&user.user_id, Some(&existing_row), &new_row)
             .into_system_error("update user error")?;
+        self.update_oidc_owner(Some(&existing_user), &user);
         drop(write_guard);
         self.update_role_caches_for_user(&user);
         self.notify_persisted_user(ChangeNotification::update(
@@ -332,6 +360,7 @@ impl UsersTableProvider {
         // Update user with deleted_at
         let row = Self::encode_user_row(&user)?;
         self.sql.store().update(user_id, &row).into_system_error("update user error")?;
+        self.update_oidc_owner(Some(&user), &user);
         drop(write_guard);
         self.update_role_caches_for_user(&user);
         self.notify_persisted_user(ChangeNotification::delete_soft(
@@ -457,6 +486,84 @@ impl UsersTableProvider {
         self.sql.scan_all_to_batch()
     }
 
+    fn oidc_keys(user: &User) -> impl Iterator<Item = (String, String)> + '_ {
+        user.auth_data
+            .iter()
+            .filter(|_| user.auth_type == AuthType::Oidc)
+            .flat_map(|data| data.identities())
+            .map(|(issuer, subject)| (issuer.to_owned(), subject.to_owned()))
+    }
+
+    // Called under user_write_lock so a concurrent insert cannot race the initial scan.
+    fn ensure_oidc_owners(&self) -> Result<(), SystemError> {
+        if self.oidc_owners.read().is_some() {
+            return Ok(());
+        }
+        let mut owners = OidcOwners::new();
+        for entry in self.sql.store().scan_iterator(None, None)? {
+            let (_, row) = entry?;
+            let user = Self::decode_user_row(&row)?;
+            if user.deleted_at.is_none() {
+                for key in Self::oidc_keys(&user) {
+                    if owners.insert(key, user.user_id.clone()).is_some() {
+                        return Err(SystemError::InvalidOperation("Ambiguous OIDC binding".into()));
+                    }
+                }
+            }
+        }
+        *self.oidc_owners.write() = Some(owners);
+        Ok(())
+    }
+
+    fn check_oidc_owner(&self, user: &User) -> Result<(), SystemError> {
+        if user.deleted_at.is_some() || user.auth_type != AuthType::Oidc {
+            return Ok(());
+        }
+        self.ensure_oidc_owners()?;
+        let index = self.oidc_owners.read();
+        let mut seen = std::collections::HashSet::new();
+        for key in Self::oidc_keys(user) {
+            if index
+                .as_ref()
+                .and_then(|owners| owners.get(&key))
+                .is_some_and(|owner| owner != &user.user_id)
+                || !seen.insert(key)
+            {
+                return Err(SystemError::AlreadyExists("OIDC identity is already bound".into()));
+            }
+        }
+        Ok(())
+    }
+
+    fn update_oidc_owner(&self, old: Option<&User>, user: &User) {
+        let mut index = self.oidc_owners.write();
+        let Some(owners) = index.as_mut() else { return };
+        for key in old.into_iter().flat_map(Self::oidc_keys) {
+            if owners.get(&key) == Some(&user.user_id) {
+                owners.remove(&key);
+            }
+        }
+        if user.deleted_at.is_none() {
+            for key in Self::oidc_keys(user) {
+                owners.insert(key, user.user_id.clone());
+            }
+        }
+    }
+
+    /// Resolve a verified pair, rechecking the authoritative row before returning it.
+    pub fn get_oidc_user(&self, issuer: &str, subject: &str) -> Result<Option<User>, SystemError> {
+        if self.oidc_owners.read().is_none() {
+            let _guard = self.user_write_lock.lock();
+            self.ensure_oidc_owners()?;
+        }
+        let key = (issuer.to_owned(), subject.to_owned());
+        let owner = self.oidc_owners.read().as_ref().and_then(|owners| owners.get(&key).cloned());
+        let Some(id) = owner else { return Ok(None) };
+        Ok(self.get_user_by_id(&id)?.filter(|user| {
+            user.deleted_at.is_none() && Self::oidc_keys(user).any(|pair| pair == key)
+        }))
+    }
+
     /// Return all stored user records (including soft-deleted rows).
     pub fn list_users(&self) -> Result<Vec<User>, SystemError> {
         let rows = self.sql.store().scan_all_typed(None, None, None)?;
@@ -541,6 +648,74 @@ mod tests {
     use kalamdb_store::test_utils::InMemoryBackend;
 
     use super::{NotificationService, *};
+
+    #[test]
+    fn oidc_owners_survive_reopen_and_reject_conflicting_links() {
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+        let users = UsersTableProvider::new(backend.clone());
+        let mut owner = create_test_user("app-1");
+        owner.auth_type = AuthType::Oidc;
+        owner.auth_data = Some(crate::AuthData::new("https://issuer", "provider|123"));
+        users.create_user(owner.clone()).unwrap();
+        let mut other = owner.clone();
+        other.user_id = UserId::new("app-2");
+        assert!(users.create_user(other.clone()).is_err());
+        other.auth_data = Some(crate::AuthData::new("https://second", "provider|123"));
+        users.create_user(other).unwrap();
+        drop(users);
+        let users = UsersTableProvider::new(backend);
+        assert_eq!(
+            users.get_oidc_user("https://issuer", "provider|123").unwrap().unwrap().user_id,
+            owner.user_id
+        );
+        assert_eq!(
+            users
+                .get_oidc_user("https://second", "provider|123")
+                .unwrap()
+                .unwrap()
+                .user_id
+                .as_str(),
+            "app-2"
+        );
+        assert!(users.get_oidc_user("https://issuer", "Provider|123").unwrap().is_none());
+        users.delete_user(&owner.user_id).unwrap();
+        assert!(users.get_oidc_user("https://issuer", "provider|123").unwrap().is_none());
+    }
+
+    #[test]
+    fn concurrent_link_claims_leave_one_durable_owner() {
+        use crate::providers::users::models::OidcLink;
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+        let users = Arc::new(UsersTableProvider::new(backend.clone()));
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let workers = ["owner-a", "owner-b"].map(|id| {
+            let mut row = create_test_user(id);
+            row.auth_type = AuthType::Oidc;
+            let mut data = crate::AuthData::new("https://first", id);
+            row.auth_data = Some(data.clone());
+            users.create_user(row.clone()).unwrap();
+            data.binding_revision = 1;
+            data.links.push(OidcLink {
+                issuer: "https://second".into(),
+                subject: "one".into(),
+            });
+            row.auth_data = Some(data);
+            let users = users.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                users.update_user(row).map(|_| id)
+            })
+        });
+        let winners =
+            workers.into_iter().filter_map(|w| w.join().unwrap().ok()).collect::<Vec<_>>();
+        assert_eq!(winners.len(), 1);
+        drop(users);
+        let reopened = UsersTableProvider::new(backend);
+        let winner = reopened.get_oidc_user("https://second", "one").unwrap().unwrap();
+        assert_eq!(winner.user_id.as_str(), winners[0]);
+        assert_eq!(winner.auth_data.unwrap().binding_revision, 1);
+    }
 
     fn create_test_provider() -> UsersTableProvider {
         let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());

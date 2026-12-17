@@ -1,3 +1,7 @@
+## 0.9.3
+
+- The updated CLI generates editable local Dart handlers for `db.local`. Return one pending row change and the Sync outbox saves it with the backend request. Regeneration preserves existing handlers.
+
 ## 0.9.2
 
 - Generate `kalamSchema.open`, `kalamSchema.catchUp` and `db.queue` with the matching CLI. Attach an optional optimistic row to a durable function request in one SQLite transaction.

@@ -377,17 +377,21 @@ pub(crate) trait BaseTableProvider<K: StorageKey, V>: Send + Sync {
             return self.base_scan(state, projection, filters, limit).await;
         };
 
+        let mut merged_filters = filters.to_vec();
+        if let Some(policy) = self.overlay_policy_filter(state).await? {
+            merged_filters.insert(0, policy);
+        }
         let required = overlay_required_projection(
             &self.schema_ref(),
             projection,
-            filters,
+            &merged_filters,
             self.primary_key_field_name(),
         )?;
         // Deletes shrink the page after the child stops. A residual predicate
         // can drop still more rows, so that scan keeps the guard limit and the
         // overlay applies the SQL limit after the predicate.
         let deleted_keys = overlay.deleted_keys.get(self.table_id()).map_or(0, HashSet::len);
-        let has_residual_filter = combined_filter(filters).is_some();
+        let has_residual_filter = !merged_filters.is_empty();
         let child_limit = overlay_child_scan_limit(limit, deleted_keys, has_residual_filter);
         // A pre-overlay predicate cannot eliminate rows whose staged update
         // could make the predicate true. Recheck every predicate after merging.
@@ -407,7 +411,7 @@ pub(crate) trait BaseTableProvider<K: StorageKey, V>: Send + Sync {
         drop(overlay);
         let base_plan =
             self.base_scan(state, required.as_deref(), scan_filters, child_limit).await?;
-        let residual_filter = overlay_residual_filter(state, &base_plan.schema(), filters)?;
+        let residual_filter = overlay_residual_filter(state, &base_plan.schema(), &merged_filters)?;
         let final_projection = match projection {
             Some(indices) if required.is_some() => {
                 Some(remap_projection_indices(&self.schema_ref(), &base_plan.schema(), indices))

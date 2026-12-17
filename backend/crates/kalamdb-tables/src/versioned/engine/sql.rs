@@ -8,7 +8,6 @@ use datafusion::{
     catalog::Session,
     datasource::TableProvider,
     error::{DataFusionError, Result as DataFusionResult},
-    execution::context::SessionState,
     logical_expr::{dml::InsertOp, Expr, TableProviderFilterPushDown},
     physical_plan::ExecutionPlan,
     scalar::ScalarValue,
@@ -30,6 +29,7 @@ use kalamdb_transactions::extract_transaction_query_context;
 
 use crate::{
     error::KalamDbError,
+    rls::{policy_role, session_state_with_rls_command},
     utils::{
         base::BaseTableProvider, datafusion_dml::UpdateChange, dml_provider::TableRowDml,
         row_utils::extract_user_context,
@@ -48,36 +48,11 @@ pub(crate) trait SqlHooks: Send + Sync {
     async fn ensure_sql_write_route(&self, _state: &dyn Session) -> DataFusionResult<()> {
         Ok(())
     }
-    async fn authorize_sql_insert(
-        &self,
-        _state: &dyn Session,
-        _user_id: &UserId,
-        _role: Role,
-        _rows: &[Row],
-    ) -> DataFusionResult<()> {
-        Ok(())
-    }
     fn replicates_shared_writes(&self) -> bool {
         false
     }
     async fn before_direct_write(&self) -> Result<(), KalamDbError> {
         Ok(())
-    }
-    async fn update_gate(
-        &self,
-        _user_id: &UserId,
-        _role: Role,
-        pk_column: &str,
-        _snapshot: Option<VersionId>,
-    ) -> DataFusionResult<(Vec<String>, Option<BoundAuthorization>)> {
-        Ok((vec![pk_column.to_string()], None))
-    }
-    fn rls_state(
-        &self,
-        _state: &dyn Session,
-        _command: PolicyCommand,
-    ) -> DataFusionResult<Option<SessionState>> {
-        Ok(None)
     }
     async fn collect_delete_keys(
         &self,
@@ -113,9 +88,10 @@ impl SqlHooks for VersionedTable<UserScope> {
             &[],
             &[pk_column],
         )?;
+        let rls_state = session_state_with_rls_command(state, PolicyCommand::Delete)?;
         crate::utils::datafusion_dml::collect_matching_primary_keys(
             self,
-            state,
+            &rls_state,
             filters,
             projection.as_deref(),
             pk_column,
@@ -140,60 +116,12 @@ impl SqlHooks for VersionedTable<SharedScope> {
         self.ensure_shared_write_route(state).await
     }
 
-    async fn authorize_sql_insert(
-        &self,
-        state: &dyn Session,
-        user_id: &UserId,
-        role: Role,
-        rows: &[Row],
-    ) -> DataFusionResult<()> {
-        let check_policies = self
-            .bind_policies(user_id, role, PolicyCommand::Insert, true)
-            .map_err(crate::error::into_datafusion)?;
-        let snapshot_commit_seq = extract_transaction_query_context(state).and_then(|context| {
-            crate::utils::base::transaction_snapshot_bound(context.snapshot_commit_seq())
-        });
-        self.ensure_rows_authorized(&check_policies, rows, snapshot_commit_seq, "WITH CHECK")
-            .await
-    }
-
     fn replicates_shared_writes(&self) -> bool {
         VersionedTable::replicates_shared_writes(self)
     }
 
     async fn before_direct_write(&self) -> Result<(), KalamDbError> {
         self.ensure_shared_write_leader().await
-    }
-
-    async fn update_gate(
-        &self,
-        user_id: &UserId,
-        role: Role,
-        pk_column: &str,
-        snapshot: Option<VersionId>,
-    ) -> DataFusionResult<(Vec<String>, Option<BoundAuthorization>)> {
-        let check_policies = self
-            .bind_policies(user_id, role, PolicyCommand::Update, true)
-            .map_err(crate::error::into_datafusion)?;
-        let mut required_columns = vec![pk_column.to_string()];
-        crate::shared_tables::shared_table_authorization::push_missing_column_names(
-            &mut required_columns,
-            &self.core.table_def().columns,
-            &check_policies.required_column_ids(),
-        );
-        let check = self
-            .bind_authorization(&check_policies, snapshot)
-            .await
-            .map_err(crate::error::into_datafusion)?;
-        Ok((required_columns, Some(check)))
-    }
-
-    fn rls_state(
-        &self,
-        state: &dyn Session,
-        command: PolicyCommand,
-    ) -> DataFusionResult<Option<SessionState>> {
-        Ok(Some(Self::session_state_with_rls_command(state, command)?))
     }
 
     async fn collect_delete_keys(
@@ -217,7 +145,7 @@ impl SqlHooks for VersionedTable<SharedScope> {
             &[],
             &[pk_column],
         )?;
-        let rls_state = Self::session_state_with_rls_command(state, PolicyCommand::Delete)?;
+        let rls_state = session_state_with_rls_command(state, PolicyCommand::Delete)?;
         crate::utils::datafusion_dml::collect_matching_primary_keys(
             self,
             &rls_state,
@@ -327,7 +255,13 @@ where
             &rows,
         )
         .await?;
-        self.authorize_sql_insert(state, user_id, role, &rows).await?;
+        self.authorize_sql_insert(
+            state,
+            user_id,
+            policy_role(state, S::TABLE_TYPE, role, PolicyCommand::Insert),
+            &rows,
+        )
+        .await?;
         if let Some(transaction_query_context) = extract_transaction_query_context(state) {
             let inserted = crate::utils::datafusion_dml::stage_insert_rows(
                 transaction_query_context,
@@ -428,8 +362,14 @@ where
         let snapshot_commit_seq = transaction_query_context.and_then(|context| {
             crate::utils::base::transaction_snapshot_bound(context.snapshot_commit_seq())
         });
-        let (required_columns, check) =
-            self.update_gate(user_id, role, &pk_column, snapshot_commit_seq).await?;
+        let (required_columns, check) = self
+            .update_gate(
+                user_id,
+                policy_role(state, S::TABLE_TYPE, role, PolicyCommand::Update),
+                &pk_column,
+                snapshot_commit_seq,
+            )
+            .await?;
         let schema = self.schema_ref();
         let required_refs = required_columns.iter().map(String::as_str).collect::<Vec<_>>();
         let projection = if relocates_pk {
@@ -442,8 +382,7 @@ where
                 &required_refs,
             )?
         };
-        let rls_state = self.rls_state(state, PolicyCommand::Update)?;
-        let visit_state: &dyn Session = rls_state.as_ref().map(|state| state as _).unwrap_or(state);
+        let visit_state = session_state_with_rls_command(state, PolicyCommand::Update)?;
         let mut seen = HashSet::new();
         let mut updated: u64 = 0;
         let mut ordinal = 0u32;
@@ -456,7 +395,7 @@ where
         let evaluator = PreparedUpdateAssignments::new(state, &eval_schema, &assignments)?;
         crate::utils::datafusion_dml::visit_matching_batches(
             self,
-            visit_state,
+            &visit_state,
             &filters,
             projection.as_deref(),
             |batch| {
@@ -621,6 +560,49 @@ where
         + super::scan::ScopeScan<RowId = S::RowId, Row = S::Row, Context = S::ScanContext>
         + BaseTableProvider<S::RowId, S::Row>,
 {
+    async fn authorize_sql_insert(
+        &self,
+        state: &dyn Session,
+        user_id: &UserId,
+        role: Role,
+        rows: &[Row],
+    ) -> DataFusionResult<()> {
+        let check_policies = self
+            .bind_policies(user_id, role, PolicyCommand::Insert, true)
+            .map_err(crate::error::into_datafusion)?;
+        let snapshot_commit_seq = extract_transaction_query_context(state).and_then(|context| {
+            crate::utils::base::transaction_snapshot_bound(context.snapshot_commit_seq())
+        });
+        self.ensure_rows_authorized(&check_policies, rows, snapshot_commit_seq, "WITH CHECK")
+            .await
+    }
+
+    async fn update_gate(
+        &self,
+        user_id: &UserId,
+        role: Role,
+        pk_column: &str,
+        snapshot: Option<VersionId>,
+    ) -> DataFusionResult<(Vec<String>, Option<BoundAuthorization>)> {
+        let check_policies = self
+            .bind_policies(user_id, role, PolicyCommand::Update, true)
+            .map_err(crate::error::into_datafusion)?;
+        if check_policies.bypasses_rls() {
+            return Ok((vec![pk_column.to_string()], None));
+        }
+        let mut required_columns = vec![pk_column.to_string()];
+        crate::shared_tables::shared_table_authorization::push_missing_column_names(
+            &mut required_columns,
+            &self.core.table_def().columns,
+            &check_policies.required_column_ids(),
+        );
+        let check = self
+            .bind_authorization(&check_policies, snapshot)
+            .await
+            .map_err(crate::error::into_datafusion)?;
+        Ok((required_columns, Some(check)))
+    }
+
     async fn delete_statement(
         &self,
         state: &dyn Session,

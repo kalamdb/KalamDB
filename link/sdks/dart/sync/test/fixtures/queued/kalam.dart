@@ -4,8 +4,11 @@
 // Row codecs and KalamTableSpec values for kalam_sync.
 // Typed procedure clients call KalamClient.invokeRoutine. Raw SQL stays on query.
 // Open with kalamSchema.open for durable commands. Custom workflows can use build_runner.
-// contract_hash: 8335a7b9787122243b6bb4c6238afd565caf3a61c48cfdfd2f97091e684cc361
+// contract_hash: 99d8c03a8c7ca408ef52e2c0209bd21f2b371802472aabe7ebb1949044c1ac82
 import 'package:kalam_sync/kalam_sync.dart';
+
+import 'kalam_local/chat/count_messages.dart' as local_count_messages_request;
+import 'kalam_local/chat/send_message.dart' as local_send_message_request;
 
 final class Messages {
   const Messages({
@@ -30,20 +33,20 @@ final class Messages {
 
 final class SendMessageRequest {
   const SendMessageRequest({
-    this.messageId,
-    this.content,
+    required this.messageId,
+    required this.content,
   });
 
-  final String? messageId;
-  final String? content;
+  final String messageId;
+  final String content;
   Map<String, Object?> toJson() => {
         'message_id': messageId,
         'content': content,
       };
 
   factory SendMessageRequest.fromJson(Map<String, Object?> json) => SendMessageRequest(
-        messageId: _asStringOrNull(json['message_id']),
-        content: _asStringOrNull(json['content']),
+        messageId: _asString(json['message_id']),
+        content: _asString(json['content']),
       );
 }
 
@@ -202,7 +205,62 @@ final class PgCatalogFunctions {
 /// Queued calls return a local receipt. Use KalamFunctions for remote results.
 extension KalamGeneratedQueue on Kalam {
   KalamQueuedFunctions get queue => KalamQueuedFunctions(this);
+  KalamLocalFunctions get local => KalamLocalFunctions(this);
 }
+
+/// Build one optimistic row without exposing a second remote write path.
+final class KalamLocalContext {
+  KalamLocalContext._(this._db);
+
+  final Kalam _db;
+  late final messages = KalamLocalTable<Messages>._(_db.table(KalamTables.messages));
+}
+
+final class KalamLocalTable<T> {
+  KalamLocalTable._(this._table);
+
+  final KalamTableBinding<T> _table;
+
+  KalamOptimisticMutation insert(T row) => _table.optimisticInsert(row);
+  KalamOptimisticMutation delete(String key) => _table.optimisticDelete(key);
+}
+
+final class KalamLocalFunctions {
+  KalamLocalFunctions(this._db);
+
+  final Kalam _db;
+  late final chat = ChatFunctionsLocal(_db);
+}
+
+final class ChatFunctionsLocal {
+  ChatFunctionsLocal(this._db);
+
+  final Kalam _db;
+
+  /// Build the local mutation before queuing one durable backend call.
+  Future<KalamActionRecord> countMessages({
+    String? actionId,
+    String? orderingKey,
+  }) async {
+    final change = local_count_messages_request.applyLocal(KalamLocalContext._(_db));
+    return _db.queue.chat.countMessages(
+      actionId: actionId, orderingKey: orderingKey, optimistic: change,
+    );
+  }
+
+  /// Build the local mutation before queuing one durable backend call.
+  Future<KalamActionRecord> sendMessage(SendMessageRequest input, {
+    String? actionId,
+    String? orderingKey,
+  }) async {
+    final change = local_send_message_request.applyLocal(KalamLocalContext._(_db), input);
+    return _db.queue.chat.sendMessage(input,
+      actionId: actionId, orderingKey: orderingKey, optimistic: change,
+    );
+  }
+
+}
+
 
 final class KalamQueuedFunctions {
   KalamQueuedFunctions(this._db);
@@ -236,7 +294,7 @@ final class ChatFunctionsQueue {
 
   static final _sendMessageAction = KalamActionDefinition<SendMessageRequest>.function(
     key: 'kalam.routine.chat.send_message',
-    version: 187795310346797,
+    version: 216688501094187,
     encode: (input) => input.toJson(),
     decode: SendMessageRequest.fromJson,
     invoke: (client, input) async {

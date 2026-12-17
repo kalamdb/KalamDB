@@ -9,12 +9,18 @@ use std::{
 
 use async_trait::async_trait;
 use datafusion::{
-    arrow::record_batch::RecordBatch, catalog::Session, logical_expr::Expr, scalar::ScalarValue,
+    arrow::{array::BooleanArray, datatypes::DataType, record_batch::RecordBatch},
+    catalog::Session,
+    logical_expr::{create_udf, ColumnarValue, Expr, Volatility},
+    scalar::ScalarValue,
 };
 use kalamdb_commons::{
     ids::{UserTableRowId, VersionId},
-    models::{rows::RowMetadata, UserId},
-    KSerializable, StorageKey,
+    models::{
+        rows::{Row, RowMetadata},
+        UserId,
+    },
+    KSerializable, Role, StorageKey, TableType,
 };
 use kalamdb_datafusion_sources::{
     exec::{
@@ -26,6 +32,7 @@ use kalamdb_datafusion_sources::{
         ScanDescriptor, SourceProvider,
     },
 };
+use kalamdb_rls::BoundTablePolicies;
 use kalamdb_session::can_read_all_users;
 use kalamdb_store::{EntityStore, EntityStoreAsync};
 use kalamdb_transactions::extract_transaction_query_context;
@@ -33,6 +40,7 @@ use kalamdb_transactions::extract_transaction_query_context;
 use crate::{
     error::KalamDbError,
     manifest::manifest_helpers::load_row_from_parquet_by_seq,
+    rls::{policy_role, scan_command},
     utils::{
         base::{self, BaseTableProvider, DeferredMvccScanProvider, MvccScanResult},
         row_utils::{extract_full_user_context, extract_user_context, system_user_id, ScanRow},
@@ -79,14 +87,7 @@ pub(crate) trait ScopeScan: Send + Sync {
     fn scan_actor<'a>(&self, ctx: &'a Self::Context) -> Option<&'a UserId>;
     fn scans_all_users(&self, ctx: &Self::Context) -> bool;
     fn projected_limit(&self, ctx: &Self::Context, limit: Option<usize>) -> Option<usize>;
-    fn projected_cold(
-        &self,
-        ctx: &Self::Context,
-        cold_columns: Option<&[String]>,
-    ) -> Option<Vec<String>>;
-    fn extra_columns(&self, _ctx: &Self::Context) -> Vec<String> {
-        Vec::new()
-    }
+    fn policies(ctx: &Self::Context) -> &BoundTablePolicies;
     fn auth_plan(&self, _ctx: &Self::Context, _filter: Option<&Expr>) -> Option<String> {
         None
     }
@@ -150,6 +151,17 @@ where
     S::RowId: StorageKey + Clone + Send + Sync + 'static,
     S::Row: VersionedRow + ScanRow + KSerializable + Clone + Send + Sync + 'static,
 {
+    // Include policy inputs even when the SQL projection is empty (COUNT(*)).
+    // Only the storage projection expands. Output columns remain unchanged.
+    fn policy_projection(&self, ctx: &S::ScanContext, mut names: Vec<String>) -> Vec<String> {
+        crate::shared_tables::shared_table_authorization::push_missing_column_names(
+            &mut names,
+            &self.core.table_def().columns,
+            &Self::policies(ctx).required_column_ids(),
+        );
+        names
+    }
+
     /// With no window, capture the storage high water mark. Otherwise return
     /// the last key of a full hot window, or None for the remaining tail.
     /// Neither value is a client cursor. Only authorized SQL rows supply those.
@@ -473,6 +485,23 @@ where
     }
 }
 
+impl<S: TableScope> VersionedTable<S> {
+    fn scan_policies(
+        &self,
+        state: &dyn Session,
+        user_id: &UserId,
+        role: Role,
+    ) -> Result<BoundTablePolicies, KalamDbError> {
+        let command = scan_command(state);
+        self.bind_policies(
+            user_id,
+            policy_role(state, S::TABLE_TYPE, role, command),
+            command,
+            false,
+        )
+    }
+}
+
 #[async_trait]
 impl ScopeScan for VersionedTable<UserScope> {
     type RowId = UserTableRowId;
@@ -482,6 +511,7 @@ impl ScopeScan for VersionedTable<UserScope> {
     fn build_context(&self, state: &dyn Session) -> Result<Self::Context, KalamDbError> {
         let (user_id, role) = extract_user_context(state)?;
         Ok(UserScanContext {
+            policies: self.scan_policies(state, user_id, role)?,
             user_id: user_id.clone(),
             allow_all_users: can_read_all_users(role),
             snapshot_commit_seq: extract_transaction_query_context(state).and_then(|context| {
@@ -500,13 +530,13 @@ impl ScopeScan for VersionedTable<UserScope> {
         !ctx.allow_all_users
     }
     fn allow_count_fast(&self, ctx: &Self::Context) -> bool {
-        !ctx.allow_all_users
+        !ctx.allow_all_users && ctx.policies.bypasses_rls()
     }
     fn can_pk_fast(&self, ctx: &Self::Context) -> bool {
         !ctx.allow_all_users
     }
-    fn requires_auth(&self, _ctx: &Self::Context) -> bool {
-        false
+    fn requires_auth(&self, ctx: &Self::Context) -> bool {
+        !ctx.policies.bypasses_rls()
     }
     fn scan_actor<'a>(&self, ctx: &'a Self::Context) -> Option<&'a UserId> {
         Some(&ctx.user_id)
@@ -514,15 +544,27 @@ impl ScopeScan for VersionedTable<UserScope> {
     fn scans_all_users(&self, ctx: &Self::Context) -> bool {
         ctx.allow_all_users
     }
-    fn projected_limit(&self, _ctx: &Self::Context, limit: Option<usize>) -> Option<usize> {
-        limit
+    fn projected_limit(&self, ctx: &Self::Context, limit: Option<usize>) -> Option<usize> {
+        ctx.policies.bypasses_rls().then_some(limit).flatten()
     }
-    fn projected_cold(
+    fn policies(ctx: &Self::Context) -> &BoundTablePolicies {
+        &ctx.policies
+    }
+
+    async fn authorize_rows(
         &self,
-        _ctx: &Self::Context,
-        _cold_columns: Option<&[String]>,
-    ) -> Option<Vec<String>> {
-        None
+        ctx: &Self::Context,
+        rows: Vec<(Self::RowId, Self::Row)>,
+    ) -> Result<Vec<(Self::RowId, Self::Row)>, KalamDbError> {
+        if ctx.policies.bypasses_rls() {
+            return Ok(rows);
+        }
+        let auth = self.bind_authorization(&ctx.policies, ctx.snapshot_commit_seq).await?;
+        auth.filter_authorized(rows, |(_, row)| &row.fields).ok_or_else(|| {
+            KalamDbError::InvalidOperation(
+                "RLS dependency changed while rows were authorized".into(),
+            )
+        })
     }
 
     fn hot_rows_future<'a>(
@@ -731,14 +773,7 @@ impl ScopeScan for VersionedTable<SharedScope> {
 
     fn build_context(&self, state: &dyn Session) -> Result<Self::Context, KalamDbError> {
         let (user_id, role, _) = extract_full_user_context(state)?;
-        let command = state
-            .config()
-            .options()
-            .extensions
-            .get::<kalamdb_session_datafusion::RlsCommandContext>()
-            .map(|context| context.command)
-            .unwrap_or(kalamdb_commons::PolicyCommand::Select);
-        let policies = self.bind_policies(user_id, role, command, false)?;
+        let policies = self.scan_policies(state, user_id, role)?;
         Ok(SharedScanContext {
             snapshot_commit_seq: extract_transaction_query_context(state).and_then(|context| {
                 crate::utils::base::transaction_snapshot_bound(context.snapshot_commit_seq())
@@ -774,24 +809,11 @@ impl ScopeScan for VersionedTable<SharedScope> {
     fn projected_limit(&self, ctx: &Self::Context, limit: Option<usize>) -> Option<usize> {
         ctx.policies.bypasses_rls().then_some(limit).flatten()
     }
-    fn projected_cold(
-        &self,
-        ctx: &Self::Context,
-        cold_columns: Option<&[String]>,
-    ) -> Option<Vec<String>> {
-        self.authorization_cold_columns(ctx, cold_columns)
-    }
-    fn extra_columns(&self, ctx: &Self::Context) -> Vec<String> {
-        let mut names = Vec::new();
-        crate::shared_tables::shared_table_authorization::push_missing_column_names(
-            &mut names,
-            &self.core.table_def().columns,
-            &ctx.policies.required_column_ids(),
-        );
-        names
+    fn policies(ctx: &Self::Context) -> &BoundTablePolicies {
+        &ctx.policies
     }
     fn auth_plan(&self, ctx: &Self::Context, filter: Option<&Expr>) -> Option<String> {
-        self.authorization.authorization_plan_details(self, ctx, filter)
+        self.authorization.authorization_plan_details(&self.core, ctx, filter)
     }
 
     fn hot_rows_future<'a>(
@@ -903,7 +925,7 @@ impl ScopeScan for VersionedTable<SharedScope> {
         }
         let auth = self
             .authorization
-            .bind_authorization(self, &ctx.policies, ctx.snapshot_commit_seq)
+            .bind_authorization(&self.core, &ctx.policies, ctx.snapshot_commit_seq)
             .await?;
         Ok(auth.bounded_membership_keys(128))
     }
@@ -913,7 +935,7 @@ impl ScopeScan for VersionedTable<SharedScope> {
         ctx: &Self::Context,
         filter: Option<&Expr>,
     ) -> Result<bool, KalamDbError> {
-        self.authorization.pre_authorize_scan(self, ctx, filter).await
+        self.authorization.pre_authorize_scan(&self.core, ctx, filter).await
     }
 
     async fn authorize_rows(
@@ -921,7 +943,7 @@ impl ScopeScan for VersionedTable<SharedScope> {
         ctx: &Self::Context,
         rows: Vec<(Self::RowId, Self::Row)>,
     ) -> Result<Vec<(Self::RowId, Self::Row)>, KalamDbError> {
-        self.authorization.authorize_resolved_rows(self, ctx, rows).await
+        self.authorization.authorize_resolved_rows(&self.core, ctx, rows).await
     }
 }
 
@@ -1083,6 +1105,70 @@ where
 {
     type ScanContext = S::ScanContext;
 
+    async fn overlay_policy_filter(
+        &self,
+        state: &dyn Session,
+    ) -> datafusion::error::Result<Option<Expr>> {
+        if S::TABLE_TYPE != TableType::User {
+            return Ok(None);
+        }
+        let (user_id, role) = extract_user_context(state).map_err(crate::error::into_datafusion)?;
+        let policies = self
+            .scan_policies(state, user_id, role)
+            .map_err(crate::error::into_datafusion)?;
+        if policies.bypasses_rls() {
+            return Ok(None);
+        }
+        if policies.is_default_deny() {
+            return Ok(Some(datafusion::prelude::lit(false)));
+        }
+        let snapshot = extract_transaction_query_context(state)
+            .and_then(|ctx| base::transaction_snapshot_bound(ctx.snapshot_commit_seq()));
+        let auth = self
+            .bind_authorization(&policies, snapshot)
+            .await
+            .map_err(crate::error::into_datafusion)?;
+        let mut names = Vec::new();
+        crate::shared_tables::shared_table_authorization::push_missing_column_names(
+            &mut names,
+            &self.core.table_def().columns,
+            &policies.required_column_ids(),
+        );
+        if names.is_empty() {
+            return Ok(Some(datafusion::prelude::lit(
+                auth.authorizes(&Row::new(Default::default())),
+            )));
+        }
+        let schema = self.core.schema_ref();
+        let types = names
+            .iter()
+            .map(|name| schema.field_with_name(name).map(|field| field.data_type().clone()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let columns = names
+            .iter()
+            .map(|name| Expr::Column(datafusion::common::Column::new_unqualified(name)))
+            .collect();
+        let predicate = create_udf(
+            "user_overlay_policy",
+            types,
+            DataType::Boolean,
+            Volatility::Volatile,
+            Arc::new(move |args| {
+                let arrays = ColumnarValue::values_to_arrays(args)?;
+                let mut allowed = BooleanArray::builder(arrays[0].len());
+                for index in 0..arrays[0].len() {
+                    let mut row = Row::new(Default::default());
+                    for (name, array) in names.iter().zip(&arrays) {
+                        row.values.insert(name.clone(), ScalarValue::try_from_array(array, index)?);
+                    }
+                    allowed.append_value(auth.authorizes(&row));
+                }
+                Ok(ColumnarValue::Array(Arc::new(allowed.finish())))
+            }),
+        );
+        Ok(Some(predicate.call(columns)))
+    }
+
     fn scan_source_name(&self) -> &'static str {
         S::SCAN_SOURCE
     }
@@ -1197,7 +1283,7 @@ where
     }
 
     fn additional_stored_column_names(&self, scan_context: &Self::ScanContext) -> Vec<String> {
-        self.extra_columns(scan_context)
+        self.policy_projection(scan_context, Vec::new())
     }
 
     async fn scan_kvs_with_context_projected(
@@ -1223,15 +1309,14 @@ where
                 .await
                 .map(|result| result.rows);
         }
-        let owned_cold = self.projected_cold(scan_context, cold_columns);
-        let cold = owned_cold.as_deref().or(cold_columns);
+        let cold = cold_columns.map(|names| self.policy_projection(scan_context, names.to_vec()));
         self.scan_with_version_resolution_to_kvs_result_async(ScanWithVersionResolutionParams {
             actor: self.scan_actor(scan_context),
             filter,
             since_seq,
             limit: self.projected_limit(scan_context, limit),
             keep_deleted,
-            cold_columns: cold,
+            cold_columns: cold.as_deref(),
             snapshot_commit_seq: self.snapshot_of(scan_context),
             include_diagnostics: false,
             storage_ordinals: storage_ordinals.map(|ordinals| ordinals.to_vec()),
@@ -1262,15 +1347,14 @@ where
                 )
                 .await;
         }
-        let owned_cold = self.projected_cold(scan_context, cold_columns);
-        let cold = owned_cold.as_deref().or(cold_columns);
+        let cold = cold_columns.map(|names| self.policy_projection(scan_context, names.to_vec()));
         self.scan_with_version_resolution_to_kvs_result_async(ScanWithVersionResolutionParams {
             actor: self.scan_actor(scan_context),
             filter,
             since_seq,
             limit: self.projected_limit(scan_context, limit),
             keep_deleted,
-            cold_columns: cold,
+            cold_columns: cold.as_deref(),
             snapshot_commit_seq: self.snapshot_of(scan_context),
             include_diagnostics: true,
             storage_ordinals: storage_ordinals.map(|ordinals| ordinals.to_vec()),

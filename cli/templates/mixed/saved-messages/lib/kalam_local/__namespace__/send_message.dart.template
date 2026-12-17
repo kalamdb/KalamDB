@@ -1,0 +1,16 @@
+import 'package:kalam_sync/kalam_sync.dart';
+
+import '../../generated/kalam.dart';
+
+KalamOptimisticMutation applyLocal(
+  KalamLocalContext local,
+  SendMessageRequest input,
+) {
+  if (input.content.trim().isEmpty) {
+    throw ArgumentError('A message cannot be empty');
+  }
+  // Describe the pending bubble. The generated caller queues the API request.
+  return local.messages.insert(
+    Messages(id: input.messageId, body: input.content),
+  );
+}

@@ -1,6 +1,6 @@
 # kalam_sync_generator · Typed offline actions for Flutter
 
-**Only queueing a SQL function or procedure?** [Kalam Sync](https://pub.dev/packages/kalam_sync#run-a-server-command-after-reconnect) already does that. Run `kalam schema gen --languages dart`, open with `kalamSchema.open` and use `db.queue.chat.sendMessage(...)`. Add this generator for custom Dart work such as HTTP requests, uploads or multiple steps.
+**Only queueing a SQL function or procedure?** [Kalam Sync](https://pub.dev/packages/kalam_sync#run-a-server-command-after-reconnect) already does that. Run `kalam schema gen --languages dart`, open with `kalamSchema.open` and use `db.queue.chat.sendMessage(...)`. For a pending row, implement [the local Dart stub](https://pub.dev/packages/kalam_sync#send-a-message-offline) and call `db.local.chat.sendMessage(...)`. Add this generator for custom Dart work such as HTTP requests, uploads or multiple steps.
 
 Let users tap **Send summary** even when offline. Save the request on the phone, call a generated KalamDB function after reconnect and deliver the result to your service.
 

@@ -80,15 +80,10 @@ void main() {
         );
         final id = Kalam.id();
         final request = SendMessageRequest(messageId: id, content: 'Hi');
-        final row = Messages(id: id, body: 'Hi');
         final first = await open();
         try {
           await first.pause();
-          await first.queue.chat.sendMessage(
-            request,
-            actionId: id,
-            optimistic: first.table(KalamTables.messages).optimisticInsert(row),
-          );
+          await first.local.chat.sendMessage(request, actionId: id);
           expect((await first.outbox.watchPending().first).single.id, id);
         } finally {
           await first.dispose();

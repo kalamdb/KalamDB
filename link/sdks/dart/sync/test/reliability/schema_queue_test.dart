@@ -105,11 +105,8 @@ void main() {
         transportFactory: () async => ReliabilityTransport(),
       );
       final db = await reopen('alice');
-      final request = await db.queue.chat.sendMessage(
+      final request = await db.local.chat.sendMessage(
         const SendMessageRequest(messageId: 'm1', content: 'Hi'),
-        optimistic: db
-            .table(KalamTables.messages)
-            .optimisticInsert(const Messages(id: 'm1', body: 'Hi')),
       );
       await db.dispose();
       final other = await reopen('bob');
@@ -131,6 +128,71 @@ void main() {
       await transport.dispose();
     },
   );
+
+  test(
+    'local handler stores one row and one request for concurrent duplicates',
+    () async {
+      final db = await open();
+      await db.pause();
+      const input = SendMessageRequest(messageId: 'm1', content: 'Hi');
+      final receipts = await Future.wait([
+        for (var i = 0; i < 3; i++)
+          db.local.chat.sendMessage(
+            input,
+            actionId: 'm1',
+            orderingKey: 'thread',
+          ),
+      ]);
+      expect(receipts.map((r) => r.id).toSet(), {'m1'});
+      final sent = (await db.outbox.watchPending().first).single;
+      expect(sent.orderingKey, 'thread');
+      expect(sent.actionKey, 'kalam.routine.chat.send_message');
+      expect(jsonDecode(sent.payloadJson), input.toJson());
+      expect(sent.rowKey, 'm1');
+      await expectLater(
+        db.local.chat.sendMessage(
+          const SendMessageRequest(messageId: 'm1', content: 'Other'),
+          actionId: 'm1',
+          orderingKey: 'thread',
+        ),
+        throwsStateError,
+      );
+      final saved =
+          (await db.table(KalamTables.messages).watchWithSyncState().first)
+              .single;
+      expect(saved.value.body, 'Hi');
+      expect(saved.sync.isPending, isTrue);
+    },
+  );
+
+  test('a rejected or unimplemented local function saves nothing', () async {
+    final db = await open();
+    await expectLater(
+      db.local.chat.sendMessage(
+        const SendMessageRequest(messageId: 'm1', content: '  '),
+      ),
+      throwsArgumentError,
+    );
+    await expectLater(db.local.chat.countMessages(), throwsUnimplementedError);
+    expect(await db.outbox.watchPending().first, isEmpty);
+    expect(await db.table(KalamTables.messages).watch().first, isEmpty);
+    expect(transport.ensureConnectedCount, 0);
+    // Queue-only methods remain usable without any local implementation.
+    await db.queue.chat.countMessages();
+    expect((await db.outbox.watchPending().first).single.rowKey, isNull);
+  });
+
+  test('local call without its registry leaves no orphaned message', () async {
+    final db = await open(schema: KalamSchema([]));
+    await expectLater(
+      db.local.chat.sendMessage(
+        const SendMessageRequest(messageId: 'm1', content: 'Hi'),
+      ),
+      throwsStateError,
+    );
+    expect(await db.outbox.watchPending().first, isEmpty);
+    expect(await db.table(KalamTables.messages).watch().first, isEmpty);
+  });
 
   test('syncTables shares subscriptions until the session closes', () async {
     final db = await open(tables: [drafts, drafts, KalamTables.messages]);

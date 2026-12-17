@@ -1,0 +1,11 @@
+CREATE TABLE messages (
+  id TEXT PRIMARY KEY,
+  body TEXT NOT NULL
+) WITH (TYPE='USER');
+
+CREATE PROCEDURE {{namespace}}.send_message(
+  message_id TEXT NOT NULL,
+  content TEXT NOT NULL
+);
+
+CREATE FUNCTION {{namespace}}.count_messages() RETURNS BIGINT;

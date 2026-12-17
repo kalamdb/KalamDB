@@ -5,8 +5,8 @@ use kalamdb_commons::{
     models::rows::SystemTableRow, KSerializable, PolicyId, SystemTable, TableId, TablePolicy,
 };
 use kalamdb_store::{entity_store::EntityStore, IndexedEntityStore, StorageBackend};
+use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex;
 
 use super::{CompiledTablePolicies, TablePolicyRecord};
 use crate::{
@@ -32,7 +32,7 @@ pub struct TablePoliciesTableProvider {
     /// Per-table generation + compiled bundle (same key, one map).
     runtime: Arc<DashMap<TableId, TablePolicyRuntime>>,
     reverse_dependencies: Arc<DashMap<TableId, HashSet<PolicyId>>>,
-    mutation_lock: Arc<Mutex<()>>,
+    mutation_lock: Arc<RwLock<()>>,
 }
 
 #[derive(Clone)]
@@ -65,14 +65,14 @@ impl TablePoliciesTableProvider {
             generations,
             runtime: Arc::new(DashMap::new()),
             reverse_dependencies: Arc::new(DashMap::new()),
-            mutation_lock: Arc::new(Mutex::new(())),
+            mutation_lock: Arc::new(RwLock::new(())),
         };
         provider.rebuild_reverse_dependencies();
         provider
     }
 
     pub async fn create_policy(&self, mut policy: TablePolicy) -> Result<TablePolicy, SystemError> {
-        let _guard = self.mutation_lock.lock().await;
+        let _guard = self.mutation_lock.write();
         if self.get_policy_sync(&policy.policy_id)?.is_some() {
             return Err(SystemError::AlreadyExists(policy.policy_id.to_string()));
         }
@@ -84,7 +84,7 @@ impl TablePoliciesTableProvider {
     }
 
     pub async fn ensure_policy(&self, mut policy: TablePolicy) -> Result<TablePolicy, SystemError> {
-        let _guard = self.mutation_lock.lock().await;
+        let _guard = self.mutation_lock.write();
         if let Some(existing) = self.get_policy_sync(&policy.policy_id)? {
             return Ok(existing);
         }
@@ -99,7 +99,7 @@ impl TablePoliciesTableProvider {
         &self,
         mut policy: TablePolicy,
     ) -> Result<TablePolicy, SystemError> {
-        let _guard = self.mutation_lock.lock().await;
+        let _guard = self.mutation_lock.write();
         let previous = self
             .get_policy_sync(&policy.policy_id)?
             .ok_or_else(|| SystemError::NotFound(policy.policy_id.to_string()))?;
@@ -116,7 +116,7 @@ impl TablePoliciesTableProvider {
         policy_id: &PolicyId,
         new_name: &str,
     ) -> Result<TablePolicy, SystemError> {
-        let _guard = self.mutation_lock.lock().await;
+        let _guard = self.mutation_lock.write();
         let previous = self
             .get_policy_sync(policy_id)?
             .ok_or_else(|| SystemError::NotFound(policy_id.to_string()))?;
@@ -162,7 +162,10 @@ impl TablePoliciesTableProvider {
         table_id: &TableId,
         schema_generation: u64,
     ) -> Result<Arc<CompiledTablePolicies>, SystemError> {
-        let policy_generation = self.policy_generation(table_id)?;
+        // A first USER policy changes the default from allow to deny. Never
+        // cache the previous empty list under the newly published generation.
+        let _guard = self.mutation_lock.read();
+        let policy_generation = self.generation_locked(table_id)?;
         if let Some(runtime) = self.runtime.get(table_id) {
             if let Some(compiled) = runtime.compiled.as_ref() {
                 if compiled.policy_generation == policy_generation
@@ -195,7 +198,7 @@ impl TablePoliciesTableProvider {
         policy_id: &PolicyId,
         if_exists: bool,
     ) -> Result<(), SystemError> {
-        let _guard = self.mutation_lock.lock().await;
+        let _guard = self.mutation_lock.write();
         let Some(policy) = self.get_policy_sync(policy_id)? else {
             return if if_exists {
                 Ok(())
@@ -209,7 +212,7 @@ impl TablePoliciesTableProvider {
     }
 
     pub async fn delete_for_table(&self, table_id: &TableId) -> Result<usize, SystemError> {
-        let _guard = self.mutation_lock.lock().await;
+        let _guard = self.mutation_lock.write();
         let policies = self.list_for_table(table_id)?;
         if policies.is_empty() {
             return Ok(0);
@@ -227,6 +230,11 @@ impl TablePoliciesTableProvider {
     }
 
     pub fn policy_generation(&self, table_id: &TableId) -> Result<u64, SystemError> {
+        let _guard = self.mutation_lock.read();
+        self.generation_locked(table_id)
+    }
+
+    fn generation_locked(&self, table_id: &TableId) -> Result<u64, SystemError> {
         if let Some(runtime) = self.runtime.get(table_id) {
             return Ok(runtime.generation);
         }
@@ -259,7 +267,7 @@ impl TablePoliciesTableProvider {
     }
 
     fn bump_generation(&self, table_id: &TableId) -> Result<u64, SystemError> {
-        let generation = self.policy_generation(table_id)?.saturating_add(1);
+        let generation = self.generation_locked(table_id)?.saturating_add(1);
         self.generations
             .insert(table_id, &PolicyGenerationRecord { generation })
             .into_system_error("write table policy generation")?;

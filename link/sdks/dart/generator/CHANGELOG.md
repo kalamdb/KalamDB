@@ -1,3 +1,7 @@
+## 0.9.3
+
+- Point SQL queue setup at the editable local Dart handlers. Require kalam_sync 0.9.3 or later in the 0.9 series.
+
 ## 0.9.2
 
 - Bind generated custom queues with `Queue.forDatabase(db)` alongside the CLI-generated SQL queues.
