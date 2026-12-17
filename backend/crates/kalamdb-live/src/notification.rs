@@ -226,11 +226,25 @@ fn build_shared_payload(
                 Some(vec![old_rd]),
             ))
         },
-        VisibleChange::Delete => Ok(SharedChangePayload::new(
-            kalamdb_commons::websocket::ChangeType::Delete,
-            None,
-            Some(vec![project_row(new_row, projections)?]),
-        )),
+        VisibleChange::Delete => {
+            let mut deleted = project_row(new_row, projections)?;
+            // A stream event delete carries the removed row. Its identity must reach
+            // the subscriber even when the projection leaves it out.
+            if old_row.is_some() {
+                if let Some(identity) = new_row.values.get(SystemColumnNames::ROW_ID) {
+                    deleted.insert(
+                        SystemColumnNames::ROW_ID.to_string(),
+                        scalar_value_to_json(identity)
+                            .map_err(|error| LiveError::SerializationError(error.to_string()))?,
+                    );
+                }
+            }
+            Ok(SharedChangePayload::new(
+                kalamdb_commons::websocket::ChangeType::Delete,
+                None,
+                Some(vec![deleted]),
+            ))
+        },
         VisibleChange::Revoke => {
             // Remove the identity the subscriber previously saw, but stamp the
             // triggering update version. An old version would be filtered as
@@ -281,9 +295,11 @@ fn visible_change<'a>(
         ChangeType::Insert => {
             row_is_visible(handle, new_row).then_some((VisibleChange::Insert, new_row, None))
         },
-        ChangeType::Delete => {
-            row_is_visible(handle, new_row).then_some((VisibleChange::Delete, new_row, None))
-        },
+        ChangeType::Delete => row_is_visible(handle, old_row.unwrap_or(new_row)).then_some((
+            VisibleChange::Delete,
+            new_row,
+            old_row,
+        )),
         ChangeType::Update => {
             let old_row = old_row.unwrap_or(new_row);
             match (row_is_visible(handle, old_row), row_is_visible(handle, new_row)) {
@@ -1568,5 +1584,73 @@ mod tests {
         assert!(first_json["rows"][0].get("body").is_none());
         assert!(second_json["rows"][0].get("body").is_some());
         assert!(second_json["rows"][0].get("id").is_none());
+    }
+
+    #[tokio::test]
+    async fn stream_event_delete_is_filtered_by_the_removed_row() {
+        let registry = ConnectionsManager::new(
+            NodeId::new(1),
+            Duration::from_secs(30),
+            Duration::from_secs(10),
+            Duration::from_secs(5),
+        );
+        let service = NotificationService::new(Arc::clone(&registry));
+        let table_id = make_table_id("app", "events");
+        let conn_id = ConnectionId::new("c1");
+
+        let subscribe = |name: &str, filter: &str, snapshot_end: Option<i64>| {
+            let (tx, rx) = mpsc::channel(8);
+            let flow = Arc::new(SubscriptionFlowControl::new());
+            match snapshot_end {
+                Some(end) => flow.set_snapshot_end_seq(Some(VersionId::try_from_i64(end).unwrap())),
+                None => flow.mark_initial_complete(),
+            }
+            registry.index_shared_subscription(
+                LiveQueryId::new(UserId::new("u1"), conn_id.clone(), name.to_string()),
+                table_id.clone(),
+                &LiveRoute::Broadcast,
+                make_shared_handle(
+                    name,
+                    tx.clone(),
+                    Arc::clone(&flow),
+                    Some(filter),
+                    Some(vec!["id"]),
+                ),
+            );
+            (tx, rx, flow)
+        };
+        let (_, mut matching, _) = subscribe("match", "body = 'hello' AND _version = 42", None);
+        let (_, mut skipped, _) = subscribe("skip", "body = 'other'", None);
+        // This snapshot already covers version 42, so only the delete can tell
+        // the subscriber that the event is gone.
+        let (loading_tx, mut loading, loading_flow) = subscribe("loading", "id = 7", Some(100));
+
+        service.notify_async(
+            None,
+            table_id.clone(),
+            ChangeNotification::delete_event(
+                table_id,
+                make_row(7, "hello", 42),
+                "u1:42".to_string(),
+            ),
+        );
+
+        let delivered = tokio::time::timeout(Duration::from_secs(1), matching.recv())
+            .await
+            .expect("delete arrives within timeout")
+            .expect("matching subscriber gets the delete");
+        let json: serde_json::Value = serde_json::from_slice(&delivered.to_json()).unwrap();
+        let old = &json["old_values"][0];
+        assert!(old.get("id").is_some());
+        assert!(old.get("body").is_none(), "projection still applies");
+        assert!(old[SystemColumnNames::ROW_ID].to_string().contains("u1:42"));
+        assert!(
+            old.get(SystemColumnNames::VERSION).is_none(),
+            "the insert version must not look like the delete's cursor"
+        );
+        assert!(skipped.try_recv().is_err());
+
+        assert_eq!(loading_flow.finish(&loading_tx).unwrap(), 1);
+        assert_eq!(loading.try_recv().unwrap().subscription_id.as_ref(), "loading");
     }
 }

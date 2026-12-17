@@ -15,7 +15,7 @@ use kalamdb_commons::{
     constants::SystemColumnNames,
     conversions::arrow_json_conversion::{arrow_value_to_scalar, json_rows_to_arrow_batch},
     models::{rows::row::Row, TableId},
-    quote_sql_identifier,
+    quote_sql_identifier, TableType,
 };
 use sqlparser::ast::Statement;
 use uuid::Uuid;
@@ -212,6 +212,20 @@ impl SqlExecutor {
         let Some(table_id) = metadata.table_id.as_ref() else {
             return Ok(None);
         };
+
+        // RETURNING reads the rows before the delete runs. A stream event can expire
+        // or be deleted in between, so those rows are not proof of what was removed.
+        if matches!(dml_kind, DmlKind::Delete)
+            && self
+                .app_context
+                .schema_registry()
+                .get(table_id)
+                .is_some_and(|table| table.table_entry().table_type == TableType::Stream)
+        {
+            return Err(KalamDbError::InvalidOperation(
+                "DELETE ... RETURNING is not supported for STREAM tables".to_string(),
+            ));
+        }
 
         let mut stmt = Self::statement_for_datafusion(sql, Some(metadata))?;
         self.evaluate_catalog_functions_in_statement(&mut stmt, exec_ctx, params)

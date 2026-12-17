@@ -102,3 +102,63 @@ async fn test_live_query_detects_deletes() -> anyhow::Result<()> {
         }
     }
 }
+
+/// A filtered stream subscription gets a DELETE only for removed events it can see.
+#[tokio::test]
+async fn test_filtered_stream_subscription_detects_deletes() -> anyhow::Result<()> {
+    let server = super::test_support::http_server::get_global_server().await;
+    let ns = unique_namespace("test_stream_deletes");
+    for sql in [
+        format!("CREATE SCHEMA {ns}"),
+        format!(
+            "CREATE TABLE {ns}.events (id TEXT, kind TEXT) WITH (TYPE = 'STREAM', TTL_SECONDS = \
+             3600)"
+        ),
+        format!("INSERT INTO {ns}.events (id, kind) VALUES ('e1', 'noise')"),
+        format!("INSERT INTO {ns}.events (id, kind) VALUES ('e1', 'signal')"),
+    ] {
+        let resp = server.execute_sql(&sql).await?;
+        assert_eq!(resp.status, ResponseStatus::Success, "{sql}: {:?}", resp.error);
+    }
+
+    let client = server.link_client("root");
+    let mut subscription = client
+        .live_events(&format!("SELECT * FROM {ns}.events WHERE kind = 'signal'"))
+        .await
+        .expect("Failed to subscribe");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match subscription.next().await.expect("subscription open").expect("initial data") {
+                ChangeEvent::InitialDataBatch { batch_control, .. } if !batch_control.has_more => {
+                    break
+                },
+                _ => {},
+            }
+        }
+    })
+    .await
+    .expect("Timed out waiting for initial data");
+
+    for kind in ["noise", "signal"] {
+        let resp = server
+            .execute_sql(&format!("DELETE FROM {ns}.events WHERE kind = '{kind}'"))
+            .await?;
+        assert_eq!(resp.status, ResponseStatus::Success, "{:?}", resp.error);
+    }
+
+    let old_rows = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let ChangeEvent::Delete { old_rows, .. } =
+                subscription.next().await.expect("subscription open").expect("delete event")
+            {
+                break old_rows;
+            }
+        }
+    })
+    .await
+    .expect("Timed out waiting for delete");
+    assert_eq!(old_rows.len(), 1);
+    assert_eq!(old_rows[0].get("kind").and_then(|value| value.as_str()), Some("signal"));
+    assert_eq!(old_rows[0].get("id").and_then(|value| value.as_str()), Some("e1"));
+    Ok(())
+}
