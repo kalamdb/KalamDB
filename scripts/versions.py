@@ -438,7 +438,10 @@ def build_versions_manifest(existing: dict[str, Any] | None) -> dict[str, Any]:
         )
     )
     cli_npm_package = get_package_json(CLI_NPM_PACKAGE)
-    if cli_npm_package.get("version") != core_version:
+    if (
+        version_stability(core_version) == "stable"
+        and cli_npm_package.get("version") != core_version
+    ):
         raise VersionError(
             "link/sdks/typescript/cli/package.json must use the same version as the workspace root"
         )

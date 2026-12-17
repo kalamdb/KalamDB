@@ -2529,6 +2529,11 @@ jobs:
             PRERELEASE=false
             echo "Release $TAG does not exist; saving as a draft"
           fi
+          VERSION="${{ needs.read_version.outputs.version }}"
+          if [[ "$VERSION" == *-* || "$VERSION" == *+* ]]; then
+            PRERELEASE=true
+            echo "Version $VERSION is a pre-release; Docker latest will stay unchanged"
+          fi
           echo "draft=${DRAFT}" >> "$GITHUB_OUTPUT"
           echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
 
@@ -3277,7 +3282,9 @@ jobs:
         needs.release.result == 'success' &&
         needs.release.outputs.draft == 'false' &&
         needs.release.outputs.prerelease == 'false' &&
-        needs.docker.result == 'success'
+        needs.docker.result == 'success' &&
+        !contains(needs.read_version.outputs.version, '-') &&
+        !contains(needs.read_version.outputs.version, '+')
       }}
     permissions:
       contents: read
@@ -3309,6 +3316,10 @@ jobs:
           set -euo pipefail
           REPO="${{ steps.vars.outputs.docker_repo }}"
           VERSION="${{ needs.read_version.outputs.version }}"
+          if [[ "$VERSION" == *-* || "$VERSION" == *+* ]]; then
+            echo "::error::Refusing to move ${REPO}:latest for pre-release ${VERSION}"
+            exit 1
+          fi
           docker buildx imagetools create -t "${REPO}:latest" "${REPO}:${VERSION}"
 
       - name: Login to GitHub Container Registry
@@ -3322,6 +3333,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          VERSION="${{ needs.read_version.outputs.version }}"
+          if [[ "$VERSION" == *-* || "$VERSION" == *+* ]]; then
+            echo "::error::Refusing to move GHCR latest for pre-release ${VERSION}"
+            exit 1
+          fi
           docker buildx imagetools create \
             -t "${{ steps.vars.outputs.ghcr_repo }}:latest" \
             "${{ steps.vars.outputs.docker_repo }}:latest"
@@ -3331,15 +3347,25 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          VERSION="${{ needs.read_version.outputs.version }}"
+          if [[ "$VERSION" == *-* || "$VERSION" == *+* ]]; then
+            echo "::error::Refusing to move pg-kalam latest for pre-release ${VERSION}"
+            exit 1
+          fi
           docker buildx imagetools create \
             -t "jamals86/pg-kalam:latest-${PG_EXTENSION_FLAVOR}" \
-            "jamals86/pg-kalam:${{ needs.read_version.outputs.version }}-${PG_EXTENSION_FLAVOR}"
+            "jamals86/pg-kalam:${VERSION}-${PG_EXTENSION_FLAVOR}"
 
       - name: Mirror stable PostgreSQL extension latest tag to GHCR
         if: needs.docker_pg.result == 'success'
         shell: bash
         run: |
           set -euo pipefail
+          VERSION="${{ needs.read_version.outputs.version }}"
+          if [[ "$VERSION" == *-* || "$VERSION" == *+* ]]; then
+            echo "::error::Refusing to move GHCR pg-kalam latest for pre-release ${VERSION}"
+            exit 1
+          fi
           docker buildx imagetools create \
             -t "${{ steps.vars.outputs.ghcr_pg_repo }}:latest-${PG_EXTENSION_FLAVOR}" \
             "jamals86/pg-kalam:latest-${PG_EXTENSION_FLAVOR}"
