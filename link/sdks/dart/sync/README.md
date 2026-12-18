@@ -309,3 +309,42 @@ Other limits that must be resolved before claiming uninterrupted recovery:
 
 See [the interruption review](SYNC_RELIABILITY_REVIEW.md) for the failure matrix,
 required recovery protocol, and verification limits.
+
+## Foreground reconnect
+
+Keep a single account session for the inbox and open thread. Give each consumer
+a stable ID scoped to the account, query and grant. Use `KalamScope` for lifecycle
+management or await `pause()` and `resume()` in the owning lifecycle handler.
+
+On Android and iOS the standard `KalamLinkTransport` session listens to
+`connectivity_plus` while foregrounded with active consumers or pending actions.
+Flutter forwards the initial state and OS events through
+`KalamClient.notifyNetworkChange`. Shared Rust Link replaces the stale socket
+and HTTP pool, resolves auth and reopens the existing subscriptions from
+acknowledged progress. Dart commits to SQLite before acknowledging a delivery.
+Keep one client across a handoff. No app reconnect loop is needed.
+
+Duplicate or reordered interface reports do not trigger another reconnect.
+While the OS reports no interfaces, sync waits for a route. Pausing, removing
+the last consumer with no pending actions, or disposing the session removes
+the listener. Headless catch-up remains bounded and independent.
+
+An interface report does not prove internet access. A detected socket drop gets
+one immediate native retry, then backoff from 200 ms to two seconds. When packets
+stop without a route event or socket close, heartbeat detection still applies.
+`Kalam.open(keepaliveInterval: ...)` configures ping frequency. The watcher
+does not shorten that interval or poll for network access.
+
+A failed foreground resume can be retried. An empty final replay marker can
+advance a filtered feed after earlier changes commit. An expired cursor still
+requires explicit reconciliation of the authorized replica, including absent rows.
+
+## Current-result sync
+
+With a server supporting `sync`, `kalam.subscribe(binding.consumer())` and `Kalam.catchUp` use the same result protocol. All bindings and live queries using the same `KalamClient` share one authenticated WebSocket. Dart uses binary frames throughout when the server advertises support. It can also register with JSON text on servers that accept it on the same binary connection. Cancelling a binding leaves the other subscriptions active. Include the primary key in the query. Each binding must own its cached result. The default store stages pages in SQLite and commits the complete result with its receipt. An empty replacement clears stale rows. Live changes keep the last completed receipt. A gap or network interruption triggers a fresh sync in the foreground.
+
+Pass `transport: kalam.transport` to `Kalam.catchUp` to reuse an open session for the same account. Choose consumer IDs that are not already active. A standalone background call creates a transport for the whole pass and closes it on completion.
+
+Use a scoped `clearLocal` when binding custom Drift storage. The fallback enumerates local rows for individual deletion. Custom projectors opt in by supplying `onReplace` to clear the projection and an idempotent `apply` in the same database. Keep side effects on `KalamEventConsumer.consume` for event replay.
+
+A background pass that cannot finish a projection within its row budget returns `hasMore` without publishing partial data. Retry with a larger budget or a foreground subscription. Keep sensitive cached content hidden while refreshing permissions.

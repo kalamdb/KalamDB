@@ -28,6 +28,7 @@
 // Section: imports
 
 use crate::api::*;
+use crate::sync_subscription::*;
 use flutter_rust_bridge::for_generated::byteorder::{NativeEndian, ReadBytesExt, WriteBytesExt};
 use flutter_rust_bridge::for_generated::{transform_result_dco, Lifetimeable, Lockable};
 use flutter_rust_bridge::{Handler, IntoIntoDart};
@@ -40,7 +41,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 2008120111;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 1182232046;
 
 // Section: executor
 
@@ -1558,6 +1559,68 @@ fn wire__crate__api__dart_next_connection_event_impl(
         },
     )
 }
+fn wire__crate__api__dart_notify_network_change_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "dart_notify_network_change",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_client = <RustOpaqueMoi<
+                flutter_rust_bridge::for_generated::RustAutoOpaqueInner<DartKalamClient>,
+            >>::sse_decode(&mut deserializer);
+            let api_interfaces = <Option<Vec<String>>>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
+                    (move || async move {
+                        let mut api_client_guard = None;
+                        let decode_indices_ =
+                            flutter_rust_bridge::for_generated::lockable_compute_decode_order(
+                                vec![flutter_rust_bridge::for_generated::LockableOrderInfo::new(
+                                    &api_client,
+                                    0,
+                                    false,
+                                )],
+                            );
+                        for i in decode_indices_ {
+                            match i {
+                                0 => {
+                                    api_client_guard =
+                                        Some(api_client.lockable_decode_async_ref().await)
+                                },
+                                _ => unreachable!(),
+                            }
+                        }
+                        let api_client_guard = api_client_guard.unwrap();
+                        let output_ok = crate::api::dart_notify_network_change(
+                            &*api_client_guard,
+                            api_interfaces,
+                        )
+                        .await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
 fn wire__crate__api__dart_parse_file_ref_impl(
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
     rust_vec_len_: i32,
@@ -1762,6 +1825,190 @@ fn wire__crate__api__dart_signal_dispose_impl(
         },
     )
 }
+fn wire__crate__api__dart_sync_close_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "dart_sync_close",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_subscription = <RustOpaqueMoi<
+                flutter_rust_bridge::for_generated::RustAutoOpaqueInner<DartSyncSubscription>,
+            >>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
+                    (move || async move {
+                        let mut api_subscription_guard = None;
+                        let decode_indices_ =
+                            flutter_rust_bridge::for_generated::lockable_compute_decode_order(
+                                vec![flutter_rust_bridge::for_generated::LockableOrderInfo::new(
+                                    &api_subscription,
+                                    0,
+                                    false,
+                                )],
+                            );
+                        for i in decode_indices_ {
+                            match i {
+                                0 => {
+                                    api_subscription_guard =
+                                        Some(api_subscription.lockable_decode_async_ref().await)
+                                },
+                                _ => unreachable!(),
+                            }
+                        }
+                        let api_subscription_guard = api_subscription_guard.unwrap();
+                        let output_ok =
+                            crate::api::dart_sync_close(&*api_subscription_guard).await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
+fn wire__crate__api__dart_sync_next_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "dart_sync_next",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_subscription = <RustOpaqueMoi<
+                flutter_rust_bridge::for_generated::RustAutoOpaqueInner<DartSyncSubscription>,
+            >>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
+                    (move || async move {
+                        let mut api_subscription_guard = None;
+                        let decode_indices_ =
+                            flutter_rust_bridge::for_generated::lockable_compute_decode_order(
+                                vec![flutter_rust_bridge::for_generated::LockableOrderInfo::new(
+                                    &api_subscription,
+                                    0,
+                                    false,
+                                )],
+                            );
+                        for i in decode_indices_ {
+                            match i {
+                                0 => {
+                                    api_subscription_guard =
+                                        Some(api_subscription.lockable_decode_async_ref().await)
+                                },
+                                _ => unreachable!(),
+                            }
+                        }
+                        let api_subscription_guard = api_subscription_guard.unwrap();
+                        let output_ok =
+                            crate::api::dart_sync_next(&*api_subscription_guard).await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
+fn wire__crate__api__dart_sync_subscribe_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "dart_sync_subscribe",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_client = <RustOpaqueMoi<
+                flutter_rust_bridge::for_generated::RustAutoOpaqueInner<DartKalamClient>,
+            >>::sse_decode(&mut deserializer);
+            let api_id = <String>::sse_decode(&mut deserializer);
+            let api_sql = <String>::sse_decode(&mut deserializer);
+            let api_batch_size = <u32>::sse_decode(&mut deserializer);
+            let api_checkpoint = <Option<String>>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
+                    (move || async move {
+                        let mut api_client_guard = None;
+                        let decode_indices_ =
+                            flutter_rust_bridge::for_generated::lockable_compute_decode_order(
+                                vec![flutter_rust_bridge::for_generated::LockableOrderInfo::new(
+                                    &api_client,
+                                    0,
+                                    false,
+                                )],
+                            );
+                        for i in decode_indices_ {
+                            match i {
+                                0 => {
+                                    api_client_guard =
+                                        Some(api_client.lockable_decode_async_ref().await)
+                                },
+                                _ => unreachable!(),
+                            }
+                        }
+                        let api_client_guard = api_client_guard.unwrap();
+                        let output_ok = crate::api::dart_sync_subscribe(
+                            &*api_client_guard,
+                            api_id,
+                            api_sql,
+                            api_batch_size,
+                            api_checkpoint,
+                        )
+                        .await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
 fn wire__crate__api__dart_try_parse_file_ref_impl(
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
     rust_vec_len_: i32,
@@ -1890,6 +2137,9 @@ flutter_rust_bridge::frb_generated_moi_arc_impl_value!(
 flutter_rust_bridge::frb_generated_moi_arc_impl_value!(
     flutter_rust_bridge::for_generated::RustAutoOpaqueInner<DartLiveRowsSubscription>
 );
+flutter_rust_bridge::frb_generated_moi_arc_impl_value!(
+    flutter_rust_bridge::for_generated::RustAutoOpaqueInner<DartSyncSubscription>
+);
 
 // Section: dart2rust
 
@@ -1931,6 +2181,16 @@ impl SseDecode for DartLiveRowsSubscription {
     }
 }
 
+impl SseDecode for DartSyncSubscription {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut inner = <RustOpaqueMoi<
+            flutter_rust_bridge::for_generated::RustAutoOpaqueInner<DartSyncSubscription>,
+        >>::sse_decode(deserializer);
+        return flutter_rust_bridge::for_generated::rust_auto_opaque_decode_owned(inner);
+    }
+}
+
 impl SseDecode for flutter_rust_bridge::DartOpaque {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -1965,6 +2225,16 @@ impl SseDecode
     for RustOpaqueMoi<
         flutter_rust_bridge::for_generated::RustAutoOpaqueInner<DartLiveRowsSubscription>,
     >
+{
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut inner = <usize>::sse_decode(deserializer);
+        return decode_rust_opaque_moi(inner);
+    }
+}
+
+impl SseDecode
+    for RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<DartSyncSubscription>>
 {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -2025,6 +2295,8 @@ impl SseDecode for crate::models::DartChangeEvent {
                 let mut var_totalRows = <i32>::sse_decode(deserializer);
                 let mut var_schema =
                     <Vec<crate::models::DartSchemaField>>::sse_decode(deserializer);
+                let mut var_versionDomain = <Option<String>>::sse_decode(deserializer);
+                let mut var_lastSeqId = <Option<i64>>::sse_decode(deserializer);
                 let mut var_batchNum = <i32>::sse_decode(deserializer);
                 let mut var_hasMore = <bool>::sse_decode(deserializer);
                 let mut var_status = <String>::sse_decode(deserializer);
@@ -2032,6 +2304,8 @@ impl SseDecode for crate::models::DartChangeEvent {
                     subscription_id: var_subscriptionId,
                     total_rows: var_totalRows,
                     schema: var_schema,
+                    version_domain: var_versionDomain,
+                    last_seq_id: var_lastSeqId,
                     batch_num: var_batchNum,
                     has_more: var_hasMore,
                     status: var_status,
@@ -2040,12 +2314,16 @@ impl SseDecode for crate::models::DartChangeEvent {
             1 => {
                 let mut var_subscriptionId = <String>::sse_decode(deserializer);
                 let mut var_rowsJson = <Vec<String>>::sse_decode(deserializer);
+                let mut var_versionDomain = <Option<String>>::sse_decode(deserializer);
+                let mut var_lastSeqId = <Option<i64>>::sse_decode(deserializer);
                 let mut var_batchNum = <i32>::sse_decode(deserializer);
                 let mut var_hasMore = <bool>::sse_decode(deserializer);
                 let mut var_status = <String>::sse_decode(deserializer);
                 return crate::models::DartChangeEvent::InitialDataBatch {
                     subscription_id: var_subscriptionId,
                     rows_json: var_rowsJson,
+                    version_domain: var_versionDomain,
+                    last_seq_id: var_lastSeqId,
                     batch_num: var_batchNum,
                     has_more: var_hasMore,
                     status: var_status,
@@ -2375,6 +2653,7 @@ impl SseDecode for crate::models::DartSubscriptionConfig {
         let mut var_batchSize = <Option<i32>>::sse_decode(deserializer);
         let mut var_lastRows = <Option<i32>>::sse_decode(deserializer);
         let mut var_from = <Option<i64>>::sse_decode(deserializer);
+        let mut var_versionDomain = <Option<String>>::sse_decode(deserializer);
         let mut var_explicitAck = <bool>::sse_decode(deserializer);
         return crate::models::DartSubscriptionConfig {
             sql: var_sql,
@@ -2382,6 +2661,7 @@ impl SseDecode for crate::models::DartSubscriptionConfig {
             batch_size: var_batchSize,
             last_rows: var_lastRows,
             from: var_from,
+            version_domain: var_versionDomain,
             explicit_ack: var_explicitAck,
         };
     }
@@ -2735,14 +3015,18 @@ fn pde_ffi_dispatcher_primary_impl(
         26 => wire__crate__api__dart_live_subscribe_impl(port, ptr, rust_vec_len, data_len),
         27 => wire__crate__api__dart_login_impl(port, ptr, rust_vec_len, data_len),
         28 => wire__crate__api__dart_next_connection_event_impl(port, ptr, rust_vec_len, data_len),
-        30 => wire__crate__api__dart_refresh_token_impl(port, ptr, rust_vec_len, data_len),
-        31 => wire__crate__api__dart_set_websocket_auth_provider_impl(
+        29 => wire__crate__api__dart_notify_network_change_impl(port, ptr, rust_vec_len, data_len),
+        31 => wire__crate__api__dart_refresh_token_impl(port, ptr, rust_vec_len, data_len),
+        32 => wire__crate__api__dart_set_websocket_auth_provider_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        34 => wire__crate__api__dart_update_auth_impl(port, ptr, rust_vec_len, data_len),
+        34 => wire__crate__api__dart_sync_close_impl(port, ptr, rust_vec_len, data_len),
+        35 => wire__crate__api__dart_sync_next_impl(port, ptr, rust_vec_len, data_len),
+        36 => wire__crate__api__dart_sync_subscribe_impl(port, ptr, rust_vec_len, data_len),
+        38 => wire__crate__api__dart_update_auth_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -2764,9 +3048,9 @@ fn pde_ffi_dispatcher_sync_impl(
         15 => wire__crate__api__dart_file_ref_stored_name_impl(ptr, rust_vec_len, data_len),
         21 => wire__crate__api__dart_live_events_id_impl(ptr, rust_vec_len, data_len),
         24 => wire__crate__api__dart_live_id_impl(ptr, rust_vec_len, data_len),
-        29 => wire__crate__api__dart_parse_file_ref_impl(ptr, rust_vec_len, data_len),
-        32 => wire__crate__api__dart_signal_dispose_impl(ptr, rust_vec_len, data_len),
-        33 => wire__crate__api__dart_try_parse_file_ref_impl(ptr, rust_vec_len, data_len),
+        30 => wire__crate__api__dart_parse_file_ref_impl(ptr, rust_vec_len, data_len),
+        33 => wire__crate__api__dart_signal_dispose_impl(ptr, rust_vec_len, data_len),
+        37 => wire__crate__api__dart_try_parse_file_ref_impl(ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -2829,6 +3113,24 @@ impl flutter_rust_bridge::IntoIntoDart<FrbWrapper<DartLiveRowsSubscription>>
 }
 
 // Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for FrbWrapper<DartSyncSubscription> {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        flutter_rust_bridge::for_generated::rust_auto_opaque_encode::<_, MoiArc<_>>(self.0)
+            .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for FrbWrapper<DartSyncSubscription>
+{
+}
+
+impl flutter_rust_bridge::IntoIntoDart<FrbWrapper<DartSyncSubscription>> for DartSyncSubscription {
+    fn into_into_dart(self) -> FrbWrapper<DartSyncSubscription> {
+        self.into()
+    }
+}
+
+// Codec=Dco (DartCObject based), see doc to use other codecs
 impl flutter_rust_bridge::IntoDart for crate::models::DartAuthProvider {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         match self {
@@ -2867,6 +3169,8 @@ impl flutter_rust_bridge::IntoDart for crate::models::DartChangeEvent {
                 subscription_id,
                 total_rows,
                 schema,
+                version_domain,
+                last_seq_id,
                 batch_num,
                 has_more,
                 status,
@@ -2875,6 +3179,8 @@ impl flutter_rust_bridge::IntoDart for crate::models::DartChangeEvent {
                 subscription_id.into_into_dart().into_dart(),
                 total_rows.into_into_dart().into_dart(),
                 schema.into_into_dart().into_dart(),
+                version_domain.into_into_dart().into_dart(),
+                last_seq_id.into_into_dart().into_dart(),
                 batch_num.into_into_dart().into_dart(),
                 has_more.into_into_dart().into_dart(),
                 status.into_into_dart().into_dart(),
@@ -2883,6 +3189,8 @@ impl flutter_rust_bridge::IntoDart for crate::models::DartChangeEvent {
             crate::models::DartChangeEvent::InitialDataBatch {
                 subscription_id,
                 rows_json,
+                version_domain,
+                last_seq_id,
                 batch_num,
                 has_more,
                 status,
@@ -2890,6 +3198,8 @@ impl flutter_rust_bridge::IntoDart for crate::models::DartChangeEvent {
                 1.into_dart(),
                 subscription_id.into_into_dart().into_dart(),
                 rows_json.into_into_dart().into_dart(),
+                version_domain.into_into_dart().into_dart(),
+                last_seq_id.into_into_dart().into_dart(),
                 batch_num.into_into_dart().into_dart(),
                 has_more.into_into_dart().into_dart(),
                 status.into_into_dart().into_dart(),
@@ -3324,6 +3634,7 @@ impl flutter_rust_bridge::IntoDart for crate::models::DartSubscriptionConfig {
             self.batch_size.into_into_dart().into_dart(),
             self.last_rows.into_into_dart().into_dart(),
             self.from.into_into_dart().into_dart(),
+            self.version_domain.into_into_dart().into_dart(),
             self.explicit_ack.into_into_dart().into_dart(),
         ]
         .into_dart()
@@ -3404,6 +3715,18 @@ impl SseEncode for DartLiveRowsSubscription {
     }
 }
 
+impl SseEncode for DartSyncSubscription {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <RustOpaqueMoi<
+            flutter_rust_bridge::for_generated::RustAutoOpaqueInner<DartSyncSubscription>,
+        >>::sse_encode(
+            flutter_rust_bridge::for_generated::rust_auto_opaque_encode::<_, MoiArc<_>>(self),
+            serializer,
+        );
+    }
+}
+
 impl SseEncode for flutter_rust_bridge::DartOpaque {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -3439,6 +3762,17 @@ impl SseEncode
     for RustOpaqueMoi<
         flutter_rust_bridge::for_generated::RustAutoOpaqueInner<DartLiveRowsSubscription>,
     >
+{
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        let (ptr, size) = self.sse_encode_raw();
+        <usize>::sse_encode(ptr, serializer);
+        <i32>::sse_encode(size, serializer);
+    }
+}
+
+impl SseEncode
+    for RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<DartSyncSubscription>>
 {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -3493,6 +3827,8 @@ impl SseEncode for crate::models::DartChangeEvent {
                 subscription_id,
                 total_rows,
                 schema,
+                version_domain,
+                last_seq_id,
                 batch_num,
                 has_more,
                 status,
@@ -3501,6 +3837,8 @@ impl SseEncode for crate::models::DartChangeEvent {
                 <String>::sse_encode(subscription_id, serializer);
                 <i32>::sse_encode(total_rows, serializer);
                 <Vec<crate::models::DartSchemaField>>::sse_encode(schema, serializer);
+                <Option<String>>::sse_encode(version_domain, serializer);
+                <Option<i64>>::sse_encode(last_seq_id, serializer);
                 <i32>::sse_encode(batch_num, serializer);
                 <bool>::sse_encode(has_more, serializer);
                 <String>::sse_encode(status, serializer);
@@ -3508,6 +3846,8 @@ impl SseEncode for crate::models::DartChangeEvent {
             crate::models::DartChangeEvent::InitialDataBatch {
                 subscription_id,
                 rows_json,
+                version_domain,
+                last_seq_id,
                 batch_num,
                 has_more,
                 status,
@@ -3515,6 +3855,8 @@ impl SseEncode for crate::models::DartChangeEvent {
                 <i32>::sse_encode(1, serializer);
                 <String>::sse_encode(subscription_id, serializer);
                 <Vec<String>>::sse_encode(rows_json, serializer);
+                <Option<String>>::sse_encode(version_domain, serializer);
+                <Option<i64>>::sse_encode(last_seq_id, serializer);
                 <i32>::sse_encode(batch_num, serializer);
                 <bool>::sse_encode(has_more, serializer);
                 <String>::sse_encode(status, serializer);
@@ -3769,6 +4111,7 @@ impl SseEncode for crate::models::DartSubscriptionConfig {
         <Option<i32>>::sse_encode(self.batch_size, serializer);
         <Option<i32>>::sse_encode(self.last_rows, serializer);
         <Option<i64>>::sse_encode(self.from, serializer);
+        <Option<String>>::sse_encode(self.version_domain, serializer);
         <bool>::sse_encode(self.explicit_ack, serializer);
     }
 }
@@ -4065,6 +4408,7 @@ mod io {
 
     use super::*;
     use crate::api::*;
+    use crate::sync_subscription::*;
     use flutter_rust_bridge::for_generated::byteorder::{
         NativeEndian, ReadBytesExt, WriteBytesExt,
     };
@@ -4116,6 +4460,20 @@ mod io {
     ) {
         MoiArc::<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<DartLiveRowsSubscription>>::decrement_strong_count(ptr as _);
     }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn frbgen_kalam_link_rust_arc_increment_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerDartSyncSubscription(
+        ptr: *const std::ffi::c_void,
+    ) {
+        MoiArc::<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<DartSyncSubscription>>::increment_strong_count(ptr as _);
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn frbgen_kalam_link_rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerDartSyncSubscription(
+        ptr: *const std::ffi::c_void,
+    ) {
+        MoiArc::<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<DartSyncSubscription>>::decrement_strong_count(ptr as _);
+    }
 }
 #[cfg(not(target_family = "wasm"))]
 pub use io::*;
@@ -4130,6 +4488,7 @@ mod web {
 
     use super::*;
     use crate::api::*;
+    use crate::sync_subscription::*;
     use flutter_rust_bridge::for_generated::byteorder::{
         NativeEndian, ReadBytesExt, WriteBytesExt,
     };
@@ -4182,6 +4541,20 @@ mod web {
         ptr: *const std::ffi::c_void,
     ) {
         MoiArc::<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<DartLiveRowsSubscription>>::decrement_strong_count(ptr as _);
+    }
+
+    #[wasm_bindgen]
+    pub fn rust_arc_increment_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerDartSyncSubscription(
+        ptr: *const std::ffi::c_void,
+    ) {
+        MoiArc::<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<DartSyncSubscription>>::increment_strong_count(ptr as _);
+    }
+
+    #[wasm_bindgen]
+    pub fn rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerDartSyncSubscription(
+        ptr: *const std::ffi::c_void,
+    ) {
+        MoiArc::<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<DartSyncSubscription>>::decrement_strong_count(ptr as _);
     }
 }
 #[cfg(target_family = "wasm")]

@@ -188,3 +188,45 @@ async fn set_and_drop_default_preserve_existing_values() {
         assert_eq!(int_values(&server, &table, table_type, "a").await, a);
     }
 }
+
+/// Rows share the first key column, so a backfill keyed on it alone would mix them up.
+#[actix_web::test]
+async fn composite_key_rows_get_their_own_volatile_default() {
+    let (server, ns) = setup("alter_composite").await;
+    for table_type in TABLE_TYPES {
+        let name = format!("composite_{}", table_type.to_lowercase());
+        let table = format!("{ns}.{name}");
+        run(
+            &server,
+            &format!(
+                "CREATE TABLE {table} (tenant TEXT, id BIGINT, body TEXT, PRIMARY KEY (tenant, \
+                 id)) WITH (TYPE = '{table_type}')"
+            ),
+        )
+        .await;
+        for id in 1..=4 {
+            let sql = format!("INSERT INTO {table} (tenant, id, body) VALUES ('t', {id}, 'row')");
+            write(&server, table_type, &sql).await;
+            if id == 2 {
+                flush(&server, &ns, &name, table_type).await;
+            }
+        }
+
+        let nulls = format!("ALTER TABLE {table} ADD COLUMN n INT NOT NULL");
+        let resp = server.execute_sql(&nulls).await;
+        assert_eq!(resp.status, ResponseStatus::Error, "{nulls}");
+
+        let add = format!("ALTER TABLE {table} ADD COLUMN r DOUBLE NOT NULL DEFAULT random()");
+        run(&server, &add).await;
+        let first = values(&server, &table, table_type, "r").await;
+        assert_eq!(first.keys().copied().collect::<Vec<_>>(), [1, 2, 3, 4]);
+        assert!(first.values().all(|value| !value.is_null()), "{first:?}");
+        let distinct: HashSet<_> = first.values().map(ToString::to_string).collect();
+        assert_eq!(distinct.len(), 4, "{first:?}");
+
+        flush(&server, &ns, &name, table_type).await;
+        let update = format!("UPDATE {table} SET body = 'new' WHERE tenant = 't' AND id = 1");
+        write(&server, table_type, &update).await;
+        assert_eq!(values(&server, &table, table_type, "r").await, first);
+    }
+}

@@ -31,18 +31,27 @@ pub(crate) fn physical_cf_for_partition(partition_name: &str) -> &'static str {
 }
 
 pub(crate) fn partition_key_prefix(partition_name: &str) -> Vec<u8> {
-    let name = partition_name.as_bytes();
-    let mut prefix = Vec::with_capacity(1 + std::mem::size_of::<u32>() + name.len());
-    prefix.push(PARTITION_KEY_PREFIX_TAG);
-    prefix.extend_from_slice(&(name.len() as u32).to_be_bytes());
-    prefix.extend_from_slice(name);
-    prefix
+    physical_key(partition_name, &[])
+}
+
+pub(crate) fn partition_prefix_len(partition_name: &str) -> usize {
+    1 + std::mem::size_of::<u32>() + partition_name.len()
 }
 
 pub(crate) fn physical_key(partition_name: &str, user_key: &[u8]) -> Vec<u8> {
-    let mut key = partition_key_prefix(partition_name);
-    key.extend_from_slice(user_key);
+    let mut key = Vec::new();
+    encode_physical_key(&mut key, partition_name, user_key);
     key
+}
+
+pub(crate) fn encode_physical_key(key: &mut Vec<u8>, partition_name: &str, user_key: &[u8]) {
+    let name = partition_name.as_bytes();
+    key.clear();
+    key.reserve(partition_prefix_len(partition_name) + user_key.len());
+    key.push(PARTITION_KEY_PREFIX_TAG);
+    key.extend_from_slice(&(name.len() as u32).to_be_bytes());
+    key.extend_from_slice(name);
+    key.extend_from_slice(user_key);
 }
 
 pub(crate) fn logical_partition_registry_prefix() -> Vec<u8> {

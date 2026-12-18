@@ -37,6 +37,7 @@ use super::{
 use crate::{
     error::LiveError,
     fanout::{CommitSideEffectPlan, FanoutOwnerScope},
+    replay_log::version_of,
 };
 
 /// Number of sharded notification workers.
@@ -94,18 +95,6 @@ impl PayloadCacheKey {
             None => Self::AllColumns,
         }
     }
-}
-
-#[inline]
-fn extract_seq(change_notification: &ChangeNotification) -> Option<VersionId> {
-    use datafusion_common::ScalarValue;
-    change_notification.row_data.values.get(SystemColumnNames::VERSION).and_then(
-        |value| match value {
-            ScalarValue::Int64(Some(seq)) => VersionId::try_from_i64(*seq).ok(),
-            ScalarValue::UInt64(Some(seq)) => VersionId::try_from_i64(*seq as i64).ok(),
-            _ => None,
-        },
-    )
 }
 
 #[inline]
@@ -267,6 +256,9 @@ fn build_shared_payload(
 fn row_is_visible(handle: &SubscriptionHandle, row: &Row) -> bool {
     if let Some(authorization) = &handle.authorization {
         if !authorization.authorizes(row) {
+            if !authorization.is_current() {
+                signal_lapse(handle);
+            }
             return false;
         }
     }
@@ -297,16 +289,19 @@ fn visible_change<'a>(
             match (row_is_visible(handle, old_row), row_is_visible(handle, new_row)) {
                 (false, false) => None,
                 (false, true) => Some((VisibleChange::Insert, new_row, None)),
-                (true, true) => Some((VisibleChange::Update, new_row, Some(old_row))),
+                (true, true) => Some((wire_change(handle, change_type), new_row, Some(old_row))),
                 (true, false) => Some((VisibleChange::Revoke, new_row, Some(old_row))),
             }
         },
     }
 }
 
-fn as_visible_change(change_type: &ChangeType) -> VisibleChange {
+/// A sync can miss the previous row if a write replaces it while its page is
+/// in flight. Deliver a complete upsert for that update, even on the fast path.
+fn wire_change(handle: &SubscriptionHandle, change_type: &ChangeType) -> VisibleChange {
     match change_type {
         ChangeType::Insert => VisibleChange::Insert,
+        ChangeType::Update if handle.runtime_metadata.storage_sync => VisibleChange::Insert,
         ChangeType::Update => VisibleChange::Update,
         ChangeType::Delete => VisibleChange::Delete,
     }
@@ -458,11 +453,7 @@ impl NotificationService {
     async fn process_notification(&self, task: NotificationTask, worker_idx: usize) {
         // Route to subscriptions
         let handles = if let Some(ref user_id) = task.user_id {
-            self.registry
-                .get_subscriptions_for_table(user_id, &task.table_id)
-                .iter()
-                .map(|entry| entry.value().clone())
-                .collect()
+            self.registry.get_subscriptions_for_table(user_id, &task.table_id)
         } else {
             self.registry.get_shared_subscription_candidates(
                 &task.table_id,
@@ -502,6 +493,15 @@ impl NotificationService {
         self.registry
             .replay()
             .record(user_id.as_ref(), &table_id, Arc::clone(&notification));
+        // A disconnected device may still need replay invalidation. Once recorded,
+        // there is no reason to queue a fanout task for an empty routing index.
+        let has_receivers = match &user_id {
+            Some(user) => self.registry.has_subscriptions(user, &table_id),
+            None => self.registry.has_shared_subscriptions(&table_id),
+        };
+        if !has_receivers {
+            return;
+        }
         let worker_idx = self.worker_index(user_id.as_ref(), &table_id);
         let task = NotificationTask {
             user_id,
@@ -528,11 +528,7 @@ impl NotificationService {
 
     fn lapse_scope(&self, user_id: Option<&UserId>, table_id: &TableId) {
         let handles = if let Some(user_id) = user_id {
-            self.registry
-                .get_subscriptions_for_table(user_id, table_id)
-                .iter()
-                .map(|entry| entry.value().clone())
-                .collect::<Vec<_>>()
+            self.registry.get_subscriptions_for_table(user_id, table_id)
         } else {
             self.registry.shared_handles_for_table(table_id)
         };
@@ -588,7 +584,7 @@ impl NotificationService {
             return Ok(0);
         }
 
-        let seq_value = extract_seq(change.as_ref());
+        let seq_value = version_of(change.as_ref());
         let delivery_timestamp_ms = epoch_millis();
 
         if handle_count == 1 {
@@ -713,18 +709,17 @@ fn dispatch_chunk(
     seq_value: Option<VersionId>,
     delivery_timestamp_ms: u64,
 ) -> Result<usize, LiveError> {
+    let Some(first) = handles.first() else {
+        return Ok(0);
+    };
+    let common = wire_change(first, change_type);
     if handles.iter().all(|handle| {
-        handle.authorization.is_none()
+        wire_change(handle, change_type) == common
+            && handle.authorization.is_none()
             && handle.filter_expr.is_none()
             && handle.projections.is_none()
     }) {
-        let payload = Arc::new(build_shared_payload(
-            as_visible_change(change_type),
-            new_row,
-            old_row,
-            pk_columns,
-            &None,
-        )?);
+        let payload = Arc::new(build_shared_payload(common, new_row, old_row, pk_columns, &None)?);
         let mut count = 0usize;
 
         for handle in handles {
@@ -844,7 +839,7 @@ pub(crate) fn project_resume_page(
     }
     let mut notifications = Vec::with_capacity(events.len());
     for event in events {
-        if handle.runtime_metadata.is_gapped() || extract_seq(event).is_none() {
+        if handle.runtime_metadata.is_gapped() || version_of(event).is_none() {
             return Err(LiveError::InvalidOperation("live delivery gap during replay page".into()));
         }
         if let Some(notification) = project_notification(
@@ -873,7 +868,7 @@ pub(crate) fn deliver_resume_events(
         if handle.runtime_metadata.is_gapped() {
             break;
         }
-        let version = extract_seq(event).ok_or_else(|| {
+        let version = version_of(event).ok_or_else(|| {
             signal_lapse(&handle);
             LiveError::InvalidOperation("Replay change is missing its version".into())
         })?;
@@ -990,6 +985,76 @@ mod tests {
                 1,
             )),
         }
+    }
+
+    #[test]
+    fn mixed_subscriptions_share_inserts_and_keep_distinct_update_shapes() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let flow = Arc::new(SubscriptionFlowControl::new());
+        flow.mark_initial_complete();
+        let ordinary = make_shared_handle("events", tx.clone(), Arc::clone(&flow), None, None);
+        let mut sync = make_shared_handle("sync", tx, flow, None, None);
+        Arc::get_mut(&mut sync.runtime_metadata).unwrap().storage_sync = true;
+
+        let old = make_row(7, "original", 9);
+        let new = make_row(7, "edited", 11);
+        let keys = vec!["id".to_owned()];
+        let handles = vec![sync.clone(), ordinary];
+        dispatch_chunk(handles.clone(), &old, None, &ChangeType::Insert, &keys, None, 0).unwrap();
+        let a = rx.try_recv().unwrap();
+        let b = rx.try_recv().unwrap();
+        assert!(Arc::ptr_eq(&a.payload, &b.payload));
+
+        dispatch_chunk(handles, &new, Some(&old), &ChangeType::Update, &keys, None, 0).unwrap();
+        let upsert = rx.try_recv().unwrap();
+        let delta = rx.try_recv().unwrap();
+        assert_eq!(upsert.payload.change_type, ChangeType::Insert);
+        assert!(upsert.payload.old_values.is_none());
+        assert_eq!(delta.payload.change_type, ChangeType::Update);
+        assert!(delta.payload.old_values.is_some());
+    }
+
+    #[test]
+    fn sync_handoff_uses_full_upserts_and_preserves_visibility_removals() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let flow = Arc::new(SubscriptionFlowControl::new());
+        let mut handle = make_shared_handle("sync", tx, Arc::clone(&flow), None, None);
+        let meta = Arc::get_mut(&mut handle.runtime_metadata).unwrap();
+        meta.storage_sync = true;
+        flow.set_snapshot_end_seq(Some(VersionId::try_from_i64(10).unwrap()));
+        let old = make_row(7, "original", 9);
+        let new = make_row(7, "edited", 11);
+        let keys = vec!["id".to_string()];
+        let update = ChangeNotification::update(
+            make_table_id("app", "chat"),
+            old.clone(),
+            new.clone(),
+            keys.clone(),
+        );
+        dispatch_change_chunk(
+            vec![handle.clone()],
+            &update,
+            Some(VersionId::try_from_i64(11).unwrap()),
+            0,
+        )
+        .unwrap();
+        assert!(rx.try_recv().is_err());
+        assert_eq!(flow.finish(&handle.notification_tx).unwrap(), 1);
+        let upsert = rx.try_recv().unwrap();
+        assert_eq!(upsert.payload.change_type, ChangeType::Insert);
+        let row = &upsert.payload.rows.as_ref().unwrap()[0];
+        assert!(row.contains_key("id") && row.contains_key("body"));
+        assert!(!try_deliver(&handle, upsert, Some(VersionId::try_from_i64(10).unwrap()), 0));
+        assert!(rx.try_recv().is_err());
+
+        handle.authorization = Some(Arc::new(BodyAuthorization("original")));
+        let removal = project_notification(&handle, &new, Some(&old), &ChangeType::Update, &keys)
+            .unwrap()
+            .unwrap();
+        assert_eq!(removal.payload.change_type, ChangeType::Delete);
+        let deleted = &removal.payload.old_values.as_ref().unwrap()[0];
+        assert!(deleted.contains_key("id") && !deleted.contains_key("body"));
+        assert!(removal.payload.rows.is_none());
     }
 
     #[tokio::test]

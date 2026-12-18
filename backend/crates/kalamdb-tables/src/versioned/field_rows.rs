@@ -34,17 +34,21 @@ pub(crate) fn coerce_update_row(updates: Row, schema: &SchemaRef) -> Result<Row,
         .map_err(|error| KalamDbError::InvalidOperation(format!("Schema coercion failed: {error}")))
 }
 
-pub(crate) fn merge_row_updates(latest: &Row, updates: Row) -> Row {
+/// Compare just the supplied fields before copying the unchanged columns.
+pub(crate) fn merge_row_updates(latest: &Row, updates: Row) -> Option<Row> {
+    if updates.values.iter().all(|(key, value)| latest.values.get(key) == Some(value)) {
+        return None;
+    }
     let mut merged = latest.values.clone();
     for (key, value) in updates.values {
         merged.insert(key, value);
     }
-    Row::new(merged)
+    Some(Row::new(merged))
 }
 
 /// Merged row after a field update, or `None` when the stored row does not change.
 ///
-/// Not-null constraints are checked on the merged row before the no-op comparison.
+/// Even a no-op must satisfy the same not-null constraints.
 pub(crate) fn changed_update_fields(
     latest: &Row,
     updates: Row,
@@ -53,13 +57,9 @@ pub(crate) fn changed_update_fields(
     let new_fields = merge_row_updates(latest, updates);
     crate::utils::datafusion_dml::validate_not_null_with_set(
         non_null_columns,
-        std::slice::from_ref(&new_fields),
+        std::slice::from_ref(new_fields.as_ref().unwrap_or(latest)),
     )?;
-    if new_fields == *latest {
-        Ok(None)
-    } else {
-        Ok(Some(new_fields))
-    }
+    Ok(new_fields)
 }
 
 pub(crate) fn table_has_file_columns(table_def: &TableDefinition) -> bool {
@@ -108,7 +108,6 @@ pub(crate) fn coerce_storage_columns(
 
 pub(crate) struct DecodedOrdinalInsert {
     pub columns: Vec<Vec<ScalarValue>>,
-    pub names: Vec<String>,
 }
 
 /// Decode ordinal payloads, coerce them to the Arrow schema, and check versions.
@@ -131,8 +130,7 @@ pub(crate) fn decode_ordinal_insert(
     }
     validate_encoded_not_null(&columns, storage, required)?;
     require_version_count(versions.len(), columns.len())?;
-    let names = storage.fields.iter().map(|field| field.name.clone()).collect();
-    Ok(DecodedOrdinalInsert { columns, names })
+    Ok(DecodedOrdinalInsert { columns })
 }
 
 pub(crate) fn validate_encoded_not_null(

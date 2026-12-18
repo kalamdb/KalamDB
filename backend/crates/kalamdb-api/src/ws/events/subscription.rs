@@ -9,15 +9,16 @@ use kalamdb_commons::{
     websocket::{
         BatchControl, BatchStatus, SubscriptionOptions, SubscriptionRequest, MAX_ROWS_PER_BATCH,
     },
-    WebSocketMessage,
+    ServerMessage,
 };
-use kalamdb_core::providers::arrow_json_conversion::row_into_json_map;
 use kalamdb_live::{InitialDataOptions, LiveQueryManager, SharedConnectionState};
-use kalamdb_observability::record_subscription_delivery;
 use log::{debug, error, warn};
 
-use super::{estimate_rows_payload_bytes, send_error, send_message, send_replay_page};
-use crate::{limiter::RateLimiter, ws::models::WsErrorCode};
+use super::{batch::deliver_page, send_error, send_message};
+use crate::{
+    limiter::RateLimiter,
+    ws::{models::WsErrorCode, pending_sync::PendingSync},
+};
 
 /// Handle subscription request
 ///
@@ -25,13 +26,14 @@ use crate::{limiter::RateLimiter, ws::models::WsErrorCode};
 /// which handles all SQL parsing, permission checks, and registration.
 ///
 /// Uses connection_id from SharedConnectionState, no separate parameter needed.
-pub async fn handle_subscribe(
+pub(in crate::ws) async fn handle_subscribe(
     connection_state: &SharedConnectionState,
     subscription: SubscriptionRequest,
     session: &mut Session,
     rate_limiter: &Arc<RateLimiter>,
     live_query_manager: &Arc<LiveQueryManager>,
     compression_enabled: bool,
+    sync: Option<PendingSync>,
 ) -> Result<(), String> {
     let user_id = connection_state.user_id().cloned().ok_or("Not authenticated")?;
 
@@ -77,11 +79,11 @@ pub async fn handle_subscribe(
     }
 
     let subscription_id = subscription.id.clone();
-    let subscription_options = subscription.options.clone();
+    let subscription_options = subscription.options.as_ref();
 
-    let batch_size = subscription_batch_size(subscription_options.as_ref());
+    let batch_size = subscription_batch_size(subscription_options);
 
-    if let Err(message) = validate_subscription_options(subscription_options.as_ref(), batch_size) {
+    if let Err(message) = validate_subscription_options(subscription_options, batch_size) {
         let _ = send_error(
             session,
             &subscription_id,
@@ -93,26 +95,26 @@ pub async fn handle_subscribe(
         return Ok(());
     }
 
-    // Create initial data options respecting all three options:
-    // - from: Resume from a specific sequence ID
-    // - last_rows: Fetch the last N rows
-    // - batch_size: Hint for server-side batch sizing
-    let initial_opts = subscription_options.map(|options| {
-        if let Some(from_seq) = options.from {
-            InitialDataOptions::batch(Some(from_seq), None, batch_size)
-        } else if let Some(n) = options.last_rows {
-            InitialDataOptions::last(n as usize)
-        } else {
-            InitialDataOptions::batch(None, None, batch_size)
-        }
-    });
-
-    // Register subscription with initial data fetch
-    // LiveQueryManager handles all SQL parsing, permission checks, and registration internally
-    match live_query_manager
-        .register_subscription_with_initial_data(connection_state, &subscription, initial_opts)
-        .await
-    {
+    let registration = if let Some(pending) = &sync {
+        live_query_manager
+            .register_storage_sync(
+                connection_state,
+                &subscription,
+                &pending.token,
+                pending.previous.as_deref(),
+            )
+            .await
+    } else {
+        let initial_opts =
+            subscription_options.map(|options| match (options.from, options.last_rows) {
+                (None, Some(n)) => InitialDataOptions::last(n as usize),
+                (from, _) => InitialDataOptions::batch(from, None, batch_size),
+            });
+        live_query_manager
+            .register_subscription_with_initial_data(connection_state, &subscription, initial_opts)
+            .await
+    };
+    match registration {
         Ok(result) => {
             if let Some(ref initial) = result.initial_data {
                 debug!("Initial data: {} rows, has_more={}", initial.rows.len(), initial.has_more);
@@ -134,7 +136,7 @@ pub async fn handle_subscribe(
                 BatchControl::new(0, false, None)
             };
 
-            batch_control.version_domain = result.version_domain.clone();
+            batch_control.version_domain = result.version_domain;
             if result
                 .initial_data
                 .as_ref()
@@ -142,105 +144,33 @@ pub async fn handle_subscribe(
             {
                 batch_control.status = BatchStatus::ReplayLoading;
             }
-            let ack = WebSocketMessage::subscription_ack(
-                subscription_id.clone(),
-                0,
-                batch_control.clone(),
-                result.schema.clone(),
-            );
-            let ser = connection_state.serialization_type();
-            send_message(session, &ack, ser, compression_enabled)
+            // A legacy JSON sync on a domain socket needs a text ack. Binary
+            // frames on that connection are reserved for the negotiated codec.
+            let codec = connection_state.serialization_type();
+            let ack_codec = sync.as_ref().map_or(codec, |pending| pending.encoding);
+            let ack = ServerMessage::SubscriptionAck {
+                subscription_id: subscription_id.clone(),
+                total_rows: 0,
+                batch_control: batch_control.clone(),
+                schema: result.schema,
+                sync: sync.map(|pending| pending.acknowledge(result.replace)),
+            };
+            send_message(session, &ack, ack_codec, compression_enabled && ack_codec == codec)
                 .await
                 .map_err(|_| "Failed to send subscription acknowledgement".to_string())?;
 
             if let Some(initial) = result.initial_data {
-                if let Some(notifications) = initial.replay_notifications {
-                    send_replay_page(
-                        session,
-                        &subscription_id,
-                        &notifications,
-                        batch_control,
-                        ser,
-                        compression_enabled,
-                    )
-                    .await?;
-                    if !initial.has_more {
-                        connection_state.complete_initial_load(&subscription_id);
-                    }
-                    return Ok(());
-                }
-                // Convert Row objects to HashMap (always using simple JSON format)
-                let mut rows_json = Vec::with_capacity(initial.rows.len());
-                for row in initial.rows {
-                    match row_into_json_map(row) {
-                        Ok(json) => rows_json.push(json),
-                        Err(e) => {
-                            error!("Failed to convert row to JSON: {}", e);
-                            // Cleanup: unregister the subscription since we can't
-                            // deliver initial data and the client will get an error
-                            if let Err(cleanup_err) = live_query_manager
-                                .unregister_subscription(
-                                    connection_state,
-                                    &subscription_id,
-                                    &result.live_id,
-                                )
-                                .await
-                            {
-                                error!(
-                                    "Failed to cleanup subscription {} after conversion error: {}",
-                                    subscription_id, cleanup_err
-                                );
-                            }
-                            rate_limiter.decrement_subscription(&user_id);
-                            return send_error(
-                                session,
-                                &subscription_id,
-                                WsErrorCode::ConversionError,
-                                &format!("Failed to convert row data: {}", e),
-                                compression_enabled,
-                            )
-                            .await
-                            .map_err(|_| "Failed to send error message".to_string());
-                        },
-                    }
-                }
-
-                let batch_msg = WebSocketMessage::initial_data_batch(
-                    subscription_id.clone(),
-                    rows_json,
+                deliver_page(
+                    connection_state,
+                    &subscription_id,
+                    initial,
                     batch_control,
-                );
-                let delivered_rows = match &batch_msg {
-                    WebSocketMessage::InitialDataBatch { rows, .. } => rows.len() as u64,
-                    _ => 0,
-                };
-                if send_message(session, &batch_msg, ser, compression_enabled).await.is_ok() {
-                    let delivered_bytes = match &batch_msg {
-                        WebSocketMessage::InitialDataBatch { rows, .. } => {
-                            estimate_rows_payload_bytes(rows)
-                        },
-                        _ => 0,
-                    };
-                    record_subscription_delivery(delivered_rows, delivered_bytes);
-                }
-
-                if !initial.has_more {
-                    let flushed = connection_state.complete_initial_load(&subscription_id);
-                    if flushed > 0 {
-                        debug!(
-                            "Flushed {} buffered notifications after initial load for {}",
-                            flushed, subscription_id
-                        );
-                    }
-                }
-            } else {
-                let flushed = connection_state.complete_initial_load(&subscription_id.clone());
-                if flushed > 0 {
-                    debug!(
-                        "Flushed {} buffered notifications after initial load for {}",
-                        flushed, subscription_id
-                    );
-                }
+                    session,
+                    rate_limiter,
+                    live_query_manager,
+                    compression_enabled,
+                )
+                .await?;
             }
 
             Ok(())

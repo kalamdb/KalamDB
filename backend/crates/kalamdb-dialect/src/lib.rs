@@ -56,11 +56,11 @@ pub use parser::{
     returning_describe_statement, rewrite_context_functions_for_datafusion,
     rewrite_explain_for_datafusion, rewrite_wire_catalog_compat_for_datafusion,
     single_values_insert_row, sql_needs_wire_catalog_text_rewrite, sql_value_to_scalar,
-    storage_star_table_names, strip_nested_expr, validate_primary_key_conflict_target,
-    values_insert_view, values_insert_view_from_statement, values_rows_from_insert, values_to_rows,
-    KalamParser, OnConflictUpdateAssignment, OnConflictUpdateValue, ParsedOnConflictAction,
-    PostgresExplainFormat, RewrittenPostgresExplain, SqlParser, ValuesInsertShapeOptions,
-    ValuesInsertView,
+    storage_star_table_names, strip_nested_expr, validate_key_columns_conflict_target,
+    validate_primary_key_conflict_target, values_insert_view, values_insert_view_from_statement,
+    values_rows_from_insert, values_to_rows, KalamParser, OnConflictUpdateAssignment,
+    OnConflictUpdateValue, ParsedOnConflictAction, PostgresExplainFormat, RewrittenPostgresExplain,
+    SqlParser, ValuesInsertShapeOptions, ValuesInsertView,
 };
 pub use query_features::{
     supports_general_query_feature, supports_subscription_query_feature, GeneralQueryFeature,

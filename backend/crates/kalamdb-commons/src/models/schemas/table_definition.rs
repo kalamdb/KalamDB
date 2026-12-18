@@ -18,6 +18,7 @@ use serde::{
 };
 
 use crate::{
+    constants::SystemColumnNames,
     conversions::{
         with_character_maximum_length, with_kalam_column_flags_metadata,
         with_kalam_data_type_metadata, with_parquet_field_id,
@@ -552,24 +553,32 @@ impl TableDefinition {
         serde_json::to_vec(&rows).map_err(|error| error.to_string())
     }
 
-    /// Get the names of primary key columns, sorted by ordinal position
-    ///
-    /// Returns an empty vector if no primary key columns are defined.
-    /// This is used for default ORDER BY clauses to ensure consistent
-    /// ordering across hot and cold storage queries.
-    ///
-    /// # Example
-    ///
-    /// ```rust,ignore
-    /// let pk_columns = table_def.get_primary_key_columns();
-    /// // Returns: vec!["id"] or vec!["user_id", "order_id"] for composite keys
-    /// ```
+    /// The physical identity used by indexes, storage and MVCC. Composite keys
+    /// have a materialized identity distinct from their SQL-visible columns.
+    pub fn storage_key_column(&self) -> Option<&ColumnDefinition> {
+        let mut keys = self.columns.iter().filter(|c| c.is_primary_key);
+        let first = keys.next()?;
+        if keys.next().is_some() {
+            self.columns.iter().find(|c| c.column_name == SystemColumnNames::ROW_ID)
+        } else {
+            Some(first)
+        }
+    }
+
+    pub fn has_composite_key(&self) -> bool {
+        self.columns.iter().filter(|c| c.is_primary_key).nth(1).is_some()
+    }
+
+    /// At creation, component IDs are allocated in constraint order. They
+    /// survive renames and dropping unrelated columns without changing identity.
+    pub fn primary_key_fields(&self) -> Vec<&ColumnDefinition> {
+        let mut fields: Vec<_> = self.columns.iter().filter(|c| c.is_primary_key).collect();
+        fields.sort_unstable_by_key(|c| c.column_id);
+        fields
+    }
+
     pub fn get_primary_key_columns(&self) -> Vec<&str> {
-        self.columns
-            .iter()
-            .filter(|col| col.is_primary_key)
-            .map(|col| col.column_name.as_str())
-            .collect()
+        self.primary_key_fields().into_iter().map(|c| c.column_name.as_str()).collect()
     }
 }
 

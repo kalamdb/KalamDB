@@ -13,7 +13,11 @@
 
 use std::sync::Arc;
 
-use actix_web::{get, web, Error, HttpRequest, HttpResponse};
+use actix_web::{
+    get,
+    http::header::{HeaderName, HeaderValue},
+    web, Error, HttpRequest, HttpResponse,
+};
 use kalamdb_auth::UserRepository;
 use kalamdb_core::app_context::AppContext;
 use kalamdb_live::{ConnectionId, ConnectionsManager, LiveQueryManager};
@@ -112,7 +116,7 @@ pub async fn websocket_handler(
     } else {
         actix_ws::handle(&req, stream)
     };
-    let (response, session, msg_stream) = match handshake {
+    let (mut response, session, msg_stream) = match handshake {
         Ok(parts) => parts,
         Err(error) => {
             if let Some(pending) = pending_auth {
@@ -138,5 +142,10 @@ pub async fn websocket_handler(
             .await;
     });
 
+    // Older servers accept sync only as JSON text. Advertise the additional
+    // frame kinds on the upgrade, without an HTTP capability probe.
+    response
+        .headers_mut()
+        .insert(HeaderName::from_static("kalamdb-sync"), HeaderValue::from_static("domain"));
     Ok(response)
 }

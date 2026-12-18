@@ -142,10 +142,7 @@ fn primary_key_position(table: &TableDefinition, column: &ColumnDefinition) -> O
         return None;
     }
 
-    let mut primary_keys =
-        table.columns.iter().filter(|col| col.is_primary_key).collect::<Vec<_>>();
-    primary_keys.sort_by_key(|col| col.ordinal_position);
-
+    let primary_keys = table.primary_key_fields();
     primary_keys
         .iter()
         .position(|col| col.column_id == column.column_id)

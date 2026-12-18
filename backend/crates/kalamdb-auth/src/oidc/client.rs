@@ -7,11 +7,12 @@ use openidconnect::{
     core::{
         CoreAuthDisplay, CoreClaimName, CoreClaimType, CoreClient, CoreClientAuthMethod,
         CoreGrantType, CoreIdToken, CoreIdTokenVerifier, CoreJsonWebKey,
-        CoreJweContentEncryptionAlgorithm, CoreJweKeyManagementAlgorithm, CoreResponseMode,
-        CoreResponseType, CoreSubjectIdentifierType,
+        CoreJweContentEncryptionAlgorithm, CoreJweKeyManagementAlgorithm, CoreJwsSigningAlgorithm,
+        CoreResponseMode, CoreResponseType, CoreSubjectIdentifierType,
     },
     AdditionalProviderMetadata, AuthType, AuthUrl, ClientId, ClientSecret, DeviceAuthorizationUrl,
-    EndpointMaybeSet, EndpointNotSet, EndpointSet, IssuerUrl, ProviderMetadata, Scope, TokenUrl,
+    EndpointMaybeSet, EndpointNotSet, EndpointSet, IssuerUrl, JsonWebKeySet, JsonWebKeySetUrl,
+    ProviderMetadata, ResponseTypes, Scope, TokenUrl,
 };
 use serde::{Deserialize, Serialize};
 
@@ -75,6 +76,14 @@ pub(crate) type OidcDeviceClient = CoreClient<
 
 pub(crate) type OidcClientCache = Cache<String, Arc<OidcClientHandle>>;
 
+/// Firebase Auth ID tokens use this issuer prefix. The project id is the single path segment.
+const FIREBASE_SECURETOKEN_PREFIX: &str = "https://securetoken.google.com/";
+
+/// Google publishes one JWKS for every Firebase project. The per-project discovery document
+/// points here and omits `authorization_endpoint`, which generic OpenID discovery requires.
+const FIREBASE_JWKS_URI: &str =
+    "https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com";
+
 #[derive(Clone)]
 pub(crate) struct OidcClientHandle {
     pub issuer: IssuerUrl,
@@ -92,11 +101,66 @@ impl OidcClientHandle {
         http_client: &OidcHttpClient,
     ) -> Result<Self, OidcError> {
         let issuer = issuer_url(settings)?;
+        if let Some(project_id) = firebase_project_id(issuer.as_str()) {
+            let project_id = project_id.to_string();
+            return Self::discover_firebase(settings, issuer, &project_id, http_client).await;
+        }
+
         let provider_metadata = DeviceProviderMetadata::discover_async(issuer.clone(), http_client)
             .await
             .map_err(|error| OidcError::DiscoveryFailed(error.to_string()))?;
 
         Self::from_metadata(settings, issuer, provider_metadata)
+    }
+
+    /// Verify Firebase ID tokens with Google's securetoken JWKS.
+    ///
+    /// `https://securetoken.google.com/<project>/.well-known/openid-configuration` has no
+    /// authorization endpoint, so `ProviderMetadata::discover_async` cannot parse it. Clients
+    /// already hold the Firebase ID token and present it as a bearer token.
+    async fn discover_firebase(
+        settings: &kalamdb_configs::AuthOidcSettings,
+        issuer: IssuerUrl,
+        project_id: &str,
+        http_client: &OidcHttpClient,
+    ) -> Result<Self, OidcError> {
+        let configured_audience = audience(settings)?;
+        if configured_audience.as_str() != project_id {
+            return Err(OidcError::Configuration(format!(
+                "Firebase auth.oidc.client_id or auth.oidc.audience must equal the project id `{project_id}`"
+            )));
+        }
+
+        let jwks_uri = JsonWebKeySetUrl::new(FIREBASE_JWKS_URI.to_string()).map_err(|error| {
+            OidcError::DiscoveryFailed(format!("invalid Firebase JWKS URL: {error}"))
+        })?;
+        let jwks = JsonWebKeySet::<CoreJsonWebKey>::fetch_async(&jwks_uri, http_client)
+            .await
+            .map_err(|error| {
+                OidcError::DiscoveryFailed(format!("Firebase JWKS fetch failed: {error}"))
+            })?;
+
+        // ProviderMetadata requires an authorization URL. Firebase does not publish one, and
+        // public login metadata below leaves the endpoint unset so clients do not redirect there.
+        let authorization_endpoint =
+            AuthUrl::new(issuer.as_str().to_string()).map_err(|error| {
+                OidcError::DiscoveryFailed(format!("invalid Firebase issuer URL: {error}"))
+            })?;
+        let provider_metadata = DeviceProviderMetadata::new(
+            issuer.clone(),
+            authorization_endpoint,
+            jwks_uri,
+            vec![ResponseTypes::new(vec![CoreResponseType::IdToken])],
+            vec![CoreSubjectIdentifierType::Public],
+            vec![CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256],
+            DeviceEndpointProviderMetadata::default(),
+        )
+        .set_jwks(jwks);
+
+        let mut handle = Self::from_metadata(settings, issuer, provider_metadata)?;
+        handle.public_metadata.authorization_endpoint = None;
+        handle.public_metadata.token_endpoint = None;
+        Ok(handle)
     }
 
     pub(crate) fn from_metadata(
@@ -363,6 +427,15 @@ fn token_url_to_string(url: &TokenUrl) -> String {
 
 fn accept_optional_nonce(_nonce: Option<&openidconnect::Nonce>) -> Result<(), String> {
     Ok(())
+}
+
+/// Project id from `https://securetoken.google.com/<project-id>`.
+fn firebase_project_id(issuer: &str) -> Option<&str> {
+    let project_id = issuer.strip_prefix(FIREBASE_SECURETOKEN_PREFIX)?;
+    let valid = !project_id.is_empty()
+        && !project_id.contains('/')
+        && project_id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-');
+    valid.then_some(project_id)
 }
 
 #[cfg(test)]
@@ -639,5 +712,16 @@ mod tests {
         assert_eq!(claims.email_verified, Some(true));
         assert!(claims.role.is_none());
         UserId::try_new(claims.sub.clone()).expect("Dex subject should be a valid user id");
+    }
+
+    #[test]
+    fn firebase_project_id_reads_only_the_securetoken_project_segment() {
+        assert_eq!(
+            firebase_project_id("https://securetoken.google.com/my-project"),
+            Some("my-project")
+        );
+        assert_eq!(firebase_project_id("https://securetoken.google.com/my-project/extra"), None);
+        assert_eq!(firebase_project_id("https://securetoken.google.com/"), None);
+        assert_eq!(firebase_project_id("https://idp.example.com/my-project"), None);
     }
 }

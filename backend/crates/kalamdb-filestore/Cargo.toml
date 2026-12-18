@@ -55,6 +55,7 @@ parquet = { workspace = true }
 
 # Bytes type for in-memory buffers
 bytes = { workspace = true }
+tempfile = { workspace = true }
 
 # SHA-256 hashing for file integrity
 sha2 = { workspace = true }
@@ -80,7 +81,6 @@ traceability = ["kalamdb-commons/traceability", "kalamdb-observability/traceabil
 
 [dev-dependencies]
 once_cell = { workspace = true }
-tempfile = { workspace = true }
 
 [lib]
 name = "kalamdb_filestore"

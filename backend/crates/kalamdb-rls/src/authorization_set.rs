@@ -112,6 +112,15 @@ impl AuthorizationSet {
     /// Clone the single-column membership keys once while a live subscription is bound.
     ///
     /// Composite authorization relations are intentionally not exposed as scalar live routes.
+    pub(crate) fn bounded_keys(&self, max: usize) -> Option<Vec<ScalarValue>> {
+        match &self.keys {
+            AuthorizationKeys::Single(keys) if keys.len() <= max => {
+                Some(keys.iter().cloned().collect())
+            },
+            _ => None,
+        }
+    }
+
     pub(crate) fn single_keys(&self) -> Option<Vec<ScalarValue>> {
         match &self.keys {
             AuthorizationKeys::Single(keys) => Some(keys.iter().cloned().collect()),

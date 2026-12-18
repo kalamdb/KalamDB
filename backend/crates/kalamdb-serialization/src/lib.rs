@@ -70,6 +70,6 @@ pub use vix_snapshot::{
     decode_vix_snapshot, encode_vix_snapshot, VixSnapshotEntry, VixSnapshotFile,
 };
 pub use ws_domain::{
-    decode_client_message, decode_server_message, encode_change_frame, encode_client_message,
-    encode_named_rows, encode_server_message, WS_CONTRACT_DESCRIPTOR_ID,
+    decode_client_message, decode_server_message, decode_server_message_as, encode_change_frame,
+    encode_client_message, encode_named_rows, encode_server_message, WS_CONTRACT_DESCRIPTOR_ID,
 };

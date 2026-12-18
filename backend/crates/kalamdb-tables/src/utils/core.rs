@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{Arc, RwLock, Weak},
 };
 
 use datafusion::{arrow::datatypes::SchemaRef, logical_expr::Expr};
@@ -10,10 +10,12 @@ use kalamdb_commons::{
     TableId,
 };
 use kalamdb_filestore::StorageRegistry;
+use kalamdb_store::StorageError;
 use kalamdb_system::{
-    ClusterCoordinator as ClusterCoordinatorTrait, ManifestService as ManifestServiceTrait,
-    NotificationService as NotificationServiceTrait, SchemaRegistry as SchemaRegistryTrait,
-    TablePoliciesTableProvider, TopicPublisher as TopicPublisherTrait,
+    ClusterCoordinator as ClusterCoordinatorTrait, ManifestCacheEntry,
+    ManifestService as ManifestServiceTrait, NotificationService as NotificationServiceTrait,
+    SchemaRegistry as SchemaRegistryTrait, TablePoliciesTableProvider,
+    TopicPublisher as TopicPublisherTrait,
 };
 use kalamdb_transactions::CommitSequenceSource;
 
@@ -110,6 +112,10 @@ pub struct TableProviderCore {
     /// Bundled services (schema_registry, system_columns, manifest, notifications, etc.)
     pub services: Arc<TableServices>,
 
+    /// Only the last successfully checked allocation. Eviction can still free
+    /// the manifest and its segment metadata.
+    validated_manifest: RwLock<Weak<ManifestCacheEntry>>,
+
     /// Cached primary key field name (O(1) access)
     primary_key_field_name: String,
 
@@ -154,7 +160,7 @@ impl TableProviderCore {
             .collect();
 
         // Find PK column (O(n) once at construction, then O(1) access for all derived values)
-        let pk_column = table_def.columns.iter().find(|c| c.is_primary_key);
+        let pk_column = table_def.storage_key_column();
 
         // Extract primary key column_id
         let primary_key_column_id = pk_column.map(|c| c.column_id).unwrap_or(0);
@@ -182,6 +188,7 @@ impl TableProviderCore {
             table_def,
             table_id,
             services,
+            validated_manifest: RwLock::new(Weak::new()),
             primary_key_field_name,
             primary_key_column_id,
             is_auto_increment_pk,
@@ -190,6 +197,27 @@ impl TableProviderCore {
             column_defaults,
             non_null_columns,
         }
+    }
+
+    /// The manifest service publishes a new Arc on every replacement. A weak
+    /// reference prevents address reuse, even after the old entry is evicted.
+    pub(super) fn validate_cached_manifest(
+        &self,
+        entry: &Arc<ManifestCacheEntry>,
+    ) -> Result<(), StorageError> {
+        if self
+            .validated_manifest
+            .read()
+            .is_ok_and(|last| last.as_ptr() == Arc::as_ptr(entry))
+        {
+            return Ok(());
+        }
+        // Never hold a lock across validation or cache a failed check.
+        self.services.manifest_service.validate_manifest(&entry.manifest)?;
+        if let Ok(mut last) = self.validated_manifest.write() {
+            *last = Arc::downgrade(entry);
+        }
+        Ok(())
     }
 
     // ===========================
@@ -300,7 +328,19 @@ impl TableProviderCore {
         self.is_auto_increment_pk
     }
 
-    /// Primary key field name accessor (O(1))
+    /// Logical identity for live update and delete events.
+    pub(crate) fn notification_key_columns(&self) -> Vec<String> {
+        if self.table_def().has_composite_key() {
+            self.table_def()
+                .get_primary_key_columns()
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        } else {
+            vec![self.primary_key_field_name.clone()]
+        }
+    }
+
     pub fn primary_key_field_name(&self) -> &str {
         &self.primary_key_field_name
     }

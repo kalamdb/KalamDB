@@ -30,6 +30,7 @@ mod compression;
 mod context;
 mod handler;
 mod messages;
+mod pending_sync;
 mod protocol;
 mod runtime;
 

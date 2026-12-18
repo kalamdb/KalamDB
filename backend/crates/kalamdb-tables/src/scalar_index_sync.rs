@@ -82,9 +82,7 @@ pub fn sync_scalar_indexes_with_arrow(
     }
 
     let pk_field = table_def
-        .columns
-        .iter()
-        .find(|column| column.is_primary_key)
+        .storage_key_column()
         .map(|column| column.column_name.as_str())
         .ok_or_else(|| format!("table {table_id} has no primary key"))?;
     let storage_schema = match arrow_schema {

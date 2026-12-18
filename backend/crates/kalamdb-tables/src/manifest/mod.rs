@@ -1,5 +1,6 @@
 //! Manifest utilities used by table providers.
 
+mod key_range;
 pub mod manifest_helpers;
 pub mod planner;
 

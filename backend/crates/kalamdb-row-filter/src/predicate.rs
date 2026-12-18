@@ -27,6 +27,24 @@ impl CompiledPredicate {
         self.predicate.evaluate(row_data)
     }
 
+    /// Only prune an exact column comparison. Unknown shapes must keep every candidate.
+    pub(crate) fn permits_key(&self, column: &str, value: &ScalarValue) -> bool {
+        match &self.predicate {
+            Predicate::Comparison {
+                left: ValueExpr::Column(c),
+                operator: ComparisonOp::Eq,
+                right: ValueExpr::Literal(lit),
+            }
+            | Predicate::Comparison {
+                right: ValueExpr::Column(c),
+                operator: ComparisonOp::Eq,
+                left: ValueExpr::Literal(lit),
+            } if c.name == column => crate::comparison::scalars_equal(value, lit),
+            Predicate::And(a, b) => a.permits_key(column, value) && b.permits_key(column, value),
+            _ => true,
+        }
+    }
+
     pub(crate) fn complexity(&self) -> usize {
         self.complexity
     }

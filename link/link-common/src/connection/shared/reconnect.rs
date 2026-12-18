@@ -15,14 +15,16 @@ use tokio_tungstenite::tungstenite::{client::IntoClientRequest, protocol::Messag
 use super::{
     registry::{
         advance_entry_progress, cache_entry_seq, clear_startup_deadline, effective_entry_seq,
-        merge_resume_from, next_startup_deadline, register_subscription_entry,
+        merge_resume_from, next_startup_deadline, now_ms, register_subscription_entry,
         remove_subscription_entry, reset_startup_deadline, should_send_subscription_options,
         snapshot_subscriptions, take_acknowledged_next_batch, ConnCmd, ResumeCache, SubEntry,
     },
     routing::{deliver_snapshot_reset, route_event, send_subscribe, send_unsubscribe},
+    sync_entry::SyncEntry,
 };
 use crate::{
     auth::{exchange_login_credentials, AuthProvider, ResolvedAuth},
+    client::network::{Network, NetworkState},
     connection::{
         apply_ws_auth_headers, authenticate_ws, connect_with_optional_local_bind,
         decode_ws_payload, jitter_keepalive_interval, parse_message, parse_message_domain,
@@ -34,6 +36,7 @@ use crate::{
     models::{
         ChangeEvent, CompressionType, ConnectionOptions, SerializationType, SubscriptionAckMode,
     },
+    models::{ClientMessage, ServerMessage, SubscriptionInfo, SubscriptionOptions},
     realtime::{resume_from, RetryBackoff},
     subscription::SubscriptionDelivery,
     timeouts::KalamLinkTimeouts,
@@ -45,7 +48,7 @@ fn decode_subscription_frame(
     frame: &Message,
     serialization: SerializationType,
     handlers: &EventHandlers,
-) -> Result<Option<ChangeEvent>> {
+) -> Result<Option<ServerMessage>> {
     match frame {
         Message::Text(text) => {
             if text.len() > crate::connection::MAX_WS_TEXT_MESSAGE_BYTES {
@@ -168,7 +171,7 @@ async fn establish_ws(
     timeouts: &KalamLinkTimeouts,
     connection_options: &ConnectionOptions,
     event_handlers: &EventHandlers,
-) -> Result<(WebSocketStream, SerializationType)> {
+) -> Result<(WebSocketStream, SerializationType, SerializationType)> {
     log::debug!("[kalam-sdk] Establishing WebSocket connection to {}", base_url);
     let resolved = resolved_auth.read().unwrap().clone();
     let auth = async {
@@ -234,8 +237,8 @@ async fn establish_ws(
         .await)
     };
 
-    let mut ws_stream = match connect_result {
-        Ok(Ok((stream, _))) => stream,
+    let (mut ws_stream, response) = match connect_result {
+        Ok(Ok(connection)) => connection,
         Ok(Err(tokio_tungstenite::tungstenite::error::Error::Http(response))) => {
             let status = response.status();
             let body_text = response
@@ -306,7 +309,243 @@ async fn establish_ws(
         uses_header_auth
     );
 
-    Ok((ws_stream, serialization))
+    // A missing or stripped capability header means text registration. The
+    // connection and all pages and changes still use the negotiated codec.
+    let sync_encoding = if response.headers().get("kalamdb-sync").is_some_and(|v| v == "domain") {
+        serialization
+    } else {
+        SerializationType::Json
+    };
+    Ok((ws_stream, serialization, sync_encoding))
+}
+
+fn http_base_url(base_url: &str) -> String {
+    let base = base_url.trim().trim_end_matches('/');
+    if base.len() >= 5 && base[..5].eq_ignore_ascii_case("ws://") {
+        format!("http://{}", &base[5..])
+    } else if base.len() >= 6 && base[..6].eq_ignore_ascii_case("wss://") {
+        format!("https://{}", &base[6..])
+    } else {
+        base.to_string()
+    }
+}
+
+async fn server_supports_replay_pages(
+    http_client: &reqwest::Client,
+    base_url: &str,
+    resolved_auth: &Arc<RwLock<ResolvedAuth>>,
+    probe_timeout: Option<std::time::Duration>,
+) -> Result<bool> {
+    let http_base = http_base_url(base_url);
+    let resolved = resolved_auth
+        .read()
+        .map_err(|_| {
+            KalamLinkError::WebSocketError(
+                "Capability discovery could not read resolved credentials".to_string(),
+            )
+        })?
+        .clone();
+    let provider = resolved.resolve().await?;
+    let provider = match provider {
+        AuthProvider::BasicAuth(user, password) => {
+            let login =
+                exchange_login_credentials(http_client, &http_base, &user, &password).await?;
+            AuthProvider::JwtToken(login.access_token)
+        },
+        other => other,
+    };
+    let url = format!("{http_base}/v1/api/capabilities");
+    let mut request = provider.apply_to_request(http_client.get(url))?;
+    if let Some(timeout) = probe_timeout {
+        request = request.timeout(timeout);
+    }
+    let response = request.send().await.map_err(|error| {
+        KalamLinkError::NetworkError(format!("Capability discovery request failed: {error}"))
+    })?;
+    let status = response.status();
+    // Released servers without this endpoint confirm that replay_pages is absent.
+    if status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::METHOD_NOT_ALLOWED
+    {
+        return Ok(false);
+    }
+    if !status.is_success() {
+        return Err(KalamLinkError::ServerError {
+            status_code: status.as_u16(),
+            message: format!("Capability discovery returned HTTP {status}"),
+        });
+    }
+    let payload = response.json::<serde_json::Value>().await.map_err(|error| {
+        KalamLinkError::SerializationError(format!(
+            "Capability discovery returned invalid JSON: {error}"
+        ))
+    })?;
+    Ok(payload
+        .get("features")
+        .and_then(|features| features.as_array())
+        .is_some_and(|features| {
+            features.iter().any(|feature| feature.as_str() == Some("replay_pages"))
+        }))
+}
+
+async fn replay_pages_supported(
+    cached: &mut Option<bool>,
+    requested: bool,
+    http_client: &reqwest::Client,
+    base_url: &str,
+    resolved_auth: &Arc<RwLock<ResolvedAuth>>,
+    auth_timeout: std::time::Duration,
+) -> Result<bool> {
+    if !requested {
+        return Ok(cached.unwrap_or(false));
+    }
+    if let Some(supported) = *cached {
+        return Ok(supported);
+    }
+    let discovery = async {
+        let mut last_error = None;
+        // After a network change the pooled HTTP socket can be half-open.
+        // Leave time for a fresh GET within the existing overall deadline.
+        // Keep credential resolution under the original auth timeout.
+        let first_probe = (!KalamLinkTimeouts::is_no_timeout(auth_timeout))
+            .then(|| (auth_timeout / 2).min(std::time::Duration::from_secs(1)));
+        for timeout in [first_probe, None] {
+            match server_supports_replay_pages(http_client, base_url, resolved_auth, timeout).await
+            {
+                Ok(supported) => return Ok(supported),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| {
+            KalamLinkError::NetworkError("Capability discovery failed".to_string())
+        }))
+    };
+    let supported = if KalamLinkTimeouts::is_no_timeout(auth_timeout) {
+        discovery.await?
+    } else {
+        tokio::time::timeout(auth_timeout, discovery).await.map_err(|_| {
+            KalamLinkError::TimeoutError(
+                "Capability discovery timed out before credentials or the probe completed"
+                    .to_string(),
+            )
+        })??
+    };
+    *cached = Some(supported);
+    Ok(supported)
+}
+
+fn requests_replay_pages(options: &SubscriptionOptions) -> bool {
+    options.replay_pages == Some(true)
+}
+
+struct PendingSubscribe {
+    id: String,
+    sql: String,
+    options: SubscriptionOptions,
+    request_initial_data: bool,
+    ack_mode: SubscriptionAckMode,
+    event_tx: mpsc::Sender<SubscriptionDelivery>,
+    result_tx: oneshot::Sender<super::registry::SubscriptionReady>,
+}
+
+impl PendingSubscribe {
+    fn register(
+        self,
+        subs: &mut HashMap<String, SubEntry>,
+        resume_cache: &ResumeCache,
+        next_generation: &mut u64,
+        timeouts: &KalamLinkTimeouts,
+    ) {
+        register_subscription_entry(
+            subs,
+            resume_cache,
+            next_generation,
+            timeouts,
+            self.id,
+            self.sql,
+            self.options,
+            self.request_initial_data,
+            self.ack_mode,
+            self.event_tx,
+            self.result_tx,
+        );
+    }
+}
+
+fn fail_pending_subscribes(waiting: &mut Vec<PendingSubscribe>, message: &str) {
+    for pending in waiting.drain(..) {
+        let _ = pending.result_tx.send(Err(KalamLinkError::WebSocketError(message.to_string())));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_subscribe(
+    ws: &mut WebSocketStream,
+    subs: &mut HashMap<String, SubEntry>,
+    resume_cache: &ResumeCache,
+    next_generation: &mut u64,
+    timeouts: &KalamLinkTimeouts,
+    serialization: SerializationType,
+    supported: bool,
+    pending: PendingSubscribe,
+) {
+    let inherited = resume_cache.peek(&pending.id, &pending.sql);
+    let mut send_options = pending.options.clone();
+    let effective_from = merge_resume_from(&mut send_options, inherited.as_ref());
+    let wire_options =
+        should_send_subscription_options(pending.request_initial_data, &send_options)
+            .then_some(send_options);
+    let result =
+        send_subscribe(ws, &pending.id, &pending.sql, wire_options, serialization, supported).await;
+    if result.is_ok() {
+        pending.register(subs, resume_cache, next_generation, timeouts);
+    } else {
+        let _ = pending.result_tx.send(result.map(|()| (*next_generation, effective_from)));
+    }
+}
+
+struct AbortDiscovery(Option<tokio::task::JoinHandle<()>>);
+
+impl AbortDiscovery {
+    fn replace(&mut self, handle: tokio::task::JoinHandle<()>) {
+        if let Some(previous) = self.0.replace(handle) {
+            previous.abort();
+        }
+    }
+
+    fn abort(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+impl Drop for AbortDiscovery {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
+
+fn start_replay_pages_discovery(
+    epoch: u64,
+    http_client: reqwest::Client,
+    base_url: String,
+    resolved_auth: Arc<RwLock<ResolvedAuth>>,
+    auth_timeout: std::time::Duration,
+    tx: mpsc::UnboundedSender<(u64, Result<bool>)>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut cached = None;
+        let result = replay_pages_supported(
+            &mut cached,
+            true,
+            &http_client,
+            &base_url,
+            &resolved_auth,
+            auth_timeout,
+        )
+        .await;
+        let _ = tx.send((epoch, result));
+    })
 }
 
 async fn resubscribe_all(
@@ -314,6 +553,7 @@ async fn resubscribe_all(
     subs: &mut HashMap<String, SubEntry>,
     timeouts: &KalamLinkTimeouts,
     serialization: SerializationType,
+    replay_pages_supported: bool,
 ) -> Result<()> {
     log::info!(
         "[kalam-sdk] Re-subscribing {} active subscription(s) after reconnect",
@@ -351,7 +591,8 @@ async fn resubscribe_all(
         let send_options =
             should_send_subscription_options(entry.request_initial_data, &entry.options)
                 .then(|| entry.options.clone());
-        send_subscribe(ws, id, &entry.sql, send_options, serialization).await?;
+        send_subscribe(ws, id, &entry.sql, send_options, serialization, replay_pages_supported)
+            .await?;
     }
     Ok(())
 }
@@ -421,11 +662,18 @@ async fn handle_startup_timeouts(
     true
 }
 
+// Leave the latest observation unread until the connection loop applies it.
+// The task owns a Network sender for its entire lifetime.
+async fn route_changed(routes: &mut watch::Receiver<NetworkState>) {
+    routes.changed().await.expect("connection owns the network sender");
+    routes.mark_changed();
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn connection_task(
     mut cmd_rx: mpsc::Receiver<ConnCmd>,
     base_url: String,
-    http_client: reqwest::Client,
+    network: Network,
     resolved_auth: Arc<RwLock<ResolvedAuth>>,
     timeouts: KalamLinkTimeouts,
     connection_options: ConnectionOptions,
@@ -435,12 +683,20 @@ pub(super) async fn connection_task(
     resume_cache: Arc<ResumeCache>,
 ) {
     let mut subs: HashMap<String, SubEntry> = HashMap::new();
+    let mut syncs: HashMap<String, SyncEntry> = HashMap::new();
     let mut ws_stream: Option<WebSocketStream> = None;
     let mut shutdown_requested = false;
     let mut shutdown_completed: Option<oneshot::Sender<()>> = None;
     let mut next_generation: u64 = 1;
     let mut negotiated_ser = SerializationType::Json;
+    let mut sync_encoding = SerializationType::Json;
     let mut retry = RetryBackoff::default();
+    let mut replay_pages_capability: Option<bool> = None;
+    let (discovery_tx, mut discovery_rx) = mpsc::unbounded_channel::<(u64, Result<bool>)>();
+    let mut discovery_pending = false;
+    let mut discovery_epoch = 0u64;
+    let mut waiting_subscribes: Vec<PendingSubscribe> = Vec::new();
+    let mut discovery_task = AbortDiscovery(None);
 
     let keepalive_duration = if timeouts.keepalive_interval.is_zero() {
         FAR_FUTURE
@@ -455,15 +711,23 @@ pub(super) async fn connection_task(
     let mut awaiting_pong = false;
     let mut pong_deadline = TokioInstant::now() + FAR_FUTURE;
 
+    let mut routes = network.subscribe();
+    let mut offline = routes.borrow().offline();
+    let mut http_client = network.http();
+    let mut immediate = false;
+
     let initial = tokio::select! {
         biased;
         _ = ready_tx.closed() => return,
+        _ = std::future::ready(()), if offline => Err(KalamLinkError::WebSocketError("Network offline".into())),
+        _ = route_changed(&mut routes) => Err(KalamLinkError::WebSocketError("Network changed during connection".into())),
         result = establish_ws(
             &base_url, &http_client, &resolved_auth, &timeouts, &connection_options, &event_handlers,
         ) => result,
     };
     match initial {
-        Ok((stream, serialization)) => {
+        Ok((stream, serialization, sync_codec)) => {
+            sync_encoding = sync_codec;
             ws_stream = Some(stream);
             negotiated_ser = serialization;
             mark_connected(&connected, &event_handlers);
@@ -475,10 +739,10 @@ pub(super) async fn connection_task(
         },
     }
 
-    loop {
+    'connection: loop {
         if shutdown_requested {
             if let Some(ref mut ws) = ws_stream {
-                for id in subs.keys() {
+                for id in subs.keys().chain(syncs.keys()) {
                     let _ = send_unsubscribe(ws, id, negotiated_ser).await;
                 }
                 let _ = ws.close(None).await;
@@ -491,6 +755,26 @@ pub(super) async fn connection_task(
                 let _ = completed.send(());
             }
             return;
+        }
+
+        if routes.has_changed().unwrap_or(false) {
+            offline = routes.borrow_and_update().offline();
+            http_client = network.http();
+            // A socket on a lost path may never complete a graceful close.
+            // Keep the registry, including explicit delivery progress, intact.
+            ws_stream = None;
+            // A subscription can still be waiting for the old HTTP capability
+            // probe. Carry its original result channel into the next handshake.
+            for pending in waiting_subscribes.drain(..) {
+                pending.register(&mut subs, &resume_cache, &mut next_generation, &timeouts);
+            }
+            retry.reset();
+            immediate = !offline;
+            mark_disconnected(
+                &connected,
+                &event_handlers,
+                DisconnectReason::new("Network path changed"),
+            );
         }
 
         if let Some(ref mut ws) = ws_stream {
@@ -506,6 +790,7 @@ pub(super) async fn connection_task(
             tokio::select! {
                 biased;
 
+                _ = route_changed(&mut routes) => continue,
                 _ = &mut startup_sleep => {
                     if handle_startup_timeouts(
                         &mut subs,
@@ -537,9 +822,88 @@ pub(super) async fn connection_task(
                     continue;
                 }
 
+                discovered = discovery_rx.recv(), if discovery_pending => {
+                    let outcome = match discovered {
+                        Some((epoch, result)) if epoch == discovery_epoch => {
+                            discovery_pending = false;
+                            result
+                        },
+                        Some(_) => continue,
+                        None => {
+                            discovery_pending = false;
+                            Err(KalamLinkError::NetworkError(
+                                "Capability discovery stopped before it completed".to_string(),
+                            ))
+                        },
+                    };
+                    if let Ok(supported) = &outcome {
+                        replay_pages_capability = Some(*supported);
+                    }
+                    let waiting = std::mem::take(&mut waiting_subscribes);
+                    for pending in waiting {
+                        match &outcome {
+                            Ok(supported) => {
+                                dispatch_subscribe(
+                                    ws,
+                                    &mut subs,
+                                    &resume_cache,
+                                    &mut next_generation,
+                                    &timeouts,
+                                    negotiated_ser,
+                                    *supported,
+                                    pending,
+                                )
+                                .await;
+                            },
+                            Err(error) => {
+                                let _ = pending.result_tx.send(Err(
+                                    KalamLinkError::NetworkError(error.to_string()),
+                                ));
+                            },
+                        }
+                    }
+                }
+
                 cmd = cmd_rx.recv() => {
                     match cmd {
+                        Some(ConnCmd::StartSync {subscription, sync_token, events, started}) => {
+                            let id = subscription.id.clone();
+                            if started.is_closed() { continue; }
+                            if subs.contains_key(&id) || syncs.contains_key(&id)
+                                || waiting_subscribes.iter().any(|entry| entry.id == id) {
+                                let _ = started.send(Err(KalamLinkError::ConfigurationError(
+                                    format!("Subscription id already in use: {id}"))));
+                                continue;
+                            }
+                            let query = subscription.sql.clone();
+                            let message = ClientMessage::Sync { subscription, sync_token };
+                            if let Err(error) = send_client_message(ws, &message, sync_encoding).await {
+                                let _ = started.send(Err(error));
+                                continue;
+                            }
+                            let generation = next_generation;
+                            next_generation += 1;
+                            if started.send(Ok(generation)).is_err() {
+                                let _ = send_unsubscribe(ws, &id, negotiated_ser).await;
+                                continue;
+                            }
+                            let info = SubscriptionInfo { id: id.clone(), query, last_seq_id: None,
+                                last_event_time_ms: None, created_at_ms: now_ms(), closed: false };
+                            syncs.insert(id, SyncEntry {generation, info, events});
+                        },
+                        Some(ConnCmd::NextSyncPage {id, generation, cursor}) => {
+                            if syncs.get(&id).is_some_and(|entry| entry.generation == generation)
+                                && send_next_batch_request_with_format(ws, &id, Some(cursor), negotiated_ser).await.is_err() {
+                                syncs.remove(&id);
+                                let _ = send_unsubscribe(ws, &id, negotiated_ser).await;
+                            }
+                        },
                         Some(ConnCmd::Subscribe { id, sql, options, request_initial_data, ack_mode, event_tx, result_tx }) => {
+                            if syncs.contains_key(&id) {
+                                let _ = result_tx.send(Err(KalamLinkError::ConfigurationError(
+                                    format!("Subscription id already in use: {id}"))));
+                                continue;
+                            }
                             if subs.contains_key(&id) {
                                 log::debug!("[kalam-sdk] Replacing existing subscription '{}'", id);
                                 let _ = send_unsubscribe(ws, &id, negotiated_ser).await;
@@ -556,35 +920,67 @@ pub(super) async fn connection_task(
                                     }
                                 }
                             }
-                            let inherited = resume_cache.peek(&id, &sql);
-                            let mut send_options = options.clone();
-                            let effective_from =
-                                merge_resume_from(&mut send_options, inherited.as_ref());
-                            let wire_options = should_send_subscription_options(
+                            if let Some(index) =
+                                waiting_subscribes.iter().position(|pending| pending.id == id)
+                            {
+                                let old = waiting_subscribes.remove(index);
+                                let _ = old.result_tx.send(Err(KalamLinkError::Cancelled));
+                            }
+                            let pending = PendingSubscribe {
+                                id,
+                                sql,
+                                options,
                                 request_initial_data,
-                                &send_options,
-                            )
-                            .then_some(send_options);
-                            let result = send_subscribe(ws, &id, &sql, wire_options, negotiated_ser).await;
-                            if result.is_ok() {
-                                register_subscription_entry(
+                                ack_mode,
+                                event_tx,
+                                result_tx,
+                            };
+                            let requested = requests_replay_pages(&pending.options);
+                            if requested && replay_pages_capability.is_none() {
+                                waiting_subscribes.push(pending);
+                                if !discovery_pending {
+                                    discovery_pending = true;
+                                    discovery_task.replace(start_replay_pages_discovery(
+                                        discovery_epoch,
+                                        http_client.clone(),
+                                        base_url.clone(),
+                                        Arc::clone(&resolved_auth),
+                                        timeouts.auth_timeout,
+                                        discovery_tx.clone(),
+                                    ));
+                                }
+                            } else {
+                                let supported = replay_pages_capability.unwrap_or(false);
+                                dispatch_subscribe(
+                                    ws,
                                     &mut subs,
                                     &resume_cache,
                                     &mut next_generation,
                                     &timeouts,
-                                    id.clone(),
-                                    sql,
-                                    options,
-                                    request_initial_data,
-                                    ack_mode,
-                                    event_tx,
-                                    result_tx,
-                                );
-                            } else {
-                                let _ = result_tx.send(result.map(|()| (next_generation, effective_from)));
+                                    negotiated_ser,
+                                    supported,
+                                    pending,
+                                )
+                                .await;
                             }
                         },
                         Some(ConnCmd::Unsubscribe { id, generation }) => {
+                            if syncs.get(&id).is_some_and(|entry| generation.is_none_or(|g| g == entry.generation)) {
+                                syncs.remove(&id);
+                                let _ = send_unsubscribe(ws, &id, negotiated_ser).await;
+                                continue;
+                            }
+                            // A generation-specific close belongs to an earlier
+                            // registered subscription. A queued replacement has
+                            // no generation yet and must stay in the wait list.
+                            if generation.is_none() {
+                                if let Some(index) =
+                                    waiting_subscribes.iter().position(|pending| pending.id == id)
+                                {
+                                    let old = waiting_subscribes.remove(index);
+                                    let _ = old.result_tx.send(Err(KalamLinkError::Cancelled));
+                                }
+                            }
                             if let Some(mut entry) =
                                 remove_subscription_entry(
                                     &mut subs,
@@ -645,14 +1041,24 @@ pub(super) async fn connection_task(
                             }
                         },
                         Some(ConnCmd::ListSubscriptions { result_tx }) => {
-                            let _ = result_tx.send(snapshot_subscriptions(&subs, &resume_cache));
+                            let mut entries = snapshot_subscriptions(&subs, &resume_cache);
+                            entries.extend(syncs.values().map(|entry|entry.info.clone()));
+                            let _ = result_tx.send(entries);
                         },
                         Some(ConnCmd::Shutdown { completed }) => {
+                            fail_pending_subscribes(
+                                &mut waiting_subscribes,
+                                "Capability discovery stopped because the client disconnected",
+                            );
                             shutdown_completed = completed;
                             shutdown_requested = true;
                             continue;
                         },
                         None => {
+                            fail_pending_subscribes(
+                                &mut waiting_subscribes,
+                                "Capability discovery stopped because the client disconnected",
+                            );
                             shutdown_requested = true;
                             continue;
                         },
@@ -689,14 +1095,29 @@ pub(super) async fn connection_task(
                     match frame {
                         Some(Ok(frame @ (Message::Text(_) | Message::Binary(_)))) => {
                             let delivery = match decode_subscription_frame(&frame, negotiated_ser, &event_handlers) {
-                                Ok(Some(event)) => route_event(
-                                    event,
-                                    ws,
-                                    &mut subs,
-                                    &resume_cache,
-                                    &timeouts,
-                                    negotiated_ser,
-                                ).await,
+                                Ok(Some(message)) => {
+                                    if let Some(entry) = message.subscription_id().and_then(|id| syncs.get_mut(id)) {
+                                        entry.info.last_event_time_ms = Some(now_ms());
+                                        if entry.events.try_send(message).is_err() {
+                                            // A blocked consumer must never stall its peers.
+                                            let id = entry.info.id.clone();
+                                            syncs.remove(&id);
+                                            let _ = send_unsubscribe(ws, &id, negotiated_ser).await;
+                                        }
+                                        continue;
+                                    }
+                                    let Some(event) = ChangeEvent::from_server_message(message) else { continue };
+                                    route_event(
+                                        event,
+                                        ws,
+                                        &mut subs,
+                                        &resume_cache,
+                                        &timeouts,
+                                        negotiated_ser,
+                                        replay_pages_capability.unwrap_or(false),
+                                    )
+                                    .await
+                                },
                                 Ok(None) => Ok(()),
                                 Err(error) => Err(error),
                             };
@@ -761,7 +1182,23 @@ pub(super) async fn connection_task(
                 mark_connected(&connected, &event_handlers);
             }
         } else {
-            let Some(delay) = retry.next_delay(&connection_options) else {
+            // A new sync must reopen from the caller's durable receipt.
+            // Never turn a sync into ordinary event replay on reconnect.
+            syncs.clear();
+            fail_pending_subscribes(
+                &mut waiting_subscribes,
+                "Capability discovery stopped because the WebSocket disconnected",
+            );
+            discovery_task.abort();
+            discovery_pending = false;
+            discovery_epoch = discovery_epoch.wrapping_add(1);
+            // Keep draining commands offline, without timers or retry charges.
+            let delay = if offline && connection_options.auto_reconnect {
+                Some(std::time::Duration::ZERO)
+            } else {
+                retry.next_delay(&connection_options)
+            };
+            let Some(mut delay) = delay else {
                 cmd_rx.close();
                 let message = if connection_options.auto_reconnect {
                     "Max reconnection attempts reached"
@@ -784,7 +1221,12 @@ pub(super) async fn connection_task(
             };
 
             let attempt = retry.attempts();
-            log::info!("Attempting reconnection in {:?} (attempt {})", delay, attempt);
+            if std::mem::take(&mut immediate) {
+                delay = std::time::Duration::ZERO;
+            }
+            if !offline {
+                log::info!("Attempting reconnection in {:?} (attempt {})", delay, attempt);
+            }
             let sleep_future = tokio::time::sleep(delay);
             tokio::pin!(sleep_future);
 
@@ -792,8 +1234,14 @@ pub(super) async fn connection_task(
             loop {
                 tokio::select! {
                     biased;
+                    _ = route_changed(&mut routes) => continue 'connection,
                     cmd = cmd_rx.recv() => {
                         match cmd {
+                            Some(ConnCmd::StartSync {started, ..}) => {
+                                let _ = started.send(Err(KalamLinkError::WebSocketError(
+                                    "DELIVERY_GAP: sync socket offline".into())));
+                            },
+                            Some(ConnCmd::NextSyncPage {..}) => {},
                             Some(ConnCmd::Subscribe { id, sql, options, request_initial_data, ack_mode, event_tx, result_tx }) => {
                                 if subs.contains_key(&id) {
                                     if let Some(mut old_entry) =
@@ -868,7 +1316,7 @@ pub(super) async fn connection_task(
                             },
                         }
                     }
-                    _ = &mut sleep_future => { break; }
+                    _ = &mut sleep_future, if !offline => { break; }
                 }
             }
 
@@ -877,21 +1325,62 @@ pub(super) async fn connection_task(
                 continue;
             }
 
-            match establish_ws(
+            replay_pages_capability = None;
+            discovery_task.abort();
+            discovery_epoch = discovery_epoch.wrapping_add(1);
+            discovery_pending = false;
+            fail_pending_subscribes(
+                &mut waiting_subscribes,
+                "Capability discovery stopped because the WebSocket disconnected",
+            );
+            let supported = if subs.values().any(|entry| requests_replay_pages(&entry.options)) {
+                let probe = replay_pages_supported(
+                    &mut replay_pages_capability,
+                    true,
+                    &http_client,
+                    &base_url,
+                    &resolved_auth,
+                    timeouts.auth_timeout,
+                );
+                match tokio::select! {
+                    biased;
+                    _ = route_changed(&mut routes) => continue,
+                    result = probe => result,
+                } {
+                    Ok(supported) => supported,
+                    Err(error) => {
+                        event_handlers.emit_error(ConnectionError::new(
+                            format!("Failed to discover replay_pages capability: {error}"),
+                            true,
+                        ));
+                        continue;
+                    },
+                }
+            } else {
+                false
+            };
+
+            let dial = establish_ws(
                 &base_url,
                 &http_client,
                 &resolved_auth,
                 &timeouts,
                 &connection_options,
                 &event_handlers,
-            )
-            .await
-            {
-                Ok((mut stream, serialization)) => {
+            );
+            match tokio::select! {
+                biased;
+                _ = route_changed(&mut routes) => continue,
+                result = dial => result,
+            } {
+                Ok((mut stream, serialization, sync_codec)) => {
+                    sync_encoding = sync_codec;
                     negotiated_ser = serialization;
-                    if let Err(error) =
-                        resubscribe_all(&mut stream, &mut subs, &timeouts, serialization).await
-                    {
+                    if let Err(error) = tokio::select! {
+                        biased;
+                        _ = route_changed(&mut routes) => continue,
+                        result = resubscribe_all(&mut stream, &mut subs, &timeouts, serialization, supported) => result,
+                    } {
                         event_handlers.emit_error(ConnectionError::new(
                             format!("Failed to resume WebSocket subscriptions: {error}"),
                             true,
@@ -950,5 +1439,13 @@ mod tests {
             decode_subscription_frame(&frame, SerializationType::Domain, &EventHandlers::default())
                 .expect_err("oversize frame");
         assert!(error.to_string().contains("size limit"));
+    }
+
+    #[test]
+    fn websocket_base_urls_become_http_for_capability_discovery() {
+        assert_eq!(http_base_url("ws://localhost:3000/"), "http://localhost:3000");
+        assert_eq!(http_base_url("wss://example.test"), "https://example.test");
+        assert_eq!(http_base_url("http://localhost:3000/"), "http://localhost:3000");
+        assert_eq!(http_base_url("https://example.test"), "https://example.test");
     }
 }

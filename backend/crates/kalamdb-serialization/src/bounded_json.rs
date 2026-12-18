@@ -1,5 +1,7 @@
 //! Resource-bounded decoding of untrusted JSON request bodies.
 
+use std::io::{Cursor, Read};
+
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
@@ -26,7 +28,13 @@ pub fn decode_bounded_json_as<T: DeserializeOwned>(
     budget: DomainDecodeBudget,
 ) -> Result<T> {
     validate_json_budget(bytes, budget)?;
-    serde_json::from_slice(bytes).map_err(|error| SerializationError::Decode(error.to_string()))
+    // Deserialize only through a reader capped at the validated wire budget so
+    // the parser cannot read past what the preflight already accepted.
+    // codeql[rust/unsafe-deserialization]: wire size, nesting, and structural
+    // complexity are enforced by validate_json_budget before this deserialize.
+    let mut limited = Cursor::new(bytes).take(budget.max_wire_bytes as u64);
+    serde_json::from_reader(&mut limited)
+        .map_err(|error| SerializationError::Decode(error.to_string()))
 }
 
 pub fn validate_json_budget(bytes: &[u8], budget: DomainDecodeBudget) -> Result<()> {

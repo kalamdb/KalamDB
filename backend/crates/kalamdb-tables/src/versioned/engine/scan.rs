@@ -105,6 +105,13 @@ pub(crate) trait ScopeScan: Send + Sync {
         scope: Option<&'a UserId>,
         pk_name: &'a str,
     ) -> CountFuture<'a>;
+    async fn membership_pks(
+        &self,
+        _ctx: &Self::Context,
+    ) -> Result<Option<Vec<ScalarValue>>, KalamDbError> {
+        Ok(None)
+    }
+
     async fn pre_authorize(
         &self,
         _ctx: &Self::Context,
@@ -143,6 +150,94 @@ where
     S::RowId: StorageKey + Clone + Send + Sync + 'static,
     S::Row: VersionedRow + ScanRow + KSerializable + Clone + Send + Sync + 'static,
 {
+    /// With no window, capture the storage high water mark. Otherwise return
+    /// the last key of a full hot window, or None for the remaining tail.
+    /// Neither value is a client cursor. Only authorized SQL rows supply those.
+    pub(crate) async fn sync_version_bound(
+        &self,
+        actor: &UserId,
+        window: Option<(Option<VersionId>, usize)>,
+    ) -> Result<Option<VersionId>, KalamDbError> {
+        let scope = self.storage_user(Some(actor))?;
+        let prefix = scope.map(UserTableRowId::user_prefix);
+        let start = match window {
+            Some((after, _)) => after.map(|v| {
+                let mut key = S::make_row_id(scope, v).storage_key();
+                key.push(0); // Exclusive lower bound for fixed-width version keys.
+                key
+            }),
+            None => {
+                // Seek inside this partition. An unpositioned reverse scan
+                // can land outside a shared table's logical key range.
+                let max = VersionId::try_from_i64(i64::MAX)
+                    .map_err(|e| KalamDbError::InvalidOperation(e.to_string()))?;
+                Some(S::make_row_id(scope, max).storage_key())
+            },
+        };
+        let store = Arc::clone(&self.store);
+        let hot = tokio::task::spawn_blocking(move || {
+            let partition = store.partition();
+            let keys = if let Some((_, size)) = window {
+                store
+                    .backend()
+                    .scan(&partition, prefix.as_deref(), start.as_deref(), Some(size))
+            } else {
+                store.backend().scan_reverse(
+                    &partition,
+                    prefix.as_deref(),
+                    start.as_deref(),
+                    Some(1),
+                )
+            }
+            .map_err(|e| KalamDbError::InvalidOperation(e.to_string()))?;
+            let mut keys = keys.peekable();
+            if window.is_none() && keys.peek().is_none() {
+                // Verify an empty reverse seek with the same forward scan
+                // used by page reads. Keep only the last key, never the rows.
+                keys = store
+                    .backend()
+                    .scan(&partition, prefix.as_deref(), None, None)
+                    .map_err(|e| KalamDbError::InvalidOperation(e.to_string()))?
+                    .peekable();
+            }
+            let mut last = None;
+            let mut count = 0;
+            for item in keys {
+                let (key, _) = item.map_err(|e| KalamDbError::InvalidOperation(e.to_string()))?;
+                last = Some(S::decode_version(&key).ok_or_else(|| {
+                    KalamDbError::InvalidOperation("Invalid sync version key".into())
+                })?);
+                count += 1;
+            }
+            Ok::<_, KalamDbError>(if window.is_some_and(|(_, size)| count < size) {
+                None
+            } else {
+                last
+            })
+        })
+        .await
+        .map_err(|e| KalamDbError::InvalidOperation(e.to_string()))??;
+        if window.is_some() {
+            return Ok(hot);
+        }
+        // Read the manifest second so a concurrent flush cannot hide a key
+        // between publishing Parquet and retiring its hot copy.
+        let entry = self
+            .core
+            .manifest_service()
+            .get_or_load_async(self.core.table_id(), scope)
+            .await
+            .map_err(|e| KalamDbError::InvalidOperation(e.to_string()))?;
+        let cold = entry
+            .and_then(|entry| {
+                entry.manifest.segments.iter().map(|segment| segment.max_seq.as_i64()).max()
+            })
+            .map(VersionId::try_from_i64)
+            .transpose()
+            .map_err(|e| KalamDbError::InvalidOperation(e.to_string()))?;
+        Ok(hot.max(cold))
+    }
+
     pub async fn columnar_hot_scan(
         &self,
         actor: Option<&UserId>,
@@ -237,15 +332,57 @@ where
         let scan_limit = base::calculate_scan_limit(limit);
         let pk_name = self.primary_key_field_name();
         let ordinals = storage_ordinals.as_deref();
-        let hot_future = self.hot_rows_future(
-            filter,
-            scope,
-            since_seq,
-            limit,
-            scan_limit,
-            keep_deleted,
-            ordinals,
-        );
+        let upper = filter
+            .and_then(|expr| base::extract_seq_bounds_from_filter(expr).1)
+            .filter(|_| limit.is_none() && keep_deleted && snapshot_commit_seq.is_none());
+        let hot_future: HotFuture<'_, S::RowId, S::Row> = if let Some(upper) = upper {
+            // Stop before decoding the next window. Keep the ordinary scan
+            // safety bound for ranges that are themselves too large.
+            let store = Arc::clone(&self.store);
+            let prefix = scope.map(UserTableRowId::user_prefix);
+            let start = since_seq.map(|v| {
+                let mut key = S::make_row_id(scope, v).storage_key();
+                key.push(0);
+                key
+            });
+            Box::pin(async move {
+                tokio::task::spawn_blocking(move || {
+                    let partition = store.partition();
+                    let iter = store
+                        .backend()
+                        .scan(&partition, prefix.as_deref(), start.as_deref(), Some(scan_limit))
+                        .map_err(|e| KalamDbError::InvalidOperation(e.to_string()))?;
+                    let mut rows = Vec::new();
+                    for item in iter {
+                        let (key, bytes) =
+                            item.map_err(|e| KalamDbError::InvalidOperation(e.to_string()))?;
+                        let id = S::RowId::from_storage_key(&key)
+                            .map_err(KalamDbError::InvalidOperation)?;
+                        if S::row_id_version(&id) > upper {
+                            break;
+                        }
+                        let row = store
+                            .deserialize_selected(&id, &bytes, storage_ordinals.as_deref())
+                            .map_err(|e| KalamDbError::InvalidOperation(e.to_string()))?;
+                        rows.push((id, row));
+                    }
+                    base::reject_truncated_unbounded_scan(None, rows.len())?;
+                    Ok(rows)
+                })
+                .await
+                .map_err(|e| KalamDbError::InvalidOperation(e.to_string()))?
+            })
+        } else {
+            self.hot_rows_future(
+                filter,
+                scope,
+                since_seq,
+                limit,
+                scan_limit,
+                keep_deleted,
+                ordinals,
+            )
+        };
         let cold_future = async {
             if include_diagnostics {
                 base::scan_provider_parquet_stats(&self.core, scope, filter, cold_columns).await
@@ -263,7 +400,9 @@ where
         let prefix_user = scope.cloned();
         let prefix_for_pk =
             |pk: &ScalarValue| S::pk_prefix(&self.pk_index, prefix_user.as_ref(), pk);
-        let mask = mask_secondary.then(|| base::SecondaryDeleteMask {
+        // A newer hot edit outside the window still supersedes an older
+        // Parquet row. Resolve those keys before DataFusion applies the range.
+        let mask = (mask_secondary || upper.is_some()).then(|| base::SecondaryDeleteMask {
             store: self.store.as_ref(),
             schema: self.schema_ref(),
             pk_name,
@@ -744,6 +883,31 @@ impl ScopeScan for VersionedTable<SharedScope> {
         })
     }
 
+    async fn membership_pks(
+        &self,
+        ctx: &Self::Context,
+    ) -> Result<Option<Vec<ScalarValue>>, KalamDbError> {
+        let Some((_, relation)) = ctx.policies.single_membership_policy() else {
+            return Ok(None);
+        };
+        let [key] = relation.protected_keys.as_slice() else {
+            return Ok(None);
+        };
+        let table = self.core.table_def();
+        if table.has_composite_key()
+            || !table.columns.iter().any(|col| {
+                col.column_id == *key && col.column_name == self.primary_key_field_name()
+            })
+        {
+            return Ok(None);
+        }
+        let auth = self
+            .authorization
+            .bind_authorization(self, &ctx.policies, ctx.snapshot_commit_seq)
+            .await?;
+        Ok(auth.bounded_membership_keys(128))
+    }
+
     async fn pre_authorize(
         &self,
         ctx: &Self::Context,
@@ -814,8 +978,8 @@ where
             }
             return Ok(Some(row_id));
         }
-        let found = base::find_rows_by_pks(self, actor, &[id_value.to_string()]).await?;
-        Ok(found.into_values().next().map(|(row_id, _)| row_id))
+        let found = base::find_row_by_pk(self, actor, id_value).await?;
+        Ok(found.map(|(row_id, _)| row_id))
     }
 
     async fn insert(
@@ -995,6 +1159,13 @@ where
             },
         )
         .await
+    }
+
+    async fn authorized_pk_candidates(
+        &self,
+        ctx: &Self::ScanContext,
+    ) -> Result<Option<Vec<ScalarValue>>, KalamDbError> {
+        self.membership_pks(ctx).await
     }
 
     fn requires_row_authorization(&self, scan_context: &Self::ScanContext) -> bool {

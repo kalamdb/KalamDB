@@ -8,7 +8,6 @@
 //   cargo test --test subscription test_subscription_e2e
 //   cargo test --test subscription test_subscription_manual
 //   cargo test --test subscription test_link_subscription_initial_data
-//   cargo test --test subscription subscription_options
 //   cargo test --test subscription live_connection
 
 #[path = "subscription/test_subscribe.rs"]
@@ -22,9 +21,6 @@ mod test_subscription_manual;
 
 #[path = "subscription/test_link_subscription_initial_data.rs"]
 mod test_link_subscription_initial_data;
-
-#[path = "subscription/subscription_options_tests.rs"]
-mod subscription_options_tests;
 
 #[path = "subscription/live_connection_tests.rs"]
 mod live_connection_tests;

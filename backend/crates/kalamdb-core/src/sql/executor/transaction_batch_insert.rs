@@ -30,9 +30,9 @@ use kalamdb_commons::{
 use kalamdb_sql::{
     expr_to_scalar_with_params, insert_columns_match, is_default_expr,
     on_conflict_update_should_apply, on_conflict_values_insert,
-    parse_on_conflict_action_with_params, validate_primary_key_conflict_target,
-    OnConflictUpdateAssignment, OnConflictUpdateValue, ParsedOnConflictAction,
-    ValuesInsertShapeOptions, ValuesInsertView,
+    parse_on_conflict_action_with_params, validate_key_columns_conflict_target,
+    validate_primary_key_conflict_target, OnConflictUpdateAssignment, OnConflictUpdateValue,
+    ParsedOnConflictAction, ValuesInsertShapeOptions, ValuesInsertView,
 };
 use kalamdb_transactions::{build_insert_staged_mutations, StagedMutation};
 use sqlparser::ast::{
@@ -111,17 +111,11 @@ fn build_insert_metadata(
         })
         .collect::<Result<Vec<_>, KalamDbError>>()?;
 
-    let pk_columns = cached_table.table.get_primary_key_columns();
-
     Ok(FastInsertMetadata {
         table_type: cached_table.table.table_type,
         column_names,
         missing_defaults,
-        primary_key_column: if pk_columns.len() == 1 {
-            Some(pk_columns[0].to_string())
-        } else {
-            None
-        },
+        primary_key_column: cached_table.table.storage_key_column().map(|c| c.column_name.clone()),
     })
 }
 
@@ -665,16 +659,11 @@ fn build_default_values_metadata(
         })
         .collect::<Result<Vec<_>, KalamDbError>>()?;
 
-    let pk_columns = cached_table.table.get_primary_key_columns();
     Ok(FastInsertMetadata {
         table_type: cached_table.table.table_type,
         column_names: Vec::new(),
         missing_defaults,
-        primary_key_column: if pk_columns.len() == 1 {
-            Some(pk_columns[0].to_string())
-        } else {
-            None
-        },
+        primary_key_column: cached_table.table.storage_key_column().map(|c| c.column_name.clone()),
     })
 }
 
@@ -717,8 +706,12 @@ async fn build_default_values_insert_rows(
     .await?;
 
     let schema = cached_table.arrow_schema()?;
-    let rows = coerce_rows(rows, &schema)
+    let mut rows = coerce_rows(rows, &schema)
         .map_err(|e| KalamDbError::InvalidOperation(format!("Schema coercion failed: {}", e)))?;
+    cached_table
+        .table
+        .materialize_composite_keys(&mut rows)
+        .map_err(KalamDbError::InvalidOperation)?;
     validate_file_columns_in_rows(
         &rows,
         cached_table.as_ref(),
@@ -886,8 +879,12 @@ async fn build_literal_insert_rows_from_values(
         None => return Ok(None),
     };
 
-    let rows = coerce_rows(rows, &schema)
+    let mut rows = coerce_rows(rows, &schema)
         .map_err(|e| KalamDbError::InvalidOperation(format!("Schema coercion failed: {}", e)))?;
+    cached_table
+        .table
+        .materialize_composite_keys(&mut rows)
+        .map_err(KalamDbError::InvalidOperation)?;
     validate_file_columns_in_rows(
         &rows,
         cached_table.as_ref(),
@@ -922,7 +919,7 @@ pub(crate) async fn try_build_literal_on_conflict_update_rows(
 
     let insert_rows = match build_literal_insert_rows_from_values(
         view,
-        app_context,
+        Arc::clone(&app_context),
         sql_cache_registry,
         exec_ctx,
         table_id,
@@ -936,16 +933,32 @@ pub(crate) async fn try_build_literal_on_conflict_update_rows(
     };
 
     let primary_key_column = insert_rows.primary_key_column.ok_or_else(|| {
-        KalamDbError::InvalidOperation(
-            "ON CONFLICT requires a single primary key column".to_string(),
-        )
+        KalamDbError::InvalidOperation("ON CONFLICT requires a primary key".to_string())
     })?;
-
-    validate_primary_key_conflict_target(on_conflict, &primary_key_column)
-        .map_err(KalamDbError::InvalidOperation)?;
-
     let action = parse_on_conflict_action_with_params(on_conflict, params)
         .map_err(KalamDbError::InvalidOperation)?;
+    if primary_key_column == SystemColumnNames::ROW_ID {
+        let table = app_context
+            .schema_registry()
+            .get(table_id)
+            .ok_or_else(|| KalamDbError::InvalidOperation(format!("Unknown table {table_id}")))?;
+        let names = table.table.get_primary_key_columns();
+        validate_key_columns_conflict_target(on_conflict, &names)
+            .map_err(KalamDbError::InvalidOperation)?;
+        if let ParsedOnConflictAction::DoUpdate(update) = &action {
+            if update.assignments.iter().any(|a| {
+                a.column_name.eq_ignore_ascii_case(SystemColumnNames::ROW_ID)
+                    || names.iter().any(|name| name.eq_ignore_ascii_case(&a.column_name))
+            }) {
+                return Err(KalamDbError::InvalidOperation(
+                    "ON CONFLICT cannot change the primary key".into(),
+                ));
+            }
+        }
+    } else {
+        validate_primary_key_conflict_target(on_conflict, &primary_key_column)
+            .map_err(KalamDbError::InvalidOperation)?;
+    }
 
     Ok(Some(LiteralOnConflictUpdateRows {
         table_type: insert_rows.table_type,
@@ -1330,8 +1343,12 @@ pub(crate) async fn try_batch_inserts_in_transaction(
         all_rows.extend(rows);
     }
 
-    let all_rows = coerce_rows(all_rows, &schema)
+    let mut all_rows = coerce_rows(all_rows, &schema)
         .map_err(|e| KalamDbError::InvalidOperation(format!("Schema coercion failed: {}", e)))?;
+    cached_table
+        .table
+        .materialize_composite_keys(&mut all_rows)
+        .map_err(KalamDbError::InvalidOperation)?;
     validate_file_columns_in_rows(
         &all_rows,
         cached_table.as_ref(),

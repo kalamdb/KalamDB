@@ -328,6 +328,15 @@ async for rows in live_rows:
 tasks = await client.live_table("app.tasks", last_rows=20, key_columns=["id"])
 ```
 
+### Network changes
+
+When your host reports a new network, call the synchronous
+`client.notify_network_change(["wifi"])` or `client.notify_network_change(["mobile"])`.
+The first online report sets a baseline. Pass `[]` while offline and `None` if
+the observer becomes unavailable. Rust ignores duplicate reports and recovers
+active live subscriptions from their acknowledged progress. The return value
+indicates a published transition. Recovery completes asynchronously.
+
 ## Building from source
 
 Requirements:

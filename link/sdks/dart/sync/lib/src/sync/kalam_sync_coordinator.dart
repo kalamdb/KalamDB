@@ -1,4 +1,7 @@
 import 'dart:async';
+import 'dart:io';
+
+import 'package:connectivity_plus/connectivity_plus.dart';
 
 import '../actions/kalam_action_runner.dart';
 import '../models/kalam_action_status.dart';
@@ -10,18 +13,31 @@ import '../transport/kalam_remote_batch.dart';
 import '../transport/kalam_sync_transport.dart';
 import 'kalam_batch_applier.dart';
 import 'kalam_consume_context.dart';
+import 'kalam_consumer_stream.dart';
 import 'kalam_event_consumer.dart';
+import 'kalam_network_watch.dart';
 import 'kalam_sync_subscription.dart';
 
 /// Coordinates durable consumers, connection state, and outbox flushing.
 final class KalamSyncCoordinator {
+  /// Native Android and iOS sessions observe connectivity automatically.
+  /// An injected [networkChanges] stream must support multiple listens and
+  /// supply the current path on each listen, including after foregrounding.
   KalamSyncCoordinator({
     required this.accountKey,
     required this.store,
     required this.transport,
     required this.actions,
     this.pauseIdleTimeout = const Duration(seconds: 5),
+    Stream<List<ConnectivityResult>>? networkChanges,
   }) {
+    if (transport case final KalamNetworkAwareTransport sink
+        when transport is KalamLinkTransport || networkChanges != null) {
+      _network = KalamNetworkWatch(
+        sink.notifyNetworkChange,
+        events: networkChanges,
+      );
+    }
     _connectionSubscription = transport.connectionStates
         .asyncMap(_handleConnection)
         .listen(null, onError: _onError);
@@ -37,10 +53,12 @@ final class KalamSyncCoordinator {
   final StreamController<KalamSyncState> _states = StreamController.broadcast();
   StreamSubscription<void>? _connectionSubscription;
   StreamSubscription<List<KalamActionRecord>>? _actionSubscription;
+  KalamNetworkWatch? _network;
   Timer? _retryTimer;
   KalamSyncState _state = const KalamSyncState();
   bool _connected = false;
   bool _paused = false;
+  bool _retryResume = false;
   bool _disposed = false;
   bool _flushInProgress = false;
   bool _connectInProgress = false;
@@ -74,18 +92,31 @@ final class KalamSyncCoordinator {
     }
     final active = _ActiveConsumer(consumer);
     _consumers[consumer.id] = active;
+    _watchNetworkIfNeeded();
     if (!_paused) await _open(active);
     return KalamSyncSubscription(() async {
       _consumers.remove(consumer.id);
       active.cancelled = true;
-      await active.subscription?.cancel();
+      _watchNetworkIfNeeded();
+      await active.detach();
     });
+  }
+
+  bool get _hasWork => _consumers.isNotEmpty || _state.hasPendingWork;
+
+  void _watchNetworkIfNeeded() {
+    if (_disposed || _paused || !_hasWork) {
+      unawaited(_network?.stop());
+    } else {
+      _network?.start();
+    }
   }
 
   Future<void> pause() async {
     if (_paused || _disposed) return;
     final generation = ++_lifecycleGeneration;
     _paused = true;
+    _watchNetworkIfNeeded();
     // A new foreground session gets its own bounded cancellation recovery.
     for (final active in _consumers.values) {
       active.cancelRecoveries = 0;
@@ -93,34 +124,38 @@ final class KalamSyncCoordinator {
     _emit(_state.copyWith(phase: KalamSyncPhase.paused, clearError: true));
     await _waitForIdle(generation);
     if (generation != _lifecycleGeneration || _disposed || !_paused) return;
-    for (final active in _consumers.values) {
-      if (generation != _lifecycleGeneration || _disposed || !_paused) return;
-      final subscription = active.subscription;
-      if (subscription == null) continue;
-      await subscription.cancel();
-      // Resume may have installed a replacement while this cancel was in
-      // flight. Only drop the subscription this pause actually cancelled.
-      if (identical(active.subscription, subscription)) {
-        active.subscription = null;
-      }
-    }
+    await _detachAll();
     if (generation != _lifecycleGeneration || _disposed || !_paused) return;
     await transport.pause();
   }
 
   Future<void> resume() async {
     _ensureOpen();
+    if (!_paused && !_retryResume) return;
     final generation = ++_lifecycleGeneration;
-    if (!_paused) return;
     _paused = false;
-    await transport.resume();
+    _watchNetworkIfNeeded();
+    _retryResume = false;
+    if (generation != _lifecycleGeneration || _disposed || _paused) {
+      return;
+    }
+    try {
+      await transport.resume();
+    } catch (error) {
+      // Keep listening for native recovery. An explicit retry must also work
+      // if the network returns before the next automatic attempt.
+      if (generation == _lifecycleGeneration && !_disposed && !_paused) {
+        _connected = false;
+        _retryResume = true;
+        _onError(error);
+      }
+      rethrow;
+    }
     if (generation != _lifecycleGeneration || _disposed || _paused) return;
     // Mirror transport resume into coordinator state. Connection-stream
     // handlers can race pause/resume and leave pending outbox work stranded.
     _connected = true;
-    for (final active in _consumers.values) {
-      await _open(active);
-    }
+    await _openAll();
     if (generation != _lifecycleGeneration || _disposed || _paused) return;
     if (actions.outboxDirty || _state.pendingActions > 0) {
       await _flushWhenIdle(generation);
@@ -151,9 +186,8 @@ final class KalamSyncCoordinator {
     if (_disposed) return;
     _disposed = true;
     _lifecycleGeneration++;
-    for (final active in _consumers.values) {
-      await active.subscription?.cancel();
-    }
+    await _network?.stop();
+    await _detachAll();
     _consumers.clear();
     await _connectionSubscription?.cancel();
     await _actionSubscription?.cancel();
@@ -176,10 +210,19 @@ final class KalamSyncCoordinator {
     }
   }
 
+  // Start every cancellation before awaiting any of them. A slow listener
+  // must not leave another chat receiving changes on the old connection.
+  Future<void> _detachAll() => Future.wait(
+    _consumers.values.toList(growable: false).map((active) => active.detach()),
+  );
+
+  Future<void> _openAll() =>
+      Future.wait(_consumers.values.toList(growable: false).map(_open));
+
   Future<void> _open(_ActiveConsumer active) async {
     while (!active.isCancelled && !_disposed && !_paused) {
       if (active.subscription != null) return;
-      final inFlight = active.opening;
+      final inFlight = active.closing ?? active.opening;
       if (inFlight != null) {
         await inFlight;
         continue;
@@ -196,68 +239,81 @@ final class KalamSyncCoordinator {
   }
 
   Future<void> _startSubscription(_ActiveConsumer active) async {
+    final initialGeneration = active.generation;
     final checkpoint = await store.readCheckpoint(
       accountKey: accountKey,
       subscriptionId: active.consumer.id,
     );
     if (_paused || active.isCancelled || _disposed) return;
-    if (active.subscription != null) return;
-    if (!_connected || _state.phase != KalamSyncPhase.live) {
+    if (active.subscription != null || initialGeneration != active.generation) {
+      return;
+    }
+    if (!_connected ||
+        _state.phase != KalamSyncPhase.live ||
+        active.consumer.onReplace != null) {
       _emit(
         _state.copyWith(phase: KalamSyncPhase.catchingUp, clearError: true),
       );
     }
+    active.loadingResult =
+        active.consumer.onReplace != null && transport is KalamLinkTransport;
     final generation = ++active.generation;
-    active.subscription = transport
-        .subscribe(
-          sql: active.consumer.sql,
-          subscriptionId: active.consumer.id,
-          from: checkpoint?.seq,
-          batchSize: active.consumer.batchSize,
-          params: active.consumer.params,
-        )
-        .asyncMap((batch) => _applyBatch(active, generation, batch))
-        .listen(
-          (_) {
-            if (active.generation != generation ||
-                active.isCancelled ||
-                _disposed ||
-                _paused) {
-              return;
-            }
-            active.failure = null;
-            active.cancelRecoveries = 0;
-            if (_connected && !_paused) {
-              _lastConsumerDeliveryGeneration = _lifecycleGeneration;
-              _emit(
-                _state.copyWith(
-                  phase: KalamSyncPhase.live,
-                  lastSuccessfulSync: DateTime.now().toUtc(),
-                  clearError: true,
-                ),
-              );
-            }
-          },
-          onError: (Object error, StackTrace stackTrace) {
-            if (active.generation != generation) return;
-            active.subscription = null;
-            unawaited(_handleSubscribeError(active, error, stackTrace));
-          },
-          onDone: () {
-            if (active.generation != generation) return;
-            active.subscription = null;
-            if (!_disposed && !_paused && !active.isCancelled) {
-              const error = KalamSubscriptionException(
-                'STREAM_CLOSED',
-                'The live subscription ended before cancellation; reconnect '
-                    'from its durable checkpoint.',
-              );
-              active.failure = error;
-              _onError(error);
-            }
-          },
-          cancelOnError: true,
-        );
+    active.subscription =
+        openConsumerStream(
+              transport: transport,
+              store: store,
+              accountKey: accountKey,
+              consumer: active.consumer,
+              checkpoint: checkpoint,
+              batchSize: active.consumer.batchSize,
+            )
+            .asyncMap((batch) async {
+              await _applyBatch(active, generation, batch);
+              return batch.result == null || batch.snapshotComplete;
+            })
+            .where((complete) => complete)
+            .listen(
+              (_) {
+                if (active.generation != generation ||
+                    active.isCancelled ||
+                    _disposed ||
+                    _paused) {
+                  return;
+                }
+                active.loadingResult = false;
+                active.failure = null;
+                active.cancelRecoveries = 0;
+                if (_connected && !_paused) {
+                  _lastConsumerDeliveryGeneration = _lifecycleGeneration;
+                  _emit(
+                    _state.copyWith(
+                      phase: KalamSyncPhase.live,
+                      lastSuccessfulSync: DateTime.now().toUtc(),
+                      clearError: true,
+                    ),
+                  );
+                }
+              },
+              onError: (Object error, StackTrace stackTrace) {
+                if (active.generation != generation) return;
+                active.subscription = null;
+                unawaited(_handleSubscribeError(active, error, stackTrace));
+              },
+              onDone: () {
+                if (active.generation != generation) return;
+                active.subscription = null;
+                if (!_disposed && !_paused && !active.isCancelled) {
+                  const error = KalamSubscriptionException(
+                    'STREAM_CLOSED',
+                    'The live subscription ended before cancellation; reconnect '
+                        'from its durable checkpoint.',
+                  );
+                  active.failure = error;
+                  _onError(error);
+                }
+              },
+              cancelOnError: true,
+            );
   }
 
   Future<void> _handleSubscribeError(
@@ -266,6 +322,20 @@ final class KalamSyncCoordinator {
     StackTrace stackTrace,
   ) async {
     if (_disposed || active.isCancelled) return;
+    if (active.consumer.onReplace != null &&
+        transport is KalamLinkTransport &&
+        (error is IOException ||
+            error is TimeoutException ||
+            error.toString().contains('DELIVERY_GAP'))) {
+      active.failure = error;
+      _onError(error, stackTrace);
+      final generation = active.generation;
+      final delay = 250 << active.cancelRecoveries.clamp(0, 6);
+      active.cancelRecoveries++;
+      await Future<void>.delayed(Duration(milliseconds: delay));
+      if (generation == active.generation) await _open(active);
+      return;
+    }
     if (_isCancellation(error)) {
       if (_paused || !_connected) return;
       if (active.cancelRecoveries >= 1) {
@@ -314,25 +384,26 @@ final class KalamSyncCoordinator {
   }
 
   Future<void> _handleConnection(KalamTransportConnection connection) async {
+    if (_disposed) return;
     _connected = connection == KalamTransportConnection.connected;
     if (_paused) return;
     if (!_connected) {
-      for (final active in _consumers.values) {
-        // Invalidate delivery callbacks before awaiting asynchronous cancel.
-        active.generation++;
-        final subscription = active.subscription;
-        active.subscription = null;
-        await subscription?.cancel();
+      // Shared Link retains its streams and acknowledged cursors during
+      // recovery. Cancelling here would race its native resubscription.
+      if (transport is KalamLinkTransport) {
+        _emit(_state.copyWith(phase: KalamSyncPhase.offline));
+        return;
       }
+      await _detachAll();
+      if (_paused || _disposed) return;
       _emit(_state.copyWith(phase: KalamSyncPhase.offline));
       if (_consumers.isNotEmpty) {
         unawaited(_ensureConnected());
       }
       return;
     }
-    for (final active in _consumers.values) {
-      await _open(active);
-    }
+    _retryResume = false;
+    await _openAll();
     await _flushActions();
   }
 
@@ -370,6 +441,7 @@ final class KalamSyncCoordinator {
       }
     }
     _emit(_state.copyWith(pendingActions: pending, failedActions: failed));
+    _watchNetworkIfNeeded();
     _scheduleRetry(records);
     if (pending > 0 && !_paused) {
       if (_connected) {
@@ -381,7 +453,9 @@ final class KalamSyncCoordinator {
   }
 
   Future<void> _ensureConnected() async {
-    if (_connectInProgress || _connected || _paused || _disposed) return;
+    if (_connectInProgress || _connected || _paused || _disposed) {
+      return;
+    }
     _connectInProgress = true;
     try {
       await transport.ensureConnected();
@@ -441,6 +515,10 @@ final class KalamSyncCoordinator {
 
   void _emit(KalamSyncState next) {
     if (_disposed) return;
+    if (next.phase == KalamSyncPhase.live &&
+        _consumers.values.any((active) => active.loadingResult)) {
+      next = next.copyWith(phase: KalamSyncPhase.catchingUp);
+    }
     // One healthy table or an outbox flush cannot certify another consumer
     // that has stopped on an error. Keep that error until its own retry
     // delivers successfully or the consumer is explicitly removed.
@@ -477,8 +555,28 @@ final class _ActiveConsumer {
   final KalamEventConsumer consumer;
   StreamSubscription<dynamic>? subscription;
   Future<void>? opening;
+  Future<void>? closing;
+
+  Future<void> detach() async {
+    generation++;
+    final current = subscription;
+    subscription = null;
+    if (current == null) {
+      await closing;
+      return;
+    }
+    final cancellation = current.cancel();
+    closing = cancellation;
+    try {
+      await cancellation;
+    } finally {
+      closing = null;
+    }
+  }
+
   int generation = 0;
   int cancelRecoveries = 0;
+  bool loadingResult = false;
   bool cancelled = false;
   Object? failure;
 

@@ -3,12 +3,14 @@ import 'dart:async';
 import 'package:kalam_link/kalam_link.dart';
 
 import '../models/kalam_change.dart';
+import '../sync/kalam_result_stage.dart';
 import 'kalam_remote_batch.dart';
 import 'kalam_remote_change.dart';
 import 'kalam_sync_transport.dart';
 
-/// Adapts the existing shared `kalam_link` socket to the sync engine.
-final class KalamLinkTransport implements KalamSyncTransport {
+/// Routes SQL result projections and event subscriptions through Kalam Link.
+final class KalamLinkTransport
+    implements KalamSyncTransport, KalamNetworkAwareTransport {
   KalamLinkTransport._({
     required String url,
     required AuthProvider authProvider,
@@ -138,6 +140,7 @@ final class KalamLinkTransport implements KalamSyncTransport {
     List<Object?>? params,
   }) async* {
     final client = await ensureClient();
+    final seenSeqs = <int>{};
     yield* client
         .liveEventsWithAck(
           sql,
@@ -148,7 +151,83 @@ final class KalamLinkTransport implements KalamSyncTransport {
         )
         .map((delivery) {
           _emitConnection(KalamTransportConnection.connected);
-          return decodeDelivery(delivery);
+          final batch = decodeDelivery(delivery);
+          final changes = omitRepeatedSeqs(batch.changes, seenSeqs);
+          if (identical(changes, batch.changes)) return batch;
+          // An empty page, or a page whose watermark row was the repeat,
+          // cannot be rewritten. The applier rejects a checkpoint that is
+          // not the last row. The caller skips a version it already applied.
+          if (changes.isEmpty || batch.checkpoint != changes.last.seq) {
+            return batch;
+          }
+          return KalamRemoteBatch(
+            changes: changes,
+            checkpoint: batch.checkpoint,
+            acknowledge: batch.acknowledge,
+            snapshotComplete: batch.snapshotComplete,
+            replayComplete: batch.replayComplete,
+          );
+        });
+  }
+
+  /// A version identifies one change. Resume can redeliver the cursor row.
+  static List<KalamRemoteChange> omitRepeatedSeqs(
+    List<KalamRemoteChange> changes,
+    Set<int> seenSeqs,
+  ) {
+    if (changes.isEmpty) return changes;
+    List<KalamRemoteChange>? kept;
+    for (var index = 0; index < changes.length; index++) {
+      final change = changes[index];
+      if (seenSeqs.add(change.seq.value)) {
+        kept?.add(change);
+        continue;
+      }
+      kept ??= changes.sublist(0, index);
+    }
+    return kept ?? changes;
+  }
+
+  Stream<KalamRemoteBatch> sync(
+    KalamResultStage stage, {
+    int? batchSize,
+  }) async* {
+    final client = await ensureClient();
+    final consumer = stage.consumer;
+    String? liveToken;
+    yield* client
+        .sync(
+          consumer.sql,
+          subscriptionId: consumer.id,
+          checkpoint: stage.saved?.result,
+          batchSize: batchSize ?? 1000,
+          params: consumer.params,
+        )
+        .map((event) {
+          if (event.checkpoint != null) liveToken = event.checkpoint!.token;
+          if (event.mode != null) {
+            return KalamRemoteBatch(
+              changes: const [],
+              checkpoint: null,
+              result: (page: event, stage: stage),
+              snapshotComplete: event.checkpoint != null,
+              acknowledge: () async {
+                if (event.checkpoint != null) {
+                  _emitConnection(KalamTransportConnection.connected);
+                }
+              },
+            );
+          }
+          final kind = KalamChangeKind.values.byName(event.changeType!);
+          final changes = [
+            for (final row in event.rows) KalamResultStage.decode(row, kind),
+          ]..sort((a, b) => a.seq.compareTo(b.seq));
+          return KalamRemoteBatch(
+            changes: changes,
+            checkpoint: changes.lastOrNull?.seq,
+            syncToken: liveToken,
+            acknowledge: () async {},
+          );
         });
   }
 
@@ -176,6 +255,12 @@ final class KalamLinkTransport implements KalamSyncTransport {
     if (await client.isConnected) {
       _emitConnection(KalamTransportConnection.connected);
     }
+  }
+
+  @override
+  Future<void> notifyNetworkChange(List<String>? interfaces) async {
+    final client = await ensureClient();
+    if (!_disposed) await client.notifyNetworkChange(interfaces);
   }
 
   @override

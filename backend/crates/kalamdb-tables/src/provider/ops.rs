@@ -20,7 +20,7 @@ pub struct PlannedInsertBatch<K, V> {
     pub applied: Vec<(K, Option<ChangeNotification>)>,
     pub entries: Vec<(K, V)>,
 }
-use kalamdb_rls::{AuthorizationCacheMetrics, BoundLiveAuthorization};
+use kalamdb_rls::{AuthorizationCacheMetrics, BoundAuthorization, BoundLiveAuthorization};
 
 use super::KalamTableProvider;
 use crate::{
@@ -43,6 +43,11 @@ fn not_shared() -> KalamDbError {
 }
 
 impl KalamTableProvider {
+    /// Keep new RLS binds outside the gap between planning and committing shared writes.
+    pub fn shared_commit_fence(&self) -> Option<kalamdb_rls::AuthorizationMutationGuard> {
+        self.as_shared().map(|provider| provider.authorization.begin_commit())
+    }
+
     pub fn user(core: Arc<TableProviderCore>, store: Arc<UserTableIndexedStore>) -> Self {
         Self::from_user(UserTableProvider::new(core, store))
     }
@@ -69,6 +74,18 @@ impl KalamTableProvider {
 
     pub fn shared_store(&self) -> Option<Arc<SharedTableIndexedStore>> {
         self.as_shared().map(SharedTableProvider::store)
+    }
+
+    pub async fn sync_version_bound(
+        &self,
+        actor: &UserId,
+        window: Option<(Option<VersionId>, usize)>,
+    ) -> Result<Option<VersionId>, KalamDbError> {
+        if let Some(user) = self.as_user() {
+            user.sync_version_bound(actor, window).await
+        } else {
+            self.as_shared().ok_or_else(not_shared)?.sync_version_bound(actor, window).await
+        }
     }
 
     pub fn is_auto_increment_pk(&self) -> bool {
@@ -487,6 +504,20 @@ impl KalamTableProvider {
         self.as_shared().ok_or_else(not_shared)?.row_by_pk_value(pk_value).await
     }
 
+    /// Bind once for a statement that needs to check multiple row images.
+    pub async fn bind_shared_authorization(
+        &self,
+        user_id: &UserId,
+        role: Role,
+        command: PolicyCommand,
+        check: bool,
+        snapshot: Option<VersionId>,
+    ) -> Result<BoundAuthorization, KalamDbError> {
+        let shared = self.as_shared().ok_or_else(not_shared)?;
+        let policies = shared.bind_policies(user_id, role, command, check)?;
+        shared.bind_authorization(&policies, snapshot).await
+    }
+
     pub async fn check_shared_rows_authorized(
         &self,
         user_id: &UserId,
@@ -565,6 +596,17 @@ impl KalamTableProvider {
             snapshot_commit_seq,
         )
         .await
+    }
+
+    pub async fn can_reclaim_shared_archive(
+        &self,
+        expected_rows: u64,
+        expected_files: usize,
+    ) -> Result<bool, KalamDbError> {
+        self.as_shared()
+            .ok_or_else(not_shared)?
+            .can_reclaim_archive(expected_rows, expected_files)
+            .await
     }
 
     pub async fn shared_has_live_row(&self) -> Result<bool, KalamDbError> {

@@ -154,7 +154,8 @@ pub fn build_table_definition(
     let (storage_id, _storage_type) = resolve_storage_info(&app_context, stmt.storage_id.as_ref())?;
 
     // Build columns from Arrow schema
-    let columns: Vec<ColumnDefinition> = stmt
+    let key_names = stmt.primary_key_columns();
+    let mut columns: Vec<ColumnDefinition> = stmt
         .schema
         .fields()
         .iter()
@@ -175,8 +176,7 @@ pub fn build_table_definition(
                     KalamDataType::from_arrow_type(field.data_type()).unwrap_or(KalamDataType::Text)
                 });
 
-            let is_pk =
-                stmt.primary_key_column.as_ref().map(|pk| pk == field.name()).unwrap_or(false);
+            let is_pk = key_names.contains(&field.name().as_str());
 
             let default_val =
                 stmt.column_defaults.get(field.name()).cloned().unwrap_or(ColumnDefault::None);
@@ -205,6 +205,35 @@ pub fn build_table_definition(
             Ok(column)
         })
         .collect::<Result<Vec<_>, KalamDbError>>()?;
+
+    if key_names.len() > 1 {
+        // Assign only the key slots in constraint order. SQL column positions
+        // remain unchanged, and the catalog needs no new wire format.
+        let ids: Vec<_> =
+            columns.iter().filter(|c| c.is_primary_key).map(|c| c.column_id).collect();
+        for (name, id) in key_names.iter().zip(ids) {
+            let column = columns.iter_mut().find(|c| c.column_name == *name).ok_or_else(|| {
+                KalamDbError::InvalidOperation(format!("Unknown key column '{name}'"))
+            })?;
+            if column.is_array()
+                || column.named_type_id().is_some()
+                || !matches!(
+                    column.data_type(),
+                    KalamDataType::Text
+                        | KalamDataType::Uuid
+                        | KalamDataType::SmallInt
+                        | KalamDataType::Int
+                        | KalamDataType::BigInt
+                        | KalamDataType::Boolean
+                )
+            {
+                return Err(KalamDbError::InvalidOperation(format!(
+                    "Unsupported composite PRIMARY KEY type for '{name}'"
+                )));
+            }
+            column.column_id = id;
+        }
+    }
 
     for column in &columns {
         validate_column_default(&app_context, &column.default_value)?;
@@ -263,8 +292,7 @@ pub fn build_table_definition(
     // Inject system columns (_version, _deleted)
     let sys_cols = app_context.system_columns_service();
     sys_cols.add_system_columns(&mut table_def)?;
-    // PostgreSQL tables may omit a primary key. Storage still addresses each
-    // row by a stable id, so synthesize one the client catalogs do not show.
+    // Keyless and composite tables both need a single hidden storage identity.
     assign_stable_row_id(&mut table_def);
 
     log::debug!(
@@ -282,7 +310,8 @@ fn assign_stable_row_id(table_def: &mut TableDefinition) {
     if !matches!(table_def.table_type, TableType::User | TableType::Shared) {
         return;
     }
-    if table_def.columns.iter().any(|column| column.is_primary_key) {
+    let key_count = table_def.columns.iter().filter(|column| column.is_primary_key).count();
+    if key_count == 1 {
         return;
     }
     let column_id = table_def.next_column_id;
@@ -291,11 +320,19 @@ fn assign_stable_row_id(table_def: &mut TableDefinition) {
         column_id,
         SystemColumnNames::ROW_ID,
         ordinal,
-        KalamDataType::BigInt,
+        if key_count == 0 {
+            KalamDataType::BigInt
+        } else {
+            KalamDataType::Text
+        },
         false,
-        true,
+        key_count == 0,
         false,
-        ColumnDefault::function("snowflake_id", Vec::new()),
+        if key_count == 0 {
+            ColumnDefault::function("snowflake_id", Vec::new())
+        } else {
+            ColumnDefault::None
+        },
         None,
     ));
     table_def.next_column_id = column_id + 1;
