@@ -5,6 +5,7 @@
 //! limited for now; most statements return a structured error until
 //! handler implementations are in place.
 
+mod column_default;
 pub mod default_ordering;
 pub mod handler_adapter;
 pub mod handler_registry;
@@ -13,6 +14,7 @@ pub mod parameter_binding;
 mod point_read_session_cache_key;
 mod prepared_execution_statement;
 
+pub use column_default::ColumnDefaultEvaluator;
 pub use prepared_execution_statement::PreparedExecutionStatement;
 pub mod request_transaction_state;
 mod sql_executor;

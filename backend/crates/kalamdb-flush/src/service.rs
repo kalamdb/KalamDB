@@ -22,7 +22,9 @@ use std::{
 };
 
 use dashmap::{DashMap, DashSet};
-use kalamdb_commons::{ids::SeqId, ManifestId, TableId, UserId};
+use kalamdb_commons::{
+    ids::SeqId, next_storage_key_bytes, ManifestId, StorageKey, TableId, UserId,
+};
 use kalamdb_configs::ManifestCacheSettings;
 use kalamdb_filestore::{FilestoreError, StorageCached, StorageRegistry};
 use kalamdb_store::{StorageBackend, StorageError};
@@ -1049,23 +1051,31 @@ impl ManifestService {
             table_id,
             prefix.len()
         );
-        // Use scan_keys_with_raw_prefix to only fetch keys (no value deserialization)
-        let keys: Vec<ManifestId> = self.provider.scan_manifest_ids_with_raw_prefix(
-            &prefix,
-            None,
-            MAX_MANIFEST_SCAN_LIMIT,
-        )?;
-
+        // Use scan_keys_with_raw_prefix to only fetch keys (no value deserialization).
+        // Read page by page, so callers see every user however many manifests the table has.
         let mut user_ids = HashSet::new();
-
-        for manifest_id in keys {
-            log::debug!(
-                "[MANIFEST_CACHE_DEBUG] get_manifest_user_ids: found manifest_id={}",
-                manifest_id.as_str()
-            );
-            if let Some(user_id) = manifest_id.user_id() {
-                user_ids.insert(user_id.clone());
+        let mut start: Option<Vec<u8>> = None;
+        loop {
+            let keys: Vec<ManifestId> = self.provider.scan_manifest_ids_with_raw_prefix(
+                &prefix,
+                start.as_deref(),
+                MAX_MANIFEST_SCAN_LIMIT,
+            )?;
+            let last_page = keys.len() < MAX_MANIFEST_SCAN_LIMIT;
+            let next = keys.last().map(|key| next_storage_key_bytes(&key.storage_key()));
+            for manifest_id in keys {
+                log::debug!(
+                    "[MANIFEST_CACHE_DEBUG] get_manifest_user_ids: found manifest_id={}",
+                    manifest_id.as_str()
+                );
+                if let Some(user_id) = manifest_id.user_id() {
+                    user_ids.insert(user_id.clone());
+                }
             }
+            if last_page {
+                break;
+            }
+            start = next;
         }
 
         log::debug!(
