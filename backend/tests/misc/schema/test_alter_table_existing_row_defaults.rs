@@ -90,7 +90,12 @@ async fn volatile_defaults_are_evaluated_for_each_row() {
             assert_eq!(first.keys().copied().collect::<Vec<_>>(), [1, 2, 3, 4], "{definition}");
             assert!(first.values().all(|value| !value.is_null()), "{definition}: {first:?}");
             let distinct: HashSet<_> = first.values().map(ToString::to_string).collect();
-            assert_eq!(distinct.len(), 4, "{definition}: {first:?}");
+            if column == "r" || column == "d" {
+                // Two random draws can be equal; one value reused for every row cannot pass.
+                assert!(distinct.len() > 1, "{definition}: {first:?}");
+            } else {
+                assert_eq!(distinct.len(), 4, "{definition}: {first:?}");
+            }
 
             // The value is stored, so later reads and flushes return the same one.
             assert_eq!(values(&server, &table, table_type, column).await, first);
@@ -120,16 +125,16 @@ async fn volatile_defaults_reach_flushed_rows_of_every_user() {
     flush(&server, &ns, "many_users", "USER").await;
     run(
         &server,
-        &format!("ALTER TABLE {table} ADD COLUMN r DOUBLE NOT NULL DEFAULT random()"),
+        &format!("ALTER TABLE {table} ADD COLUMN u TEXT NOT NULL DEFAULT ULID()"),
     )
     .await;
 
     let mut seen = HashSet::new();
     for user in users {
-        let resp = server.execute_sql_as_user(&format!("SELECT r FROM {table}"), user).await;
+        let resp = server.execute_sql_as_user(&format!("SELECT u FROM {table}"), user).await;
         let rows = resp.rows_as_maps();
         assert_eq!(rows.len(), 1, "{user}");
-        let value = rows[0].get("r").unwrap();
+        let value = rows[0].get("u").unwrap();
         assert!(!value.is_null(), "{user}");
         seen.insert(value.to_string());
     }
@@ -216,7 +221,7 @@ async fn composite_key_rows_get_their_own_volatile_default() {
         let resp = server.execute_sql(&nulls).await;
         assert_eq!(resp.status, ResponseStatus::Error, "{nulls}");
 
-        let add = format!("ALTER TABLE {table} ADD COLUMN r DOUBLE NOT NULL DEFAULT random()");
+        let add = format!("ALTER TABLE {table} ADD COLUMN r TEXT NOT NULL DEFAULT ULID()");
         run(&server, &add).await;
         let first = values(&server, &table, table_type, "r").await;
         assert_eq!(first.keys().copied().collect::<Vec<_>>(), [1, 2, 3, 4]);
@@ -228,5 +233,39 @@ async fn composite_key_rows_get_their_own_volatile_default() {
         let update = format!("UPDATE {table} SET body = 'new' WHERE tenant = 't' AND id = 1");
         write(&server, table_type, &update).await;
         assert_eq!(values(&server, &table, table_type, "r").await, first);
+    }
+}
+
+#[actix_web::test]
+async fn one_statement_adds_several_volatile_not_null_columns() {
+    let (server, ns) = setup("alter_several").await;
+    for table_type in TABLE_TYPES {
+        let table = populated(&server, &ns, "several", table_type).await;
+        run(
+            &server,
+            &format!(
+                "ALTER TABLE {table} ADD COLUMN a TEXT NOT NULL DEFAULT ULID(), ADD COLUMN b \
+                 TEXT NOT NULL DEFAULT ULID()"
+            ),
+        )
+        .await;
+        for column in ["a", "b"] {
+            let stored = values(&server, &table, table_type, column).await;
+            assert_eq!(stored.keys().copied().collect::<Vec<_>>(), [1, 2, 3, 4], "{column}");
+            assert!(stored.values().all(|value| !value.is_null()), "{column}: {stored:?}");
+        }
+
+        // A column skipped by IF NOT EXISTS keeps its values while the other clause applies.
+        let a = values(&server, &table, table_type, "a").await;
+        run(
+            &server,
+            &format!(
+                "ALTER TABLE {table} ADD COLUMN IF NOT EXISTS a TEXT DEFAULT ULID(), ADD COLUMN c \
+                 INT DEFAULT 3"
+            ),
+        )
+        .await;
+        assert_eq!(values(&server, &table, table_type, "a").await, a);
+        assert_eq!(int_values(&server, &table, table_type, "c").await, [Some(3); 4]);
     }
 }

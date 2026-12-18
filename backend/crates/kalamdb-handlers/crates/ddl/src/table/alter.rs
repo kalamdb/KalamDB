@@ -1,7 +1,7 @@
 //! Typed DDL handler for ALTER TABLE statements
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
 };
 
@@ -1073,13 +1073,20 @@ impl AlterTableHandler {
             });
             let created_scalar = creates_scalar_index(&statement.operation);
 
+            // A failed backfill publishes one more version to undo the statement.
+            if !added_values.is_empty() && table_def.schema_version >= u32::from(u16::MAX) {
+                return Err(KalamDbError::InvalidOperation(format!(
+                    "table '{}' has reached maximum schema version ({})",
+                    table_id.full_name(),
+                    u16::MAX
+                )));
+            }
+
             self.app_context
                 .applier()
                 .alter_table(table_id.clone(), table_def.clone())
                 .await
                 .map_err(|e| KalamDbError::ExecutionError(format!("ALTER TABLE failed: {}", e)))?;
-            let added_columns: Vec<String> =
-                added_values.iter().map(|values| values.column_name.clone()).collect();
             if let Err(error) = apply_added_column_values(
                 &self.app_context,
                 &table_id,
@@ -1088,21 +1095,26 @@ impl AlterTableHandler {
             )
             .await
             {
-                // The new definition is already published. Remove the columns whose values are
-                // incomplete, so a retry adds them again instead of finding them in place.
-                let rollback = without_added_columns(&table_def, &added_columns);
-                if let Err(rollback_error) =
-                    self.app_context.applier().alter_table(table_id.clone(), rollback.clone()).await
-                {
-                    log::error!(
-                        "❌ ALTER TABLE {}: could not remove incomplete columns {:?}: {}",
-                        table_id,
-                        added_columns,
-                        rollback_error
-                    );
-                    self.sync_implicit_row_type(&table_id, &table_def).await;
-                } else {
-                    self.sync_implicit_row_type(&table_id, &rollback).await;
+                // The new definition is already published. Undo the whole statement, so a retry
+                // runs it again instead of finding some of its clauses in place.
+                if let Some(prev_def) = &prev_table_def {
+                    let rollback = rollback_definition(prev_def, &table_def, &statement.operation);
+                    match self
+                        .app_context
+                        .applier()
+                        .alter_table(table_id.clone(), rollback.clone())
+                        .await
+                    {
+                        Ok(_) => self.sync_implicit_row_type(&table_id, &rollback).await,
+                        Err(rollback_error) => {
+                            log::error!(
+                                "❌ ALTER TABLE {}: could not undo the statement: {}",
+                                table_id,
+                                rollback_error
+                            );
+                            self.sync_implicit_row_type(&table_id, &table_def).await;
+                        },
+                    }
                 }
                 return Err(error);
             }
@@ -2103,8 +2115,11 @@ async fn apply_alter_data_migrations(
                 .map_err(|e| KalamDbError::ExecutionError(e.to_string()))?;
 
             let default_val = new_def.columns[col_idx].default_value.clone();
+            // A list or map value has no JSON form for `missing_default`, so it is stored on each
+            // row, like a volatile value.
+            let nested = new_field.data_type().is_nested();
             if let ColumnDefault::FunctionCall(call) = &default_val {
-                if is_default_call_volatile(app_context, call)? {
+                if nested || is_default_call_volatile(app_context, call)? {
                     return backfill_volatile_added_column(BackfillVolatileAddedColumnParams {
                         app_context,
                         context,
@@ -2144,6 +2159,22 @@ async fn apply_alter_data_migrations(
                     column_name,
                 )
                 .await?;
+                new_def.columns[col_idx].missing_default = None;
+                return Ok(Vec::new());
+            }
+            if nested
+                && matches!(default_val, ColumnDefault::None)
+                && value.as_ref().is_some_and(|value| !value.is_null())
+            {
+                // The domain default still applies to later inserts.
+                if table_has_live_rows(app_context, context, table_id, prev_def).await? {
+                    return Err(KalamDbError::InvalidOperation(format!(
+                        "column \"{column_name}\" of relation \"{}\": the domain default of an \
+                         array or map column cannot be stored on existing rows; give the column \
+                         a DEFAULT",
+                        table_id.full_name()
+                    )));
+                }
                 new_def.columns[col_idx].missing_default = None;
                 return Ok(Vec::new());
             }
@@ -2269,12 +2300,37 @@ async fn reject_nulls_in_existing_rows(
     prev_def: &TableDefinition,
     column_name: &str,
 ) -> Result<(), KalamDbError> {
-    if table_has_live_hot_rows(app_context, table_id, prev_def)?
-        || table_has_live_flushed_rows(app_context, context, table_id, prev_def).await?
-    {
+    if prev_def.table_type == TableType::Stream {
+        return Err(unchecked_stream_events(table_id, column_name));
+    }
+    if table_has_live_rows(app_context, context, table_id, prev_def).await? {
         return Err(null_in_existing_rows(table_id, column_name));
     }
     Ok(())
+}
+
+/// Events of a STREAM table are not read by DDL, so a NOT NULL column needs a constant default.
+fn unchecked_stream_events(table_id: &TableId, column_name: &str) -> KalamDbError {
+    KalamDbError::InvalidOperation(format!(
+        "column \"{column_name}\" of STREAM table \"{}\" is NOT NULL, so it needs a constant \
+         DEFAULT: existing events are not checked",
+        table_id.full_name()
+    ))
+}
+
+/// True when the table may have a visible row. A STREAM table is not read here, so it counts as
+/// populated.
+async fn table_has_live_rows(
+    app_context: &Arc<AppContext>,
+    context: &ExecutionContext,
+    table_id: &TableId,
+    table_def: &TableDefinition,
+) -> Result<bool, KalamDbError> {
+    if table_def.table_type == TableType::Stream {
+        return Ok(true);
+    }
+    Ok(table_has_live_hot_rows(app_context, table_id, table_def)?
+        || table_has_live_flushed_rows(app_context, context, table_id, table_def).await?)
 }
 
 fn is_default_call_volatile(
@@ -2477,10 +2533,11 @@ impl BackfillVolatileAddedColumnParams<'_> {
     }
 }
 
-/// Store the added column on existing rows.
+/// Store the added columns on existing rows.
 ///
-/// Each row gets a new version, as UPDATE does: Parquet segments are immutable, and the write goes
-/// through the Raft log, so every replica stores the same value. The log also keeps the new
+/// Each row gets one new version holding every added value, as UPDATE does: one field at a time
+/// would leave the other new NOT NULL fields empty. Parquet segments are immutable, and the write
+/// goes through the Raft log, so every replica stores the same value. The log also keeps the new
 /// versions above the existing ones.
 async fn apply_added_column_values(
     app_context: &Arc<AppContext>,
@@ -2488,19 +2545,32 @@ async fn apply_added_column_values(
     table_type: TableType,
     values: Vec<AddedColumnValues>,
 ) -> Result<(), KalamDbError> {
+    let mut column_names = Vec::new();
+    let mut scopes: HashMap<UserId, BTreeMap<String, BTreeMap<String, ScalarValue>>> =
+        HashMap::new();
     for scope in values {
-        for chunk in scope.updates.chunks(ADDED_COLUMN_BACKFILL_BATCH) {
+        if !column_names.contains(&scope.column_name) {
+            column_names.push(scope.column_name.clone());
+        }
+        let rows = scopes.entry(scope.user_id).or_default();
+        for (pk, value) in scope.updates {
+            rows.entry(pk).or_default().insert(scope.column_name.clone(), value);
+        }
+    }
+    for (user_id, rows) in scopes {
+        let rows: Vec<_> = rows.into_iter().collect();
+        for chunk in rows.chunks(ADDED_COLUMN_BACKFILL_BATCH) {
             let transaction_id = TransactionId::fresh();
             let mut staged = Vec::with_capacity(chunk.len());
-            for (pk, value) in chunk {
+            for (pk, fields) in chunk {
                 stage_field_update(
                     &mut staged,
                     transaction_id.clone(),
                     table_id,
                     table_type,
-                    scope.user_id.clone(),
+                    user_id.clone(),
                     pk.clone(),
-                    Row::new(BTreeMap::from([(scope.column_name.clone(), value.clone())])),
+                    Row::new(fields.clone()),
                 );
             }
             for (order, mutation) in staged.iter_mut().enumerate() {
@@ -2509,9 +2579,9 @@ async fn apply_added_column_values(
             app_context.applier().commit_transaction(transaction_id, staged).await.map_err(
                 |e| {
                     KalamDbError::ExecutionError(format!(
-                        "column '{}' could not be added to {}: its default was not stored on \
+                        "columns {} could not be added to {}: their defaults were not stored on \
                          every existing row: {e}",
-                        scope.column_name,
+                        column_names.join(", "),
                         table_id.full_name()
                     ))
                 },
@@ -2521,25 +2591,29 @@ async fn apply_added_column_values(
     Ok(())
 }
 
-/// The published definition without the added columns whose values were not all stored.
+/// The definition before the statement, published as the next version.
 ///
-/// The columns are removed as DROP COLUMN removes them. Their ids are not reused, so values that
-/// were stored stay unread, and a retry adds the columns again and fills every row.
-fn without_added_columns(table_def: &TableDefinition, column_names: &[String]) -> TableDefinition {
-    let mut rollback = table_def.clone();
-    let dropped: HashSet<u64> = rollback
-        .columns
-        .iter()
-        .filter(|c| column_names.contains(&c.column_name))
-        .map(|c| c.column_id)
-        .collect();
-    rollback.columns.retain(|c| !dropped.contains(&c.column_id));
-    for (i, c) in rollback.columns.iter_mut().enumerate() {
-        c.ordinal_position = (i + 1) as u32;
+/// The column id allocator stays where the statement left it, so ids that a partial backfill wrote
+/// are never given to another column. A modified column keeps its new definition, because its
+/// rows were already rewritten to the new type.
+fn rollback_definition(
+    prev_def: &TableDefinition,
+    published: &TableDefinition,
+    operation: &ColumnOperation,
+) -> TableDefinition {
+    let mut rollback = prev_def.clone();
+    rollback.schema_version = published.schema_version;
+    rollback.next_column_id = published.next_column_id;
+    for operation in alter_operations(operation) {
+        let ColumnOperation::Modify { column_name, .. } = operation else {
+            continue;
+        };
+        let new = published.columns.iter().find(|c| c.column_name == *column_name);
+        let old = rollback.columns.iter_mut().find(|c| c.column_name == *column_name);
+        if let (Some(new), Some(old)) = (new, old) {
+            *old = new.clone();
+        }
     }
-    rollback
-        .scalar_indexes
-        .retain(|index| !index.columns.iter().any(|id| dropped.contains(&id.as_u64())));
     rollback.increment_version();
     rollback
 }
@@ -2552,6 +2626,9 @@ fn without_added_columns(table_def: &TableDefinition, column_names: &[String]) -
 async fn backfill_volatile_added_column(
     params: BackfillVolatileAddedColumnParams<'_>,
 ) -> Result<Vec<AddedColumnValues>, KalamDbError> {
+    if params.prev_def.table_type == TableType::Stream && !params.new_field.is_nullable() {
+        return Err(unchecked_stream_events(params.table_id, params.col_name));
+    }
     let Some(pk_col) = params.prev_def.storage_key_column().map(|c| c.column_name.as_str()) else {
         return Ok(Vec::new());
     };

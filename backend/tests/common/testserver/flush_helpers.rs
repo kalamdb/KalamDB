@@ -83,12 +83,10 @@ pub async fn execute_flush_synchronously(
     let scope_hook = Arc::new(NoopFlushScopeHook);
     let table_id_arc = Arc::new(table_id.clone());
 
-    // Determine PK field name from schema
-    let pk_field = arrow_schema
-        .fields()
-        .iter()
-        .find(|f| !f.name().starts_with('_'))
-        .map(|f| f.name().clone())
+    // Rows are stored by the storage key: `_row_id` when the primary key is composite.
+    let pk_field = table_def
+        .storage_key_column()
+        .map(|column| column.column_name.clone())
         .unwrap_or_else(|| "id".to_string());
 
     // Construct a per-table UserTableIndexedStore directly (avoids reaching into provider
@@ -159,12 +157,10 @@ pub async fn execute_shared_flush_synchronously(
     let scan_batch_size = server.app_context.config().flush.flush_batch_size;
     let scope_hook = Arc::new(NoopFlushScopeHook);
 
-    // Determine PK field name
-    let pk_field = arrow_schema
-        .fields()
-        .iter()
-        .find(|f| !f.name().starts_with('_'))
-        .map(|f| f.name().clone())
+    // Rows are stored by the storage key: `_row_id` when the primary key is composite.
+    let pk_field = table_def
+        .storage_key_column()
+        .map(|column| column.column_name.clone())
         .unwrap_or_else(|| "id".to_string());
 
     let shared_table_store = Arc::new(kalamdb_tables::new_indexed_shared_table_store(
