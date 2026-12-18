@@ -48,6 +48,7 @@ class MessageActions {
                   contains('final class MessageActionsQueue'),
                   contains('Future<KalamActionRecord> send('),
                   contains('actionId: actionId ?? Kalam.id()'),
+                  contains('Queue.forDatabase(Kalam db) : this(db.outbox)'),
                 ),
               ),
         },

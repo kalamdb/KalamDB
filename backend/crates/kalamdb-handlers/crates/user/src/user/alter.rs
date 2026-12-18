@@ -5,7 +5,7 @@ use std::sync::Arc;
 use kalamdb_auth::security::password::{
     hash_password, validate_password_characters, validate_password_with_policy, PasswordPolicy,
 };
-use kalamdb_commons::UserId;
+use kalamdb_commons::{AuthType, UserId};
 use kalamdb_core::{
     app_context::AppContext,
     error::KalamDbError,
@@ -16,6 +16,7 @@ use kalamdb_core::{
 };
 use kalamdb_sql::ddl::{AlterUserStatement, UserModification};
 use kalamdb_system::Role;
+use kalamdb_system::{providers::users::models::OidcLink, AuthData};
 
 use crate::helpers::async_blocking::run_blocking;
 
@@ -54,6 +55,61 @@ impl TypedStatementHandler<AlterUserStatement> for AlterUserHandler {
         let mut updated = existing.clone();
 
         match statement.modification {
+            UserModification::SetOidc(ref payload) => {
+                let settings = &self.app_context.config().auth.oidc;
+                if !context.is_admin()
+                    || !settings.enabled
+                    || !settings.mapped_user_ids
+                    || settings.auto_provision
+                    || existing.auth_type != AuthType::Oidc
+                    || existing.role != Role::User
+                    || existing.deleted_at.is_some()
+                    || existing.user_id.is_admin()
+                {
+                    return Err(KalamDbError::Unauthorized(
+                        "Only administrators can bind mapped ordinary users".into(),
+                    ));
+                }
+                let invalid = || {
+                    KalamDbError::InvalidOperation(
+                        "Expected a positive revision and nonempty configured OIDC links".into(),
+                    )
+                };
+                let mut input: serde_json::Value =
+                    serde_json::from_str(payload).map_err(|_| invalid())?;
+                let revision = input["revision"].as_u64().filter(|n| *n > 0).ok_or_else(invalid)?;
+                if input.as_object().map(|obj| obj.len()) != Some(2) {
+                    return Err(invalid());
+                }
+                let links: Vec<OidcLink> =
+                    serde_json::from_value(input["links"].take()).map_err(|_| invalid())?;
+                if links.iter().any(|link| {
+                    link.subject.trim().is_empty()
+                        || (settings.issuer_str() != Some(link.issuer.as_str())
+                            && !settings.additional_issuers.contains_key(&link.issuer))
+                }) {
+                    return Err(invalid());
+                }
+                let mut links = links.into_iter();
+                let first = links.next().ok_or_else(invalid)?;
+                let mut data = AuthData::new(first.issuer, first.subject);
+                data.links = links.collect();
+                data.binding_revision = revision;
+                let previous = existing.auth_data.as_ref().ok_or_else(invalid)?;
+                if previous.binding_revision == revision
+                    && previous.identities().eq(data.identities())
+                {
+                    return Ok(ExecutionResult::Success {
+                        message: "OIDC binding already applied".into(),
+                    });
+                }
+                if previous.binding_revision >= revision {
+                    return Err(KalamDbError::InvalidOperation(
+                        "Stale OIDC binding revision".into(),
+                    ));
+                }
+                updated.auth_data = Some(data);
+            },
             UserModification::SetPassword(ref new_pw) => {
                 // Self-service allowed: user modifying own password
                 let is_self = context.user_id().as_str() == updated.user_id.as_str();

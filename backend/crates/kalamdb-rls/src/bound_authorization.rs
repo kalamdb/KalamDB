@@ -81,7 +81,8 @@ impl BoundAuthorization {
         let mut keys = HashSet::new();
         for policy in self.policies.policies() {
             match &policy.program {
-                PolicyProgram::AuthorizationRelation(relation) => {
+                PolicyProgram::AuthorizationRelation(relation)
+                | PolicyProgram::BoundedMembership { relation, .. } => {
                     let [protected_column_id] = relation.protected_keys.as_slice() else {
                         return Err(
                             "live RLS membership routing requires one protected key".to_string()

@@ -79,6 +79,10 @@ pub fn scaffold_typescript_package_version(package_name: &str) -> &'static str {
 }
 
 pub fn scaffold_dart_package_version(package_name: &str) -> &'static str {
+    // Generated kalamSchema.open requires the matching Sync runtime.
+    if package_name == "kalam_sync" {
+        return dart_package_version(package_name).unwrap_or(CLI_VERSION);
+    }
     manifest()
         .packages
         .dart
@@ -130,6 +134,6 @@ mod tests {
             scaffold_package_version(client)
         );
         let sync = &manifest().packages.dart["kalam_sync"];
-        assert_eq!(scaffold_dart_package_version("kalam_sync"), scaffold_package_version(sync));
+        assert_eq!(scaffold_dart_package_version("kalam_sync"), sync.version);
     }
 }

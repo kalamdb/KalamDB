@@ -1,10 +1,17 @@
 name: kalam_sync
-description: Offline-first Flutter database with SQLite/Drift cache, realtime KalamDB sync, optimistic writes, and durable offline actions.
-version: 0.9.1
+description: Offline-first Flutter database with SQLite and Drift, realtime KalamDB sync, optimistic writes and a durable outbox for SQL and REST actions.
+version: 0.9.2+2
 homepage: https://kalamdb.org
 repository: https://github.com/kalamdb/KalamDB
 issue_tracker: https://github.com/kalamdb/KalamDB/issues
 documentation: https://kalamdb.org/docs/dart-sdk/sync
+screenshots:
+  - description: Maya’s iPhone shows a scheduled message after restarting offline.
+    path: doc/flutter-messenger/iphone-offline.png
+  - description: Sam’s Android phone shows the same message after reconnecting.
+    path: doc/flutter-messenger/android-online.png
+  - description: Maya sees Sam’s live typing indicator on her iPhone.
+    path: doc/flutter-messenger/typing.png
 topics:
   - offline-first
   - local-first
@@ -23,7 +30,7 @@ dependencies:
   drift_flutter: ">=0.2.8 <0.4.0"
   flutter:
     sdk: flutter
-  kalam_link: ">=0.9.0 <0.10.0"
+  kalam_link: ">=0.9.2+2 <0.10.0"
 
 dev_dependencies:
   build_runner: 2.15.1

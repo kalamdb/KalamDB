@@ -330,14 +330,14 @@ impl LiveQueryManager {
         // Compile row-local filter from WHERE clause once for live change fanout.
         let where_clause = parsed_query.where_clause;
         let filter_expr = Self::compile_subscription_filter(where_clause.as_deref(), &user_id)?;
-        let (authorization, live_route) = if table_def.table_type
-            == kalamdb_commons::TableType::Shared
-            && !matches!(user_role, Role::Dba | Role::System)
+        let (authorization, live_route) = if matches!(
+            table_def.table_type,
+            TableType::Shared | TableType::User | TableType::Stream
+        ) && !matches!(user_role, Role::Dba | Role::System)
         {
             let binder = self.authorization_binder.get().ok_or_else(|| {
                 LiveError::PermissionDenied(
-                    "Shared-table live RLS binder is unavailable; subscription fails closed"
-                        .to_string(),
+                    "Live RLS binder is unavailable; subscription fails closed".to_string(),
                 )
             })?;
             let (authorization, live_route) = binder.bind(&table_id, &user_id, user_role).await?;

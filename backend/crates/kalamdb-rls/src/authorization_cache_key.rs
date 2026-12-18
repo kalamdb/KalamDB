@@ -5,6 +5,8 @@ use kalamdb_commons::{PolicyId, TableId, UserId};
 pub struct AuthorizationCacheKey {
     pub policy_id: PolicyId,
     pub policy_generation: u64,
+    /// USING and WITH CHECK may have different membership bounds.
+    pub check: bool,
     pub principal_id: UserId,
     pub relation_table: TableId,
     pub relation_generation: u64,

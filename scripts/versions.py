@@ -201,7 +201,7 @@ def compatible_core_track(core_version: str) -> str:
 
 
 def numeric_version(version: str) -> tuple[int, int, int]:
-    core = version.split("-", 1)[0]
+    core = version.split("-", 1)[0].split("+", 1)[0]
     parts = core.split(".")
     if len(parts) != 3 or any(not part.isdigit() for part in parts):
         raise VersionError(f"Unsupported version format: {version}")
@@ -438,7 +438,10 @@ def build_versions_manifest(existing: dict[str, Any] | None) -> dict[str, Any]:
         )
     )
     cli_npm_package = get_package_json(CLI_NPM_PACKAGE)
-    if cli_npm_package.get("version") != core_version:
+    if (
+        version_stability(core_version) == "stable"
+        and cli_npm_package.get("version") != core_version
+    ):
         raise VersionError(
             "link/sdks/typescript/cli/package.json must use the same version as the workspace root"
         )

@@ -159,6 +159,9 @@ pub(super) async fn write_project_scaffold(
                     }
                 }
             },
+            Err(error) if typescript_template.is_some_and(|t| t.language == "mixed") => {
+                return Err(error)
+            },
             Err(error) => {
                 output.detail(format!("skipped schema generation during init: {error}"));
             },

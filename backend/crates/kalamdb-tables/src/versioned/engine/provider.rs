@@ -14,6 +14,7 @@ use kalamdb_vector::VectorHotOp;
 use crate::{
     error::KalamDbError,
     manifest::manifest_helpers::ensure_manifest_ready,
+    shared_tables::shared_table_authorization::TableAuthorization,
     utils::{
         base::{self, BaseTableProvider, TableProviderCore},
         row_utils::ScanRow,
@@ -30,7 +31,7 @@ pub(crate) struct VersionedTable<S: TableScope> {
     pub(super) pk_index: VersionedPkIndex,
     pub(super) vector_columns: Vec<(String, u32)>,
     vector_stores: HashMap<String, Arc<IndexedEntityStore<S::VectorOpId, VectorHotOp>>>,
-    pub(crate) authorization: S::Auth,
+    pub(crate) authorization: TableAuthorization,
 }
 
 pub(crate) type UserTableProvider = VersionedTable<UserScope>;
@@ -93,7 +94,7 @@ where
             pk_index,
             vector_columns,
             vector_stores,
-            authorization: S::new_auth(),
+            authorization: TableAuthorization::new(),
         }
     }
 

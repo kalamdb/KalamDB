@@ -1,4 +1,4 @@
-//! Shared-table RLS orchestration: policy binding, membership loading, and scan authorization.
+//! Table RLS orchestration: policy binding, membership loading, and scan authorization.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -15,8 +15,9 @@ use datafusion::{
 };
 use kalamdb_commons::{
     ids::{SharedTableRowId, VersionId},
+    models::row_level_security::MembershipLowerBound,
     models::{rows::Row, schemas::ColumnDefinition, UserId},
-    AuthorizationRelation, PolicyCommand, PolicyProgram, Role, TableId,
+    AuthorizationRelation, PolicyCommand, Role, TableId, TableType,
 };
 use kalamdb_rls::{
     extract_authorization_constraint, AuthorizationCache, AuthorizationCacheMetrics,
@@ -39,14 +40,14 @@ use crate::{
 };
 
 #[derive(Clone)]
-pub(crate) struct SharedTableAuthorization {
+pub(crate) struct TableAuthorization {
     cache: Arc<AuthorizationCache>,
     live: Arc<LiveMemberships>,
     data_generation: Arc<AtomicU64>,
     active_mutations: Arc<AtomicU64>,
 }
 
-impl SharedTableAuthorization {
+impl TableAuthorization {
     pub fn new() -> Self {
         Self {
             live: Arc::default(),
@@ -106,8 +107,18 @@ impl SharedTableAuthorization {
             return Ok(BoundTablePolicies::admin_bypass(user_id.clone()));
         }
 
+        // SHARED is always protected. For partitioned tables the first
+        // policy adds default-deny inside the existing owner boundary.
+        let unconfigured = || match core.table_type() {
+            TableType::User | TableType::Stream => {
+                BoundTablePolicies::admin_bypass(user_id.clone())
+            },
+            TableType::Shared | TableType::System => {
+                BoundTablePolicies::default_deny(user_id.clone())
+            },
+        };
         let Some(provider) = core.services.table_policies.as_ref() else {
-            return Ok(BoundTablePolicies::default_deny(user_id.clone()));
+            return Ok(unconfigured());
         };
 
         let compiled = provider
@@ -121,7 +132,7 @@ impl SharedTableAuthorization {
             })?;
 
         if compiled.policies.is_empty() {
-            return Ok(BoundTablePolicies::default_deny(user_id.clone()));
+            return Ok(unconfigured());
         }
 
         Ok(if check {
@@ -138,7 +149,7 @@ impl SharedTableAuthorization {
 
     pub async fn bind_authorization(
         &self,
-        host: &SharedTableProvider,
+        host: &TableProviderCore,
         policies: &BoundTablePolicies,
         snapshot_commit_seq: Option<VersionId>,
     ) -> Result<BoundAuthorization, KalamDbError> {
@@ -147,7 +158,7 @@ impl SharedTableAuthorization {
 
     async fn bind_scoped(
         &self,
-        host: &SharedTableProvider,
+        host: &TableProviderCore,
         policies: &BoundTablePolicies,
         snapshot_commit_seq: Option<VersionId>,
         live: bool,
@@ -156,7 +167,7 @@ impl SharedTableAuthorization {
         let mut sets = HashMap::new();
         let mut dependencies = HashMap::new();
         for policy in policies.policies() {
-            let PolicyProgram::AuthorizationRelation(relation) = &policy.program else {
+            let Some(relation) = policy.program.relation() else {
                 continue;
             };
             let relation_provider = resolve_relation_provider(host, &relation.relation_table)?;
@@ -215,6 +226,7 @@ impl SharedTableAuthorization {
                     &relation_provider,
                     relation_provider.core.table_def(),
                     relation,
+                    policy.program.lower_bound(),
                     policies.principal(),
                     snapshot_commit_seq,
                 )
@@ -239,7 +251,7 @@ impl SharedTableAuthorization {
             ));
         }
         Ok(BoundAuthorization::new(
-            Arc::clone(host.core.table_def()),
+            Arc::clone(host.table_def()),
             policies.clone(),
             sets,
             if live { leases } else { dependencies },
@@ -251,6 +263,7 @@ impl SharedTableAuthorization {
         relation_provider: &SharedTableProvider,
         relation_table: &kalamdb_commons::schemas::TableDefinition,
         relation: &AuthorizationRelation,
+        bound: Option<MembershipLowerBound>,
         principal: &UserId,
         snapshot_commit_seq: Option<VersionId>,
     ) -> Result<AuthorizationSet, KalamDbError> {
@@ -259,24 +272,13 @@ impl SharedTableAuthorization {
 
         let mut required_column_ids = relation.relation_keys.clone();
         required_column_ids.push(relation.principal_column);
+        required_column_ids.extend(bound.map(|limit| limit.relation_column));
         required_column_ids
             .extend(relation.static_predicates.iter().map(|predicate| predicate.column_id));
-        required_column_ids.sort_unstable();
-        required_column_ids.dedup();
-        let mut cold_columns = required_column_ids
-            .into_iter()
-            .filter_map(|column_id| {
-                relation_table
-                    .columns
-                    .iter()
-                    .find(|column| column.column_id == column_id)
-                    .map(|column| column.column_name.clone())
-            })
-            .collect::<Vec<_>>();
-        let primary_key = relation_provider.primary_key_field_name().to_string();
-        if !cold_columns.iter().any(|column| column == &primary_key) {
-            cold_columns.push(primary_key);
-        }
+        // Resolve current membership versions and tombstones even on a projected Parquet scan.
+        let mut cold_columns =
+            base::compute_metadata_only_cold_columns(relation_provider.primary_key_field_name());
+        push_missing_column_names(&mut cold_columns, &relation_table.columns, &required_column_ids);
         let relation_rows = relation_provider
             .scan_with_version_resolution_to_kvs_async(
                 base::system_user_id(),
@@ -313,15 +315,17 @@ impl SharedTableAuthorization {
                     winners.push(winner.fields);
                 }
             }
-            return Ok(AuthorizationSet::from_relation_rows(
+            return Ok(AuthorizationSet::from_memberships(
                 relation.clone(),
+                bound,
                 relation_table,
                 principal,
                 winners.iter(),
             ));
         }
-        Ok(AuthorizationSet::from_relation_rows(
+        Ok(AuthorizationSet::from_memberships(
             relation.clone(),
+            bound,
             relation_table,
             principal,
             relation_rows.iter().map(|(_, row)| &row.fields),
@@ -330,7 +334,7 @@ impl SharedTableAuthorization {
 
     pub async fn ensure_rows_authorized(
         &self,
-        host: &SharedTableProvider,
+        host: &TableProviderCore,
         policies: &BoundTablePolicies,
         rows: &[Row],
         snapshot_commit_seq: Option<VersionId>,
@@ -349,14 +353,14 @@ impl SharedTableAuthorization {
             Err(DataFusionError::Plan(format!(
                 "row-level security {} policy denied row on {}",
                 operation,
-                host.core.table_id()
+                host.table_id()
             )))
         }
     }
 
     pub async fn check_rows_authorized(
         &self,
-        host: &SharedTableProvider,
+        host: &TableProviderCore,
         user_id: &UserId,
         role: Role,
         command: PolicyCommand,
@@ -364,7 +368,7 @@ impl SharedTableAuthorization {
         rows: &[Row],
         snapshot_commit_seq: Option<VersionId>,
     ) -> Result<(), KalamDbError> {
-        let policies = self.bind_policies(host.core.as_ref(), user_id, role, command, check)?;
+        let policies = self.bind_policies(host, user_id, role, command, check)?;
         self.ensure_rows_authorized(
             host,
             &policies,
@@ -378,25 +382,23 @@ impl SharedTableAuthorization {
 
     pub async fn bind_live_authorization(
         &self,
-        host: &SharedTableProvider,
+        host: &TableProviderCore,
         user_id: &UserId,
         role: Role,
     ) -> Result<BoundLiveAuthorization, KalamDbError> {
         let policy_guard = host
-            .core
             .services
             .table_policies
             .as_ref()
             .map(|provider| {
                 AuthorizationPolicyGuard::capture(
-                    host.core.table_id().clone(),
+                    host.table_id().clone(),
                     Arc::new(TablePoliciesEpoch(Arc::clone(provider))),
                 )
             })
             .transpose()
             .map_err(KalamDbError::InvalidOperation)?;
-        let policies =
-            self.bind_policies(host.core.as_ref(), user_id, role, PolicyCommand::Select, false)?;
+        let policies = self.bind_policies(host, user_id, role, PolicyCommand::Select, false)?;
         let authorization = self.bind_scoped(host, &policies, None, true).await?;
         if policy_guard.as_ref().is_some_and(|guard| !guard.is_current()) {
             return Err(KalamDbError::InvalidOperation(
@@ -406,24 +408,9 @@ impl SharedTableAuthorization {
         Ok(BoundLiveAuthorization::new(authorization, policy_guard))
     }
 
-    pub fn authorization_cold_columns(
-        &self,
-        host: &SharedTableProvider,
-        scan_context: &SharedScanContext,
-        cold_columns: Option<&[String]>,
-    ) -> Option<Vec<String>> {
-        let mut columns = cold_columns?.to_vec();
-        push_missing_column_names(
-            &mut columns,
-            &host.core.table_def().columns,
-            &scan_context.policies.required_column_ids(),
-        );
-        Some(columns)
-    }
-
     pub fn authorization_plan_details(
         &self,
-        host: &SharedTableProvider,
+        host: &TableProviderCore,
         scan_context: &SharedScanContext,
         filter: Option<&Expr>,
     ) -> Option<String> {
@@ -444,11 +431,7 @@ impl SharedTableAuthorization {
                 .protected_keys
                 .first()
                 .and_then(|column_id| {
-                    host.core
-                        .table_def()
-                        .columns
-                        .iter()
-                        .find(|column| column.column_id == *column_id)
+                    host.table_def().columns.iter().find(|column| column.column_id == *column_id)
                 })
                 .and_then(|column| extract_authorization_constraint(filter, &column.column_name));
             let cache_hit = resolve_relation_provider(host, &relation.relation_table)
@@ -486,7 +469,7 @@ impl SharedTableAuthorization {
 
     pub async fn pre_authorize_scan(
         &self,
-        host: &SharedTableProvider,
+        host: &TableProviderCore,
         scan_context: &SharedScanContext,
         filter: Option<&Expr>,
     ) -> Result<bool, KalamDbError> {
@@ -503,7 +486,6 @@ impl SharedTableAuthorization {
             return Ok(true);
         };
         let Some(protected_column) = host
-            .core
             .table_def()
             .columns
             .iter()
@@ -541,6 +523,7 @@ impl SharedTableAuthorization {
                     &relation_provider,
                     relation_provider.core.table_def(),
                     relation,
+                    policy.program.lower_bound(),
                     scan_context.policies.principal(),
                     scan_context.snapshot_commit_seq,
                 )
@@ -570,7 +553,7 @@ impl SharedTableAuthorization {
 
     pub async fn authorize_resolved_rows(
         &self,
-        host: &SharedTableProvider,
+        host: &TableProviderCore,
         scan_context: &SharedScanContext,
         rows: Vec<(SharedTableRowId, SharedTableRow)>,
     ) -> Result<Vec<(SharedTableRowId, SharedTableRow)>, KalamDbError> {
@@ -608,19 +591,18 @@ pub(crate) fn push_missing_column_names(
 }
 
 pub(crate) fn resolve_relation_provider(
-    host: &SharedTableProvider,
+    host: &TableProviderCore,
     relation_table: &TableId,
 ) -> Result<SharedTableProvider, KalamDbError> {
-    let provider = host
-        .core
-        .services
-        .schema_registry
-        .get_table_provider(relation_table)
-        .ok_or_else(|| {
-            KalamDbError::InvalidOperation(format!(
-                "RLS relation provider {relation_table} is unavailable"
-            ))
-        })?;
+    let provider =
+        host.services
+            .schema_registry
+            .get_table_provider(relation_table)
+            .ok_or_else(|| {
+                KalamDbError::InvalidOperation(format!(
+                    "RLS relation provider {relation_table} is unavailable"
+                ))
+            })?;
     crate::as_shared_table(provider.as_ref()).cloned().ok_or_else(|| {
         KalamDbError::InvalidOperation(format!(
             "RLS relation {relation_table} must be a shared table"

@@ -9,7 +9,7 @@ use crate::workflow::{
     project::config::{KalamProjectConfig, SchemaMode, SchemaSection, SchemaTarget},
     schema::{
         dart::generate_dart_source,
-        gen::generate_languages,
+        gen::{check_languages, generate_languages},
         naming::{assign_names, NamingOptions},
         python::generate_python_source,
         rust::generate_rust_source,
@@ -318,6 +318,63 @@ CREATE FUNCTION api.health() RETURNS TEXT LANGUAGE JAVASCRIPT AS $$ return "ok";
     fs::write(root.join("schema.sql"), "CREATE SCHEMA api;").unwrap();
     generate_languages(root, &config, &[LanguageTarget::TypeScript], None).unwrap();
     assert!(!root.join("functions/src/generated/inline/api_health.ts").exists());
+}
+
+#[test]
+fn dart_local_stubs_are_create_only_and_checked_by_presence() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    let config = KalamProjectConfig {
+        schema: SchemaSection {
+            mode: SchemaMode::Sql,
+            path: Some("schema.sql".into()),
+            watch: false,
+            languages: vec!["dart".into()],
+            targets: [(
+                "dart".into(),
+                SchemaTarget {
+                    output: "lib/generated/kalam.dart".into(),
+                    unqualified_names: false,
+                },
+            )]
+            .into(),
+        },
+        ..minimal_sql_project_config()
+    };
+    let schema =
+        "CREATE SCHEMA chat; CREATE FUNCTION chat.send_message(body TEXT NOT NULL) RETURNS TEXT;";
+    fs::write(root.join("schema.sql"), schema).unwrap();
+    let generate = || generate_languages(root, &config, &[LanguageTarget::Dart], None);
+    let check = || check_languages(root, &config, &[LanguageTarget::Dart], None);
+    generate().unwrap();
+    let local = root.join("lib/kalam_local/chat");
+    let stub = local.join("send_message.dart");
+    let source = fs::read_to_string(&stub).unwrap();
+    assert!(source.contains("import '../../generated/kalam.dart';"));
+    assert!(source.contains("ChatSendMessageRequest input"));
+    assert!(source.contains("throw UnimplementedError("));
+    let client = fs::read_to_string(root.join("lib/generated/kalam.dart")).unwrap();
+    assert!(client.contains("import '../kalam_local/chat/send_message.dart'"));
+    assert!(client.contains("KalamLocalFunctions get local"));
+    assert!(client.contains("_db.queue.chat.sendMessage(input,"));
+    assert!(!root.join("lib/kalam_local/pg_catalog").exists());
+    let custom = "// developer-owned implementation\n";
+    fs::write(&stub, custom).unwrap();
+    check().unwrap();
+    fs::write(root.join("schema.sql"), format!("{schema} CREATE PROCEDURE chat.ping();")).unwrap();
+    assert!(check().is_err());
+    assert!(!local.join("ping.dart").exists());
+    generate().unwrap();
+    assert_eq!(fs::read_to_string(&stub).unwrap(), custom);
+    assert!(!fs::read_to_string(local.join("ping.dart")).unwrap().contains("Request input"));
+    fs::remove_file(&stub).unwrap();
+    assert!(check().unwrap_err().to_string().contains("missing Dart local function"));
+    assert!(!stub.exists());
+    generate().unwrap();
+    assert_eq!(fs::read_to_string(&stub).unwrap(), source);
+    fs::write(root.join("schema.sql"), "CREATE SCHEMA chat;").unwrap();
+    generate().unwrap();
+    assert_eq!(fs::read_to_string(&stub).unwrap(), source);
 }
 
 #[test]

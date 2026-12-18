@@ -72,8 +72,19 @@ pub(super) async fn run_websocket(
             debug!("WebSocket authenticated from upgrade header: {}", connection_id);
         }
 
+        let mut lease_check = tokio::time::interval(std::time::Duration::from_secs(1));
+        lease_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut pending_gaps: Vec<std::sync::Arc<str>> = Vec::new();
         loop {
+            if connection_state.bearer_revoked() {
+                let _ = session
+                    .close(Some(CloseReason {
+                        code: CloseCode::Policy,
+                        description: Some("Authorization expired".into()),
+                    }))
+                    .await;
+                break;
+            }
             // A full notification buffer is what caused the gap. Deliver those
             // rows before asking the client to resume, so the resume starts
             // from an empty buffer and the replay log can fill it.
@@ -95,6 +106,7 @@ pub(super) async fn run_websocket(
             }
             tokio::select! {
                 biased;
+                _ = lease_check.tick(), if connection_state.has_bearer_lease() => continue,
 
                 event = event_rx.recv() => {
                     match event {
@@ -134,6 +146,7 @@ pub(super) async fn run_websocket(
                 }
 
                 msg = msg_stream.next() => {
+                    if connection_state.bearer_revoked() { continue; }
                     // Both wire formats share the same connection budget.
                     // Charge before decompression, decoding or dispatch.
                     if matches!(&msg, Some(Ok(AggregatedMessage::Text(_) | AggregatedMessage::Binary(_))))
@@ -310,6 +323,7 @@ pub(super) async fn run_websocket(
                 }
 
                 notification = notification_rx.recv() => {
+                    if connection_state.bearer_revoked() { continue; }
                     let Some(first) = notification else {
                         break;
                     };
@@ -324,6 +338,7 @@ pub(super) async fn run_websocket(
                     // Drain a short burst, then return to select so heartbeats
                     // still run when the buffer is large.
                     for _ in 1..128 {
+                        if connection_state.bearer_revoked() { break; }
                         match notification_rx.try_recv() {
                             Ok(next) => {
                                 if send_wire_notification(&mut session, next.as_ref(), ser, handler_context.compression_enabled).await.is_err() {

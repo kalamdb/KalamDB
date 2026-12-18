@@ -31,6 +31,9 @@ final class KalamSyncStore {
     KalamOptimisticRow? optimisticRow,
     Future<void> Function()? applyOptimistic,
   }) {
+    if (draft.id.trim().isEmpty) {
+      throw ArgumentError.value(draft.id, 'actionId');
+    }
     return database.transaction(() async {
       final existing = await (database.select(
         _tables.kalamActions,
@@ -86,6 +89,11 @@ final class KalamSyncStore {
                 rowKey: optimisticRow.rowKey,
                 phase: optimisticRow.phase.name,
                 actionId: Value(draft.id),
+                attemptCount: const Value(0),
+                nextRetryAt: const Value(null),
+                errorMessage: const Value(null),
+                errorCode: const Value(null),
+                lastServerSeq: const Value(null),
                 pendingValuesJson: Value(optimisticRow.pendingValuesJson),
                 tombstone: Value(optimisticRow.tombstone),
                 updatedAt: now,
@@ -102,10 +110,21 @@ final class KalamSyncStore {
     });
   }
 
-  Stream<List<KalamActionRecord>> watchActions(String accountKey) {
+  Stream<List<KalamActionRecord>> watchActions(
+    String accountKey, {
+    bool activeOnly = false,
+  }) {
     final query = database.select(_tables.kalamActions)
       ..where((row) => row.accountKey.equals(accountKey))
       ..orderBy([(row) => OrderingTerm.asc(row.queuePosition)]);
+    if (activeOnly) {
+      query.where(
+        (row) => row.status.isNotIn([
+          KalamActionStatus.succeeded.name,
+          KalamActionStatus.cancelled.name,
+        ]),
+      );
+    }
     return query.watch().map(
       (rows) => rows.map(_toActionRecord).toList(growable: false),
     );
@@ -116,6 +135,73 @@ final class KalamSyncStore {
       _tables.kalamActions,
     )..where((row) => row.id.equals(id))).getSingleOrNull();
     return stored == null ? null : _toActionRecord(stored);
+  }
+
+  /// Resolve a failure only for its owner. Never rewind a running request.
+  /// A rollback runs on this same Drift connection and must not perform I/O.
+  Future<bool> resolveFailure({
+    required String accountKey,
+    required String id,
+    required bool retry,
+    Future<void> Function(KalamActionRecord)? rollback,
+  }) {
+    return database.transaction(() async {
+      final action =
+          await (database.select(_tables.kalamActions)..where(
+                (row) =>
+                    row.id.equals(id) &
+                    row.accountKey.equals(accountKey) &
+                    row.status.equals(KalamActionStatus.failed.name),
+              ))
+              .getSingleOrNull();
+      if (action == null) return false;
+      final now = _clock();
+      if (!retry && action.rowTableId != null && action.rowKey != null) {
+        final state = await _readStoredRowState(
+          accountKey: accountKey,
+          tableId: action.rowTableId!,
+          rowKey: action.rowKey!,
+        );
+        if (state?.actionId == id) {
+          if (rollback == null) {
+            throw StateError(
+              'Restore or invalidate the optimistic row using rollback.',
+            );
+          }
+          await rollback(_toActionRecord(action));
+          await (database.delete(_tables.kalamRowStates)..where(
+                (row) =>
+                    row.accountKey.equals(accountKey) & row.actionId.equals(id),
+              ))
+              .go();
+        }
+      } else if (!retry && rollback != null) {
+        await rollback(_toActionRecord(action));
+      }
+      await (database.update(
+        _tables.kalamActions,
+      )..where((row) => row.id.equals(id))).write(
+        KalamActionsCompanion(
+          status: Value(
+            (retry ? KalamActionStatus.queued : KalamActionStatus.cancelled)
+                .name,
+          ),
+          attemptCount: retry ? const Value(0) : const Value.absent(),
+          nextAttemptAt: const Value(null),
+          lastError: const Value(null),
+          updatedAt: Value(now),
+        ),
+      );
+      if (retry) {
+        await _updateRowForAction(
+          action,
+          phase: KalamRowSyncPhase.pending,
+          attemptCount: 0,
+          now: now,
+        );
+      }
+      return true;
+    });
   }
 
   /// Returns and marks the oldest eligible action as running.
@@ -129,30 +215,46 @@ final class KalamSyncStore {
     Set<String> blockedOrderingKeys = const {},
   }) {
     return database.transaction(() async {
-      final query = database.select(_tables.kalamActions)
-        ..where((row) {
-          final eligible =
-              row.status.equals(KalamActionStatus.queued.name) |
-              (row.status.equals(KalamActionStatus.retryScheduled.name) &
-                  row.nextAttemptAt.isSmallerOrEqualValue(now));
-          return accountKey == null
-              ? eligible
-              : eligible & row.accountKey.equals(accountKey);
-        })
-        ..orderBy([(row) => OrderingTerm.asc(row.queuePosition)]);
-      final candidates = await query.get();
-      StoredAction? stored;
-      for (final row in candidates) {
-        final key = row.orderingKey ?? '';
-        if (blockedOrderingKeys.contains(key)) continue;
-        stored = row;
-        break;
+      // Select only a lane head. Never materialize the whole outbox (and
+      // all of its payloads) to claim a single action.
+      final actions = _tables.kalamActions;
+      final lane = coalesce([actions.orderingKey, const Constant('')]);
+      final heads = database.selectOnly(actions)
+        ..addColumns([actions.queuePosition.min()])
+        ..where(
+          actions.status.isNotIn([
+                KalamActionStatus.succeeded.name,
+                KalamActionStatus.cancelled.name,
+              ]) &
+              (lane.equals('').not() |
+                  actions.status.equals(KalamActionStatus.failed.name).not()),
+        )
+        ..groupBy([actions.accountKey, lane]);
+      if (accountKey != null) {
+        heads.where(actions.accountKey.equals(accountKey));
       }
+      if (blockedOrderingKeys.isNotEmpty) {
+        heads.where(lane.isNotIn(blockedOrderingKeys));
+      }
+      final query = database.select(actions)
+        ..where(
+          (row) =>
+              row.queuePosition.isInQuery(heads) &
+              (row.status.equals(KalamActionStatus.queued.name) |
+                  (row.status.equals(KalamActionStatus.retryScheduled.name) &
+                      row.nextAttemptAt.isSmallerOrEqualValue(now))),
+        )
+        ..orderBy([(row) => OrderingTerm.asc(row.queuePosition)])
+        ..limit(1);
+      if (accountKey != null) {
+        query.where((row) => row.accountKey.equals(accountKey));
+      }
+      final stored = await query.getSingleOrNull();
       if (stored == null) return null;
 
       await (database.update(
         _tables.kalamActions,
-      )..where((row) => row.id.equals(stored!.id))).write(
+      )..where((row) => row.id.equals(stored.id))).write(
         KalamActionsCompanion(
           status: Value(KalamActionStatus.running.name),
           attemptCount: Value(stored.attemptCount + 1),
@@ -224,12 +326,18 @@ final class KalamSyncStore {
     );
   }
 
-  Future<void> failAction(String id, String error, DateTime now) {
+  Future<void> failAction(
+    String id,
+    String error,
+    DateTime now, {
+    String? code,
+  }) {
     return _setActionStatus(
       id,
       KalamActionStatus.failed,
       now,
       error: error,
+      code: code,
       rowPhase: KalamRowSyncPhase.failed,
     );
   }
@@ -257,6 +365,32 @@ final class KalamSyncStore {
     return query.watch().map(
       (rows) => rows.map(_toRowOverlay).toList(growable: false),
     );
+  }
+
+  /// Resolve the current optimistic overlay before reading a single cache key.
+  Future<String?> readVisibleRow({
+    required String accountKey,
+    required String tableId,
+    required String rowKey,
+  }) {
+    return database.transaction(() async {
+      final state = await _readStoredRowState(
+        accountKey: accountKey,
+        tableId: tableId,
+        rowKey: rowKey,
+      );
+      if (state?.tombstone ?? false) return null;
+      if (state?.pendingValuesJson != null) return state!.pendingValuesJson;
+      final row =
+          await (database.select(_tables.kalamCachedRows)..where(
+                (row) =>
+                    row.accountKey.equals(accountKey) &
+                    row.tableId.equals(tableId) &
+                    row.rowKey.equals(rowKey),
+              ))
+              .getSingleOrNull();
+      return row?.valuesJson;
+    });
   }
 
   Stream<List<KalamCachedRow>> watchCachedRows({
@@ -333,7 +467,10 @@ final class KalamSyncStore {
         .go();
   }
 
+  /// Supply confirmedActionId only for a backend receipt identifying the
+  /// exact action. Ordinary row deliveries must leave it unset.
   Future<void> markRowSynced({
+    String? confirmedActionId,
     required String accountKey,
     required String tableId,
     required String rowKey,
@@ -345,7 +482,33 @@ final class KalamSyncStore {
         tableId: tableId,
         rowKey: rowKey,
       );
-      if (existing?.tombstone ?? false) {
+      if (confirmedActionId != null) {
+        if (existing == null ||
+            existing.actionId != confirmedActionId ||
+            existing.tombstone) {
+          return;
+        }
+        final confirmed =
+            await (database.update(_tables.kalamActions)..where(
+                  (row) =>
+                      row.accountKey.equals(accountKey) &
+                      row.id.equals(confirmedActionId) &
+                      row.status.isIn([
+                        KalamActionStatus.running.name,
+                        KalamActionStatus.retryScheduled.name,
+                        KalamActionStatus.succeeded.name,
+                      ]),
+                ))
+                .write(
+                  KalamActionsCompanion(
+                    status: Value(KalamActionStatus.succeeded.name),
+                    nextAttemptAt: const Value(null),
+                    lastError: const Value(null),
+                    updatedAt: Value(_clock()),
+                  ),
+                );
+        if (confirmed != 1) return;
+      } else if (!await _canReconcile(existing, deleting: false, seq: seq)) {
         return;
       }
       await database
@@ -367,11 +530,11 @@ final class KalamSyncStore {
               updatedAt: _clock(),
             ),
           );
-      await _completeReconciledAction(existing?.actionId);
     });
   }
 
   Future<void> removeRowState({
+    VersionId? seq,
     required String accountKey,
     required String tableId,
     required String rowKey,
@@ -382,6 +545,7 @@ final class KalamSyncStore {
         tableId: tableId,
         rowKey: rowKey,
       );
+      if (!await _canReconcile(existing, deleting: true, seq: seq)) return;
       await (database.delete(_tables.kalamRowStates)..where(
             (row) =>
                 row.accountKey.equals(accountKey) &
@@ -389,7 +553,6 @@ final class KalamSyncStore {
                 row.rowKey.equals(rowKey),
           ))
           .go();
-      await _completeReconciledAction(existing?.actionId);
     });
   }
 
@@ -653,6 +816,7 @@ final class KalamSyncStore {
     DateTime now, {
     String? error,
     DateTime? retryAt,
+    String? code,
     bool clearError = false,
     KalamRowSyncPhase? rowPhase,
   }) {
@@ -682,6 +846,7 @@ final class KalamSyncStore {
           phase: rowPhase,
           nextRetryAt: retryAt,
           errorMessage: error,
+          errorCode: code,
           now: now,
         );
       }
@@ -695,22 +860,47 @@ final class KalamSyncStore {
     int? attemptCount,
     DateTime? nextRetryAt,
     String? errorMessage,
+    String? errorCode,
   }) async {
     if (action.rowTableId == null || action.rowKey == null) return;
+    if (phase == KalamRowSyncPhase.awaitingServerEcho) {
+      final state = await _readStoredRowState(
+        accountKey: action.accountKey,
+        tableId: action.rowTableId!,
+        rowKey: action.rowKey!,
+      );
+      if (state?.actionId != action.id) return;
+      if (state!.lastServerSeq != null &&
+          state.phase == KalamRowSyncPhase.sending.name) {
+        final delivered = (database.delete(_tables.kalamRowStates)
+          ..where(
+            (row) =>
+                row.accountKey.equals(action.accountKey) &
+                row.actionId.equals(action.id),
+          ));
+        await delivered.go();
+        return;
+      }
+    }
     await (database.update(_tables.kalamRowStates)..where(
           (row) =>
               row.accountKey.equals(action.accountKey) &
               row.tableId.equals(action.rowTableId!) &
-              row.rowKey.equals(action.rowKey!),
+              row.rowKey.equals(action.rowKey!) &
+              row.actionId.equals(action.id),
         ))
         .write(
           KalamRowStatesCompanion(
             phase: Value(phase.name),
+            lastServerSeq: phase == KalamRowSyncPhase.sending
+                ? const Value(null)
+                : const Value.absent(),
             attemptCount: attemptCount == null
                 ? const Value.absent()
                 : Value(attemptCount),
             nextRetryAt: Value(nextRetryAt),
             errorMessage: Value(errorMessage),
+            errorCode: Value(errorCode),
             updatedAt: Value(now),
           ),
         );
@@ -747,18 +937,25 @@ final class KalamSyncStore {
         .getSingleOrNull();
   }
 
-  Future<void> _completeReconciledAction(String? actionId) async {
-    if (actionId == null) return;
-    await (database.update(
-      _tables.kalamActions,
-    )..where((row) => row.id.equals(actionId))).write(
-      KalamActionsCompanion(
-        status: Value(KalamActionStatus.succeeded.name),
-        nextAttemptAt: const Value(null),
-        lastError: const Value(null),
-        updatedAt: Value(_clock()),
-      ),
-    );
+  // The executor owns the action outcome. An early row delivery may
+  // reconcile the overlay only after the request also succeeds.
+  Future<bool> _canReconcile(
+    StoredRowState? state, {
+    required bool deleting,
+    required VersionId? seq,
+  }) async {
+    final id = state?.actionId;
+    if (id == null) return true;
+    if (state!.tombstone != deleting) return false;
+    if (state.phase == KalamRowSyncPhase.sending.name && seq != null) {
+      await (database.update(_tables.kalamRowStates)..where(
+            (row) =>
+                row.accountKey.equals(state.accountKey) &
+                row.actionId.equals(id),
+          ))
+          .write(KalamRowStatesCompanion(lastServerSeq: Value(seq.toString())));
+    }
+    return state.phase == KalamRowSyncPhase.awaitingServerEcho.name;
   }
 }
 

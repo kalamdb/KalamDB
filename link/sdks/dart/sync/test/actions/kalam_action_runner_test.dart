@@ -301,8 +301,9 @@ void main() {
       accountKey: 'server/user-a',
       registry: KalamActionRegistry([
         definition(
-          execute: (_, _) async {
+          execute: (context, _) async {
             await store.markRowSynced(
+              confirmedActionId: context.actionId,
               accountKey: 'server/user-a',
               tableId: 'app.messages',
               rowKey: 'message-1',

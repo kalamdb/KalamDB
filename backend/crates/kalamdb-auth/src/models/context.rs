@@ -27,6 +27,8 @@ pub struct AuthenticatedUser {
     pub updated_at: i64,
     /// Connection information (IP address, localhost check)
     pub connection_info: ConnectionInfo,
+    /// Revocation slot, observed epoch and expiry for a verified bearer.
+    pub bearer_lease: Option<(std::sync::Arc<std::sync::atomic::AtomicU64>, u64, usize)>,
 }
 
 impl AuthenticatedUser {
@@ -70,6 +72,7 @@ impl AuthenticatedUser {
             created_at,
             updated_at,
             connection_info,
+            bearer_lease: None,
         }
     }
 

@@ -62,6 +62,11 @@ where
 {
     type ScanContext: Clone + Send + Sync + 'static;
 
+    /// Recheck staged row images after merging them with committed rows.
+    async fn overlay_policy_filter(&self, _state: &dyn Session) -> DataFusionResult<Option<Expr>> {
+        Ok(None)
+    }
+
     fn scan_source_name(&self) -> &'static str;
 
     fn build_scan_context(&self, state: &dyn Session) -> Result<Self::ScanContext, KalamDbError>;

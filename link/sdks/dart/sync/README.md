@@ -1,350 +1,455 @@
-# kalam_sync — Offline-first Flutter database and realtime synchronization
+# Kalam Sync · Offline-first chat for Flutter
 
-Build **offline-first Flutter apps** with a local SQLite/Drift database that stays usable without a network connection. [`kalam_sync`](https://pub.dev/packages/kalam_sync) synchronizes local rows with [KalamDB](https://kalamdb.org) live SQL subscriptions and queues writes for retry.
+**Tap Send without a signal.** Close the app, reopen it offline and your message is still there. When you reconnect, `kalam_sync` sends it to KalamDB and updates the same bubble.
 
-**What you get**
+One `schema.sql` generates a type-safe API for both sides of your chat app.
 
-- **Offline reads:** reactive streams over rows already cached locally.
-- **Optimistic writes:** update local rows immediately and enqueue database operations atomically.
-- **Durable outbox:** persist pending writes across restarts and retry after reconnection.
-- **Realtime updates:** consume live SQL changes and keep durable resume checkpoints.
-- **Typed tables:** use schema-generated Dart row models and table specifications.
-- **Account isolation:** local data is partitioned by server, namespace, and signed-in subject.
+- **Flutter frontend** — query SQLite on iOS and Android, watch messages and queue sends with Dart.
+- **KalamDB backend** — run TypeScript functions, save messages and stream changes to connected devices.
+- **Optional Firebase Authentication** — [keep your sign-in flow](#use-firebase-authentication) and use the same Dart calls.
 
-Use [`kalam_link`](https://pub.dev/packages/kalam_link) alone for connected SQL queries and WebSocket subscriptions without offline persistence. **`kalam_sync` already depends on `kalam_link`.**
+[Flutter Messenger](#flutter-messenger-on-iphone-and-android) · [Run the starter](#run-saved-messages) · [Send from Flutter](#send-a-message-offline) · [Show status and presence](#message-status-and-presence) · [Write the backend](#typescript-backend) · [Full example](https://pub.dev/packages/kalam_sync/example)
 
-**Requirements:** a KalamDB server for initial synchronization and remote writes; cached data remains readable when disconnected. The underlying `kalam_link` package currently declares Android and iOS. Automatic operating-system background syncing is not guaranteed; use explicit `Kalam.catchUp()` for scheduled/headless catch-up when your app supplies the required execution context.
+## Flutter Messenger on iPhone and Android
 
-→ **[Docs](https://kalamdb.org/docs/dart-sdk/sync)** · [Offline actions](https://kalamdb.org/docs/dart-sdk/sync-actions) · [kalam_link](https://pub.dev/packages/kalam_link) · [GitHub](https://github.com/kalamdb/KalamDB)
+[Open the two-user Flutter Messenger example](https://github.com/kalamdb/KalamDB/tree/main/examples/flutter-messenger). Maya sends “I’ll wait by the bakery” offline. Her iPhone keeps the bubble marked **Scheduled** through a restart. When both phones reconnect, Sam sees the message on Android.
 
-## Install
+| iPhone · Offline restart | Android · Reconnected | iPhone · Live typing |
+| --- | --- | --- |
+| [![Maya’s iPhone shows a scheduled message after restarting offline.](https://raw.githubusercontent.com/kalamdb/KalamDB/main/link/sdks/dart/sync/doc/flutter-messenger/iphone-offline.png)](https://github.com/kalamdb/KalamDB/tree/main/examples/flutter-messenger) | [![Sam’s Android phone shows the same message after reconnecting.](https://raw.githubusercontent.com/kalamdb/KalamDB/main/link/sdks/dart/sync/doc/flutter-messenger/android-online.png)](https://github.com/kalamdb/KalamDB/tree/main/examples/flutter-messenger) | [![Maya sees Sam’s live typing indicator on her iPhone.](https://raw.githubusercontent.com/kalamdb/KalamDB/main/link/sdks/dart/sync/doc/flutter-messenger/typing.png)](https://github.com/kalamdb/KalamDB/tree/main/examples/flutter-messenger) |
+
+From a KalamDB checkout on a Mac with an iPhone simulator and Android emulator, run
 
 ```bash
-kalam init --yes --languages dart --template simple-live
-kalam schema gen --languages dart
+cd examples/flutter-messenger
+./run.sh
+```
+
+Tap **Sign in** on each phone. The launcher sets up two demo accounts and a local KalamDB server. The [Flutter screen](https://github.com/kalamdb/KalamDB/blob/main/examples/flutter-messenger/lib/chat.dart) watches SQLite and queues sends. One [kalam/schema.sql](https://github.com/kalamdb/KalamDB/blob/main/examples/flutter-messenger/kalam/schema.sql) defines the shared messages table, server procedures, permissions and users. Typing and presence use a short-lived STREAM table so an old “Typing…” event never waits in the outbox.
+
+## Run Saved Messages
+
+For a smaller example, try a private thread on one phone. This CLI starter generates a Flutter app and TypeScript handlers in a new project.
+
+Start an Android emulator or iPhone simulator. You’ll need Flutter 3.38+ with Dart 3.10+, Node.js 22+ with npm, and a [Kalam CLI](https://kalamdb.org/docs/cli/init) that lists `saved-messages` in `kalam init --list-templates`.
+
+```bash
+mkdir chat && cd chat
+kalam init --yes --name chat --languages dart,typescript
 kalam dev
 ```
 
-Or add the package to an existing app:
+`kalam init` creates the Flutter app, schema and TypeScript handlers. `kalam dev` starts KalamDB, applies the schema, activates the functions and launches Flutter. Approve the migration if prompted. Enter `KALAM_PASSWORD` from the project’s private `.env` on the local demo screen. Keep this development account out of shipped apps.
 
-```bash
-flutter pub add kalam_sync
-```
+### Try an offline restart
 
-## Get started
+1. Tap the cloud. A new account has **0** saved messages.
+2. To simulate an outage on a laptop, stop `kalam dev` with Ctrl+C. Run `kalam up`, then `flutter run`. This keeps Flutter running independently of the server.
+3. In a second terminal in `chat/`, run `kalam down`. Send “First offline note”. Quit the app and run `flutter run` again. Sign in with the same account. The message is still **Pending**.
+4. Run `kalam up`. Wait for **Synced**, then tap the cloud. The count is **1**. Run `kalam -c "SELECT id, body FROM chat.messages"` to see the saved row.
 
-The starter commands above create a project with a schema and generated Dart
-models. For an existing app, add a Kalam project and schema first, run schema
-generation, and import its generated `lib/generated/kalam.dart` file. The
-examples below use a generated `app.todos` table; replace its name and fields
-with your own schema.
+See the starter on an **iPhone simulator** · [After restarting offline](https://raw.githubusercontent.com/kalamdb/KalamDB/main/link/sdks/dart/sync/doc/saved-messages-offline.png) · [After reconnecting](https://raw.githubusercontent.com/kalamdb/KalamDB/main/link/sdks/dart/sync/doc/saved-messages-online.png)
 
-Open an account-scoped cache. The WebSocket stays lazy until a consumer or queued action needs it.
+To try realtime sync, open the app on a second device connected to the same server and sign in as the same user. Send a note from either device and watch it appear on the other.
+
+## Open once, then work locally
+
+Open one session per signed-in account. The generated `kalamSchema` registers the queued functions, including after a cold restart. `syncTables` tells the session which tables to keep current.
 
 ```dart
-import 'package:flutter/material.dart';
 import 'package:kalam_sync/kalam_sync.dart';
+import 'generated/kalam.dart'; // Created by kalam init.
 
-Future<void> main() async {
-  WidgetsFlutterBinding.ensureInitialized();
-
-  final kalam = await Kalam.open(
-    url: 'http://localhost:2900',
-    subject: 'root', // replace with the authenticated account ID
-    authProvider: () async => Auth.basic('root', 'kalamdb123'),
+Future<Kalam> openChat(String url, String userId, AuthProvider loadAuth) {
+  return kalamSchema.open(
+    url: url,
+    namespace: 'chat',
+    subject: userId, // Stable across token refreshes and app restarts.
+    authProvider: loadAuth,
+    syncTables: [KalamTables.messages],
   );
-
-  runApp(KalamScope(kalam: kalam, child: const App()));
 }
 ```
 
-`subject` must be the stable authenticated user ID, not the token or a shared
-device ID. Cached rows and queued actions are keyed by server URL, namespace,
-and subject; do not reuse a cache across users. Use real user credentials in
-production; the root credentials here are only an example for a local
-development server. On Android emulators, `localhost` refers to the emulator.
-On a physical phone, `localhost` refers to the device, so use an address
-reachable by the device.
+```dart
+// Once after sign-in, outside the widget's build method.
+final db = await openChat(serverUrl, userId, loadAuth);
+final messages = db.table(KalamTables.messages);
 
-## Sync a table
+// Read SQLite immediately. Both local sends and server changes appear here.
+final rows = messages.watchWithSyncState();
+```
 
-`kalam schema gen --languages dart` writes row codecs and `KalamTables.*`. Bind that spec, subscribe the SQL the screen needs, and write locally:
+Pass `rows` to a `StreamBuilder<List<KalamSyncedRow<Messages>>>`. Each item has `row.value.body` for the bubble and `row.sync.phase` for its status. The starter wraps the screen in `KalamScope` for pause and resume. Await `db.dispose()` before switching accounts.
+
+## Send a message offline
+
+This is the whole send operation in `lib/main.dart`. The same code works online and offline.
 
 ```dart
-final todos = kalam.table(KalamTables.todos);
+Future<KalamActionRecord> send(Kalam db, String text) {
+  final id = Kalam.id(); // One ID per message, reused on every retry.
+  return db.local.chat.sendMessage(
+    SendMessageRequest(messageId: id, content: text),
+    actionId: id,
+  );
+}
+```
 
-final todoSync = await kalam.subscribe(todos.consumer());
+```dart
+final receipt = await send(db, 'I’ll wait by the bakery.');
+// The message and request are now on disk. Clear the composer.
+```
 
-await todos.insert(
-  Todos(id: Kalam.id(), title: 'Ship it', completed: false),
-  actionId: Kalam.id(),
+`db.local` runs [your Dart handler](#the-local-dart-handler) and saves the pending bubble and the request in **one SQLite transaction**. The **outbox** is the durable queue of requests waiting for the backend. Closing the app pauses the work. Reopening the same account resumes it. You don’t need a connectivity check, a second insert or a retry loop.
+
+## Message status and presence
+
+![Illustrated chat with Maya. A message saved offline moves from Scheduled to Sending to Sent. Maya comes online and replies.](https://raw.githubusercontent.com/kalamdb/KalamDB/main/link/sdks/dart/sync/doc/chat.gif)
+
+The starter groups unfinished sends under **Pending**. For the animation’s more detailed labels, use `Text(messageStatus(row.sync.phase))` under each bubble. Two messages on the same phone can be in different phases.
+
+```dart
+String messageStatus(KalamRowSyncPhase phase) => switch (phase) {
+  KalamRowSyncPhase.pending => 'Scheduled', // Queued locally, including retries.
+  KalamRowSyncPhase.sending => 'Sending',
+  KalamRowSyncPhase.awaitingServerEcho => 'Confirming',
+  KalamRowSyncPhase.synced => 'Sent', // KalamDB confirmed the row.
+  KalamRowSyncPhase.failed => 'Failed', // Offer a retry.
+  KalamRowSyncPhase.pendingDelete => 'Removing',
+};
+```
+
+**Scheduled** means waiting for the next send attempt. **Sent** means saved on KalamDB. Delivery to another phone and read receipts need their own acknowledgements.
+
+**Your connection.** The badge on the right follows the app’s connection to KalamDB. Wi-Fi alone can’t tell you if the server is reachable.
+
+```dart
+// Listen with a StreamBuilder<String> in the chat header.
+final myConnection = db.transport.connectionStates.map((state) {
+  return state == KalamTransportConnection.connected
+      ? 'You’re online'
+      : 'You’re offline';
+});
+```
+
+**Maya’s presence.** The label under her name needs a separate, authorized presence feed. Report **Online** when any of her sessions is active, **Offline** when the server confirms none are active, and **Presence unknown** if you lose that feed.
+
+```dart
+// Pass null until you have fresh presence data or when the feed disconnects.
+String presenceLabel(bool? hasActiveSession) => switch (hasActiveSession) {
+  true => 'Online',
+  false => 'Offline',
+  null => 'Presence unknown',
+};
+```
+
+For two-person chat, enforce membership on the server. Keep heartbeats out of the durable message queue. [See a Firebase presence example](#optional-peer-presence-with-firebase).
+
+## Option 1. Generate Dart and TypeScript from one schema
+
+### Declare the API in schema.sql
+
+Open the starter’s `schema.sql`. `TYPE='USER'` gives each account private Saved Messages across its devices. The procedure writes a message. The function returns the current server count.
+
+```sql
+CREATE TABLE messages (
+  id TEXT PRIMARY KEY,
+  body TEXT NOT NULL
+) WITH (TYPE='USER');
+
+CREATE PROCEDURE chat.send_message(
+  message_id TEXT NOT NULL,
+  content TEXT NOT NULL
+);
+
+CREATE FUNCTION chat.count_messages() RETURNS BIGINT;
+```
+
+### Inspect both generated APIs
+
+The declarations have no SQL bodies. The CLI generates typed calls and editable handler files. Regenerate after changing `schema.sql` with
+
+```bash
+kalam schema gen --languages dart,typescript
+```
+
+| Where to look | What you get |
+| --- | --- |
+| `lib/generated/kalam.dart` | `Messages`, `KalamTables.messages`, `SendMessageRequest` and typed local, queued and direct calls. |
+| `lib/kalam_local/chat/` | Editable Dart handlers. Implement only those you call via `db.local`. |
+| `src/generated/` and `functions/src/generated/` | TypeScript client, handler types and server registry. |
+| `functions/src/chat/` | Editable TypeScript implementations of send and count. |
+
+SQL `message_id` becomes Dart `messageId` and stays `message_id` in TypeScript. The count is a TypeScript `bigint` and a Dart `int?`.
+
+### The local Dart handler
+
+The starter implements `applyLocal` in `lib/kalam_local/chat/send_message.dart`. It describes the row to show while the phone is offline.
+
+```dart
+import 'package:kalam_sync/kalam_sync.dart';
+
+import '../../generated/kalam.dart';
+
+KalamOptimisticMutation applyLocal(
+  KalamLocalContext local,
+  SendMessageRequest input,
+) {
+  if (input.content.trim().isEmpty) {
+    throw ArgumentError('A message cannot be empty');
+  }
+  // Describe the pending bubble. The generated caller queues the API request.
+  return local.messages.insert(
+    Messages(id: input.messageId, body: input.content),
+  );
+}
+```
+
+`local.messages.insert` **describes** a change to SQLite. It does not issue a second backend insert. You can also return `local.messages.delete(key)` for a command that removes a row. A handler builds one row change synchronously. Keep it free of network calls and other side effects. The backend must still validate the request.
+
+### TypeScript backend
+
+The starter implements both handlers. For new declarations, replace the generated `.unimplemented()` placeholders before calling them.
+
+**`functions/src/chat/send_message.ts`**
+
+The phone supplies a stable ID. If a response gets lost, the retry uses the same ID. The primary key and `ON CONFLICT` keep one copy.
+
+```ts
+import { procedure } from "../generated/contracts";
+
+export const sendMessage = procedure.chat.sendMessage(async (ctx, input) => {
+  if (!input.content.trim()) throw new Error("A message cannot be empty");
+
+  // A retry uses the same message ID, even if the first reply was lost.
+  await ctx.db.execute(
+    "INSERT INTO chat.messages (id, body) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING",
+    [input.message_id, input.content],
+  );
+});
+```
+
+**`functions/src/chat/count_messages.ts`**
+
+The cloud button calls this handler to read the current server count.
+
+```ts
+import { procedure } from "../generated/contracts";
+
+export const countMessages = procedure.chat.countMessages(async (ctx) => {
+  // Count only messages saved on the server for this account.
+  const rows = await ctx.db.queryView<{ total: bigint }>(
+    "SELECT COUNT(*) AS total FROM chat.messages",
+  );
+  return BigInt(rows.at(0)!.total);
+});
+```
+
+The CLI keeps your implementations on regeneration. Commit them alongside the generated files. After editing a signature, update the handlers and run these checks.
+
+```bash
+kalam schema gen --languages dart,typescript --check
+flutter analyze lib
+npm run check
+kalam functions build
+```
+
+## Option 2. Use inline SQL for the backend
+
+Prefer to keep these two operations entirely in `schema.sql`? Keep the `messages` table and replace **only the two bodyless declarations** with the definitions below. Pick one backend implementation per routine.
+
+```sql
+CREATE PROCEDURE chat.send_message(message_id TEXT NOT NULL, content TEXT NOT NULL)
+LANGUAGE SQL
+AS $$
+  INSERT INTO chat.messages (id, body) VALUES (message_id, content)
+  ON CONFLICT (id) DO NOTHING
+$$;
+
+CREATE FUNCTION chat.count_messages()
+RETURNS BIGINT LANGUAGE SQL
+AS $$ SELECT COUNT(*) FROM chat.messages $$;
+```
+
+For a fresh project with this backend, run `kalam init --yes --name chat --languages dart --template simple-live`. Save the table and the inline definitions in `schema.sql`, then run `kalam schema gen --languages dart`. Skip the TypeScript setup and handlers. Keep the same Dart `applyLocal`, `db.local.chat.sendMessage` and `api.chat.countMessages()` calls. Run `kalam dev` to apply the schema.
+
+The SQL example deduplicates by primary key. Its `NOT NULL` constraint still permits blank text. The TypeScript handler above also rejects blank messages on the server.
+
+## Query local messages and listen for backend changes
+
+```dart
+// Local point lookup, including an unsent message.
+final Messages? saved = await messages.getById(receipt.id);
+
+// Local live search. Includes pending rows and incoming changes.
+final Stream<List<Messages>> matches = messages.watch().map(
+  (list) => list.where((m) => m.body.contains('bakery')).toList(),
 );
 ```
 
-`insert` / `update` / `delete` change the local row and enqueue DML in the same SQLite transaction. `watch()` keeps working offline.
+`watch()` reads SQLite. The search above filters those typed rows in Dart. `syncTables` keeps the base table current even when the screen closes. For an occasional screen, omit that table at startup and use `messages.watchLive()` while listening.
 
 ```dart
-StreamBuilder<List<KalamSyncedRow<Todos>>>(
-  stream: todos.watchWithSyncState(),
-  builder: (context, snapshot) {
-    final rows = snapshot.data ?? const [];
-    return ListView(
-      children: [
-        for (final row in rows)
-          ListTile(
-            title: Text(row.value.title),
-            trailing: Icon(row.isSynced ? Icons.cloud_done : Icons.cloud_upload),
-          ),
-      ],
-    );
-  },
-)
+// For a large dataset, ask the backend for just one result set.
+final notes = messages.filter(MessagesColumns.body.eq('I’ll wait by the bakery.'));
+final live = notes.watchLive(); // Stream<List<Messages>>
 ```
 
-Keep the subscription handle for as long as the screen or service needs live
-updates, then call `await todoSync.cancel()`. Call `await kalam.dispose()` when
-the account session ends. `KalamScope` manages app pause/resume but does not
-dispose the session. For a filtered remote subscription, pass `sql` and `params`
-to `consumer`; a local `watch()` reads the cached projection.
+Equal filters share a subscription. Distinct filters have separate caches and checkpoints. Filter membership updates on server delivery. For instant offline feedback, use the local stream above. `notes.watchPage(compare: ..., limit: 50)` limits displayed rows.
 
-## Custom actions
+## Choose how to write
 
-For backend-authoritative tables (`replicaOnly`), generate a durable queue with `kalam_sync_generator` instead of calling `insert` directly:
+Use **one path per tap**. Only queue operations that are safe to repeat.
+
+| Choose this when | Call | What the app sees |
+| --- | --- | --- |
+| A table insert is enough | `messages.insert(message)` | A pending row now. The outbox sends an insert. |
+| A server command owns the write and you want instant feedback | `db.local.chat.sendMessage(request)` | Your Dart handler builds the pending row. The outbox sends the command. |
+| The UI should wait for server changes | `db.queue.chat.sendMessage(request)` | A local receipt now. The row appears when it syncs back. |
+| You need the server’s answer now | `api.chat.countMessages()` | A direct result. Requires connectivity. |
+
+If the local handler throws, nothing is saved or queued. For a one-off pending row, `db.queue` also accepts `optimistic: messages.optimisticInsert(message)`. Both queued paths return a local receipt and discard the remote result.
+
+### Get an answer from the server
 
 ```dart
-await actions.sendMessage(
-  SendMessageArgs(
-    messageId: message.id,
-    conversationId: conversationId,
-    text: message.text,
-    createdAt: message.createdAt,
-    author: message.author,
-  ),
-  orderingKey: conversationId,
-  optimistic: messages.optimisticInsert(message),
-);
+// The cloud button calls the generated function immediately. Requires a connection.
+final api = KalamFunctions(await db.client);
+final int? count = await api.chat.countMessages();
 ```
 
-Walkthrough: [Offline actions](https://kalamdb.org/docs/dart-sdk/sync-actions).
+Use [kalam_sync_generator](https://pub.dev/packages/kalam_sync_generator) for custom Dart steps such as uploading an attachment before calling a separate HTTP API. Its generated `ChatActionsQueue.forDatabase(db)` shares this outbox. Supply your custom module through `actionDefinitions` when opening the session. The CLI handles SQL routines automatically.
 
-## Links
+## What happens under the hood?
 
-- Docs: [https://kalamdb.org/docs/dart-sdk/sync](https://kalamdb.org/docs/dart-sdk/sync)
-- Chat example: [`example/`](example)
-- License: Apache-2.0
+| Event | What happens |
+| --- | --- |
+| Open | SQLite opens immediately for this server, namespace and account. The first sync runs in the background. A new phone starts empty. |
+| Send | SQLite commits the row and request together or rolls both back. The queue survives process restarts. |
+| Reconnect | The worker calls `chat.send_message`. A subscription merges the server row by ID. The same stream updates on both devices. |
+| Lost response | A retry can reach the backend twice. Reuse the original message ID. Deduplicate any additional side effects such as notifications separately. |
+| Rejected send | Show `row.sync.isFailed` and [offer a retry](#recover-a-failed-write). If you set `orderingKey: conversationId`, a failure holds later sends on that key. |
 
-## Shutdown and replay load
+Keep deployed signatures compatible until older clients have drained their queues. Inspect failures with `db.outbox.watchFailed()`.
 
-Always await `Kalam.dispose()` before clearing application projection data. It
-drains active consumer callbacks and action executions before closing SQLite.
-The outbox runs at most eight independent ordering keys concurrently; queued
-work remains durable when a session is disposed. Standalone action runners must
-likewise await `KalamActionRunner.dispose()` before closing their store.
+## Use Firebase Authentication
 
-## Durable consumer actions
+The starter runs without Firebase. If your users already sign in with Firebase, they can keep their accounts. Change only how the app authenticates to KalamDB.
 
-Inside `KalamEventConsumer.consume`, use `context.enqueueForEvent` for work
-caused by a row change. Provide the stable consumer ID, row primary key, and
-`change.seq`; the SDK derives an account-scoped action ID and deduplicates an
-identical replay. Existing explicitly named actions remain untouched. A replay
-with a genuinely different request still raises a conflict.
+### 1. Connect Firebase to Flutter
+
+Enable a sign-in method in Firebase Authentication. Follow [FlutterFire setup](https://firebase.google.com/docs/flutter/setup) for the Firebase CLI and FlutterFire CLI, then run these commands in the app directory.
+
+```bash
+flutter pub add firebase_core firebase_auth
+flutterfire configure
+```
+
+Initialize Firebase before your app uses sign-in. FlutterFire generates `firebase_options.dart`.
 
 ```dart
-await context.enqueueForEvent(
-  actionKey: 'refresh-conversation',
-  consumerId: 'user-updates',
-  rowKey: change.row['id'] as String,
-  version: change.seq,
-  payload: {'targetId': change.row['target_id']},
-);
+import 'package:firebase_core/firebase_core.dart';
+import 'package:flutter/widgets.dart';
+import 'firebase_options.dart';
+
+Future<void> initializeFirebase() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  await Firebase.initializeApp(options: DefaultFirebaseOptions.currentPlatform);
+}
 ```
 
-## Durable retries and checkpoint initialization
+### 2. Trust your Firebase project on KalamDB
 
-An action ID identifies one request across the shared store. Re-enqueuing it with
-the same account, action key, version, kind, payload JSON, ordering key, and target
-row returns the existing action without repeating optimistic work. Reusing it for
-a different request throws `StateError`. Keep the serialized payload stable on
-retry; the store compares the persisted JSON text. This is local deduplication,
-not a promise of exactly-once remote execution.
+Merge these settings into the server’s `server.toml`. Replace every occurrence of `YOUR_PROJECT_ID` with the **same Firebase project ID** you selected in FlutterFire. Preserve other trusted issuers you still use. Restart the server.
 
-`seedCheckpointIfAbsent` checks and inserts inside one transaction. Concurrent
-seeds produce one winner; an existing checkpoint is never advanced by seeding.
-`subscriptionId` names the checkpoint, while `tableId` supplies the quoted table
-in `KalamTableSpec.liveSql`. Delete decoding rejects an event missing its key.
-Generated specs also support `spec.bind(client)` for remote typed queries using
-the same decoder and key metadata.
+```toml
+[auth]
+jwt_trusted_issuers = "kalamdb,https://securetoken.google.com/YOUR_PROJECT_ID"
 
-## Generated typed remote queries
+[auth.oidc]
+enabled = true
+display_name = "Firebase"
+issuer = "https://securetoken.google.com/YOUR_PROJECT_ID"
+client_id = "YOUR_PROJECT_ID"
+auto_provision = true
+default_role = "user"
+```
 
-After `kalam schema gen --languages dart`, reuse the generated table codecs and
-primary key directly:
+The issuer identifies your project and `client_id` sets the expected token audience. This example lets authenticated project users join as ordinary users. For an invite-only app, disable automatic provisioning and grant access explicitly. Use TLS in production. See [KalamDB’s Firebase guide](https://kalamdb.org/docs/server/integrations/firebase) and [Firebase ID token verification](https://firebase.google.com/docs/auth/admin/verify-id-tokens).
+
+### 3. Open Sync after sign-in
+
+Call `await initializeFirebase()` before `runApp`. Replace the demo password screen with your sign-in flow. When `FirebaseAuth.instance.authStateChanges()` supplies a user, call this helper. Put it alongside [openChat](#open-once-then-work-locally) with the imports at the top of the file.
 
 ```dart
-final inventory = KalamTables.inventory.bind(client);
-final query = inventory.query()
-    .filter(InventoryColumns.sku.eq('sku-1'))
-    .limit(20);
-final rows = await query.get();
-final updates = query.live();
+// Both packages export AuthProvider. Only import the Firebase types we use.
+import 'package:firebase_auth/firebase_auth.dart' show FirebaseAuth, User;
+import 'package:kalam_sync/kalam_sync.dart';
+
+Future<Kalam> openFirebaseChat(String url, User user) {
+  // Scope SQLite and the outbox to this account.
+  return openChat(url, user.uid, () async {
+    // Ask Firebase for a valid ID token whenever Sync connects.
+    final current = FirebaseAuth.instance.currentUser;
+    if (current == null || current.uid != user.uid) {
+      throw StateError('Account changed');
+    }
+    final token = await current.getIdToken();
+    if (token == null || token.isEmpty) throw StateError('Sign in again');
+    return Auth.jwt(token);
+  });
+}
 ```
 
-`InventoryColumns.sku` is `KalamColumn<String>`, so passing a number fails Dart
-analysis. Existing `.where((c) => c.col('sku').eq(value))` remains available for
-dynamic queries. `eq(null)` and `neq(null)` produce `IS NULL` and `IS NOT NULL`
-when the column type permits null. Values use bound parameters.
+[Firebase refreshes expired tokens](https://pub.dev/documentation/firebase_auth/latest/firebase_auth/User/getIdToken.html). Keep tokens out of message payloads. Dispose the previous session on sign-out or account change. The TypeScript handlers still run on KalamDB with the authenticated caller’s identity. Leave user IDs and database roles out of `SendMessageRequest`.
 
-`orderBy` on a remote live query sorts the matching rows locally before applying
-`limit`. The limit controls the displayed rows, not retained memory. Use a narrow
-filter for large datasets. Scalar string ordering is local and does not promise
-server collation equivalence. Use `kalam_sync` for durable local projections and
-offline actions; `bind(client)` uses remote transport and does not add persistence.
+**Check the account boundary.** Send a note as one Firebase user, then sign in as a different user. The second user should see their own thread. Return to the first account to see the original note.
 
-Generated Dart table specs require one declared primary key. Keyless tables still
-get row codecs, but no sync spec or guessed key. Composite primary keys are rejected
-by schema compilation to match current server support. Array codecs preserve null
-arrays and encode/decode each supported scalar, enum, composite, and timestamp
-element; null array elements are not represented by the current contract.
-## Background catch-up
+### Optional peer presence with Firebase
 
-Use `Kalam.catchUp` for a bounded background pass, such as an FCM wake. Pass
-the same account identity, database and consumers used by the foreground:
+Firebase Authentication handles identity. For the **Online** dot in the animation you also need live session data. If you already have a presence service, use it. Otherwise, one option is [Firebase Realtime Database presence](https://firebase.google.com/docs/database/flutter/offline-capabilities#sample-presence-app). Messages stay in KalamDB.
+
+Enable Realtime Database, add `firebase_database` with `flutter pub add firebase_database` and rerun `flutterfire configure`. Set [database rules](https://firebase.google.com/docs/database/security) so only the owner can write their sessions and only authorized contacts can read them.
 
 ```dart
-final result = await Kalam.catchUp(
-  url: serverUrl,
-  subject: userId,
-  namespace: 'public',
-  authProvider: loadAuth,
-  database: database,
-  consumers: consumers,
-  mode: KalamCatchUpMode.replay,
-  rowLimit: 100,
-  timeout: const Duration(seconds: 30),
-  flushOutbox: false,
-);
+import 'package:firebase_database/firebase_database.dart';
+
+// Call on each new .info/connected == true for the signed-in account.
+Future<DatabaseReference> announceSession(String uid) async {
+  final session = FirebaseDatabase.instance.ref('presence/$uid').push();
+  await session.onDisconnect().remove(); // Register cleanup first.
+  await session.set(true); // A second phone gets a different key.
+  return session;
+}
+
+// Listen only while authorized to see this person's presence.
+Stream<bool> watchPeer(String uid) => FirebaseDatabase.instance
+    .ref('presence/$uid')
+    .onValue
+    .map((event) => event.snapshot.exists);
 ```
 
-Use replay mode for consumers that need inserts, updates, and deletes. A
-`from` cursor now requires complete retained event history; the server returns
-`CURSOR_EXPIRED` if that history is unavailable instead of substituting a
-current-state scan. Both live sync and catch-up preserve the durable checkpoint
-and surface this error. They do not silently discard the cursor and resnapshot.
+Listen to `FirebaseDatabase.instance.ref('.info/connected').onValue` for **your** Firebase connection. Feed fresh `watchPeer` values to `presenceLabel`. Pass `null` while disconnected, on permission errors or when only cached data is available. On sign-out, cancel the listeners and remove your session before changing users.
 
-Snapshot mode is an explicitly selected current-state scan. It filters rows
-against the local checkpoint and stops after the final initial batch, including
-an empty batch. It may scan older rows, cannot recover deletions or intermediate
-events, and is not an automatic repair for a gap in replay history.
+## Recover a failed write
 
-The server can still deliver replay after the initial snapshot marker. Replay
-mode therefore remains bounded by the deadline or row limit and may return
-`timedOut`; silence and the snapshot marker do not prove replay completion.
-Consumers run in order. A transport created internally or by `transportFactory`
-is disposed after the pass. An explicitly supplied transport or database remains
-owned by its caller. Setup failures also release internally owned resources.
-Check `timedOut`, `hasMore`, and `appliedByConsumer`: a timeout, early stream
-closure, or row limit means the pass may be incomplete and another catch-up is
-needed. Schedule a retry even if no subsequent push arrives. The shared native
-Rust client requests the next non-empty snapshot page only after explicit
-consumer acknowledgement (after SQLite commit for `kalam_sync`); empty pages
-continue automatically. The existing resumed replay stream is not a paginated
-snapshot and does not yet expose a definitive end-of-replay marker. A row limit
-is applied per consumer, not across the entire pass. `flushOutbox: false`
-leaves queued actions for a later foreground session.
-At the deadline, an in-flight consumer finishes its database transaction before
-the pass returns, so cleanup can take longer than the configured timeout.
+```dart
+final pending = db.outbox.watchPending();
+final failed = db.outbox.watchFailed();
+// After correcting the cause, retry just this failed action.
+final retried = await db.outbox.retry(receipt.id);
+```
 
-Avoid wrapping the pass in another timeout with the same deadline: Dart's
-`Future.timeout` does not cancel the underlying sync and can race cleanup.
+Retry returns false unless the current account owns the failed action. A delayed retry or failure blocks later actions with the same nonempty ordering key. Use `retryAllFailed(where: canSafelyRepeat)` only for repaired, idempotent operations. Avoid logging payloads.
 
-### One durable apply path
+To abandon a failure, call `discard(id, rollback: restoreLocalRow)`. Restore or invalidate the optimistic row in the same Drift transaction. A local discard cannot undo a remote commit. A lost response can cause a repeated request, so use idempotent endpoints.
 
-Live subscriptions and background passes use the same internal batch applier:
+## Advanced sync and recovery
 
-1. Validate the delivered row versions and checkpoint.
-2. Read the saved checkpoint inside the database transaction.
-3. Apply only uncommitted changes and save the new checkpoint in that transaction.
-4. Acknowledge the committed delivery while the subscription remains active.
+- [Full Flutter app and TypeScript handlers](https://pub.dev/packages/kalam_sync/example)
+- [Advanced sync and recovery](https://github.com/kalamdb/KalamDB/blob/main/link/sdks/dart/sync/doc/advanced-sync.md) covers reconnects, checkpoints, background catch-up and shutdown.
+- [Kalam Link](https://pub.dev/packages/kalam_link) provides the underlying client for direct queries and subscriptions.
+- [Kalam Sync Generator](https://pub.dev/packages/kalam_sync_generator) adds custom Dart actions, including uploads and REST requests.
 
-Projectors must write through the same Drift database connection as the sync
-store. Writes through a separate database, network requests, and displayed
-notifications cannot be rolled back with that transaction. Use the durable
-outbox for external effects and make the eventual effect idempotent.
-
-If a projector throws halfway through a batch, rows and checkpoint roll back
-together. If the socket disconnects after commit but before acknowledgment,
-replayed rows are skipped using the saved checkpoint. Catch-up closes a completed
-or budget-limited pass without acknowledging another page merely to fetch and
-discard it. Empty snapshot markers cannot advance the durable replay cursor.
-
-### Scheduling and recovery boundaries
-
-While a native WebSocket session is active, the shared Rust client owns
-reconnection and resumes from acknowledged progress. When a bounded pass ends
-or Android stops the process, the application must schedule another invocation
-(for example, with WorkManager). Coalesce notification bursts into one job per
-account, retain a pending-work indication, and retry incomplete passes even if
-no later push arrives. A push is a wake-up hint, not the durable change log.
-
-`CURSOR_EXPIRED` needs reconciliation rather than unlimited retries of the same
-cursor. Automatic reconciliation is not implemented by this change. A partial
-initial snapshot can also require recovery: a scalar row version does not carry
-the original snapshot boundary needed to recover every intervening deletion.
-Rebuilding a state projection must preserve unsent actions and publish the new
-projection only after its snapshot and subsequent changes are consistent.
-Event consumers cannot reconstruct discarded historical events from a snapshot.
-
-Other limits that must be resolved before claiming uninterrupted recovery:
-
-- The server replay log is process-local and bounded; server restart, scope
-  eviction, or replay overflow can require reconciliation.
-- Resumed replay still needs server pagination and a definitive completion
-  barrier. Snapshot `batchSize` does not paginate retained replay events.
-- Durable checkpoints currently omit the version domain and query fingerprint.
-  Do not reuse a consumer ID for a different query, table, or parameter set.
-- Native client queues are bounded by event count and wire frames have size
-  limits. These are not a measured mobile memory budget; total decoded bytes
-  and multiple subscriptions still need explicit budgeting and device tests.
-- The WASM connection actor is separate from the native Rust path changed here.
-
-See [the interruption review](SYNC_RELIABILITY_REVIEW.md) for the failure matrix,
-required recovery protocol, and verification limits.
-
-## Foreground reconnect
-
-Keep a single account session for the inbox and open thread. Give each consumer
-a stable ID scoped to the account, query and grant. Use `KalamScope` for lifecycle
-management or await `pause()` and `resume()` in the owning lifecycle handler.
-
-On Android and iOS the standard `KalamLinkTransport` session listens to
-`connectivity_plus` while foregrounded with active consumers or pending actions.
-Flutter forwards the initial state and OS events through
-`KalamClient.notifyNetworkChange`. Shared Rust Link replaces the stale socket
-and HTTP pool, resolves auth and reopens the existing subscriptions from
-acknowledged progress. Dart commits to SQLite before acknowledging a delivery.
-Keep one client across a handoff. No app reconnect loop is needed.
-
-Duplicate or reordered interface reports do not trigger another reconnect.
-While the OS reports no interfaces, sync waits for a route. Pausing, removing
-the last consumer with no pending actions, or disposing the session removes
-the listener. Headless catch-up remains bounded and independent.
-
-An interface report does not prove internet access. A detected socket drop gets
-one immediate native retry, then backoff from 200 ms to two seconds. When packets
-stop without a route event or socket close, heartbeat detection still applies.
-`Kalam.open(keepaliveInterval: ...)` configures ping frequency. The watcher
-does not shorten that interval or poll for network access.
-
-A failed foreground resume can be retried. An empty final replay marker can
-advance a filtered feed after earlier changes commit. An expired cursor still
-requires explicit reconciliation of the authorized replica, including absent rows.
-
-## Current-result sync
-
-With a server supporting `sync`, `kalam.subscribe(binding.consumer())` and `Kalam.catchUp` use the same result protocol. All bindings and live queries using the same `KalamClient` share one authenticated WebSocket. Dart uses binary frames throughout when the server advertises support. It can also register with JSON text on servers that accept it on the same binary connection. Cancelling a binding leaves the other subscriptions active. Include the primary key in the query. Each binding must own its cached result. The default store stages pages in SQLite and commits the complete result with its receipt. An empty replacement clears stale rows. Live changes keep the last completed receipt. A gap or network interruption triggers a fresh sync in the foreground.
-
-Pass `transport: kalam.transport` to `Kalam.catchUp` to reuse an open session for the same account. Choose consumer IDs that are not already active. A standalone background call creates a transport for the whole pass and closes it on completion.
-
-Use a scoped `clearLocal` when binding custom Drift storage. The fallback enumerates local rows for individual deletion. Custom projectors opt in by supplying `onReplace` to clear the projection and an idempotent `apply` in the same database. Keep side effects on `KalamEventConsumer.consume` for event replay.
-
-A background pass that cannot finish a projection within its row budget returns `hasMore` without publishing partial data. Retry with a larger budget or a foreground subscription. Keep sensitive cached content hidden while refreshing permissions.
+*Kalam (كلام) means “speech” or “talk” in Arabic.*

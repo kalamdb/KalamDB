@@ -43,9 +43,10 @@ for _ in $(seq 1 400); do
   fi
   sleep 0.05
 done
-curl -sf "http://127.0.0.1:${PORT}/health" >/dev/null
+HEALTH="$(curl -sf "http://127.0.0.1:${PORT}/health")"
 startup_finish
-startup_only_exit kalamdb-sql
+startup_only_exit kalamdb
+KALAM_VERSION="$(printf '%s' "$HEALTH" | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])')"
 if [[ "${COMPARISON_WORKLOAD:-operations}" == "realtime" ]]; then
   COMPARISON_SERVER_BUILD="$BIN RocksDB synchronous WAL" \
     bash "$ROOT/scripts/run-realtime.sh" --client kalamdb "http://127.0.0.1:${PORT}"
@@ -67,6 +68,7 @@ memory_mark_ready "$SERVER_PID"
   echo "# datafusion query_parallelism=2 max_partitions=1 batch_size=128"
   echo "# sql=parameterized; no multi-row batch (matches TB/PB one-row HTTP)"
   echo "# durability=RocksDB synchronous WAL"
+  echo "# version=v${KALAM_VERSION}"
   echo "# http2_prior_knowledge=${KALAMDB_HTTP2:-0}"
   echo "# schema_response_cache=on; hot_only_pk_skip_cold=on"
   echo "# started=$(date -u +%Y-%m-%dT%H:%M:%SZ)"

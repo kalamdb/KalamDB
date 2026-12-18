@@ -4,6 +4,7 @@ import 'package:kalam_link/kalam_link.dart';
 
 import '../models/kalam_action_draft.dart';
 import '../models/kalam_action_record.dart';
+import '../models/kalam_action_status.dart';
 import '../models/kalam_optimistic_row.dart';
 import '../models/kalam_optimistic_mutation.dart';
 import '../models/kalam_retry_policy.dart';
@@ -36,6 +37,61 @@ final class KalamActionRunner {
   /// Set when [enqueue] finishes writing. Cleared when a flush observes an
   /// empty eligible outbox. Lets resume drain work before watchActions catches up.
   bool outboxDirty = false;
+
+  Stream<List<KalamActionRecord>> watchPending() => store
+      .watchActions(accountKey, activeOnly: true)
+      .map(
+        (rows) => rows.where((row) => !row.isTerminal).toList(growable: false),
+      );
+
+  Stream<List<KalamActionRecord>> watchFailed() => store
+      .watchActions(accountKey, activeOnly: true)
+      .map(
+        (rows) => rows
+            .where((row) => row.status == KalamActionStatus.failed)
+            .toList(growable: false),
+      );
+
+  /// Retry the original payload and completed steps with a fresh attempt budget.
+  Future<bool> retry(String id) async {
+    if (_disposed) throw StateError('KalamActionRunner is disposed.');
+    final changed = await store.resolveFailure(
+      accountKey: accountKey,
+      id: id,
+      retry: true,
+    );
+    if (changed) outboxDirty = true;
+    return changed;
+  }
+
+  /// Retry a snapshot of failures approved by the application. Only opt in
+  /// operations whose remote effects are safe to replay.
+  Future<int> retryAllFailed({
+    required bool Function(KalamActionRecord) where,
+  }) async {
+    if (_disposed) throw StateError('KalamActionRunner is disposed.');
+    final failures = await watchFailed().first;
+    final ids = failures.where(where).map((row) => row.id).toList();
+    var count = 0;
+    for (final id in ids) {
+      if (await retry(id)) count++;
+    }
+    return count;
+  }
+
+  /// Cancel only failed work. No remote side effect is undone.
+  Future<bool> discard(
+    String id, {
+    Future<void> Function(KalamActionRecord)? rollback,
+  }) {
+    if (_disposed) throw StateError('KalamActionRunner is disposed.');
+    return store.resolveFailure(
+      accountKey: accountKey,
+      id: id,
+      retry: false,
+      rollback: rollback,
+    );
+  }
 
   Future<KalamActionRecord> enqueue({
     required String actionKey,
@@ -74,9 +130,12 @@ final class KalamActionRunner {
   }
 
   /// Flushes currently eligible work. Concurrent calls share the active flush.
-  Future<int> flush() {
+  /// A bounded worker can stop further claims without interrupting a request.
+  Future<int> flush({bool Function()? shouldContinue}) {
     if (_disposed) return Future.value(0);
-    return _activeFlush ??= _flush().whenComplete(() => _activeFlush = null);
+    return _activeFlush ??= _flush(
+      shouldContinue,
+    ).whenComplete(() => _activeFlush = null);
   }
 
   /// Stop claiming work and drain started actions before closing their store.
@@ -85,7 +144,7 @@ final class KalamActionRunner {
     await _activeFlush;
   }
 
-  Future<int> _flush() async {
+  Future<int> _flush(bool Function()? shouldContinue) async {
     var completed = 0;
     await store.recoverRunningActions(_clock(), accountKey: accountKey);
     final inFlight = <String, Future<void>>{};
@@ -100,31 +159,42 @@ final class KalamActionRunner {
       return future;
     }
 
-    while (!_disposed) {
-      if (inFlight.length >= _maxConcurrentActions) {
-        await Future.any(inFlight.values);
-        continue;
-      }
-      final action = await store.claimNextAction(
-        _clock(),
-        accountKey: accountKey,
-        blockedOrderingKeys: inFlight.keys.toSet(),
-      );
-      if (action == null) {
-        if (inFlight.isEmpty) {
-          outboxDirty = false;
-          return completed;
+    try {
+      while (!_disposed && (shouldContinue?.call() ?? true)) {
+        if (inFlight.length >= _maxConcurrentActions) {
+          await Future.any(inFlight.values);
+          continue;
         }
-        await Future.any(inFlight.values);
-        continue;
+        final action = await store.claimNextAction(
+          _clock(),
+          accountKey: accountKey,
+          blockedOrderingKeys: inFlight.keys.toSet(),
+        );
+        if (action == null) {
+          if (inFlight.isEmpty) {
+            outboxDirty = false;
+            return completed;
+          }
+          await Future.any(inFlight.values);
+          continue;
+        }
+        launch(action);
       }
-      launch(action);
+    } finally {
+      await Future.wait(inFlight.values.toList());
     }
-    await Future.wait(inFlight.values);
     return completed;
   }
 
   Future<void> _execute(KalamActionRecord action) async {
+    if (!registry.contains(action.actionKey)) {
+      await store.failAction(
+        action.id,
+        'Missing action definition: ${action.actionKey}',
+        _clock(),
+      );
+      return;
+    }
     final definition = registry[action.actionKey];
     if (definition.version != action.version) {
       await store.failAction(
@@ -152,7 +222,12 @@ final class KalamActionRunner {
       );
       await store.completeAction(action.id, _clock());
     } on KalamPermanentActionException catch (error) {
-      await store.failAction(action.id, error.message, _clock());
+      await store.failAction(
+        action.id,
+        error.message,
+        _clock(),
+        code: error.code,
+      );
     } catch (error) {
       if (action.attemptCount >= definition.retryPolicy.maxAttempts) {
         await store.failAction(action.id, error.toString(), _clock());

@@ -343,6 +343,10 @@ fn first_run_sql_uses_the_project_namespace_password_and_generated_names() {
         "CREATE TABLE users (\n  id INTEGER PRIMARY KEY,\n  email TEXT NOT NULL\n);\n",
     )
     .expect("schema.sql");
+    let functions_src = project.dir.join("functions/src");
+    if functions_src.exists() {
+        fs::remove_dir_all(&functions_src).expect("remove starter function sources");
+    }
     let (generated_ok, generated_text) = run(&project, &["schema", "gen"]);
     assert_success(generated_ok, &generated_text, "schema gen");
     let schema =
@@ -787,8 +791,30 @@ fn several_local_servers_do_not_share_a_port_namespace_or_password() {
 fn simple_live_template_keeps_running_after_a_duplicate_primary_key() {
     let root = TempDir::new().expect("temp");
     let home = root.path().join("home");
-    let project = init_project(&home, root.path(), "shop-template", Some("simple-live"));
-    let source = fs::read_to_string(project.dir.join("src/index.ts")).expect("starter");
+    // Mixed TypeScript and Dart init uses Saved Messages. This check is the
+    // TypeScript simple-live starter, which keeps running after a duplicate key.
+    let dir = root.path().join("shop-template");
+    fs::create_dir_all(&dir).expect("project dir");
+    fs::create_dir_all(home.join(".kalam")).expect("home");
+    let credentials_path = home.join(".kalam/credentials.toml");
+    let mut init = cli(&home, &credentials_path);
+    init.current_dir(&dir).args([
+        "init",
+        "--yes",
+        "--name",
+        "shop-template",
+        "--schema-mode",
+        "sql",
+        "--languages",
+        "typescript",
+        "--server-mode",
+        "local",
+        "--template",
+        "simple-live",
+    ]);
+    let output = init.output().expect("init");
+    assert!(output.status.success(), "init shop-template failed\n{}", output_text(&output));
+    let source = fs::read_to_string(dir.join("src/index.ts")).expect("starter");
     assert!(
         source.contains("already exists|Primary key violation"),
         "the starter should keep serving after the demo row already exists\n{source}"

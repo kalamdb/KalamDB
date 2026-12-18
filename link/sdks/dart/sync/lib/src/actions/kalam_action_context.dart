@@ -23,7 +23,8 @@ final class KalamActionContext {
 
   String get idempotencyKey => actionId;
 
-  /// Runs a sub-operation at most once across retries and process restarts.
+  /// Reuses committed results. A crash after remote success can repeat a step.
+  /// Forward the supplied key to an idempotent endpoint.
   Future<T> step<T>(
     String name, {
     required Future<T> Function(String idempotencyKey) run,
@@ -43,7 +44,7 @@ final class KalamActionContext {
     }
   }
 
-  /// Uploads `FILE("placeholder")` parts at most once per [stepName].
+  /// Uploads `FILE("placeholder")` parts with a receipt per [stepName].
   ///
   /// Persist the step result, not the file bytes. Retrying an action reuses a
   /// completed upload instead of sending the multipart body again.
@@ -69,10 +70,7 @@ final class KalamActionContext {
             response.error?.toString() ?? 'FILE query was rejected.',
           );
         }
-        return {
-          'success': response.success,
-          'tookMs': response.tookMs,
-        };
+        return {'success': response.success, 'tookMs': response.tookMs};
       },
       encode: (value) => value,
       decode: (value) => Map<String, Object?>.from(value! as Map),

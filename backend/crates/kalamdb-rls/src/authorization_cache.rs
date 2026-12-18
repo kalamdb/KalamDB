@@ -13,6 +13,7 @@ use crate::{AuthorizationCacheKey, AuthorizationSet};
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct AuthorizationCacheScope {
     policy_id: kalamdb_commons::PolicyId,
+    check: bool,
     principal_id: kalamdb_commons::UserId,
     relation_table: kalamdb_commons::TableId,
 }
@@ -21,6 +22,7 @@ impl From<&AuthorizationCacheKey> for AuthorizationCacheScope {
     fn from(key: &AuthorizationCacheKey) -> Self {
         Self {
             policy_id: key.policy_id.clone(),
+            check: key.check,
             principal_id: key.principal_id.clone(),
             relation_table: key.relation_table.clone(),
         }
@@ -110,6 +112,7 @@ mod tests {
         AuthorizationCacheKey {
             policy_id: PolicyId::new(protected_table, "member_read").unwrap(),
             policy_generation: 1,
+            check: false,
             principal_id: UserId::new("alice"),
             relation_table: TableId::from_strings("app", "members"),
             relation_generation,
@@ -150,6 +153,25 @@ mod tests {
         assert!(cache.peek(&first).is_none());
         assert_eq!(cache.sets.len(), MAX_CACHED_SCOPES);
         assert_eq!(cache.latest_keys.lock().unwrap().order.len(), MAX_CACHED_SCOPES);
+    }
+
+    #[test]
+    fn membership_check_and_using_have_independent_generations() {
+        let cache = AuthorizationCache::default();
+        let read = cache_key(1);
+        let check = AuthorizationCacheKey {
+            check: true,
+            ..read.clone()
+        };
+        let read_set = authorization_set();
+        let check_set = authorization_set();
+        cache.insert(read.clone(), Arc::clone(&read_set));
+        cache.insert(check.clone(), Arc::clone(&check_set));
+        assert!(Arc::ptr_eq(&cache.get(&read).unwrap(), &read_set));
+        assert!(Arc::ptr_eq(&cache.get(&check).unwrap(), &check_set));
+        cache.insert(cache_key(2), authorization_set());
+        assert!(cache.peek(&read).is_none());
+        assert!(Arc::ptr_eq(&cache.get(&check).unwrap(), &check_set));
     }
 
     #[test]

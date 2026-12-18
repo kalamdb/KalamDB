@@ -17,6 +17,7 @@ use tokio::time::timeout;
 use super::test_support::{
     auth_helper::create_user_auth_header,
     consolidated_helpers::{ensure_user_exists, unique_namespace, unique_table},
+    flush::{flush_table_and_wait, wait_for_parquet_files_for_table},
     query_helpers::assert_query_success,
 };
 
@@ -712,4 +713,109 @@ async fn wait_for_insert_body(
 
 fn cell_contains(value: &KalamCellValue, needle: &str) -> bool {
     value.as_text().is_some_and(|text| text.contains(needle)) || format!("{value}").contains(needle)
+}
+
+#[tokio::test]
+#[ntest::timeout(180_000)]
+async fn test_rls_sequence_aware_history_and_preview() -> anyhow::Result<()> {
+    let _guard = super::test_support::http_server::acquire_test_lock().await;
+    let server = super::test_support::http_server::get_global_server().await;
+    let ns = unique_namespace("rls_history");
+    let user = format!("{ns}_reader");
+    let auth = create_user_auth_header(server, &user, USER_PASSWORD, &Role::User).await?;
+    let execute = async |sql: &str| -> anyhow::Result<()> {
+        let response = server.execute_sql(sql).await?;
+        assert_query_success(&response, sql);
+        Ok(())
+    };
+    // Deliberately omit both authorization columns from the result.
+    let visible = async |table: &str, expected: &[&str]| -> anyhow::Result<()> {
+        let sql = format!("SELECT body FROM {ns}.{table} ORDER BY body");
+        let response = server.execute_sql_with_auth(&sql, &auth).await?;
+        assert_query_success(&response, &sql);
+        let rows = response.rows_as_maps();
+        let bodies = rows.iter().map(|row| row["body"].as_text().unwrap()).collect::<Vec<_>>();
+        assert_eq!(bodies, expected, "{sql}");
+        Ok(())
+    };
+
+    execute(&format!("CREATE SCHEMA {ns}")).await?;
+    execute(&format!(
+        "CREATE TABLE {ns}.seats (
+            id TEXT PRIMARY KEY, user_id TEXT, conversation_id TEXT, eligible_from_sequence BIGINT
+        ) WITH (TYPE='SHARED')"
+    ))
+    .await?;
+    execute(&format!(
+        "INSERT INTO {ns}.seats VALUES
+            ('a','{user}','a',41), ('b','{user}','b',1), ('other','other','a',1)"
+    ))
+    .await?;
+    for (table, column) in [("messages", "sequence"), ("previews", "preview_sequence")] {
+        execute(&format!(
+            "CREATE TABLE {ns}.{table} (
+                id TEXT PRIMARY KEY, conversation_id TEXT, {column} BIGINT, body TEXT
+            ) WITH (TYPE='SHARED')"
+        ))
+        .await?;
+        execute(&format!(
+            "INSERT INTO {ns}.{table} VALUES
+                ('1','a',40,'old'), ('2','a',41,'first'), ('3','b',1,'second'),
+                ('4','c',99,'foreign'), ('5','a',NULL,'unknown')"
+        ))
+        .await?;
+        let policy = format!("member_{table} ON {ns}.{table}");
+        let membership = format!(
+            "SELECT 1 FROM {ns}.seats AS seat WHERE seat.user_id = CURRENT_USER
+             AND seat.conversation_id = {table}.conversation_id"
+        );
+        let bounded = format!(
+            "USING (EXISTS ({membership} AND {table}.{column} >= seat.eligible_from_sequence))"
+        );
+        // The preview policy coexists with the original full-history policy.
+        execute(&format!(
+            "CREATE POLICY {policy} FOR SELECT TO user USING (EXISTS (
+                {membership} AND seat.eligible_from_sequence = 1
+            ))"
+        ))
+        .await?;
+        visible(table, &["second"]).await?;
+        if table == "messages" {
+            execute(&format!("ALTER POLICY {policy} {bounded}")).await?;
+        } else {
+            execute(&format!(
+                "CREATE POLICY preview ON {ns}.previews FOR SELECT TO user {bounded}"
+            ))
+            .await?;
+        }
+        visible(table, &["first", "second"]).await?;
+    }
+    for table in ["messages", "previews", "seats"] {
+        flush_table_and_wait(server, &ns, table).await?;
+        wait_for_parquet_files_for_table(server, &ns, table, 1, Duration::from_secs(10)).await?;
+    }
+    for table in ["messages", "previews"] {
+        visible(table, &["first", "second"]).await?;
+    }
+
+    let client = server.link_client(&user);
+    let mut sub = client.live_events(&format!("SELECT * FROM {ns}.messages")).await?;
+    drain_subscription_snapshot(&mut sub, Duration::from_secs(5)).await?;
+    execute(&format!("INSERT INTO {ns}.messages VALUES ('6','a',39,'hidden')")).await?;
+    assert!(!wait_for_insert_body(&mut sub, "hidden", Duration::from_secs(1)).await?);
+    execute(&format!("INSERT INTO {ns}.messages VALUES ('7','a',42,'allowed')")).await?;
+    assert!(wait_for_insert_body(&mut sub, "allowed", Duration::from_secs(5)).await?);
+
+    execute(&format!("DELETE FROM {ns}.seats WHERE id = 'a'")).await?;
+    for table in ["messages", "previews"] {
+        visible(table, &["second"]).await?;
+    }
+    execute(&format!("INSERT INTO {ns}.messages VALUES ('8','a',43,'revoked')")).await?;
+    assert!(!wait_for_insert_body(&mut sub, "revoked", Duration::from_secs(1)).await?);
+    execute(&format!("INSERT INTO {ns}.seats VALUES ('a','{user}','a',44)")).await?;
+    execute(&format!("INSERT INTO {ns}.messages VALUES ('9','a',44,'rejoined')")).await?;
+    assert!(wait_for_insert_body(&mut sub, "rejoined", Duration::from_secs(5)).await?);
+    visible("messages", &["rejoined", "second"]).await?;
+    visible("previews", &["second"]).await?;
+    execute(&format!("DROP SCHEMA {ns} CASCADE")).await
 }

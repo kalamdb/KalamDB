@@ -1,6 +1,7 @@
 mod authorization_relation;
 mod bound_expr_shape;
 mod invalidation_strategy;
+mod membership_lower_bound;
 mod policy_command;
 mod policy_id;
 mod policy_program;
@@ -13,6 +14,7 @@ mod table_policy;
 pub use authorization_relation::AuthorizationRelation;
 pub use bound_expr_shape::BoundExprShape;
 pub use invalidation_strategy::InvalidationStrategy;
+pub use membership_lower_bound::MembershipLowerBound;
 pub use policy_command::PolicyCommand;
 pub use policy_id::PolicyId;
 pub use policy_program::PolicyProgram;

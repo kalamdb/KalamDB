@@ -140,6 +140,15 @@ impl OidcClientHandle {
                 OidcError::DiscoveryFailed(format!("Firebase JWKS fetch failed: {error}"))
             })?;
 
+        Self::from_firebase_jwks(settings, issuer, jwks_uri, jwks)
+    }
+
+    fn from_firebase_jwks(
+        settings: &kalamdb_configs::AuthOidcSettings,
+        issuer: IssuerUrl,
+        jwks_uri: JsonWebKeySetUrl,
+        jwks: JsonWebKeySet<CoreJsonWebKey>,
+    ) -> Result<Self, OidcError> {
         // ProviderMetadata requires an authorization URL. Firebase does not publish one, and
         // public login metadata below leaves the endpoint unset so clients do not redirect there.
         let authorization_endpoint =
@@ -536,6 +545,8 @@ mod tests {
             scopes: vec!["openid".to_string(), "email".to_string()],
             device_authorization_endpoint: None,
             broker_device_flow_enabled: false,
+            mapped_user_ids: false,
+            additional_issuers: Default::default(),
             auto_provision: false,
             default_role: "user".to_string(),
             audience: None,
@@ -697,6 +708,8 @@ mod tests {
             ],
             device_authorization_endpoint: None,
             broker_device_flow_enabled: false,
+            mapped_user_ids: false,
+            additional_issuers: Default::default(),
             auto_provision: true,
             default_role: "user".to_string(),
             audience: None,
@@ -712,6 +725,42 @@ mod tests {
         assert_eq!(claims.email_verified, Some(true));
         assert!(claims.role.is_none());
         UserId::try_new(claims.sub.clone()).expect("Dex subject should be a valid user id");
+    }
+
+    #[test]
+    fn firebase_signed_id_token_preserves_uid_and_checks_project() {
+        let issuer = "https://securetoken.google.com/masky-test";
+        let settings = kalamdb_configs::AuthOidcSettings {
+            enabled: true,
+            issuer: Some(issuer.to_owned()),
+            client_id: Some("masky-test".into()),
+            ..Default::default()
+        };
+        let jwks = serde_json::from_value(serde_json::json!({
+            "keys": [{"kty": "RSA", "alg": "RS256", "use": "sig",
+                      "kid": TEST_KEY_ID, "n": TEST_RSA_JWK_N, "e": TEST_RSA_JWK_E}]
+        }))
+        .unwrap();
+        let handle = OidcClientHandle::from_firebase_jwks(
+            &settings,
+            IssuerUrl::new(issuer.to_owned()).unwrap(),
+            JsonWebKeySetUrl::new(FIREBASE_JWKS_URI.to_owned()).unwrap(),
+            jwks,
+        )
+        .unwrap();
+        let uid = "firebase-Uid_123";
+        let token = issue_test_id_token(issuer, "masky-test", uid);
+        let claims = handle.validate_id_token(&token).unwrap();
+        assert_eq!(claims.sub, uid);
+        assert_eq!(claims.iss, issuer);
+        assert!(handle.validate_id_token(&issue_test_id_token(issuer, "other", uid)).is_err());
+        assert!(handle
+            .validate_id_token(&issue_test_id_token(
+                "https://securetoken.google.com/other",
+                "masky-test",
+                uid,
+            ))
+            .is_err());
     }
 
     #[test]

@@ -1,4 +1,23 @@
-## 0.9.0 - Unreleased
+## 0.9.2+2
+
+- The updated CLI generates editable local Dart handlers for `db.local`. Return one pending row change and the Sync outbox saves it with the backend request. Regeneration preserves existing handlers.
+
+## 0.9.2
+
+- Generate `kalamSchema.open`, `kalamSchema.catchUp` and `db.queue` with the matching CLI. Attach an optional optimistic row to a durable function request in one SQLite transaction.
+- Retry transient startup connection failures even with only pending commands and no table subscriptions.
+- Keep selected tables synced for the whole session with `Kalam.open(syncTables: [...])`. Read from SQLite with `watch()` even when disconnected.
+- Use `db.client` for online operations and `db.enqueue` with `KalamActionDefinition.function` for repeatable server commands that must survive a restart.
+
+## 0.9.1
+
+- Requires kalam_link 0.9.1 or later in the 0.9 series for result sync and connectivity notifications. Publish the matching transport first.
+- Add listener-managed live streams, isolated filtered result caches, local pages and generated action IDs.
+- Add changed-column patches, cached lookup and atomic local batch enqueue.
+- Inspect pending and failed requests with the account outbox. Retry preserves named steps. Discard requires explicit rollback for the current optimistic row.
+- **Ordering change** — a failed action with a nonempty ordering key blocks later work on that key. Surface recovery controls before upgrading. Missing action definitions fail visibly.
+
+## 0.9.0
 
 - Add account-scoped durable consumer event IDs and compare replayed JSON payloads independent of object key order.
 - Restore the standard Apache 2.0 license text.

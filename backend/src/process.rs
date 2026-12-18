@@ -8,10 +8,12 @@ use std::{
 
 use anyhow::{anyhow, Context, Result};
 use kalamdb_configs::ServerConfig;
-use kalamdb_core::metrics::{BUILD_DATE, GIT_COMMIT_HASH, SERVER_VERSION};
-use kalamdb_observability::{apply_process_memory_policy, initialize_activity_now};
+use kalamdb_core::metrics::SERVER_VERSION;
+use kalamdb_observability::{
+    apply_process_memory_policy, initialize_activity_now, install_build_stamp, BuildStamp,
+};
 use kalamdb_postgres_wire::{http_port_conflict_message, rpc_port_conflict_message};
-use log::info;
+use log::{info, warn};
 
 use crate::{
     http_server::effective_max_blocking_threads,
@@ -19,6 +21,19 @@ use crate::{
     lifecycle::{bootstrap, run},
     logging,
     startup::configure_auth_runtime,
+};
+
+const BUILD_DATE: &str = match option_env!("BUILD_DATE") {
+    Some(value) => value,
+    None => "unknown",
+};
+const GIT_BRANCH: &str = match option_env!("GIT_BRANCH") {
+    Some(value) => value,
+    None => "unknown",
+};
+const GIT_COMMIT_HASH: &str = match option_env!("GIT_COMMIT_HASH") {
+    Some(value) => value,
+    None => "unknown",
 };
 
 #[derive(Debug)]
@@ -34,6 +49,11 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
+    install_build_stamp(BuildStamp {
+        date: BUILD_DATE,
+        branch: GIT_BRANCH,
+        commit: GIT_COMMIT_HASH,
+    });
     let config_path = match parse_startup_command(args)? {
         StartupCommand::Version => {
             println!(
@@ -272,6 +292,13 @@ async fn start_server(
     )
     .with_context(|| format!("failed to initialize logging at '{server_log_path}'"))?;
     let _telemetry = TelemetryGuard;
+
+    if !config.security.server_write_only.is_empty() {
+        warn!(
+            "[security.server_write_only] is deprecated and still enforced. Migrate to row-level \
+             security with CREATE POLICY before removing this setting."
+        );
+    }
 
     initialize_activity_now();
     info!(

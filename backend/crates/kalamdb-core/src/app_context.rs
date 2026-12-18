@@ -17,7 +17,7 @@ use kalamdb_commons::{
     constants::{ColumnFamilyNames, SYSTEM_NAMESPACE},
     models::{SchemaId, TransactionOrigin, UserId},
     websocket::ChangeNotification,
-    NodeId, TableId,
+    NodeId, Role, TableId,
 };
 use kalamdb_configs::ServerConfig;
 use kalamdb_filestore::{StorageCached, StorageRegistry};
@@ -1119,30 +1119,54 @@ impl AppContext {
         self.schema_registry.clone()
     }
 
-    /// Whether SELECT RLS on this shared table exposes a current row whose FILE
+    pub fn check_server_writer(
+        &self,
+        table_id: Option<&TableId>,
+        role: Role,
+    ) -> Result<(), KalamDbError> {
+        let restricted = &self.config().security.server_write_only;
+        if !restricted.is_empty() && !matches!(role, Role::Service | Role::System | Role::Dba) {
+            let id = table_id.ok_or_else(|| {
+                KalamDbError::PermissionDenied(
+                    "Cannot determine write target under server-only table policy".into(),
+                )
+            })?;
+            if restricted
+                .get(id.namespace_id().as_str())
+                .is_some_and(|names| names.iter().any(|name| name == id.table_name().as_str()))
+            {
+                return Err(KalamDbError::PermissionDenied(format!(
+                    "Permission denied: {id} requires a server writer"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether SELECT RLS on this versioned table exposes a current row whose FILE
     /// column stores `subfolder`/`stored_name`.
     ///
-    /// DBA and System bypass. Missing policies, missing FILE columns, and rows
+    /// DBA and System bypass. Missing FILE columns, and rows
     /// the caller cannot see all return `false`.
-    pub async fn shared_select_authorizes_file(
+    pub async fn select_authorizes_file(
         &self,
         table_id: &TableId,
         user_id: &UserId,
-        role: kalamdb_commons::Role,
+        role: Role,
         subfolder: &str,
         stored_name: &str,
     ) -> Result<bool, KalamDbError> {
         let Some(provider) = self.schema_registry().get_provider(table_id) else {
             return Ok(false);
         };
-        let Some(shared) = kalamdb_tables::as_kalam_table(provider.as_ref()) else {
+        let Some(table) = kalamdb_tables::as_kalam_table(provider.as_ref()) else {
             return Ok(false);
         };
-        if !shared.is_shared() {
+        if table.is_stream() {
             return Ok(false);
         }
-        shared
-            .shared_select_authorizes_file_path(user_id, role, subfolder, stored_name)
+        table
+            .select_authorizes_file_path(user_id, role, subfolder, stored_name)
             .await
             .map_err(KalamDbError::from)
     }

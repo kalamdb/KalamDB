@@ -1,1 +1,0 @@
-"""Generated KalamDB bindings."""

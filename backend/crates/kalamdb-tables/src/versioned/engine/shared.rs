@@ -2,7 +2,6 @@
 
 use datafusion::{
     error::{DataFusionError, Result as DataFusionResult},
-    execution::context::SessionState,
     scalar::ScalarValue,
 };
 use kalamdb_commons::{
@@ -11,45 +10,28 @@ use kalamdb_commons::{
     NotLeaderError, PkBucketKey, PolicyCommand,
 };
 use kalamdb_datafusion_sources::exec::ParquetBatchDecoder;
-use kalamdb_rls::{BoundAuthorization, BoundLiveAuthorization, BoundTablePolicies};
-use kalamdb_session_datafusion::RlsCommandContext;
+use kalamdb_rls::{BoundAuthorization, BoundTablePolicies};
 use kalamdb_store::EntityStore;
 use kalamdb_transactions::extract_transaction_query_context;
 
+use super::{
+    provider::VersionedTable,
+    scope::{SharedScanContext, SharedScope, TableScope, UserScanContext, UserScope},
+};
 use crate::{
     error::KalamDbError,
     utils::base::{self, BaseTableProvider},
 };
 
-use super::{
-    provider::VersionedTable,
-    scope::{SharedScanContext, SharedScope, TableScope},
-};
-
-impl VersionedTable<SharedScope> {
-    pub(super) fn session_state_with_rls_command(
-        state: &dyn datafusion::catalog::Session,
-        command: PolicyCommand,
-    ) -> DataFusionResult<SessionState> {
-        let mut state = state
-            .as_any()
-            .downcast_ref::<SessionState>()
-            .ok_or_else(|| DataFusionError::Execution("Expected SessionState".to_string()))?
-            .clone();
-        state
-            .config_mut()
-            .options_mut()
-            .extensions
-            .insert(RlsCommandContext { command });
-        Ok(state)
-    }
-
+impl<S: TableScope> VersionedTable<S> {
     pub(crate) async fn bind_authorization(
         &self,
         policies: &BoundTablePolicies,
         snapshot_commit_seq: Option<VersionId>,
     ) -> Result<BoundAuthorization, KalamDbError> {
-        self.authorization.bind_authorization(self, policies, snapshot_commit_seq).await
+        self.authorization
+            .bind_authorization(&self.core, policies, snapshot_commit_seq)
+            .await
     }
 
     pub(crate) fn bind_policies(
@@ -71,7 +53,7 @@ impl VersionedTable<SharedScope> {
         operation: &str,
     ) -> DataFusionResult<()> {
         self.authorization
-            .ensure_rows_authorized(self, policies, rows, snapshot_commit_seq, operation)
+            .ensure_rows_authorized(&self.core, policies, rows, snapshot_commit_seq, operation)
             .await
     }
 
@@ -85,26 +67,20 @@ impl VersionedTable<SharedScope> {
         snapshot_commit_seq: Option<VersionId>,
     ) -> Result<(), KalamDbError> {
         self.authorization
-            .check_rows_authorized(self, user_id, role, command, check, rows, snapshot_commit_seq)
+            .check_rows_authorized(
+                &self.core,
+                user_id,
+                role,
+                command,
+                check,
+                rows,
+                snapshot_commit_seq,
+            )
             .await
     }
+}
 
-    pub async fn bind_live_authorization(
-        &self,
-        user_id: &UserId,
-        role: Role,
-    ) -> Result<BoundLiveAuthorization, KalamDbError> {
-        self.authorization.bind_live_authorization(self, user_id, role).await
-    }
-
-    pub(super) fn authorization_cold_columns(
-        &self,
-        scan_context: &SharedScanContext,
-        cold_columns: Option<&[String]>,
-    ) -> Option<Vec<String>> {
-        self.authorization.authorization_cold_columns(self, scan_context, cold_columns)
-    }
-
+impl VersionedTable<SharedScope> {
     pub fn authorization_cache_metrics(&self) -> kalamdb_rls::AuthorizationCacheMetrics {
         self.authorization.cache_metrics()
     }
@@ -280,7 +256,7 @@ impl VersionedTable<SharedScope> {
             snapshot_commit_seq: None,
             policies,
         };
-        if !self.authorization.pre_authorize_scan(self, &scan_context, None).await? {
+        if !self.authorization.pre_authorize_scan(&self.core, &scan_context, None).await? {
             return Ok(false);
         }
         let rows = <Self as base::DeferredMvccScanProvider<_, _>>::scan_kvs_with_context(
@@ -299,7 +275,7 @@ impl VersionedTable<SharedScope> {
             }
             let authorized = self
                 .authorization
-                .authorize_resolved_rows(self, &scan_context, vec![(row_id, row)])
+                .authorize_resolved_rows(&self.core, &scan_context, vec![(row_id, row)])
                 .await?;
             if !authorized.is_empty() {
                 return Ok(true);
@@ -310,6 +286,40 @@ impl VersionedTable<SharedScope> {
 
     pub(super) fn replicates_shared_writes(&self) -> bool {
         self.core.services.cluster_coordinator.replicates_shared_writes()
+    }
+}
+
+impl VersionedTable<UserScope> {
+    pub async fn select_authorizes_file_path(
+        &self,
+        user_id: &UserId,
+        role: Role,
+        subfolder: &str,
+        stored_name: &str,
+    ) -> Result<bool, KalamDbError> {
+        let policies = self.bind_policies(user_id, role, PolicyCommand::Select, false)?;
+        if policies.bypasses_rls() {
+            return Ok(true);
+        }
+        let columns = file_column_names(self.core.table_def());
+        if policies.is_default_deny() || columns.is_empty() {
+            return Ok(false);
+        }
+        let auth = self.bind_authorization(&policies, None).await?;
+        let context = UserScanContext {
+            user_id: user_id.clone(),
+            allow_all_users: false,
+            snapshot_commit_seq: None,
+            policies,
+        };
+        let rows = <Self as base::DeferredMvccScanProvider<_, _>>::scan_kvs_with_context(
+            self, &context, None, None, None, false, None,
+        )
+        .await?;
+        Ok(rows.into_iter().any(|(_, row)| {
+            row_contains_file_path(&row.fields, &columns, subfolder, stored_name)
+                && auth.authorizes(&row.fields)
+        }))
     }
 }
 

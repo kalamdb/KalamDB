@@ -27,9 +27,6 @@ test = false
 object_store = { workspace = true, optional = true }
 testcontainers-modules = { workspace = true, optional = true }
 
-[build-dependencies]
-chrono = { workspace = true }
-
 [dev-dependencies]
 kalam-cli = { path = ".." }
 kalam-client = { workspace = true, features = ["native-cli"] }

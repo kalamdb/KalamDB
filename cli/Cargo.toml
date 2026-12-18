@@ -90,6 +90,3 @@ tempfile = { workspace = true }
 
 [dev-dependencies]
 ntest = { workspace = true }
-
-[build-dependencies]
-chrono = { workspace = true }

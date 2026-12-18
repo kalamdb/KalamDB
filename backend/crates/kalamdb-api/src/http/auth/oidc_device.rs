@@ -36,7 +36,7 @@ pub async fn oidc_device_start_handler(
     }
 
     let oidc = &app_context.config().auth.oidc;
-    if !oidc.enabled || !oidc.broker_device_flow_enabled {
+    if oidc.mapped_user_ids || !oidc.enabled || !oidc.broker_device_flow_enabled {
         return HttpResponse::NotImplemented().json(AuthErrorResponse::new(
             "oidc_device_flow_unavailable",
             "OIDC device flow is not configured",
@@ -128,6 +128,9 @@ async fn complete_authorized_device_login(
     id_token: String,
     connection_info: kalamdb_commons::models::ConnectionInfo,
 ) -> HttpResponse {
+    if config.oidc.mapped_user_ids {
+        return HttpResponse::Forbidden().finish();
+    }
     let auth_result = match authenticate(
         AuthRequest::Jwt { token: id_token },
         &connection_info,

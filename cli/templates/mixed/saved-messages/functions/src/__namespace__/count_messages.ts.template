@@ -1,0 +1,9 @@
+import { procedure } from "../generated/contracts";
+
+export const countMessages = procedure.{{namespace_ident}}.countMessages(async (ctx) => {
+  // Count only messages saved on the server for this account.
+  const rows = await ctx.db.queryView<{ total: bigint }>(
+    "SELECT COUNT(*) AS total FROM {{namespace}}.messages",
+  );
+  return BigInt(rows.at(0)!.total);
+});
