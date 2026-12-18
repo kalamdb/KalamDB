@@ -1053,7 +1053,12 @@ impl AlterTableHandler {
         if changed {
             let mut added_values = Vec::new();
             if let Some(ref prev_def) = prev_table_def {
-                for operation in alter_operations(&statement.operation) {
+                // ADD COLUMN clauses only read rows. They run first, so the statement is checked
+                // before another clause rewrites a row.
+                let (adds, others): (Vec<_>, Vec<_>) = alter_operations(&statement.operation)
+                    .into_iter()
+                    .partition(|operation| matches!(operation, ColumnOperation::Add { .. }));
+                for operation in adds {
                     added_values.extend(
                         apply_alter_data_migrations(
                             &self.app_context,
@@ -1066,21 +1071,26 @@ impl AlterTableHandler {
                         .await?,
                     );
                 }
+                if !added_values.is_empty() {
+                    check_backfill_can_be_undone(&table_id, &table_def, &others)?;
+                }
+                for operation in others {
+                    apply_alter_data_migrations(
+                        &self.app_context,
+                        context,
+                        &table_id,
+                        prev_def,
+                        &mut table_def,
+                        operation,
+                    )
+                    .await?;
+                }
             }
 
             let dropped_index_names = prev_table_def.as_ref().map_or_else(Vec::new, |prev_def| {
                 removed_scalar_index_names(&statement.operation, prev_def)
             });
             let created_scalar = creates_scalar_index(&statement.operation);
-
-            // A failed backfill publishes one more version to undo the statement.
-            if !added_values.is_empty() && table_def.schema_version >= u32::from(u16::MAX) {
-                return Err(KalamDbError::InvalidOperation(format!(
-                    "table '{}' has reached maximum schema version ({})",
-                    table_id.full_name(),
-                    u16::MAX
-                )));
-            }
 
             self.app_context
                 .applier()
@@ -2587,6 +2597,36 @@ async fn apply_added_column_values(
                 },
             )?;
         }
+    }
+    Ok(())
+}
+
+/// Reject a statement whose failed backfill could not be undone.
+///
+/// A failed backfill publishes one more version, so that version must exist. Rows already
+/// rewritten by the backfill no longer hold the values of a column the statement drops, so
+/// restoring that column would show NULL: the drop has to run as its own statement.
+fn check_backfill_can_be_undone(
+    table_id: &TableId,
+    table_def: &TableDefinition,
+    other_operations: &[&ColumnOperation],
+) -> Result<(), KalamDbError> {
+    if table_def.schema_version >= u32::from(u16::MAX) {
+        return Err(KalamDbError::InvalidOperation(format!(
+            "table '{}' has reached maximum schema version ({})",
+            table_id.full_name(),
+            u16::MAX
+        )));
+    }
+    if let Some(ColumnOperation::Drop { column_name }) = other_operations
+        .iter()
+        .find(|operation| matches!(operation, ColumnOperation::Drop { .. }))
+    {
+        return Err(KalamDbError::InvalidOperation(format!(
+            "DROP COLUMN {column_name} cannot run in the same statement as an ADD COLUMN whose \
+             default is stored on each existing row of {}; run it as a separate ALTER TABLE",
+            table_id.full_name()
+        )));
     }
     Ok(())
 }

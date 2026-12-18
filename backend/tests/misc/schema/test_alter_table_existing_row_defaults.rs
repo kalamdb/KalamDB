@@ -269,3 +269,21 @@ async fn one_statement_adds_several_volatile_not_null_columns() {
         assert_eq!(int_values(&server, &table, table_type, "c").await, [Some(3); 4]);
     }
 }
+
+#[actix_web::test]
+async fn drop_column_is_rejected_beside_a_stored_default() {
+    let (server, ns) = setup("alter_drop_beside").await;
+    for table_type in TABLE_TYPES {
+        let table = populated(&server, &ns, "drop_beside", table_type).await;
+        run(&server, &format!("ALTER TABLE {table} ADD COLUMN k INT DEFAULT 7")).await;
+
+        // A failed backfill could not restore `k` on rows it had already rewritten.
+        let sql = format!("ALTER TABLE {table} DROP COLUMN k, ADD COLUMN u TEXT DEFAULT ULID()");
+        let resp = server.execute_sql(&sql).await;
+        assert_eq!(resp.status, ResponseStatus::Error, "{sql}");
+
+        assert_eq!(int_values(&server, &table, table_type, "k").await, [Some(7); 4]);
+        let probe = format!("SELECT u FROM {table}");
+        assert_eq!(server.execute_sql(&probe).await.status, ResponseStatus::Error, "{probe}");
+    }
+}
