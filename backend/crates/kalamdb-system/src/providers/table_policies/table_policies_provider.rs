@@ -395,12 +395,7 @@ fn policy_dependencies(policy: &TablePolicy) -> Vec<TableId> {
         .using_program
         .iter()
         .chain(policy.check_program.iter())
-        .filter_map(|program| match program {
-            kalamdb_commons::PolicyProgram::AuthorizationRelation(relation) => {
-                Some(relation.dependencies.as_slice())
-            },
-            kalamdb_commons::PolicyProgram::RowLocal { .. } => None,
-        })
+        .filter_map(|program| program.relation().map(|relation| &relation.dependencies))
         .flatten()
         .cloned()
         .collect()

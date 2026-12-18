@@ -140,10 +140,7 @@ impl From<TablePolicy> for TablePolicyRecord {
             .using_program
             .iter()
             .chain(policy.check_program.iter())
-            .filter_map(|program| match program {
-                PolicyProgram::AuthorizationRelation(relation) => Some(&relation.dependencies),
-                PolicyProgram::RowLocal { .. } => None,
-            })
+            .filter_map(|program| program.relation().map(|relation| &relation.dependencies))
             .flatten()
             .cloned()
             .collect();

@@ -14,6 +14,7 @@ pub struct BoundPolicy {
     pub command: PolicyCommand,
     pub policy_generation: u64,
     pub program: PolicyProgram,
+    check: bool,
     explain_clause: Option<String>,
 }
 
@@ -89,6 +90,7 @@ impl BoundTablePolicies {
                     command: policy.command,
                     policy_generation: policy.policy_generation,
                     program,
+                    check,
                     explain_clause: if check {
                         policy
                             .with_check_sql
@@ -157,6 +159,7 @@ impl BoundTablePolicies {
         AuthorizationCacheKey {
             policy_id: policy.policy_id.clone(),
             policy_generation: policy.policy_generation,
+            check: policy.check,
             principal_id: principal.clone(),
             relation_table: relation_table.clone(),
             relation_generation,
@@ -170,10 +173,7 @@ impl BoundTablePolicies {
         let [policy] = self.policies.as_slice() else {
             return None;
         };
-        let PolicyProgram::AuthorizationRelation(relation) = &policy.program else {
-            return None;
-        };
-        Some((policy, relation))
+        Some((policy, policy.program.relation()?))
     }
 
     pub fn principal(&self) -> &UserId {
@@ -187,7 +187,11 @@ impl BoundTablePolicies {
                 PolicyProgram::RowLocal { expr } => {
                     collect_row_local_column_ids(expr, &mut column_ids)
                 },
-                PolicyProgram::AuthorizationRelation(relation) => {
+                PolicyProgram::AuthorizationRelation(relation)
+                | PolicyProgram::BoundedMembership { relation, .. } => {
+                    if let Some(bound) = policy.program.lower_bound() {
+                        column_ids.push(bound.protected_column);
+                    }
                     column_ids.extend(relation.protected_keys.iter().copied());
                 },
             }
@@ -210,9 +214,13 @@ impl BoundTablePolicies {
             PolicyProgram::RowLocal { expr } => {
                 evaluate_row_local(expr, table, row, &self.principal) == SqlTruth::True
             },
-            PolicyProgram::AuthorizationRelation(_) => authorization_sets
-                .get(&policy.policy_id)
-                .is_some_and(|set| set.contains_protected_row(table, row)),
+            PolicyProgram::AuthorizationRelation(_) | PolicyProgram::BoundedMembership { .. } => {
+                authorization_sets.get(&policy.policy_id).is_some_and(|set| {
+                    // A key-only routing set cannot prove a membership floor.
+                    set.lower_bound() == policy.program.lower_bound()
+                        && set.contains_protected_row(table, row)
+                })
+            },
         })
     }
 }
@@ -334,7 +342,7 @@ mod tests {
     use datafusion::scalar::ScalarValue;
     use kalamdb_commons::{
         datatypes::KalamDataType,
-        models::rows::Row,
+        models::{row_level_security::MembershipLowerBound, rows::Row},
         schemas::{ColumnDefinition, TableDefinition, TableOptions, TableType},
         AuthorizationRelation, BoundExprShape, InvalidationStrategy, PolicyCommand, PolicyId,
         PolicyProgram, PolicyTarget, PrincipalExpr, Role, SchemaId, TableId, TableName,
@@ -464,7 +472,7 @@ mod tests {
             PolicyCommand::Select,
         );
         let authorization_set = AuthorizationSet::from_keys(
-            relation,
+            relation.clone(),
             vec![vec![ScalarValue::Utf8(Some("doc-1".to_string()))]],
         );
         let sets = std::collections::HashMap::from([(
@@ -478,6 +486,26 @@ mod tests {
 
         assert!(bound.authorizes_row_with_sets(&table(), &allowed, &sets));
         assert!(!bound.authorizes_row_with_sets(&table(), &denied, &sets));
+
+        let restricted = policy(
+            "member_read",
+            PolicyTarget::Public,
+            PolicyProgram::BoundedMembership {
+                relation,
+                bound: MembershipLowerBound {
+                    protected_column: 3,
+                    relation_column: 4,
+                    inclusive: true,
+                },
+            },
+        );
+        let restricted = BoundTablePolicies::bind(
+            &[restricted],
+            UserId::new("alice"),
+            Role::User,
+            PolicyCommand::Select,
+        );
+        assert!(!restricted.authorizes_row_with_sets(&table(), &allowed, &sets));
     }
 
     #[test]

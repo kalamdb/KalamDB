@@ -15,8 +15,9 @@ use datafusion::{
 };
 use kalamdb_commons::{
     ids::{SharedTableRowId, VersionId},
+    models::row_level_security::MembershipLowerBound,
     models::{rows::Row, schemas::ColumnDefinition, UserId},
-    AuthorizationRelation, PolicyCommand, PolicyProgram, Role, TableId, TableType,
+    AuthorizationRelation, PolicyCommand, Role, TableId, TableType,
 };
 use kalamdb_rls::{
     extract_authorization_constraint, AuthorizationCache, AuthorizationCacheMetrics,
@@ -166,7 +167,7 @@ impl TableAuthorization {
         let mut sets = HashMap::new();
         let mut dependencies = HashMap::new();
         for policy in policies.policies() {
-            let PolicyProgram::AuthorizationRelation(relation) = &policy.program else {
+            let Some(relation) = policy.program.relation() else {
                 continue;
             };
             let relation_provider = resolve_relation_provider(host, &relation.relation_table)?;
@@ -225,6 +226,7 @@ impl TableAuthorization {
                     &relation_provider,
                     relation_provider.core.table_def(),
                     relation,
+                    policy.program.lower_bound(),
                     policies.principal(),
                     snapshot_commit_seq,
                 )
@@ -261,6 +263,7 @@ impl TableAuthorization {
         relation_provider: &SharedTableProvider,
         relation_table: &kalamdb_commons::schemas::TableDefinition,
         relation: &AuthorizationRelation,
+        bound: Option<MembershipLowerBound>,
         principal: &UserId,
         snapshot_commit_seq: Option<VersionId>,
     ) -> Result<AuthorizationSet, KalamDbError> {
@@ -269,24 +272,13 @@ impl TableAuthorization {
 
         let mut required_column_ids = relation.relation_keys.clone();
         required_column_ids.push(relation.principal_column);
+        required_column_ids.extend(bound.map(|limit| limit.relation_column));
         required_column_ids
             .extend(relation.static_predicates.iter().map(|predicate| predicate.column_id));
-        required_column_ids.sort_unstable();
-        required_column_ids.dedup();
-        let mut cold_columns = required_column_ids
-            .into_iter()
-            .filter_map(|column_id| {
-                relation_table
-                    .columns
-                    .iter()
-                    .find(|column| column.column_id == column_id)
-                    .map(|column| column.column_name.clone())
-            })
-            .collect::<Vec<_>>();
-        let primary_key = relation_provider.primary_key_field_name().to_string();
-        if !cold_columns.iter().any(|column| column == &primary_key) {
-            cold_columns.push(primary_key);
-        }
+        // Resolve current membership versions and tombstones even on a projected Parquet scan.
+        let mut cold_columns =
+            base::compute_metadata_only_cold_columns(relation_provider.primary_key_field_name());
+        push_missing_column_names(&mut cold_columns, &relation_table.columns, &required_column_ids);
         let relation_rows = relation_provider
             .scan_with_version_resolution_to_kvs_async(
                 base::system_user_id(),
@@ -323,15 +315,17 @@ impl TableAuthorization {
                     winners.push(winner.fields);
                 }
             }
-            return Ok(AuthorizationSet::from_relation_rows(
+            return Ok(AuthorizationSet::from_memberships(
                 relation.clone(),
+                bound,
                 relation_table,
                 principal,
                 winners.iter(),
             ));
         }
-        Ok(AuthorizationSet::from_relation_rows(
+        Ok(AuthorizationSet::from_memberships(
             relation.clone(),
+            bound,
             relation_table,
             principal,
             relation_rows.iter().map(|(_, row)| &row.fields),
@@ -529,6 +523,7 @@ impl TableAuthorization {
                     &relation_provider,
                     relation_provider.core.table_def(),
                     relation,
+                    policy.program.lower_bound(),
                     scan_context.policies.principal(),
                     scan_context.snapshot_commit_seq,
                 )
