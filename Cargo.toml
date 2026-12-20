@@ -89,7 +89,7 @@ anyhow = "1.0.105"
 log = "0.4.35"
 
 # Async runtime
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "io-util", "io-std", "net", "signal", "parking_lot"] }
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "io-util", "io-std", "net", "signal", "parking_lot"] }
 tokio-netem = "0.1.1"
 tokio-stream = { version = "0.1.19", features = ["net"] }
 
@@ -258,12 +258,12 @@ once_cell = "1.21.4"
 regex = "1.13.2"
 dashmap = "6.2.1"
 arc-swap = "1.9.5"
-smallvec = "1.16.6"
+smallvec = "1.16.7"
 pgwire = { version = "0.43.0", default-features = false, features = ["server-api-aws-lc-rs", "pg-type-chrono"] }
 bytes = "1.12.2"
 http-body = "1.1.0"
 http-body-util = "0.1.5"
-cc = "1.14.0"
+cc = "1.15.0"
 proc-macro2 = "1.0.107"
 quote = "1.0.47"
 syn = { version = "3.0.10", features = ["full", "extra-traits"] }
@@ -314,9 +314,9 @@ pgrx-tests = "=0.18.1"
 tokio-postgres = "0.7.19"
 
 # Tracing / observability
-tracing = "0.1"
+tracing = "0.1.45"
 v8 = "158.1.0"
-tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json", "fmt"] }
+tracing-subscriber = { version = "0.3.24", features = ["env-filter", "json", "fmt"] }
 tracing-actix-web = "0.7.26"
 tracing-log = "0.2"
 tracing-opentelemetry = "0.34.0"
