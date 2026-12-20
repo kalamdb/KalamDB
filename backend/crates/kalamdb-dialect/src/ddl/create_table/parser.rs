@@ -6,6 +6,7 @@ use std::{
 
 use arrow::datatypes::{DataType, Field, Schema};
 use kalamdb_commons::{
+    constants::SystemColumnNames,
     conversions::{with_character_maximum_length, with_kalam_data_type_metadata},
     models::{
         datatypes::{KalamDataType, ToArrowType},
@@ -329,6 +330,9 @@ impl CreateTableStatement {
                                 primary_key_columns.push(ident.value.clone());
                             }
                         },
+                        TableConstraint::Check(_) => {
+                            return Err("CHECK constraints are not enforced. Use a named ENUM for allowed values.".into());
+                        },
                         TableConstraint::Unique { .. } => {},
                         _ => {},
                     }
@@ -337,10 +341,6 @@ impl CreateTableStatement {
                 let mut seen_column_names: HashSet<String> = HashSet::new();
                 for col in columns {
                     let col_name = col.name.value;
-                    if let Err(error) = validate_column_name(&col_name) {
-                        return Err(format!("Invalid column name '{}': {}", col_name, error));
-                    }
-
                     // Column names are case-insensitive (folded to lowercase), so
                     // `name` / `Name` / `NAME` all refer to the same column and
                     // would produce a broken table with duplicate columns.
@@ -350,6 +350,36 @@ impl CreateTableStatement {
                             "Duplicate column name '{}'. Column names are case-insensitive.",
                             col_name
                         ));
+                    }
+
+                    // ORMs may declare read-only system fields in generated DDL.
+                    // Keep storage, defaults and key ownership with the engine.
+                    let system_type = match col_name_lower.as_str() {
+                        SystemColumnNames::VERSION => Some(KalamDataType::BigInt),
+                        SystemColumnNames::DELETED => Some(KalamDataType::Boolean),
+                        _ => None,
+                    };
+                    if let Some(expected) = system_type {
+                        let ty = sql_type_to_type_reference(&col.data_type)?;
+                        if !matches!(table_type, TableType::Shared | TableType::User)
+                            || ty.is_array
+                            || ty.builtin_data_type() != Some(expected)
+                            || col.options.iter().any(|opt| {
+                                !matches!(opt.option, ColumnOption::NotNull | ColumnOption::Null)
+                            })
+                            || primary_key_columns
+                                .iter()
+                                .any(|key| key.eq_ignore_ascii_case(&col_name))
+                        {
+                            return Err(format!(
+                                "Invalid declaration for reserved system column '{col_name}'"
+                            ));
+                        }
+                        continue;
+                    }
+
+                    if let Err(error) = validate_column_name(&col_name) {
+                        return Err(format!("Invalid column name '{}': {}", col_name, error));
                     }
 
                     let type_ref = sql_type_to_type_reference(&col.data_type)?;
@@ -388,6 +418,9 @@ impl CreateTableStatement {
                                 }
                                 primary_key_columns.push(col_name.clone());
                                 col_is_nullable = false; // PKs cannot be null
+                            },
+                            ColumnOption::Check(_) => {
+                                return Err("CHECK constraints are not enforced. Use a named ENUM for allowed values.".into());
                             },
                             ColumnOption::Unique(_) => {},
                             ColumnOption::NotNull => {
@@ -648,6 +681,51 @@ mod tests {
         match stmt.column_defaults.get(column) {
             Some(ColumnDefault::FunctionCall(call)) => Some(call.unqualified_name()),
             _ => None,
+        }
+    }
+
+    #[test]
+    fn orm_system_columns_are_acknowledged_without_physical_duplicates() {
+        for kind in ["USER", "SHARED"] {
+            let sql = format!("CREATE TABLE sample (id UUID PRIMARY KEY, _version BIGINT NOT NULL, _deleted BOOLEAN, name TEXT) WITH (TYPE='{kind}')");
+            let stmt = CreateTableStatement::parse(&sql, &default_ns()).unwrap();
+            assert_eq!(stmt.schema.fields().len(), 2);
+            assert_eq!(stmt.schema.field(0).name(), "id");
+            assert_eq!(stmt.schema.field(1).name(), "name");
+            assert!(!stmt.column_type_refs.contains_key("_version"));
+            assert!(!stmt.column_type_refs.contains_key("_deleted"));
+        }
+    }
+
+    #[test]
+    fn orm_system_columns_reject_conflicting_declarations() {
+        for declaration in [
+            "_version TEXT",
+            "_deleted BIGINT",
+            "_version BIGINT DEFAULT 1",
+            "_deleted BOOLEAN DEFAULT false",
+            "_version BIGINT PRIMARY KEY",
+            "_version BIGINT, PRIMARY KEY (_version)",
+            "_deleted BOOLEAN, _DELETED BOOLEAN",
+            "_version BIGINT[]",
+            "_owner TEXT",
+        ] {
+            let sql = format!("CREATE TABLE sample (id UUID, {declaration}) WITH (TYPE='USER')");
+            assert!(CreateTableStatement::parse(&sql, &default_ns()).is_err(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn never_accept_unenforced_checks() {
+        for columns in [
+            "v TEXT CHECK (v IN ('A','B'))",
+            "v TEXT, CHECK (v IN ('A','B'))",
+        ] {
+            let sql = format!(
+                "CREATE TABLE sample (id UUID PRIMARY KEY, {columns}) WITH (TYPE='SHARED')"
+            );
+            let err = CreateTableStatement::parse(&sql, &default_ns()).unwrap_err();
+            assert!(err.contains("CHECK"), "{err}");
         }
     }
 

@@ -12,7 +12,8 @@ use kalamdb_system::SystemTablesRegistry;
 use crate::{
     error::RegistryError,
     pg_catalog::{
-        class_oid, type_mapping::pg_attribute_type, visible_table_definitions, PgCatalogView,
+        class_oid, oid_for_qualified_type_id, type_mapping::pg_attribute_type,
+        visible_table_definitions, PgCatalogView,
     },
 };
 
@@ -141,11 +142,18 @@ impl PgCatalogView for PgAttributeView {
                 }
                 relation_oids.append_value(relation_oid);
                 names.append_value(column.column_name.as_str());
-                let (type_oid, typmod) = pg_attribute_type(
-                    &column.data_type(),
-                    column.character_maximum_length,
-                    column.logical_type.modifier_label(),
-                );
+                let (type_oid, typmod) = column
+                    .logical_type
+                    .named_type_id()
+                    .and_then(|id| oid_for_qualified_type_id(id.as_str()))
+                    .map(|oid| (oid, -1))
+                    .unwrap_or_else(|| {
+                        pg_attribute_type(
+                            &column.data_type(),
+                            column.character_maximum_length,
+                            column.logical_type.modifier_label(),
+                        )
+                    });
                 type_oids.append_value(type_oid);
                 stat_targets.append_value(-1);
                 lengths.append_value(-1);
