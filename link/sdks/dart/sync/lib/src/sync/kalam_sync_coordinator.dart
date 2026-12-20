@@ -269,6 +269,7 @@ final class KalamSyncCoordinator {
     if (_paused || _disposed) return;
     final generation = ++_lifecycleGeneration;
     _paused = true;
+    _retryTimer?.cancel();
     _resetConnectRetry();
     _watchNetworkIfNeeded();
     // A new foreground session gets its own bounded cancellation recovery.
@@ -308,10 +309,14 @@ final class KalamSyncCoordinator {
     if (generation != _lifecycleGeneration || _disposed || _paused) return;
     // Mirror transport resume into coordinator state. Connection-stream
     // handlers can race pause/resume and leave pending outbox work stranded.
+    if (!_connected) actions.connectionRestored();
     _connected = true;
+    _scheduleRetry(_latestActions);
     await _openAll();
     if (generation != _lifecycleGeneration || _disposed || _paused) return;
-    if (actions.outboxDirty || _state.pendingActions > 0) {
+    if (actions.outboxDirty ||
+        _state.pendingActions > 0 ||
+        actions.policy.recoverFailed != null) {
       await _flushWhenIdle(generation);
       if (generation != _lifecycleGeneration || _disposed || _paused) return;
     }
@@ -410,9 +415,12 @@ final class KalamSyncCoordinator {
         _state.copyWith(phase: KalamSyncPhase.catchingUp, clearError: true),
       );
     }
-    active.loadingResult =
-        active.consumer.onReplace != null && transport is KalamLinkTransport;
+    // A connected socket can still be discovering capabilities. Native event
+    // streams deliver an ACK even for empty feeds. Wait for it (or the first
+    // applied batch) before an unrelated outbox flush can publish live.
+    active.loadingResult = transport is KalamLinkTransport;
     final generation = ++active.generation;
+    var retryTransport = false;
     active.subscription =
         openConsumerStream(
               transport: transport,
@@ -422,6 +430,12 @@ final class KalamSyncCoordinator {
               checkpoint: checkpoint,
               batchSize: active.consumer.batchSize,
             )
+            // Classify only upstream failures. A local apply/ack timeout must
+            // never be mistaken for a failed network registration.
+            .handleError((Object error, StackTrace stack) {
+              retryTransport = _isTransientTransportError(error);
+              Error.throwWithStackTrace(error, stack);
+            })
             .asyncMap((batch) async {
               await _applyBatch(active, generation, batch);
               return batch.result == null || batch.snapshotComplete;
@@ -452,7 +466,14 @@ final class KalamSyncCoordinator {
               onError: (Object error, StackTrace stackTrace) {
                 if (active.generation != generation) return;
                 active.subscription = null;
-                unawaited(_handleSubscribeError(active, error, stackTrace));
+                unawaited(
+                  _handleSubscribeError(
+                    active,
+                    error,
+                    stackTrace,
+                    retryTransport,
+                  ),
+                );
               },
               onDone: () {
                 if (active.generation != generation) return;
@@ -471,17 +492,28 @@ final class KalamSyncCoordinator {
             );
   }
 
+  // The Rust bridge currently wraps a failed capability probe in
+  // NetworkError(TimeoutError). Match its category, never SQL or user text.
+  bool _isTransientTransportError(Object error) {
+    if (error is SocketException || error is TimeoutException) return true;
+    final text = error.toString();
+    return text.startsWith('AnyhowException(Network error: Timeout:') ||
+        text.startsWith('AnyhowException(Timeout:');
+  }
+
   Future<void> _handleSubscribeError(
     _ActiveConsumer active,
     Object error,
     StackTrace stackTrace,
+    bool retryTransport,
   ) async {
     if (_disposed || active.isCancelled) return;
-    if (active.consumer.onReplace != null &&
-        transport is KalamLinkTransport &&
-        (error is IOException ||
-            error is TimeoutException ||
-            error.toString().contains('DELIVERY_GAP'))) {
+    if (retryTransport ||
+        (active.consumer.onReplace != null &&
+            transport is KalamLinkTransport &&
+            (error is IOException ||
+                error is TimeoutException ||
+                error.toString().contains('DELIVERY_GAP')))) {
       active.failure = error;
       _onError(error, stackTrace);
       final generation = active.generation;
@@ -540,9 +572,12 @@ final class KalamSyncCoordinator {
 
   Future<void> _handleConnection(KalamTransportConnection connection) async {
     if (_disposed) return;
+    final wasConnected = _connected;
     _connected = connection == KalamTransportConnection.connected;
     if (_paused) return;
+    if (!wasConnected && _connected) actions.connectionRestored();
     if (!_connected) {
+      _retryTimer?.cancel();
       // Shared Link retains its streams and acknowledged cursors during
       // recovery. Cancelling here would race its native resubscription.
       if (transport is KalamLinkTransport) {
@@ -573,7 +608,9 @@ final class KalamSyncCoordinator {
     _flushInProgress = true;
     _emit(_state.copyWith(phase: KalamSyncPhase.flushing, clearError: true));
     try {
-      await actions.flush();
+      await actions.flush(
+        shouldContinue: () => _connected && !_paused && !_disposed,
+      );
       if (_connected && !_paused) {
         _emit(
           _state.copyWith(
@@ -657,14 +694,20 @@ final class KalamSyncCoordinator {
 
   void _scheduleRetry(List<KalamActionRecord> records) {
     _retryTimer?.cancel();
-    if (!_connected || _paused) return;
+    if (!_connected || _paused || _disposed) return;
     DateTime? earliest;
     final seen = <String>{};
+    var orderedHeadSeen = false;
     for (final record in records) {
-      final key = record.orderingKey ?? '';
-      if (key.isEmpty && record.isTerminal) continue;
-      if (!seen.add(key)) continue;
-      if (record.status != KalamActionStatus.retryScheduled ||
+      final group = actions.registry.orderingGroup(record);
+      if (group == '' && record.isTerminal) continue;
+      if (group != null && !seen.add(group)) continue;
+      if (actions.policy.sequential && group != null && !record.isTerminal) {
+        if (orderedHeadSeen) continue;
+        orderedHeadSeen = true;
+      }
+      if ((record.status != KalamActionStatus.retryScheduled &&
+              record.status != KalamActionStatus.queued) ||
           record.nextAttemptAt == null) {
         continue;
       }
@@ -673,11 +716,17 @@ final class KalamSyncCoordinator {
       }
     }
     if (earliest == null) return;
-    final delay = earliest.difference(DateTime.now().toUtc());
-    _retryTimer = Timer(
-      delay.isNegative ? Duration.zero : delay,
-      _flushActions,
-    );
+    final deadline = earliest;
+    final delay = deadline.difference(DateTime.now().toUtc());
+    _retryTimer = Timer(delay.isNegative ? Duration.zero : delay, () {
+      // Timer resolution and clock corrections can wake us before the SQL
+      // predicate is true. An empty claim would produce no new watch event.
+      if (DateTime.now().toUtc().isBefore(deadline)) {
+        _scheduleRetry(_latestActions);
+      } else {
+        unawaited(_flushActions());
+      }
+    });
   }
 
   void _onError(Object error, [StackTrace? _]) {

@@ -18,7 +18,7 @@ packages:
     source: hosted
     version: "13.3.0"
   args:
-    dependency: transitive
+    dependency: "direct main"
     description:
       name: args
       sha256: d0481093c50b1da8910eb0bb301626d4d8eb7284aa739614d2b394ee09e3ea04
@@ -202,7 +202,7 @@ packages:
     source: hosted
     version: "1.0.2"
   dart_style:
-    dependency: transitive
+    dependency: "direct main"
     description:
       name: dart_style
       sha256: "3f88fc9c96c568d631356507355a2d1e983ee000c9ac008bdcb39b5bf53ce777"
@@ -392,7 +392,7 @@ packages:
       path: "../sync"
       relative: true
     source: path
-    version: "0.9.2+2"
+    version: "0.9.9"
   kalam_sync_generator_example:
     dependency: "direct dev"
     description:
@@ -489,7 +489,7 @@ packages:
     source: hosted
     version: "3.0.0"
   path:
-    dependency: transitive
+    dependency: "direct main"
     description:
       name: path
       sha256: "75cca69d1490965be98c73ceaea117e8a04dd21217b37b292c9ddbec0d955bc5"

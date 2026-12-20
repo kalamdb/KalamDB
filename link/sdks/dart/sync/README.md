@@ -1,5 +1,16 @@
 # Kalam Sync · Offline-first chat for Flutter
 
+## Application-owned Drift repositories
+
+See [editable table policies](../generator/README.md#editable-table-policies) for typed joins, device-only fields, offline row actions, recent subscriptions, older pages and explicit change replay.
+
+Version 0.9.9 pairs with [kalam_sync_generator](../generator/README.md#drift-repositories-in-099) to generate local, replica and synced repositories. A single Drift database stores the projection and the SDK outbox. Use the generated repository group once per admitted session, or register individual consumers when the app decides which feeds are authorized.
+
+For mixed row shapes, see [projected tables and selective subscriptions](../generator/README.md#projected-tables-and-selective-subscriptions). Use `session.sync.keepSynced` for personal feeds. Keep the handle returned by `session.subscribe` for view-scoped feeds and cancel it on exit. Validate authorization before attaching each scope and fence stale callbacks during an account or view change.
+
+Use `@KalamAction(name: 'read', mode: KalamActionMode.localThenRemote)` for a typed local method named `readLocal` and remote method named `read`. Use `@KalamAction.local` for a transaction, `@KalamAction.remote` for an immediate online call, and `@KalamAction` for durable remote delivery. Check the active account before and after awaited work. Use the same database connection for writes and receipts. Never perform HTTP in the local step.
+
+
 **Tap Send without a signal.** Close the app, reopen it offline and your message is still there. When you reconnect, `kalam_sync` sends it to KalamDB and updates the same bubble.
 
 One `schema.sql` generates a type-safe API for both sides of your chat app.
@@ -453,3 +464,46 @@ To abandon a failure, call `discard(id, rollback: restoreLocalRow)`. Restore or 
 - [Kalam Sync Generator](https://pub.dev/packages/kalam_sync_generator) adds custom Dart actions, including uploads and REST requests.
 
 *Kalam (كلام) means “speech” or “talk” in Arabic.*
+
+## Combine repository commands and standalone requests
+
+Use [one declaration per row operation](../generator/README.md#offline-row-actions). The generated repository binds all its commands to an account's API in one call. Ordinary annotated methods can also submit profile edits or reports without a local application table. Both use the same durable outbox.
+
+```dart
+final schema = kalamSchema.withActions([
+  ...inbox.actionDefinitions(inboxApi, check: owner.check),
+  ...accountActionsDefinitions(AccountActions(accountApi)),
+]);
+```
+
+Open this schema with the repository's database. Compose the same handlers before any cold start or background flush. The registry rejects duplicate keys and mismatched row databases. A command-only app can start with `KalamSchema(accountActionsDefinitions(AccountActions(api)))`. See [the profile and report example](../generator/example/lib/account_actions.dart).
+
+Set `notBefore` on a generated queue call, a row action or `session.enqueue` to delay its first remote attempt. The local transaction runs immediately. The timestamp rounds up to a whole second in SQLite. The normal worker requires a connected session and observes the deadline after reconnect, pause or restart. It cannot wake a terminated app. A manual `outbox.flush()` attempts due work directly. A scheduled head holds its FIFO ordering key. Use other keys for independent work. Retrying an existing ID with the same input preserves its original schedule. Forward `context.idempotencyKey` for server-side deduplication after a lost response.
+
+## Device-only fields
+
+With the matching `kalam_sync_generator`, declare a local companion to a server row.
+
+```dart
+@KalamLocalTable(name: 'chat.drafts')
+final class Draft {
+  const Draft({required this.text});
+  final String text;
+}
+```
+
+Run `dart run build_runner build` with a part directive in the source library. Use `draftTable(db).put(conversationId, Draft(text: text))` and `draftTable(db).watchById(conversationId)`. The generated binding uses a separate account-scoped key in SQLite. It sends no DML, creates no subscription and leaves server codecs unchanged. Remove drafts explicitly on access revocation. For a loading indicator use a separate class with `@KalamLocalTable(name: 'chat.activity', persist: false)`. That data disappears on session disposal. Use outbox or row sync state to show actual delivery progress.
+
+[Existing model and local table example](https://github.com/kalamdb/KalamDB/blob/main/link/sdks/dart/generator/example/lib/conversation_actions.dart)
+
+## Indexed local tables and action phases
+
+Use the matching 0.9.9 generator's `kalam_drift` command for schema-backed Drift tables with indexed local fields and editable load hooks. See the [generator guide](../generator/README.md#generate-indexed-drift-tables). For a device-only draft without an indexed query, use `@KalamLocalTable`.
+
+`KalamActionMode.localOnly` runs the handler in a Drift transaction. `localThenRemote` saves its local step with a durable receipt. `remoteOnly` executes immediately. The default `queued` mode retains the outbox behavior. Use the same Drift connection for all local effects.
+
+### Independent actions and network outages
+
+Actions sharing an ordering key run in order by default. A failed send holds later sends with the same key. For idempotent work that can arrive in any order, such as a monotonic read receipt, use `@KalamAction(name: 'reportRead', independent: true)` or set `independent: true` on its definition. The key remains available to the UI. Even existing receipts of this type can run concurrently and cannot hold a send.
+
+Throw `KalamTransientActionException` with a safe diagnostic for temporary network loss on replay-safe actions. The SDK persists scheduled retries with capped backoff until recovery. Ordinary errors retain the configured attempt limit. Permanent rejections remain visible for resolution. Use `outbox.watchPending()` and `outbox.watchFailed()` to distinguish pending work from failures.

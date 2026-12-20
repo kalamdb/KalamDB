@@ -1,0 +1,205 @@
+import 'package:repository_probe/db/tables/kalam_feeds.dart';
+import 'dart:io';
+
+import 'package:drift/drift.dart' show Value;
+import 'package:drift/native.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:kalam_sync/kalam_sync.dart';
+import 'package:repository_probe/db/database.dart';
+import 'package:repository_probe/db/tables/kalam_repositories.dart';
+
+import 'package:repository_probe/generated/kalam.dart';
+
+void main() {
+  test('two sessions observe shared catalog and per-user property DML', () async {
+    final env = Platform.environment;
+    await KalamClient.init();
+    final url = env['KREP_URL']!;
+    final setup = await KalamClient.connect(
+      url: url,
+      authProvider: () async => Auth.none(),
+    );
+    addTearDown(setup.dispose);
+    final jwt = (await setup.login(
+      env['KREP_USER']!,
+      env['KREP_PASS']!,
+    )).accessToken;
+    Future<Auth> auth() async => Auth.jwt(jwt);
+    final client = await KalamClient.connect(url: url, authProvider: auth);
+    addTearDown(client.dispose);
+    Future<void> sql(String sql) async {
+      final response = await client.query(sql);
+      expect(response.success, isTrue, reason: response.error?.message);
+    }
+
+    await sql('CREATE SCHEMA IF NOT EXISTS demo');
+    await sql(
+      "CREATE TABLE IF NOT EXISTS demo.catalog (id TEXT PRIMARY KEY, stock BIGINT NOT NULL, label TEXT NOT NULL) WITH (TYPE = 'SHARED')",
+    );
+    await sql(
+      "CREATE TABLE IF NOT EXISTS demo.properties (id TEXT PRIMARY KEY, value TEXT NOT NULL) WITH (TYPE = 'USER')",
+    );
+    final id = DateTime.now().microsecondsSinceEpoch.toString();
+    await sql(
+      "INSERT INTO demo.catalog (id,stock,label) VALUES ('$id',7,'pen')",
+    );
+    await sql(
+      "CREATE POLICY catalog_users_$id ON demo.catalog FOR ALL TO user USING (true) WITH CHECK (true)",
+    );
+    final password = Kalam.id() + 'aA7!';
+    Future<Kalam> open(String username) async {
+      await sql("CREATE USER '$username' WITH PASSWORD '$password' ROLE user");
+      final token = (await setup.login(username, password)).accessToken;
+
+      final session = Kalam.fromComponents(
+        identity: KalamAccountIdentity(serverUrl: url, subject: username),
+        database: AppDatabase(NativeDatabase.memory()),
+        transport: await KalamLinkTransport.connect(
+          url: url,
+          authProvider: () async => Auth.jwt(token),
+        ),
+      );
+      addTearDown(session.dispose);
+      return session;
+    }
+
+    final a = await open('a$id'), b = await open('b$id');
+    await sql(
+      "CREATE TABLE IF NOT EXISTS demo.news (id TEXT PRIMARY KEY, posted TIMESTAMPTZ NOT NULL, title TEXT NOT NULL) WITH (TYPE = 'USER')",
+    );
+    final writer = await a.client;
+    final insert = await writer.query(
+      "INSERT INTO demo.news (id,posted,title) VALUES ('a','2019-01-01T00:00:00Z','ancient'), ('b','2020-01-01T00:00:00Z','old'), ('c','2020-01-01T00:00:00Z','tie'), ('z',now(),'recent')",
+    );
+    expect(insert.success, isTrue, reason: insert.error?.message);
+    final left = await KalamRepositories.open(a);
+    final right = await KalamRepositories.open(b);
+    expect(left.localNews.outbox(), same(a.outbox));
+    expect(right.localNews.outbox(), same(b.outbox));
+    final first = left.localCatalog, second = right.localCatalog;
+    final props = left.localProperties, other = right.localProperties;
+    Future<void> waitFor(Future<bool> Function() ready, String what) async {
+      for (int i = 0; i < 120; i++) {
+        if (await ready()) return;
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      }
+      fail(
+        'timeout $what: ${a.syncState} / ${b.syncState} ${(await a.outbox.watchFailed().first).map((r) => r.lastError)}',
+      );
+    }
+
+
+    final scoped=<int>[];
+    final handle=await a.subscribe(KalamFeeds.catalog.forScope(id,epoch:'grant-a',check:(){},replace:()async=>scoped.clear(),receive:(row,change,context)async{
+      expect(row.id,id);
+      scoped.add(row.stock);
+    }));
+    await waitFor(()async=>scoped.contains(7),'scoped snapshot');
+    await waitFor(
+      () async =>
+          (await first.getById(id))?.stock == 7 &&
+          (await second.getById(id))?.stock == 7,
+      'initial',
+    );
+    final news = left.localNews;
+    await waitFor(() async => (await news.getById('z')) != null, 'recent');
+    expect(await news.getById('c'), isNull);
+    final history = news.history(a);
+    expect(await history.loadOlder(limit: 1), 1);
+    expect((await news.getById('c'))!.title, 'tie');
+    expect(await news.getById('b'), isNull);
+    final resumed = news.history(a, before: history.position);
+    expect(await resumed.loadOlder(limit: 2), 2);
+    expect(resumed.hasMore, false);
+    expect((await news.timeline().list()).map((r) => r.id), [
+      'z',
+      'c',
+      'b',
+      'a',
+    ]);
+    expect(await right.localNews.getById('c'), isNull);
+    expect(
+      (await writer.query("DELETE FROM demo.news WHERE id='a'")).success,
+      true,
+    );
+    expect(await news.history(a).loadOlder(limit: 10), 2);
+    expect(await news.getById('a'), isNull);
+    expect(await news.getById('z'), isNotNull);
+    final eventFeed = first.events(a);
+
+    await first.update(id, stock: const Value(6));
+    await props.upsert(Properties(id: id, value: 'dark'));
+    await a.outbox.flush();
+    await waitFor(
+      () async => (await second.getById(id))?.stock == 6,
+      'shared DML',
+    );
+    await waitFor(() async => (await first.getById(id))?.stock == 6, 'event');
+    final receipt = (await eventFeed.checkpoint())!;
+    await sql("UPDATE demo.catalog SET stock=5 WHERE id='$id'");
+    await waitFor(
+      () async => (await second.getById(id))?.stock == 5,
+      'server event',
+    );
+    await sql(
+      "INSERT INTO demo.catalog (id,stock,label) VALUES ('temp',2,'test')",
+    );
+    await sql("DELETE FROM demo.catalog WHERE id='temp'");
+    final replay = await eventFeed
+        .changesSince(receipt)
+        .toList()
+        .timeout(const Duration(seconds: 8));
+    expect(replay.where((e) => e.kind == KalamChangeKind.update), isNotEmpty);
+    expect(
+      replay.map((e) => e.kind),
+      containsAllInOrder([
+        KalamChangeKind.update,
+        KalamChangeKind.insert,
+        KalamChangeKind.delete,
+      ]),
+    );
+    await expectLater(
+      second.events(b).changesSince(receipt).drain<void>(),
+      throwsArgumentError,
+    );
+    await other.upsert(Properties(id: id, value: 'personalB'));
+    await b.outbox.flush();
+    await waitFor(
+      () async =>
+          (await other.getById(id))?.kalamVersion != null &&
+          (await props.getById(id))?.kalamVersion != null,
+      'personal DML',
+    );
+    expect((await other.getById(id))!.value, 'personalB');
+    expect((await props.getById(id))!.value, 'dark');
+    await second.update(id, stock: const Value(4));
+    await b.outbox.flush();
+    await waitFor(
+      () async => (await first.getById(id))?.stock == 4,
+      'user B stock',
+    );
+    await sql("UPDATE demo.catalog SET stock=8 WHERE id='$id'");
+    expect(
+      (await (await a.client).query(
+        "UPDATE demo.properties SET value='light' WHERE id='$id'",
+      )).success,
+      isTrue,
+    );
+    await waitFor(
+      () async =>
+          (await first.getById(id))?.stock == 8 &&
+          (await props.getById(id))?.value == 'light',
+      'server updates',
+    );
+    await waitFor(()async=>scoped.contains(8),'scoped live update');
+    expect(scoped, isNot(contains(2)));
+    await handle.cancel();
+    await other.delete(id);
+    await b.outbox.flush();
+    await waitFor(
+      () async => (await other.getById(id)) == null,
+      'server delete',
+    );
+    expect((await props.getById(id))!.value, 'light');
+  }, timeout: const Timeout(Duration(minutes: 2)));
+}

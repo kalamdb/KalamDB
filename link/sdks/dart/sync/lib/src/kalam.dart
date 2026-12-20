@@ -5,6 +5,7 @@ import 'package:drift/drift.dart';
 import 'package:kalam_link/kalam_link.dart';
 
 import 'actions/kalam_action_definition.dart';
+import 'actions/kalam_outbox_policy.dart';
 import 'actions/kalam_action_registry.dart';
 import 'actions/kalam_action_runner.dart';
 import 'actions/kalam_dml_action.dart';
@@ -23,6 +24,7 @@ import 'sync/kalam_event_consumer.dart';
 import 'sync/kalam_sync_coordinator.dart';
 import 'sync/kalam_sync_subscription.dart';
 import 'tables/kalam_table_binding.dart';
+import 'tables/kalam_local_rows.dart';
 import 'tables/kalam_table_spec.dart';
 import 'transport/kalam_link_transport.dart';
 import 'transport/kalam_remote_batch.dart';
@@ -67,6 +69,11 @@ final class Kalam {
   final bool _ownsDatabase;
   bool _disposed = false;
 
+  /// Reject a retained repository after its owning account has closed.
+  void checkOpen() {
+    if (_disposed) throw StateError('Kalam is disposed.');
+  }
+
   KalamSyncState get syncState => sync.state;
   Stream<KalamSyncState> get syncStates => sync.states;
 
@@ -83,6 +90,7 @@ final class Kalam {
     AuthProvider authProvider = _anonymousAuth,
     String namespace = 'default',
     Iterable<KalamActionDefinition<dynamic>> actionDefinitions = const [],
+    KalamOutboxPolicy outboxPolicy = const KalamOutboxPolicy(),
     Iterable<KalamTableSpec<dynamic>> syncTables = const [],
     KalamDatabaseFactory databaseFactory = const KalamFlutterDatabaseFactory(),
     KalamTransportFactory? transportFactory,
@@ -127,6 +135,7 @@ final class Kalam {
         database: opened.database,
         transport: transport,
         actionDefinitions: actionDefinitions,
+        outboxPolicy: outboxPolicy,
         ownsDatabase: opened.owned,
       );
       for (final table in tables) {
@@ -157,6 +166,7 @@ final class Kalam {
     String namespace = 'default',
     required Iterable<KalamEventConsumer> consumers,
     Iterable<KalamActionDefinition<dynamic>> actionDefinitions = const [],
+    KalamOutboxPolicy outboxPolicy = const KalamOutboxPolicy(),
     int rowLimit = 100,
     Duration timeout = const Duration(seconds: 30),
     bool flushOutbox = false,
@@ -206,6 +216,7 @@ final class Kalam {
           ? activeTransport.ensureClient
           : null;
       actions = KalamActionRunner(
+        policy: outboxPolicy,
         accountKey: identity.accountKey,
         store: store,
         registry: KalamActionRegistry.of([
@@ -303,6 +314,7 @@ final class Kalam {
     required GeneratedDatabase database,
     required KalamSyncTransport transport,
     Iterable<KalamActionDefinition<dynamic>> actionDefinitions = const [],
+    KalamOutboxPolicy outboxPolicy = const KalamOutboxPolicy(),
     KalamClient? dmlClient,
     bool ownsDatabase = true,
   }) {
@@ -318,6 +330,7 @@ final class Kalam {
     ];
     final store = KalamSyncStore(database);
     final actions = KalamActionRunner(
+      policy: outboxPolicy,
       accountKey: identity.accountKey,
       store: store,
       registry: KalamActionRegistry.of(definitions),
@@ -356,6 +369,7 @@ final class Kalam {
     T request, {
     String? actionId,
     String? orderingKey,
+    DateTime? notBefore,
     KalamOptimisticMutation? optimistic,
   }) {
     if (_disposed) throw StateError('Kalam is disposed.');
@@ -373,12 +387,44 @@ final class Kalam {
       actionId: actionId ?? Kalam.id(),
       payload: request,
       orderingKey: orderingKey,
+      notBefore: notBefore,
       optimistic: optimistic,
     );
   }
 
   Future<KalamSyncSubscription> subscribe(KalamEventConsumer consumer) {
     return sync.subscribe(consumer);
+  }
+
+  final _localTables = <String, KalamLocalRows<dynamic>>{};
+
+  /// Bind application-only columns. Generated accessors reuse the binding
+  /// within a session so that transient fields are shared across widgets.
+  KalamLocalRows<T> localTable<T>({
+    required String name,
+    required bool persist,
+    required Map<String, Object?> Function(T) encode,
+    required T Function(Map<String, Object?>) decode,
+  }) {
+    if (_disposed) throw StateError('Kalam is disposed.');
+    if (!RegExp(r'^[a-zA-Z_][a-zA-Z0-9_.]*$').hasMatch(name)) {
+      throw ArgumentError.value(name, 'name');
+    }
+    final table = _localTables.putIfAbsent(
+      name,
+      () => KalamLocalRows<T>(
+        store: store,
+        accountKey: identity.accountKey,
+        name: name,
+        persist: persist,
+        encode: encode,
+        decode: decode,
+      ),
+    );
+    if (table is! KalamLocalRows<T> || table.persist != persist) {
+      throw StateError('Conflicting local table: $name');
+    }
+    return table;
   }
 
   KalamTableBinding<T> table<T>(
@@ -407,6 +453,10 @@ final class Kalam {
   Future<void> dispose() async {
     if (_disposed) return;
     _disposed = true;
+    for (final table in _localTables.values) {
+      table.dispose();
+    }
+    _localTables.clear();
     try {
       await sync.dispose();
     } finally {

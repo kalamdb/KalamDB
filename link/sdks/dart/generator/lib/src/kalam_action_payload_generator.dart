@@ -20,7 +20,9 @@ final class KalamActionPayloadGenerator
         element: element,
       );
     }
-    final fields = element.fields.where((field) => !field.isStatic).toList();
+    final fields = element.fields
+        .where((field) => !field.isStatic && field.isOriginDeclaration)
+        .toList();
     final constructor = element.unnamedConstructor;
     if (constructor == null ||
         constructor.formalParameters.any((parameter) => !parameter.isNamed)) {
@@ -29,10 +31,6 @@ final class KalamActionPayloadGenerator
         element: element,
       );
     }
-    for (final field in fields) {
-      _decode(field.type, 'json[\'${field.name}\']', element);
-    }
-
     final name = element.name!;
     final fromFields = fields
         .map(
@@ -75,19 +73,60 @@ $toFields
       expression = '($source as List).cast<String>()';
     } else if (base == 'Map<String, Object?>') {
       expression = 'Map<String, Object?>.from($source as Map)';
+    } else if (_stringId(type)) {
+      expression = '$base.fromJson($source as String)';
+    } else if (_jsonModel(type)) {
+      expression = '$base.fromJson(Map<String, dynamic>.from($source as Map))';
     } else {
       throw InvalidGenerationSourceError(
-        'Unsupported durable payload field type "$display".',
+        'Unsupported durable payload field type "$display". Use a model with toJson/fromJson or a module codec getter.',
         element: element,
       );
     }
     return nullable ? '$source == null ? null : $expression' : expression;
   }
 
+  // Use a public JSON contract for nested models. Never reflect over the
+  // implementation fields of an imported or generated model.
+  bool _stringId(DartType type) {
+    if (type is! InterfaceType) return false;
+    final from = type.element.getNamedConstructor('fromJson');
+    if (from == null ||
+        from.formalParameters.length != 1 ||
+        !from.formalParameters.single.isPositional ||
+        !from.formalParameters.single.type.isDartCoreString) {
+      return false;
+    }
+    return [type, ...type.element.allSupertypes].any((parent) {
+      final to = parent.element.getMethod('toJson');
+      return to != null &&
+          !to.isStatic &&
+          to.formalParameters.isEmpty &&
+          to.returnType.isDartCoreString;
+    });
+  }
+
+  bool _jsonModel(DartType type) {
+    if (type is! InterfaceType) return false;
+    final from = type.element.getNamedConstructor('fromJson');
+    final to = type.element.getMethod('toJson');
+    return from != null &&
+        from.formalParameters.length == 1 &&
+        from.formalParameters.single.isPositional &&
+        from.formalParameters.single.type.isDartCoreMap &&
+        to != null &&
+        !to.isStatic &&
+        to.formalParameters.isEmpty &&
+        to.returnType.isDartCoreMap;
+  }
+
   String _encode(DartType type, String source) {
     final display = type.getDisplayString();
     if (display == 'DateTime') return '$source.toUtc().toIso8601String()';
     if (display == 'DateTime?') return '$source?.toUtc().toIso8601String()';
+    if (_jsonModel(type) || _stringId(type)) {
+      return display.endsWith('?') ? '$source?.toJson()' : '$source.toJson()';
+    }
     return source;
   }
 }

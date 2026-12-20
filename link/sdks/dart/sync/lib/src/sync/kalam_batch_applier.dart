@@ -74,6 +74,7 @@ Future<int> applyKalamBatch({
         appliedThrough = change.seq;
         applied++;
       }
+      if (applied > 0) await consumer.onBatch?.call(context);
       return null;
     },
   );

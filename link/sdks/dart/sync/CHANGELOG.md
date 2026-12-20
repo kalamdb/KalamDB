@@ -1,3 +1,28 @@
+## 0.9.9
+
+- Add typed startup and scoped consumers with parameter binding, composite keys, guarded callbacks and per-grant checkpoints.
+
+## 0.9.8
+
+- Bind typed row commands to a session API, compose standalone actions with KalamSchema.withActions and support durable notBefore delivery across reconnects and restarts.
+
+## 0.9.7
+
+- Add row actions with transactional rejection handling, keyset history windows, scoped replay and typed timeline queries.
+
+## 0.9.6
+
+- Add typed Drift feeds, transactional snapshot completion, live keyset windows, bounded bulk reads and action constructors.
+
+## 0.9.5
+
+- Add local-only, transactional local-then-remote and immediate remote actions. Keep queued delivery as the default. Apply the registered local step only when inserting a new receipt.
+
+## 0.9.4
+
+- Add account-scoped local tables for SQLite fields and session-only flags. Use the matching generator to create typed bindings.
+- Recheck ordering keys released during an asynchronous claim so a flush can drain the next action without another wake.
+
 ## 0.9.2+2
 
 - The updated CLI generates editable local Dart handlers for `db.local`. Return one pending row change and the Sync outbox saves it with the backend request. Regeneration preserves existing handlers.

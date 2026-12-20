@@ -2,6 +2,7 @@ import 'package:drift/drift.dart' show GeneratedDatabase;
 import 'package:kalam_link/kalam_link.dart';
 
 import 'actions/kalam_action_definition.dart';
+import 'actions/kalam_outbox_policy.dart';
 import 'flutter/kalam_database_factory.dart';
 import 'kalam.dart';
 import 'models/kalam_catch_up_result.dart';
@@ -12,11 +13,25 @@ import 'transport/kalam_sync_transport.dart';
 /// Generated as `kalamSchema` by the Kalam CLI. Install the entire command
 /// registry before opening the outbox, including on a cold offline restart.
 final class KalamSchema {
-  KalamSchema(Iterable<KalamActionDefinition<dynamic>> definitions)
-    : actions = List.unmodifiable(definitions);
+  KalamSchema(
+    Iterable<KalamActionDefinition<dynamic>> definitions, {
+    this.outboxPolicy = const KalamOutboxPolicy(),
+  }) : actions = List.unmodifiable(definitions);
+
+  final KalamOutboxPolicy outboxPolicy;
 
   /// Also pass these to a custom background worker that flushes this outbox.
   final List<KalamActionDefinition<dynamic>> actions;
+
+  /// Compose generated repository commands and independent actions before a
+  /// worker opens. Rebuild this schema with the current account on every start.
+  KalamSchema withActions(
+    Iterable<KalamActionDefinition<dynamic>> extra, {
+    KalamOutboxPolicy? outboxPolicy,
+  }) => KalamSchema([
+    ...actions,
+    ...extra,
+  ], outboxPolicy: outboxPolicy ?? this.outboxPolicy);
 
   /// Same session as [Kalam.open], with generated commands plus optional
   /// application workflows. Tables remain opt-in to avoid unbounded downloads.
@@ -40,6 +55,7 @@ final class KalamSchema {
     namespace: namespace,
     syncTables: syncTables,
     actionDefinitions: [...actions, ...actionDefinitions],
+    outboxPolicy: outboxPolicy,
     databaseFactory: databaseFactory,
     transportFactory: transportFactory,
     keepaliveInterval: keepaliveInterval,
@@ -73,6 +89,7 @@ final class KalamSchema {
     namespace: namespace,
     consumers: consumers,
     actionDefinitions: [...actions, ...actionDefinitions],
+    outboxPolicy: outboxPolicy,
     rowLimit: rowLimit,
     timeout: timeout,
     flushOutbox: flushOutbox,

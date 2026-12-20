@@ -25,6 +25,16 @@ final class KalamRetryPolicy {
   }
 }
 
+/// An idempotent request was interrupted by a temporary transport outage.
+/// Persist retryScheduled with capped backoff even after the usual attempt
+/// budget. Throw only for recoverable faults, never for rejected input.
+final class KalamTransientActionException implements Exception {
+  const KalamTransientActionException(this.message);
+  final String message;
+  @override
+  String toString() => message;
+}
+
 /// Marks an action error as non-retryable.
 final class KalamPermanentActionException implements Exception {
   const KalamPermanentActionException(this.message, {this.code});

@@ -1,3 +1,4 @@
+import 'package:drift/drift.dart' show GeneratedDatabase;
 import 'package:kalam_link/kalam_link.dart';
 
 import 'kalam_action_codec.dart';
@@ -13,6 +14,10 @@ final class KalamActionDefinition<T> {
     required this.key,
     required this.codec,
     required this.execute,
+    this.database,
+    this.independent = false,
+    this.applyLocal,
+    this.rollback,
     this.version = 1,
     this.retryPolicy = const KalamRetryPolicy(),
   }) : assert(version > 0);
@@ -52,11 +57,31 @@ final class KalamActionDefinition<T> {
     );
   }
 
+  /// Keep orderingKey for correlation but never serialize this operation
+  /// with others. Applies to already persisted actions of this type too.
+  final bool independent;
   final String key;
   final int version;
   final KalamActionCodec<T> codec;
   final KalamRetryPolicy retryPolicy;
   final KalamActionExecutor<T> execute;
+
+  /// Row handlers must use the outbox connection for atomic writes.
+  final GeneratedDatabase? database;
+
+  /// Applied once at insertion. Retry, replay and duplicate IDs skip this step.
+  final Future<void> Function(T payload)? applyLocal;
+
+  /// Executed only at permanent failure, in the same transaction as the failure receipt.
+  final Future<void> Function(T payload)? rollback;
+  Future<void> undo(Map<String, Object?> json) async {
+    if (rollback != null) await rollback!(codec.decode(json));
+  }
+
+  Future<void> Function()? localStep(Object? payload) {
+    final apply = applyLocal;
+    return apply == null ? null : () => apply(payload as T);
+  }
 
   Map<String, Object?> encodePayload(Object? payload) {
     return codec.encode(payload as T);

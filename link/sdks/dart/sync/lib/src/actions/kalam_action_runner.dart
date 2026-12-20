@@ -11,6 +11,7 @@ import '../models/kalam_retry_policy.dart';
 import '../store/kalam_sync_store.dart';
 import 'kalam_action_context.dart';
 import 'kalam_action_registry.dart';
+import 'kalam_outbox_policy.dart';
 
 typedef KalamActionClock = DateTime Function();
 
@@ -20,14 +21,26 @@ final class KalamActionRunner {
     required this.store,
     required this.registry,
     required this.accountKey,
+    this.policy = const KalamOutboxPolicy(),
     KalamActionClock? clock,
     Future<KalamClient> Function()? resolveClient,
   }) : _clock = clock ?? DateTime.now,
-       _resolveClient = resolveClient;
+       _resolveClient = resolveClient {
+    registry.checkDatabase(store.database);
+  }
 
   final KalamSyncStore store;
   final KalamActionRegistry registry;
   final String accountKey;
+  final KalamOutboxPolicy policy;
+  bool _recover = true;
+
+  /// Request one recovery pass before the next claim. Duplicate connection
+  /// events and ordinary outbox notifications must not reset backoff.
+  void connectionRestored() {
+    _recover = true;
+  }
+
   final KalamActionClock _clock;
   final Future<KalamClient> Function()? _resolveClient;
   Future<int>? _activeFlush;
@@ -93,11 +106,18 @@ final class KalamActionRunner {
     );
   }
 
+  /// Run local work on this outbox's database without creating a receipt.
+  Future<T> runLocal<T>(Future<T> Function() apply) {
+    if (_disposed) throw StateError('KalamActionRunner is disposed.');
+    return store.database.transaction(apply);
+  }
+
   Future<KalamActionRecord> enqueue({
     required String actionKey,
     required String actionId,
     required Object? payload,
     String? orderingKey,
+    DateTime? notBefore,
     KalamOptimisticRow? optimisticRow,
     Future<void> Function()? applyOptimistic,
     KalamOptimisticMutation? optimistic,
@@ -110,6 +130,15 @@ final class KalamActionRunner {
       );
     }
     final definition = registry[actionKey];
+    final local = definition.localStep(payload);
+    if (local != null &&
+        (optimistic != null ||
+            applyOptimistic != null ||
+            optimisticRow != null)) {
+      throw ArgumentError(
+        'The registered action already owns its local transaction.',
+      );
+    }
     return store
         .enqueue(
           KalamActionDraft(
@@ -119,9 +148,10 @@ final class KalamActionRunner {
             version: definition.version,
             payloadJson: jsonEncode(definition.encodePayload(payload)),
             orderingKey: orderingKey,
+            notBefore: notBefore,
           ),
           optimisticRow: optimistic?.row ?? optimisticRow,
-          applyOptimistic: optimistic?.apply ?? applyOptimistic,
+          applyOptimistic: local ?? optimistic?.apply ?? applyOptimistic,
         )
         .then((record) {
           outboxDirty = true;
@@ -146,31 +176,54 @@ final class KalamActionRunner {
 
   Future<int> _flush(bool Function()? shouldContinue) async {
     var completed = 0;
-    await store.recoverRunningActions(_clock(), accountKey: accountKey);
-    final inFlight = <String, Future<void>>{};
+    if (_recover) {
+      _recover = false;
+      try {
+        await store.recoverRunningActions(
+          _clock(),
+          accountKey: accountKey,
+          retryScheduled: policy.retryOnReconnect,
+          recoverFailed: policy.recoverFailed,
+        );
+      } catch (_) {
+        _recover = true;
+        rethrow;
+      }
+    }
+    final inFlight = <KalamActionRecord, Future<void>>{};
 
     Future<void> launch(KalamActionRecord action) {
-      final key = action.orderingKey ?? '';
       final future = _execute(action).whenComplete(() {
-        inFlight.remove(key);
+        inFlight.remove(action);
         completed++;
       });
-      inFlight[key] = future;
+      inFlight[action] = future;
       return future;
     }
 
     try {
       while (!_disposed && (shouldContinue?.call() ?? true)) {
-        if (inFlight.length >= _maxConcurrentActions) {
+        if (inFlight.length >=
+            (policy.sequential ? 1 : _maxConcurrentActions)) {
           await Future.any(inFlight.values);
           continue;
         }
+        final activeCount = inFlight.length;
+        final blocked = inFlight.keys
+            .map(registry.orderingGroup)
+            .nonNulls
+            .toSet();
         final action = await store.claimNextAction(
           _clock(),
           accountKey: accountKey,
-          blockedOrderingKeys: inFlight.keys.toSet(),
+          blockedOrderingKeys: blocked,
+          independentKeys: registry.independentKeys,
+          sequential: policy.sequential,
         );
         if (action == null) {
+          // A completion during the query can free a key excluded from its
+          // snapshot. Recheck before waiting on unrelated work or going idle.
+          if (activeCount != inFlight.length) continue;
           if (inFlight.isEmpty) {
             outboxDirty = false;
             return completed;
@@ -205,11 +258,18 @@ final class KalamActionRunner {
       return;
     }
 
+    Map<String, Object?>? request;
+    Future<void> reject(String reason, {String? code}) =>
+        store.database.transaction(() async {
+          if (request != null) await definition.undo(request);
+          await store.failAction(action.id, reason, _clock(), code: code);
+        });
     try {
       final decoded = jsonDecode(action.payloadJson);
       if (decoded is! Map<String, Object?>) {
         throw const FormatException('Action payload must be a JSON object.');
       }
+      request = decoded;
       await definition.executePayload(
         KalamActionContext(
           actionId: action.id,
@@ -222,15 +282,11 @@ final class KalamActionRunner {
       );
       await store.completeAction(action.id, _clock());
     } on KalamPermanentActionException catch (error) {
-      await store.failAction(
-        action.id,
-        error.message,
-        _clock(),
-        code: error.code,
-      );
+      await reject(error.message, code: error.code);
     } catch (error) {
-      if (action.attemptCount >= definition.retryPolicy.maxAttempts) {
-        await store.failAction(action.id, error.toString(), _clock());
+      if (error is! KalamTransientActionException &&
+          action.attemptCount >= definition.retryPolicy.maxAttempts) {
+        await reject(error.toString());
       } else {
         final retryAt = _clock().add(
           definition.retryPolicy.delayForAttempt(action.attemptCount),

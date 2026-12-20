@@ -24,6 +24,68 @@ void main() {
 
   tearDown(() => database.close());
 
+  test(
+    'independent receipts cannot hold ordered sends, including after upgrade',
+    () async {
+      var clock = now;
+      var online = false;
+      final sent = <String>[];
+      final runner = KalamActionRunner(
+        store: store,
+        accountKey: 'alice',
+        clock: () => clock,
+        registry: KalamActionRegistry([
+          for (final key in ['send', 'read'])
+            KalamActionDefinition<String>(
+              key: key,
+              independent: key == 'read',
+              codec: KalamActionCodec(
+                encode: (v) => {'value': v},
+                decode: (j) => j['value']! as String,
+              ),
+              retryPolicy: const KalamRetryPolicy(maxAttempts: 1),
+              execute: (context, value) async {
+                if (value == 'offline' && !online)
+                  throw const KalamTransientActionException('network');
+                if (value == 'rejected')
+                  throw const KalamPermanentActionException('rejected');
+                sent.add(value);
+              },
+            ),
+        ]),
+      );
+      addTearDown(runner.dispose);
+      for (final row in [
+        ('send', 'first'),
+        ('read', 'rejected'),
+        ('read', 'offline'),
+        ('send', 'second'),
+        ('send', 'third'),
+      ]) {
+        await runner.enqueue(
+          actionKey: row.$1,
+          actionId: row.$2,
+          payload: row.$2,
+          orderingKey: 'chat',
+        );
+      }
+      await store.failAction('rejected', 'rejected', clock);
+      await runner.flush();
+      expect(sent, ['first', 'second', 'third']);
+      expect((await runner.watchFailed().first).single.id, 'rejected');
+      expect(
+        (await runner.watchPending().first).single.status,
+        KalamActionStatus.retryScheduled,
+      );
+      online = true;
+      clock = clock.add(const Duration(seconds: 2));
+      await runner.flush();
+      expect(sent.last, 'offline');
+      expect(await runner.watchPending().first, isEmpty);
+      expect((await store.readAction('rejected'))!.orderingKey, 'chat');
+    },
+  );
+
   KalamActionDefinition<SendMessage> definition({
     required Future<void> Function(
       KalamActionContext context,
