@@ -45,10 +45,12 @@ void main() {
               ),
               retryPolicy: const KalamRetryPolicy(maxAttempts: 1),
               execute: (context, value) async {
-                if (value == 'offline' && !online)
+                if (value == 'offline' && !online) {
                   throw const KalamTransientActionException('network');
-                if (value == 'rejected')
+                }
+                if (value == 'rejected') {
                   throw const KalamPermanentActionException('rejected');
+                }
                 sent.add(value);
               },
             ),

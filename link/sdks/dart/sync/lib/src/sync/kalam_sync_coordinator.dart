@@ -255,7 +255,17 @@ final class KalamSyncCoordinator {
     });
   }
 
-  bool get _hasWork => _consumers.isNotEmpty || _state.hasPendingWork;
+  bool get _needsConnection {
+    if (_state.hasPendingWork) return true;
+    final canRecover = actions.policy.recoverFailed;
+    return !_connected &&
+        canRecover != null &&
+        _latestActions.any(
+          (row) => row.status == KalamActionStatus.failed && canRecover(row),
+        );
+  }
+
+  bool get _hasWork => _consumers.isNotEmpty || _needsConnection;
 
   void _watchNetworkIfNeeded() {
     if (_disposed || _paused || !_hasWork) {
@@ -294,6 +304,9 @@ final class KalamSyncCoordinator {
     if (generation != _lifecycleGeneration || _disposed || _paused) {
       return;
     }
+    // Some transports keep the connection open while paused and emit no
+    // new connected event. Prepare recovery before either path can flush.
+    actions.connectionRestored();
     try {
       await transport.resume();
     } catch (error) {
@@ -309,7 +322,6 @@ final class KalamSyncCoordinator {
     if (generation != _lifecycleGeneration || _disposed || _paused) return;
     // Mirror transport resume into coordinator state. Connection-stream
     // handlers can race pause/resume and leave pending outbox work stranded.
-    if (!_connected) actions.connectionRestored();
     _connected = true;
     _scheduleRetry(_latestActions);
     await _openAll();
@@ -587,7 +599,7 @@ final class KalamSyncCoordinator {
       await _detachAll();
       if (_paused || _disposed) return;
       _emit(_state.copyWith(phase: KalamSyncPhase.offline));
-      if (_consumers.isNotEmpty) {
+      if (_hasWork) {
         unawaited(_ensureConnected());
       }
       return;
@@ -645,9 +657,9 @@ final class KalamSyncCoordinator {
     }
     _emit(_state.copyWith(pendingActions: pending, failedActions: failed));
     _watchNetworkIfNeeded();
-    if (pending == 0) _resetConnectRetry();
+    if (!_needsConnection) _resetConnectRetry();
     _scheduleRetry(records);
-    if (pending > 0 && !_paused) {
+    if (_needsConnection && !_paused) {
       if (_connected) {
         _flushActions();
       } else {
@@ -678,13 +690,13 @@ final class KalamSyncCoordinator {
       _onError(error);
       // A cold start can fail before Link exists to handle reconnection.
       // A command-only session has no subscription to wake it back up.
-      if (_state.hasPendingWork &&
+      if (_needsConnection &&
           (error is IOException || error is TimeoutException)) {
         final delay = 250 << _connectAttempts.clamp(0, 6);
         _connectAttempts++;
         _connectRetry = Timer(Duration(milliseconds: delay), () {
           _connectRetry = null;
-          if (_state.hasPendingWork) unawaited(_ensureConnected());
+          if (_needsConnection) unawaited(_ensureConnected());
         });
       }
     } finally {

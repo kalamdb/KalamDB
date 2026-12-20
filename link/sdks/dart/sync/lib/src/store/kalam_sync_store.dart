@@ -277,7 +277,7 @@ final class KalamSyncStore {
         ..groupBy([
           actions.accountKey,
           lane,
-          if (independentKeys.isNotEmpty)
+          if (!sequential && independentKeys.isNotEmpty)
             actions.queuePosition.iif(independent, const Constant(0)),
         ]);
       if (accountKey != null) {
@@ -290,11 +290,11 @@ final class KalamSyncStore {
       // retry in backoff must not be overtaken by a later ordered write.
       var eligible = actions.queuePosition.isInQuery(heads);
       if (sequential) {
+        heads.where(independent.not());
         final first = database.selectOnly(actions)
           ..addColumns([actions.queuePosition.min()])
           ..where(
             eligible &
-                independent.not() &
                 actions.status.equals(KalamActionStatus.failed.name).not(),
           );
         eligible = independent | actions.queuePosition.isInQuery(first);
@@ -365,12 +365,15 @@ final class KalamSyncStore {
             if (recoverFailed != null) KalamActionStatus.failed.name,
           ]),
         );
-      if (accountKey != null)
+      if (accountKey != null) {
         query.where((row) => row.accountKey.equals(accountKey));
+      }
       var changed = 0;
       for (final action in await query.get()) {
         final failed = action.status == KalamActionStatus.failed.name;
-        if (failed && !recoverFailed!(_toActionRecord(action))) continue;
+        if (failed && !recoverFailed!(_toActionRecord(action))) {
+          continue;
+        }
         await (database.update(
           table,
         )..where((row) => row.id.equals(action.id))).write(

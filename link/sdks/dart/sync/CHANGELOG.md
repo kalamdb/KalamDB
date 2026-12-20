@@ -1,5 +1,7 @@
 ## 0.9.9
 
+- Add optional account-wide sequential replay, reconnect recovery and a transactional onBatch hook for aggregate actions.
+
 - Add typed startup and scoped consumers with parameter binding, composite keys, guarded callbacks and per-grant checkpoints.
 
 ## 0.9.8

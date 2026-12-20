@@ -502,6 +502,25 @@ Use the matching 0.9.9 generator's `kalam_drift` command for schema-backed Drift
 
 `KalamActionMode.localOnly` runs the handler in a Drift transaction. `localThenRemote` saves its local step with a durable receipt. `remoteOnly` executes immediately. The default `queued` mode retains the outbox behavior. Use the same Drift connection for all local effects.
 
+### Sequential replay and recovery
+
+Use one policy for the foreground session and any bounded background pass.
+
+```dart
+final schema = kalamSchema.withActions(definitions, outboxPolicy: KalamOutboxPolicy(
+  sequential: true,
+  retryOnReconnect: true,
+  recoverFailed: (row) => row.actionKey == 'example.save' &&
+      row.lastError == 'Legacy transport outage',
+));
+```
+
+Sequential mode executes one action at a time in account queue order across ordering keys. A delayed ordered head holds later ordered writes. Permanent failure blocks dependent writes on that key. Independent actions remain eligible during backoff. Omit the policy to retain parallel delivery across keys.
+
+On startup and reconnection, scheduled retries can run immediately. A queued first attempt still respects `notBefore`. Only explicitly opted-in failed rows get a fresh attempt budget. Recovery preserves the original ID, payload, position and completed steps. Use this predicate for known replay-safe failures from older builds. Throw `KalamTransientActionException` for new temporary outages.
+
+For an aggregate follow-up, pass `onBatch` to a typed feed. It runs once per nonempty committed batch after projection and before the checkpoint commits, including multi-page replacements. Enqueue durable work there and keep network calls in action handlers.
+
 ### Independent actions and network outages
 
 Actions sharing an ordering key run in order by default. A failed send holds later sends with the same key. For idempotent work that can arrive in any order, such as a monotonic read receipt, use `@KalamAction(name: 'reportRead', independent: true)` or set `independent: true` on its definition. The key remains available to the UI. Even existing receipts of this type can run concurrently and cannot hold a send.
