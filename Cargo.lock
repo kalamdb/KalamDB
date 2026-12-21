@@ -5702,6 +5702,7 @@ dependencies = [
 name = "kalamdb-row-filter"
 version = "0.9.3-beta.1"
 dependencies = [
+ "chrono",
  "datafusion-common",
  "kalamdb-commons",
  "kalamdb-dialect",

@@ -4,7 +4,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use datafusion::{error::DataFusionError, scalar::ScalarValue};
 use kalamdb_commons::{
-    conversions::scalar_value_to_bytes,
+    conversions::{scalar_to_pk_string, scalar_value_to_bytes},
     ids::{SeqId, VersionId},
     models::{rows::Row, UserId},
 };
@@ -44,6 +44,7 @@ impl MutationGuard for VersionedTable<UserScope> {
 
     fn begin_ordinal_guard(&self, _rows: &[Vec<ScalarValue>]) {}
 
+    fn begin_update_guard<'a>(&self, _pairs: impl IntoIterator<Item = (&'a Row, &'a Row)>) {}
     fn begin_guard<'a>(&self, _rows: impl IntoIterator<Item = &'a Row>) {}
 }
 
@@ -55,6 +56,13 @@ impl MutationGuard for VersionedTable<SharedScope> {
         self.authorization.begin_ordinal_mutation(rows, |column| {
             storage.fields.iter().position(|field| field.name == column)
         })
+    }
+
+    fn begin_update_guard<'a>(
+        &self,
+        pairs: impl IntoIterator<Item = (&'a Row, &'a Row)>,
+    ) -> Self::Guard {
+        self.authorization.begin_update(pairs)
     }
 
     fn begin_guard<'a>(&self, rows: impl IntoIterator<Item = &'a Row>) -> Self::Guard {
@@ -396,7 +404,8 @@ where
         if hot.is_some() {
             return Ok(crate::versioned::live_indexed_row(hot, S::row_deleted));
         }
-        base::find_row_by_pk(self, self.storage_user(actor)?, &pk_value.to_string()).await
+        let key = scalar_to_pk_string(pk_value).map_err(KalamDbError::InvalidOperation)?;
+        base::find_row_by_pk(self, self.storage_user(actor)?, &key).await
     }
 
     pub(super) async fn insert_predecessor(

@@ -117,6 +117,15 @@ fn live_authorization_bind_error(error: TableError) -> LiveError {
 
 #[async_trait]
 impl LiveAuthorizationBinder for LiveAuthorizationBinderAdapter {
+    fn requires_storage_sync(&self, table_id: &TableId) -> bool {
+        self.app_context
+            .config()
+            .security
+            .sync_only
+            .get(table_id.namespace_id().as_str())
+            .is_some_and(|tables| tables.iter().any(|name| name == table_id.table_name().as_str()))
+    }
+
     async fn bind(
         &self,
         table_id: &TableId,

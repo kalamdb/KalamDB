@@ -149,6 +149,12 @@ pub struct SecuritySettings {
     #[serde(default)]
     pub server_write_only: std::collections::BTreeMap<String, Vec<String>>,
 
+    /// Versioned tables where non-admin clients must use current-state SYNC.
+    /// Historical SUBSCRIBE frames (including old_values) can contain information
+    /// withdrawn from the current row after a client went offline.
+    #[serde(default)]
+    pub sync_only: std::collections::BTreeMap<String, Vec<String>>,
+
     /// CORS configuration
     #[serde(default)]
     pub cors: CorsSettings,
@@ -171,6 +177,7 @@ impl Default for SecuritySettings {
     fn default() -> Self {
         Self {
             server_write_only: Default::default(),
+            sync_only: Default::default(),
             cors: CorsSettings::default(),
             trusted_proxy_ranges: Vec::new(),
             max_ws_message_size: default_max_ws_message_size(),

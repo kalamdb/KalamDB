@@ -10,6 +10,7 @@ export 'src/tables/kalam_local_rows.dart';
 export 'src/annotations/kalam_action_module.dart';
 export 'src/annotations/kalam_action_payload.dart';
 export 'src/actions/kalam_action_codec.dart';
+export 'src/actions/kalam_coalescing.dart';
 export 'src/actions/kalam_action_context.dart';
 export 'src/actions/kalam_action_definition.dart';
 export 'src/actions/kalam_dml_action.dart';

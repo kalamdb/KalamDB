@@ -178,6 +178,8 @@ class MessageActions {
                   contains('final class MessageActionsQueue'),
                   contains('Future<KalamActionRecord> send('),
                   contains('actionId: actionId ?? Kalam.id()'),
+                  contains('KalamCoalescing<SendMessageArgs>? coalescing'),
+                  contains('coalescing: coalescing'),
                   contains('Queue.forDatabase(Kalam db) : this(db.outbox)'),
                 ]),
               ),

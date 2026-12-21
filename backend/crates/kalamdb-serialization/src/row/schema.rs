@@ -58,6 +58,8 @@ pub enum StorageDataType {
     Float64,
     Utf8,
     Binary,
+    /// Same variable-length bytes as Binary on disk. Preserve Arrow UUID identity on read.
+    Uuid,
     Date32,
     Time64Microsecond,
     TimestampMillisecond,
@@ -95,6 +97,7 @@ impl StorageDataType {
             Self::Decimal { .. } => Some(16),
             Self::Utf8
             | Self::Binary
+            | Self::Uuid
             | Self::Embedding { .. }
             | Self::Struct(_)
             | Self::List(_) => None,

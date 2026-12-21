@@ -20,7 +20,7 @@ use kalamdb_commons::{
         rows::{Row, RowMetadata},
         UserId,
     },
-    KSerializable, Role, StorageKey, TableType,
+    scalar_to_pk_string, KSerializable, Role, StorageKey, TableType,
 };
 use kalamdb_datafusion_sources::{
     exec::{
@@ -1044,7 +1044,8 @@ where
         let pk_value_scalar =
             crate::versioned::required_pk_scalar(S::row_fields(&prior), &pk_name)?;
         base::validate_pk_update(self, scope, &updates, &pk_value_scalar).await?;
-        let pk_value_str = pk_value_scalar.to_string();
+        let pk_value_str =
+            scalar_to_pk_string(&pk_value_scalar).map_err(KalamDbError::InvalidOperation)?;
         self.update_by_pk_value(user_id, &pk_value_str, updates, version).await
     }
 

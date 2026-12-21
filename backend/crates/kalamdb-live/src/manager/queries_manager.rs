@@ -340,6 +340,11 @@ impl LiveQueryManager {
                     "Live RLS binder is unavailable; subscription fails closed".to_string(),
                 )
             })?;
+            if !storage_sync && binder.requires_storage_sync(&table_id) {
+                return Err(LiveError::PermissionDenied(
+                    "Historical subscription disabled for this table; use SYNC".into(),
+                ));
+            }
             let (authorization, live_route) = binder.bind(&table_id, &user_id, user_role).await?;
             (Some(authorization), live_route.filtered(filter_expr.as_ref()))
         } else {

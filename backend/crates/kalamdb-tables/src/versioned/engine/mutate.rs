@@ -262,7 +262,7 @@ where
             };
             let watched = crate::versioned::table_watch(&self.core, scope).any();
             let old_notification = watched.then(|| Self::notification_row(&row));
-            let _guard = self.begin_guard([S::row_fields(&row), &new_fields]);
+            let _guard = self.begin_update_guard([(S::row_fields(&row), &new_fields)]);
             let previous = hot_key.map(|key| (key, row));
             let entity = S::make_row(scope, version, false, new_fields);
             let row_key = S::make_row_id(scope, version);
@@ -525,11 +525,11 @@ where
         if items.is_empty() {
             return Ok(applied);
         }
-        let _guard = self.begin_guard(
+        let _guard = self.begin_update_guard(
             applied
                 .iter()
                 .map(|m| &m.prior)
-                .chain(items.iter().map(|(_, _, entity)| S::row_fields(entity))),
+                .zip(items.iter().map(|(_, _, entity)| S::row_fields(entity))),
         );
         self.store.replace_batch_async(items).await.map_err(|error| {
             KalamDbError::InvalidOperation(format!(
@@ -743,7 +743,7 @@ where
                     std::slice::from_ref(&new_fields),
                 )?;
             }
-            let _guard = self.begin_guard([S::row_fields(&row), &new_fields]);
+            let _guard = self.begin_update_guard([(S::row_fields(&row), &new_fields)]);
             let entity = S::make_row(scope, version, false, new_fields);
             let row_key = S::make_row_id(scope, version);
             let failed = format!("Failed to update {} table row", S::LABEL);
@@ -1070,19 +1070,33 @@ where
         if items.is_empty() {
             return Ok(0);
         }
-        let _guard = self.begin_guard(
-            items
-                .iter()
-                .flat_map(|(old, _, entity)| {
-                    old.iter().map(|(_, r)| S::row_fields(r)).chain([S::row_fields(entity)])
-                })
-                .chain(notices.iter().filter_map(|notice| match notice {
-                    DirectNotice::Update {
-                        cold_old: Some(row),
-                    } => Some(S::row_fields(row)),
-                    _ => None,
-                })),
-        );
+        let _guard = if updated as usize == items.len() {
+            self.begin_update_guard(items.iter().zip(&notices).map(|((hot, _, entity), notice)| {
+                let DirectNotice::Update { cold_old } = notice else {
+                    unreachable!("only updates")
+                };
+                let old = hot
+                    .as_ref()
+                    .map(|(_, row)| row)
+                    .or(cold_old.as_ref())
+                    .expect("live update predecessor");
+                (S::row_fields(old), S::row_fields(entity))
+            }))
+        } else {
+            self.begin_guard(
+                items
+                    .iter()
+                    .flat_map(|(old, _, entity)| {
+                        old.iter().map(|(_, r)| S::row_fields(r)).chain([S::row_fields(entity)])
+                    })
+                    .chain(notices.iter().filter_map(|notice| match notice {
+                        DirectNotice::Update {
+                            cold_old: Some(row),
+                        } => Some(S::row_fields(row)),
+                        _ => None,
+                    })),
+            )
+        };
         let committed = self.store.replace_batch_returning_async(items).await.map_err(|error| {
             KalamDbError::InvalidOperation(format!(
                 "Failed to update {} table rows: {error}",

@@ -374,6 +374,10 @@ fn encode_variable_value_v2(
             buf.extend_from_slice(b);
             Ok(())
         },
+        (StorageDataType::Uuid, ScalarValue::FixedSizeBinary(16, Some(b))) if b.len() == 16 => {
+            buf.extend_from_slice(b);
+            Ok(())
+        },
         (StorageDataType::Binary, ScalarValue::FixedSizeBinary(_, Some(b))) => {
             buf.extend_from_slice(b);
             Ok(())

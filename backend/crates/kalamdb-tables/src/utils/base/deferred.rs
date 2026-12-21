@@ -15,8 +15,8 @@ use datafusion::{
     scalar::ScalarValue,
 };
 use kalamdb_commons::{
-    constants::SystemColumnNames, ids::VersionId, models::rows::Row, schemas::TableDefinition,
-    try_pk_bucket_key, StorageKey, UserId,
+    constants::SystemColumnNames, ids::VersionId, models::rows::Row, scalar_to_pk_string,
+    schemas::TableDefinition, try_pk_bucket_key, StorageKey, UserId,
 };
 use kalamdb_datafusion_sources::exec::{
     finalize_deferred_batches, flatten_deferred_output, prefers_version, DeferredBatchOutput,
@@ -863,8 +863,11 @@ pub fn typed_pk_literal_from_filter(
 ) -> Option<ScalarValue> {
     let pk_literal = filter.and_then(|expr| extract_pk_equality_literal(expr, pk_name))?;
     let pk_scalar = if let Ok(field) = schema.field_with_name(pk_name) {
+        if field.data_type() == &pk_literal.data_type() {
+            return Some(pk_literal);
+        }
         kalamdb_commons::conversions::parse_string_as_scalar(
-            &pk_literal.to_string(),
+            &scalar_to_pk_string(&pk_literal).ok()?,
             field.data_type(),
         )
         .ok()
@@ -1053,9 +1056,8 @@ where
 
     // Merge cold when the manifest has segments, is missing, or failed to load.
     // Manual `STORAGE FLUSH` can materialize Parquet even without FLUSH_POLICY.
-    let cold =
-        find_row_by_pk(provider, provider.scan_cold_scope(scan_context), &pk_scalar.to_string())
-            .await?;
+    let key = scalar_to_pk_string(pk_scalar).map_err(KalamDbError::InvalidOperation)?;
+    let cold = find_row_by_pk(provider, provider.scan_cold_scope(scan_context), &key).await?;
     if let Some(snapshot) = snapshot_bound {
         if let Some((key, row)) = cold {
             if !cold_row_needs_version_scan(&row, snapshot)

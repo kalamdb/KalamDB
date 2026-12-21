@@ -190,6 +190,67 @@ void main() {
   });
 
   test(
+    'connection restoration automatically sends one merged action after restart',
+    () async {
+      final edits = <String>[];
+      final action = KalamActionDefinition<String>(
+        key: 'profile',
+        codec: KalamActionCodec(
+          encode: (v) => {'name': v},
+          decode: (json) => json['name'] as String,
+        ),
+        execute: (context, value) async {
+          edits.add('${context.idempotencyKey}:$value');
+        },
+      );
+      Future<Kalam> start(Transport transport) async => Kalam.fromComponents(
+        identity: const KalamAccountIdentity(
+          serverUrl: 'local',
+          subject: 'bob',
+        ),
+        database: db,
+        ownsDatabase: false,
+        transport: transport,
+        actionDefinitions: [action],
+      );
+      Future<void> save(Kalam session, String name) async {
+        final receipt = await session.enqueue(
+          action,
+          name,
+          actionId: name,
+          coalescing: KalamCoalescing(key: 'name', merge: (old, next) => next),
+        );
+        expect(receipt.id, 'first');
+      }
+
+      final initial = await start(Transport());
+      try {
+        await save(initial, 'first');
+        await save(initial, 'second');
+      } finally {
+        await initial.dispose();
+      }
+      await close();
+      open();
+      final transport = Transport();
+      final session = await start(transport);
+      try {
+        await save(session, 'third');
+        expect(edits, isEmpty);
+        transport.states.add(KalamTransportConnection.connected);
+        await session.outbox
+            .watchPending()
+            .firstWhere((rows) => rows.isEmpty)
+            .timeout(const Duration(seconds: 6));
+        expect(edits, ['first:third']);
+        expect(await session.outbox.watchFailed().first, isEmpty);
+      } finally {
+        await session.dispose();
+      }
+    },
+  );
+
+  test(
     'command-only foreground session wakes on reconnect and after pause without a subscription',
     () async {
       final transport = Transport();

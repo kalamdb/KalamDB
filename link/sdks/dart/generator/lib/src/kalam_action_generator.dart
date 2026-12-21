@@ -254,6 +254,7 @@ Future<KalamActionRecord> ${method.actionName}(
   ${method.parameter}{
   String? actionId,
   String? orderingKey,
+  ${method.apply == null && method.payloadType != null ? 'KalamCoalescing<${method.payloadType}>? coalescing,' : ''}
   DateTime? notBefore,
   ${method.apply == null ? 'KalamOptimisticMutation? optimistic, Future<void> Function()? applyOptimistic,' : ''}
 }) => _runner.enqueue(
@@ -261,6 +262,7 @@ Future<KalamActionRecord> ${method.actionName}(
   actionId: actionId ?? Kalam.id(),
   payload: ${method.argument},
   orderingKey: orderingKey,
+  ${method.apply == null && method.payloadType != null ? 'coalescing: coalescing,' : ''}
   notBefore: notBefore,
   ${method.apply == null ? 'optimistic: optimistic, applyOptimistic: applyOptimistic,' : ''}
 );''',

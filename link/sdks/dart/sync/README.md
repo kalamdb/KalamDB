@@ -523,6 +523,25 @@ For an aggregate follow-up, pass `onBatch` to a typed feed. It runs once per non
 
 ### Independent actions and network outages
 
+### Merge offline changes before delivery
+
+Use `KalamCoalescing<T>` on a generated queue method or `session.enqueue` to combine pending changes. For example, for a patch with a server version, a wire action ID and a map of changed fields, use the following option.
+
+```dart
+coalescing: KalamCoalescing<ProfilePatch>(
+  key: patch.expectedVersion,
+  merge: (queued, incoming) => queued.copyWith(
+    fields: {...queued.fields, ...incoming.fields},
+  ),
+),
+```
+
+The target key is scoped by account, operation, schema version and ordering key. Include the resource and any authorization scope in those keys. The first receipt keeps its ID and queue position. Preserve its wire ID in the merge. Only submit fields changed in the editor. The runner writes the merged payload and calls `applyOptimistic` in one transaction. Use unscheduled custom actions without automatic local steps or optimistic row tracking.
+
+For a message, assign a unique action ID per send and pass `coalescing: const KalamCoalescing.editable()`. To edit a draft, enqueue the same operation, ordering key and ID with `coalescing: KalamCoalescing.revise((queued, edit) => queued.copyWith(text: edit.text))`. Revision fails if the original is missing or already claimed. After a claim the payload is frozen, including through restarts and retries. Use a separate versioned edit action for a delivered message. Older actions queued without these options stay immutable.
+
+Use `session.outbox.cancelPending(actionKey: key, actionId: draftId, orderingKey: chat, applyLocal: removeDraft)` to discard an editable send atomically with the local draft. For a merged patch, pass its `coalescingKey` instead of `actionId`. Cancellation returns false if the action is missing or already claimed. Wrap cancellation and a replacement command in `outbox.runLocal` to commit both together.
+
 Actions sharing an ordering key run in order by default. A failed send holds later sends with the same key. For idempotent work that can arrive in any order, such as a monotonic read receipt, use `@KalamAction(name: 'reportRead', independent: true)` or set `independent: true` on its definition. The key remains available to the UI. Even existing receipts of this type can run concurrently and cannot hold a send.
 
 Throw `KalamTransientActionException` with a safe diagnostic for temporary network loss on replay-safe actions. The SDK persists scheduled retries with capped backoff until recovery. Ordinary errors retain the configured attempt limit. Permanent rejections remain visible for resolution. Use `outbox.watchPending()` and `outbox.watchFailed()` to distinguish pending work from failures.

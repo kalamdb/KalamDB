@@ -65,12 +65,39 @@ impl TableAuthorization {
         self.active_mutations.load(Ordering::Acquire) != 0
     }
 
+    // A reconnect can race a short delivery update. Wait before capturing
+    // any generation or reading a cached set. Never reuse an authorization
+    // built across a write, and never turn a busy relation into an empty page.
+    async fn wait_for_commit(&self) -> Result<(), KalamDbError> {
+        for millis in [1, 2, 4, 8, 16, 32] {
+            if !self.has_active_authorization_mutations() {
+                return Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(millis)).await;
+        }
+        if self.has_active_authorization_mutations() {
+            return Err(KalamDbError::InvalidOperation(
+                "RLS dependency still changing; authorization fails closed".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn begin_mutation<'a>(
         &self,
         rows: impl IntoIterator<Item = &'a Row>,
     ) -> AuthorizationMutationGuard {
         let guard = self.begin_commit();
         self.live.invalidate(rows);
+        guard
+    }
+
+    pub(crate) fn begin_update<'a>(
+        &self,
+        pairs: impl IntoIterator<Item = (&'a Row, &'a Row)>,
+    ) -> AuthorizationMutationGuard {
+        let guard = self.begin_commit();
+        self.live.invalidate_updates(pairs);
         guard
     }
 
@@ -171,6 +198,7 @@ impl TableAuthorization {
                 continue;
             };
             let relation_provider = resolve_relation_provider(host, &relation.relation_table)?;
+            relation_provider.authorization.wait_for_commit().await?;
             let dependency =
                 dependencies.entry(relation.relation_table.clone()).or_insert_with(|| {
                     AuthorizationDependencyGuard::capture(
@@ -190,12 +218,34 @@ impl TableAuthorization {
                     .ok_or_else(|| {
                         KalamDbError::InvalidOperation("Missing membership principal".into())
                     })?;
+                let inputs = relation
+                    .relation_keys
+                    .iter()
+                    .copied()
+                    .chain(policy.program.lower_bound().map(|bound| bound.relation_column))
+                    .chain(relation.static_predicates.iter().map(|p| p.column_id))
+                    .map(|id| {
+                        relation_provider
+                            .core
+                            .table_def()
+                            .columns
+                            .iter()
+                            .find(|c| c.column_id == id)
+                            .map(|c| c.column_name.clone())
+                            .ok_or_else(|| {
+                                KalamDbError::InvalidOperation(
+                                    "Missing membership dependency".into(),
+                                )
+                            })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
                 leases.push(AuthorizationDependencyGuard::capture(
                     relation.relation_table.clone(),
-                    relation_provider
-                        .authorization
-                        .live
-                        .watch(&column.column_name, policies.principal()),
+                    relation_provider.authorization.live.watch(
+                        &column.column_name,
+                        inputs,
+                        policies.principal(),
+                    ),
                 ));
             }
             let relation_generation = dependency.expected_generation();
@@ -503,10 +553,8 @@ impl TableAuthorization {
             Ok(provider) => provider,
             Err(_) => return Ok(false),
         };
+        relation_provider.authorization.wait_for_commit().await?;
         let relation_generation = relation_provider.authorization.authorization_generation();
-        if relation_provider.authorization.has_active_authorization_mutations() {
-            return Ok(false);
-        }
         let cache_key = scan_context.policies.authorization_cache_key(
             policy,
             scan_context.policies.principal(),
@@ -532,7 +580,9 @@ impl TableAuthorization {
             if relation_provider.authorization.authorization_generation() != relation_generation
                 || relation_provider.authorization.has_active_authorization_mutations()
             {
-                return Ok(false);
+                return Err(KalamDbError::InvalidOperation(
+                    "RLS dependency changed during scan preauthorization".into(),
+                ));
             }
             self.cache.insert(cache_key, Arc::clone(&set));
             return Ok(constraint
@@ -543,7 +593,9 @@ impl TableAuthorization {
         if relation_provider.authorization.authorization_generation() != relation_generation
             || relation_provider.authorization.has_active_authorization_mutations()
         {
-            return Ok(false);
+            return Err(KalamDbError::InvalidOperation(
+                "RLS dependency changed during scan preauthorization".into(),
+            ));
         }
         Ok(constraint
             .values
@@ -646,4 +698,25 @@ fn indexed_principal_filter(
         kalamdb_commons::conversions::parse_string_as_scalar(principal.as_str(), &data_type)
             .ok()?;
     Some(col(column.column_name.as_str()).eq(lit(scalar)))
+}
+
+#[cfg(test)]
+mod registration_tests {
+    use super::TableAuthorization;
+
+    #[tokio::test]
+    async fn waits_for_short_commit_and_fails_closed_on_busy_relation() {
+        let auth = TableAuthorization::new();
+        let previous = auth.authorization_generation();
+        let mutation = auth.begin_commit();
+        let (ready, ()) = tokio::join!(auth.wait_for_commit(), async {
+            tokio::task::yield_now().await;
+            drop(mutation);
+        });
+        ready.unwrap();
+        assert_ne!(previous, auth.authorization_generation());
+
+        let _pending = auth.begin_commit();
+        assert!(auth.wait_for_commit().await.is_err());
+    }
 }

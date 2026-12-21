@@ -8,6 +8,7 @@ import 'actions/kalam_action_definition.dart';
 import 'actions/kalam_outbox_policy.dart';
 import 'actions/kalam_action_registry.dart';
 import 'actions/kalam_action_runner.dart';
+import 'actions/kalam_coalescing.dart';
 import 'actions/kalam_dml_action.dart';
 import 'flutter/kalam_database_factory.dart';
 import 'models/kalam_account_identity.dart';
@@ -369,6 +370,7 @@ final class Kalam {
     T request, {
     String? actionId,
     String? orderingKey,
+    KalamCoalescing<T>? coalescing,
     DateTime? notBefore,
     KalamOptimisticMutation? optimistic,
   }) {
@@ -387,6 +389,7 @@ final class Kalam {
       actionId: actionId ?? Kalam.id(),
       payload: request,
       orderingKey: orderingKey,
+      coalescing: coalescing,
       notBefore: notBefore,
       optimistic: optimistic,
     );

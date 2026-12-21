@@ -10,6 +10,7 @@ import '../models/kalam_optimistic_mutation.dart';
 import '../models/kalam_retry_policy.dart';
 import '../store/kalam_sync_store.dart';
 import 'kalam_action_context.dart';
+import 'kalam_coalescing.dart';
 import 'kalam_action_registry.dart';
 import 'kalam_outbox_policy.dart';
 
@@ -106,6 +107,33 @@ final class KalamActionRunner {
     );
   }
 
+  /// Cancel an editable action by ID or a merged action by target key.
+  /// A missing or already claimed action returns false without local changes.
+  Future<bool> cancelPending({
+    required String actionKey,
+    String? actionId,
+    String? coalescingKey,
+    String? orderingKey,
+    Future<void> Function()? applyLocal,
+  }) {
+    if (_disposed) throw StateError('KalamActionRunner is disposed.');
+    if ((actionId == null) == (coalescingKey == null)) {
+      throw ArgumentError('Provide exactly one action ID or coalescing key.');
+    }
+    return store.cancelPending(
+      accountKey: accountKey,
+      actionKey: actionKey,
+      version: registry[actionKey].version,
+      orderingKey: orderingKey,
+      id: actionId,
+      coalescingKey: _target(coalescingKey, actionId),
+      applyLocal: applyLocal,
+    );
+  }
+
+  String _target(String? key, String? id) =>
+      jsonEncode([key, if (key == null) id]);
+
   /// Run local work on this outbox's database without creating a receipt.
   Future<T> runLocal<T>(Future<T> Function() apply) {
     if (_disposed) throw StateError('KalamActionRunner is disposed.');
@@ -117,6 +145,7 @@ final class KalamActionRunner {
     required String actionId,
     required Object? payload,
     String? orderingKey,
+    KalamCoalescing<Object?>? coalescing,
     DateTime? notBefore,
     KalamOptimisticRow? optimisticRow,
     Future<void> Function()? applyOptimistic,
@@ -131,6 +160,16 @@ final class KalamActionRunner {
     }
     final definition = registry[actionKey];
     final local = definition.localStep(payload);
+    if (coalescing != null &&
+        (coalescing.key?.isEmpty == true ||
+            optimistic != null ||
+            optimisticRow != null ||
+            notBefore != null ||
+            local != null)) {
+      throw ArgumentError(
+        'Coalescing requires a key and an unscheduled custom action. Use applyOptimistic for local changes.',
+      );
+    }
     if (local != null &&
         (optimistic != null ||
             applyOptimistic != null ||
@@ -150,6 +189,24 @@ final class KalamActionRunner {
             orderingKey: orderingKey,
             notBefore: notBefore,
           ),
+          coalescingKey: coalescing == null
+              ? null
+              : _target(coalescing.key, actionId),
+          requireExisting: coalescing?.requireExisting ?? false,
+          merge:
+              coalescing == null ||
+                  (coalescing.key == null && !coalescing.requireExisting)
+              ? null
+              : (previous) {
+                  final queued = definition.codec.decode(
+                    jsonDecode(previous) as Map<String, Object?>,
+                  );
+                  return jsonEncode(
+                    definition.encodePayload(
+                      coalescing.combine(queued, payload),
+                    ),
+                  );
+                },
           optimisticRow: optimistic?.row ?? optimisticRow,
           applyOptimistic: local ?? optimistic?.apply ?? applyOptimistic,
         )

@@ -45,6 +45,7 @@ mod tests {
     use kalamdb_commons::{
         ids::VersionId,
         models::{
+            datatypes::KalamDataType,
             rows::{Row, SharedTableRow, StreamTableRow, UserTableRow},
             UserId,
         },
@@ -115,6 +116,35 @@ mod tests {
             _deleted: false,
             fields: Row { values },
         }
+    }
+
+    #[test]
+    fn uuid_preserves_legacy_bytes_and_decodes_with_its_catalog_type() {
+        let schema = |kind| StorageSchema::new(1, vec![StorageField::new("id", kind)]);
+        let binary = schema(StorageDataType::Binary);
+        let uuid = schema(storage_data_type_from_kalam(&KalamDataType::Uuid).unwrap());
+        assert_eq!(
+            storage_data_type_from_arrow(&DataType::FixedSizeBinary(16)).unwrap(),
+            StorageDataType::Uuid
+        );
+        let mut row = sample_row();
+        row.fields.values.clear();
+        for suffix in [1_u128, 2] {
+            let bytes = suffix.to_be_bytes().to_vec();
+            let id = ScalarValue::FixedSizeBinary(16, Some(bytes.clone()));
+            row.fields.values.insert("id".into(), id.clone());
+            let legacy = encode_user_row(&row, &binary).unwrap();
+            assert_eq!(encode_user_row(&row, &uuid).unwrap().as_slice(), legacy.as_slice());
+            let read = |schema| {
+                decode_user_row(legacy.as_slice(), schema, row.user_id.clone(), row._version)
+                    .unwrap()
+            };
+            assert_eq!(read(&uuid).fields.get("id"), Some(&id));
+            assert_eq!(read(&binary).fields.get("id"), Some(&ScalarValue::Binary(Some(bytes))));
+        }
+        row.fields.values.insert("id".into(), ScalarValue::Binary(Some(vec![0; 15])));
+        let malformed = encode_user_row(&row, &binary).unwrap();
+        assert!(decode_user_row(malformed.as_slice(), &uuid, row.user_id, row._version).is_err());
     }
 
     #[test]
