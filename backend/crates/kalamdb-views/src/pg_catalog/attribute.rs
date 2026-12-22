@@ -5,14 +5,17 @@ use datafusion::arrow::{
     datatypes::SchemaRef,
     record_batch::RecordBatch,
 };
-use kalamdb_commons::{constants::SystemColumnNames, Role};
+use kalamdb_commons::{
+    constants::SystemColumnNames, conversions::arrow::types::FromArrowType,
+    datatypes::KalamDataType, Role,
+};
 use kalamdb_macros::table;
 use kalamdb_system::SystemTablesRegistry;
 
 use crate::{
     error::RegistryError,
     pg_catalog::{
-        class_oid, oid_for_qualified_type_id, type_mapping::pg_attribute_type,
+        class_oid, oid_for_qualified_type_id, type_mapping::pg_attribute_type, views::SqlView,
         visible_table_definitions, PgCatalogView,
     },
 };
@@ -204,4 +207,39 @@ impl PgCatalogView for PgAttributeView {
         )
         .map_err(|error| RegistryError::Other(format!("failed to build pg_attribute: {error}")))
     }
+}
+
+pub(super) fn view_rows(views: &[SqlView]) -> RecordBatch {
+    let mut rows = Vec::new();
+    for view in views {
+        for (index, field) in view.provider.schema().fields().iter().enumerate() {
+            let (atttypid, atttypmod) = KalamDataType::from_arrow_type(field.data_type())
+                .map(|ty| pg_attribute_type(&ty, None, None))
+                .unwrap_or((705, -1));
+            rows.push(PgAttributeRow {
+                attrelid: view.oid,
+                attname: field.name().clone(),
+                atttypid,
+                attstattarget: -1,
+                attlen: -1,
+                attnum: (index + 1) as i64,
+                attndims: 0,
+                attcacheoff: -1,
+                atttypmod,
+                attbyval: false,
+                attalign: "i".into(),
+                attstorage: "x".into(),
+                attnotnull: !field.is_nullable(),
+                atthasdef: false,
+                atthasmissing: false,
+                attidentity: String::new(),
+                attgenerated: String::new(),
+                attisdropped: false,
+                attislocal: true,
+                attinhcount: 0,
+                attcollation: 0,
+            });
+        }
+    }
+    PgAttributeRow::to_batch(&rows)
 }

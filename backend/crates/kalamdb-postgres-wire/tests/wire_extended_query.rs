@@ -32,6 +32,9 @@ use kalamdb_system::{providers::storages::models::StorageType, Storage, User};
 use tokio::net::TcpListener;
 use tokio_postgres::{NoTls, SimpleQueryMessage};
 
+#[path = "wire_extended_query/tabularis.rs"]
+mod tabularis;
+
 static WIRE_TEST_PORT_OFFSET: AtomicU16 = AtomicU16::new(0);
 
 async fn connect_settings_client(url: &str) -> tokio_postgres::Client {

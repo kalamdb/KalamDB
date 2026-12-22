@@ -14,7 +14,7 @@ use crate::{
     pg_catalog::{
         class_oid, namespace_oid, pg_relkind, primary_index_oid, primary_index_relname,
         primary_key_attnums, relation_is_view, scalar_index_attnums, scalar_index_oid,
-        visible_table_definitions, PgCatalogView,
+        views::SqlView, visible_table_definitions, PgCatalogView,
     },
 };
 
@@ -130,4 +130,18 @@ impl PgCatalogView for PgClassView {
         )
         .map_err(|error| RegistryError::Other(format!("failed to build pg_class: {error}")))
     }
+}
+
+pub(super) fn view_rows(views: &[SqlView]) -> RecordBatch {
+    let rows = views
+        .iter()
+        .map(|view| PgClassRow {
+            oid: view.oid,
+            relname: view.id.table_name().as_str().to_owned(),
+            relnamespace: namespace_oid(view.id.namespace_id().as_str()),
+            relkind: "v".to_owned(),
+            reltuples: 0.0,
+        })
+        .collect::<Vec<_>>();
+    PgClassRow::to_batch(&rows)
 }

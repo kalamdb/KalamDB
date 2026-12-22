@@ -8,7 +8,7 @@
 use datafusion::arrow::datatypes::SchemaRef;
 
 /// Number of empty `pg_catalog` tables registered for wire client probes.
-pub const EMPTY_PG_CATALOG_TABLE_COUNT: usize = 12;
+pub const EMPTY_PG_CATALOG_TABLE_COUNT: usize = 13;
 
 macro_rules! empty_pg_row {
     ($struct_name:ident, $table:literal, $($field:ident : $ty:ty),* $(,)?) => {
@@ -27,6 +27,15 @@ macro_rules! empty_pg_row {
         }
     };
 }
+
+// KalamDB does not implement PostgreSQL advisory locks.
+empty_pg_row!(
+    PgLocksRow, "pg_locks",
+    locktype: String, database: Option<i64>, relation: Option<i64>, page: Option<i64>,
+    tuple: Option<i64>, virtualxid: Option<String>, transactionid: Option<i64>,
+    classid: Option<i64>, objid: Option<i64>, objsubid: Option<i64>,
+    virtualtransaction: String, pid: Option<i64>, mode: String, granted: bool, fastpath: bool
+);
 
 empty_pg_row!(PgInheritsRow, "pg_inherits", inhrelid: i64, inhparent: i64, inhseqno: i64);
 empty_pg_row!(
@@ -142,6 +151,7 @@ empty_pg_row!(
 /// Names of empty `pg_catalog` tables (for coverage tests).
 pub fn empty_pg_catalog_table_names() -> &'static [&'static str] {
     &[
+        "pg_locks",
         "pg_inherits",
         "pg_matviews",
         "pg_auth_members",
@@ -160,6 +170,7 @@ pub fn empty_pg_catalog_table_names() -> &'static [&'static str] {
 /// Arrow schemas for empty `pg_catalog` probe tables.
 pub fn empty_pg_catalog_table_defs() -> Vec<(&'static str, SchemaRef)> {
     vec![
+        ("pg_locks", PgLocksRow::arrow_schema()),
         ("pg_inherits", PgInheritsRow::arrow_schema()),
         ("pg_matviews", PgMatviewsRow::arrow_schema()),
         ("pg_auth_members", PgAuthMembersRow::arrow_schema()),

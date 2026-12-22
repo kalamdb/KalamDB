@@ -55,6 +55,7 @@ impl SqlExecutor {
                 | SqlStatementKind::DropStorage(_)
                 | SqlStatementKind::CreateTable(_)
                 | SqlStatementKind::CreateView(_)
+                | SqlStatementKind::DropView(_)
                 | SqlStatementKind::AlterTable(_)
                 | SqlStatementKind::DropTable(_)
                 | SqlStatementKind::CreatePolicy(_)

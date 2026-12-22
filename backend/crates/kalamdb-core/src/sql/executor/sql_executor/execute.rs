@@ -310,6 +310,7 @@ impl SqlExecutor {
                     | SqlStatementKind::DropTable(_)
                     | SqlStatementKind::AlterTable(_)
                     | SqlStatementKind::CreateView(_)
+                    | SqlStatementKind::DropView(_)
                     | SqlStatementKind::CreatePolicy(_)
                     | SqlStatementKind::AlterPolicy(_)
                     | SqlStatementKind::DropPolicy(_)

@@ -21,7 +21,7 @@ use datafusion::{
         memory_pool::GreedyMemoryPool,
         runtime_env::RuntimeEnvBuilder,
     },
-    logical_expr::ScalarUDF,
+    logical_expr::{AggregateUDF, ScalarUDF},
     prelude::SessionConfig,
 };
 use kalamdb_configs::DataFusionSettings;
@@ -30,13 +30,14 @@ use kalamdb_system::SystemTablesRegistry;
 
 use crate::sql::{
     functions::{
-        AlwaysTruePrivilegeFunction, ColDescriptionFunction, CosineDistanceFunction,
-        CurrentDatabaseFunction, CurrentRoleFunction, CurrentSchemaFunction,
-        CurrentSettingFunction, CurrentUserFunction, FileStorageFunction, FormatTypeFunction,
-        ObjDescriptionFunction, PgBackendPidFunction, PgGetExprFunction,
-        PgGetFunctionResultFunction, PgGetFunctionTextFunction, PgGetIndexdefFunction,
-        PgGetSerialSequenceFunction, SetConfigFunction, SetvalFunction, SnowflakeIdFunction,
-        UlidFunction, UuidV7Function, VersionFunction,
+        pg_get_viewdef, AlwaysTruePrivilegeFunction, ColDescriptionFunction,
+        CosineDistanceFunction, CurrentDatabaseFunction, CurrentRoleFunction,
+        CurrentSchemaFunction, CurrentSettingFunction, CurrentUserFunction, FileStorageFunction,
+        FormatTypeFunction, JsonAgg, ObjDescriptionFunction, PgBackendPidFunction,
+        PgGetExprFunction, PgGetFunctionResultFunction, PgGetFunctionTextFunction,
+        PgGetIndexdefFunction, PgGetSerialSequenceFunction, PgGetTriggerDefFunction,
+        QuoteIdentFunction, SetConfigFunction, SetvalFunction, SnowflakeIdFunction, UlidFunction,
+        UuidV7Function, VersionFunction,
     },
     table_functions::VectorSearchTableFunction,
 };
@@ -218,11 +219,16 @@ impl DataFusionSessionFactory {
         ctx.register_udf(ScalarUDF::from(PgBackendPidFunction::new()));
         ctx.register_udf(ScalarUDF::from(VersionFunction::new()));
         ctx.register_udf(ScalarUDF::from(CurrentSettingFunction::new()));
+        ctx.register_udaf(
+            AggregateUDF::from(JsonAgg::default()).with_aliases(["pg_catalog.json_agg"]),
+        );
+        ctx.register_udf(ScalarUDF::from(QuoteIdentFunction::new()));
         ctx.register_udf(ScalarUDF::from(SetConfigFunction::new()));
         ctx.register_udf(ScalarUDF::from(ColDescriptionFunction::new()));
         ctx.register_udf(ScalarUDF::from(FormatTypeFunction::new()));
         ctx.register_udf(ScalarUDF::from(PgGetExprFunction::new()));
         ctx.register_udf(ScalarUDF::from(PgGetIndexdefFunction::new()));
+        ctx.register_udf(ScalarUDF::from(PgGetTriggerDefFunction::new()));
         ctx.register_udf(ScalarUDF::from(PgGetSerialSequenceFunction::new()));
         ctx.register_udf(ScalarUDF::from(SetvalFunction::new()));
         ctx.register_udf(ScalarUDF::from(PgGetFunctionResultFunction::new()));
@@ -263,6 +269,9 @@ impl DataFusionSessionFactory {
             &system_tables,
         ))));
         ctx.register_udf(ScalarUDF::from(PgGetFunctionTextFunction::result(system_tables)));
+        if let Some(catalog) = ctx.catalog(kalamdb_commons::constants::LOGICAL_DATABASE_NAME) {
+            ctx.register_udf(pg_get_viewdef(&catalog));
+        }
     }
 
     /// Register built-in `file_put`, `file_read`, and `file_delete` functions backed by

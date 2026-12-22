@@ -3,6 +3,7 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use async_trait::async_trait;
+use datafusion::arrow::compute::concat_batches;
 use datafusion::{
     arrow::{datatypes::SchemaRef, record_batch::RecordBatch},
     catalog::{SchemaProvider, Session},
@@ -36,6 +37,7 @@ pub mod language;
 pub mod namespace;
 pub mod proc;
 pub use proc::{function_definition, function_result, identity_arguments};
+pub mod prepared_statements;
 pub mod roles;
 pub mod settings;
 pub mod stat_activity;
@@ -98,14 +100,34 @@ impl<V: PgCatalogView + 'static> CatalogSource for PgCatalogViewSource<V> {
         self.view.required_system_table()
     }
 
+    fn needs_session_state(&self) -> bool {
+        matches!(self.view.name(), "pg_class" | "pg_views" | "pg_attribute")
+    }
+
     async fn batch(&self, ctx: &CatalogScanCtx<'_>) -> DataFusionResult<RecordBatch> {
-        self.view.compute_session_batch(ctx.role, ctx.settings).map_err(|error| {
+        let batch = self.view.compute_session_batch(ctx.role, ctx.settings).map_err(|error| {
             DataFusionError::Execution(format!(
                 "failed to compute pg_catalog.{}: {}",
                 self.view.name(),
                 error
             ))
-        })
+        })?;
+        // CREATE VIEW registers a DataFusion provider, outside the persisted table registry.
+        if let Some(catalog) =
+            ctx.state.and_then(|s| s.catalog_list().catalog(LOGICAL_DATABASE_NAME))
+        {
+            let live = views::sql_views(catalog.as_ref(), ctx.role).await?;
+            if !live.is_empty() {
+                let extra = match self.view.name() {
+                    "pg_class" => class::view_rows(&live),
+                    "pg_attribute" => attribute::view_rows(&live),
+                    "pg_views" => views::view_rows(&live, ctx.role),
+                    _ => return Ok(batch),
+                };
+                return Ok(concat_batches(&batch.schema(), [&batch, &extra])?);
+            }
+        }
+        Ok(batch)
     }
 }
 
@@ -248,6 +270,12 @@ impl PgCatalogSchemaProvider {
             Arc::new(PgCatalogViewTableProvider::new(Arc::new(proc::PgProcView::new(Arc::clone(
                 &system_registry,
             ))))),
+        );
+        providers.insert(
+            "pg_prepared_statements".to_string(),
+            Arc::new(PgCatalogViewTableProvider::new(Arc::new(
+                prepared_statements::PreparedStatementsView,
+            ))),
         );
         providers.insert(
             "pg_settings".to_string(),
