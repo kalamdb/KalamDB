@@ -19,6 +19,7 @@ mod bound_table_policies;
 mod epochs;
 mod live_authorization_route;
 mod policy_compiler;
+mod principal_epochs;
 mod row_access;
 
 #[cfg(test)]
@@ -28,17 +29,18 @@ mod policy_compiler_tests;
 #[cfg(test)]
 mod security_regression_tests;
 
-pub use authorization_cache::{AuthorizationCache, AuthorizationCacheMetrics};
+pub use authorization_cache::{AuthorizationCache, AuthorizationCacheMetrics, ClockScopedCache};
 pub use authorization_cache_key::AuthorizationCacheKey;
 pub use authorization_constraint::{extract_authorization_constraint, AuthorizationConstraint};
 pub use authorization_dependency_guard::AuthorizationDependencyGuard;
-pub use authorization_mutation_guard::AuthorizationMutationGuard;
+pub use authorization_mutation_guard::{AuthorizationMutationGuard, EpochTarget};
 pub use authorization_policy_guard::AuthorizationPolicyGuard;
-pub use authorization_set::AuthorizationSet;
+pub use authorization_set::{AuthorizationKeys, AuthorizationSet};
 pub use authorization_strategy::AuthorizationStrategy;
 pub use bound_authorization::BoundAuthorization;
 pub use bound_live_authorization::BoundLiveAuthorization;
-pub use bound_table_policies::BoundTablePolicies;
+pub use bound_table_policies::{BoundPolicy, BoundTablePolicies};
 pub use epochs::{MembershipEpoch, PolicyCatalogEpoch};
 pub use live_authorization_route::LiveAuthorizationRoute;
 pub use policy_compiler::{PolicyCompiler, PolicyTableResolver};
+pub use principal_epochs::{EpochCounter, PrincipalEpochView, StripedEpochTable};

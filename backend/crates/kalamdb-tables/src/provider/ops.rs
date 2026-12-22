@@ -12,6 +12,10 @@ use kalamdb_commons::{
     websocket::ChangeNotification,
     PolicyCommand, Role,
 };
+use kalamdb_rls::{
+    AuthorizationCacheMetrics, AuthorizationMutationGuard, BoundAuthorization,
+    BoundLiveAuthorization,
+};
 use kalamdb_store::Operation;
 
 /// Insert rows encoded into storage operations, with effects still unstaged.
@@ -20,7 +24,6 @@ pub struct PlannedInsertBatch<K, V> {
     pub applied: Vec<(K, Option<ChangeNotification>)>,
     pub entries: Vec<(K, V)>,
 }
-use kalamdb_rls::{AuthorizationCacheMetrics, BoundAuthorization, BoundLiveAuthorization};
 
 use super::{KalamTableProvider, ProviderKind, VersionedTableEngine};
 use crate::{
@@ -299,7 +302,7 @@ impl KalamTableProvider {
         rows: Vec<Row>,
         versions: &[VersionId],
     ) -> Result<PlannedInsertBatch<UserTableRowId, UserTableRow>, KalamDbError> {
-        let (operations, applied, entries) = self
+        let (operations, applied, entries, ()) = self
             .as_user()
             .ok_or_else(not_user)?
             .plan_insert_batch_prevalidated(Some(user_id), rows, versions)
@@ -315,17 +318,23 @@ impl KalamTableProvider {
         &self,
         rows: Vec<Row>,
         versions: &[VersionId],
-    ) -> Result<PlannedInsertBatch<SharedTableRowId, SharedTableRow>, KalamDbError> {
-        let (operations, applied, entries) = self
+    ) -> Result<
+        (PlannedInsertBatch<SharedTableRowId, SharedTableRow>, AuthorizationMutationGuard),
+        KalamDbError,
+    > {
+        let (operations, applied, entries, guard) = self
             .as_shared()
             .ok_or_else(not_shared)?
             .plan_insert_batch_prevalidated(None, rows, versions)
             .await?;
-        Ok(PlannedInsertBatch {
-            operations,
-            applied,
-            entries,
-        })
+        Ok((
+            PlannedInsertBatch {
+                operations,
+                applied,
+                entries,
+            },
+            guard,
+        ))
     }
 
     pub async fn finish_user_insert_batch(
@@ -383,6 +392,7 @@ impl KalamTableProvider {
             .ok_or_else(not_user)?
             .plan_insert_deferred(Some(user_id), row_data, version, previous, operations)
             .await
+            .map(|(key, notice, fields, ())| (key, notice, fields))
     }
 
     pub async fn plan_user_update(
@@ -406,6 +416,7 @@ impl KalamTableProvider {
                 operations,
             )
             .await
+            .map(|result| result.map(|(key, row, notice, ())| (key, row, notice)))
     }
 
     pub async fn plan_user_delete(
@@ -427,6 +438,7 @@ impl KalamTableProvider {
                 operations,
             )
             .await
+            .map(|result| result.map(|(key, row, notice, ())| (key, row, notice)))
     }
 
     pub async fn plan_shared_insert(
@@ -435,7 +447,10 @@ impl KalamTableProvider {
         version: VersionId,
         previous: Option<(SharedTableRowId, SharedTableRow)>,
         operations: &mut Vec<Operation>,
-    ) -> Result<(SharedTableRowId, Option<ChangeNotification>, Row), KalamDbError> {
+    ) -> Result<
+        (SharedTableRowId, Option<ChangeNotification>, Row, AuthorizationMutationGuard),
+        KalamDbError,
+    > {
         self.as_shared()
             .ok_or_else(not_shared)?
             .plan_insert_deferred(None, row_data, version, previous, operations)
@@ -449,8 +464,15 @@ impl KalamTableProvider {
         version: VersionId,
         known: Option<AuthoritativeBaseline<SharedTableRowId, SharedTableRow>>,
         operations: &mut Vec<Operation>,
-    ) -> Result<Option<(SharedTableRowId, SharedTableRow, Option<ChangeNotification>)>, KalamDbError>
-    {
+    ) -> Result<
+        Option<(
+            SharedTableRowId,
+            SharedTableRow,
+            Option<ChangeNotification>,
+            AuthorizationMutationGuard,
+        )>,
+        KalamDbError,
+    > {
         self.as_shared()
             .ok_or_else(not_shared)?
             .plan_update_by_pk_value_deferred_with_hot(
@@ -465,8 +487,15 @@ impl KalamTableProvider {
         version: VersionId,
         known: Option<AuthoritativeBaseline<SharedTableRowId, SharedTableRow>>,
         operations: &mut Vec<Operation>,
-    ) -> Result<Option<(SharedTableRowId, SharedTableRow, Option<ChangeNotification>)>, KalamDbError>
-    {
+    ) -> Result<
+        Option<(
+            SharedTableRowId,
+            SharedTableRow,
+            Option<ChangeNotification>,
+            AuthorizationMutationGuard,
+        )>,
+        KalamDbError,
+    > {
         self.as_shared()
             .ok_or_else(not_shared)?
             .plan_delete_by_pk_value_deferred_with_hot(None, pk_value, version, known, operations)

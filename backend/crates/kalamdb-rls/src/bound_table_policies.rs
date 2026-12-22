@@ -176,6 +176,35 @@ impl BoundTablePolicies {
         Some((policy, policy.program.relation()?))
     }
 
+    /// Returns the single protected column ID when every applicable policy is a
+    /// membership policy keyed on that same column (supports multi-policy tables
+    /// such as `shared_conversations` with full-history + preview policies).
+    pub fn common_membership_protected_key(&self) -> Option<u64> {
+        if self.bypass || self.policies.is_empty() {
+            return None;
+        }
+        let mut common_col = None;
+        for policy in &self.policies {
+            let relation = policy.program.relation()?;
+            let [col_id] = relation.protected_keys.as_slice() else {
+                return None;
+            };
+            match common_col {
+                None => common_col = Some(*col_id),
+                Some(prev) if prev == *col_id => {},
+                Some(_) => return None,
+            }
+        }
+        common_col
+    }
+
+    /// True when every applicable policy is a membership relation policy.
+    pub fn all_membership_policies(&self) -> bool {
+        !self.bypass
+            && !self.policies.is_empty()
+            && self.policies.iter().all(|policy| policy.program.relation().is_some())
+    }
+
     pub fn principal(&self) -> &UserId {
         &self.principal
     }

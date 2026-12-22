@@ -1,4 +1,10 @@
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::HashSet,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+};
 
 use dashmap::DashMap;
 use kalamdb_commons::{
@@ -37,7 +43,7 @@ pub struct TablePoliciesTableProvider {
 
 #[derive(Clone)]
 struct TablePolicyRuntime {
-    generation: u64,
+    generation: Arc<AtomicU64>,
     compiled: Option<Arc<CompiledTablePolicies>>,
 }
 
@@ -165,7 +171,8 @@ impl TablePoliciesTableProvider {
         // A first USER policy changes the default from allow to deny. Never
         // cache the previous empty list under the newly published generation.
         let _guard = self.mutation_lock.read();
-        let policy_generation = self.generation_locked(table_id)?;
+        let atomic = self.generation_atomic_locked(table_id)?;
+        let policy_generation = atomic.load(Ordering::Acquire);
         if let Some(runtime) = self.runtime.get(table_id) {
             if let Some(compiled) = runtime.compiled.as_ref() {
                 if compiled.policy_generation == policy_generation
@@ -186,7 +193,7 @@ impl TablePoliciesTableProvider {
         self.runtime.insert(
             table_id.clone(),
             TablePolicyRuntime {
-                generation: policy_generation,
+                generation: atomic,
                 compiled: Some(Arc::clone(&compiled)),
             },
         );
@@ -231,26 +238,33 @@ impl TablePoliciesTableProvider {
 
     pub fn policy_generation(&self, table_id: &TableId) -> Result<u64, SystemError> {
         let _guard = self.mutation_lock.read();
-        self.generation_locked(table_id)
+        Ok(self.generation_atomic_locked(table_id)?.load(Ordering::Acquire))
     }
 
-    fn generation_locked(&self, table_id: &TableId) -> Result<u64, SystemError> {
+    pub fn policy_generation_atomic(
+        &self,
+        table_id: &TableId,
+    ) -> Result<Arc<AtomicU64>, SystemError> {
+        let _guard = self.mutation_lock.read();
+        self.generation_atomic_locked(table_id)
+    }
+
+    fn generation_atomic_locked(&self, table_id: &TableId) -> Result<Arc<AtomicU64>, SystemError> {
         if let Some(runtime) = self.runtime.get(table_id) {
-            return Ok(runtime.generation);
+            return Ok(Arc::clone(&runtime.generation));
         }
         let generation = self
             .generations
             .get(table_id)
             .into_system_error("read table policy generation")?
             .map_or(0, |record| record.generation);
-        self.runtime.insert(
-            table_id.clone(),
-            TablePolicyRuntime {
-                generation,
-                compiled: None,
-            },
-        );
-        Ok(generation)
+        // Concurrent first readers share the catalog read lock. Publish exactly
+        // one handle so every live guard observes all subsequent DDL bumps.
+        let runtime = self.runtime.entry(table_id.clone()).or_insert_with(|| TablePolicyRuntime {
+            generation: Arc::new(AtomicU64::new(generation)),
+            compiled: None,
+        });
+        Ok(Arc::clone(&runtime.generation))
     }
 
     pub fn dependent_policies(
@@ -267,14 +281,16 @@ impl TablePoliciesTableProvider {
     }
 
     fn bump_generation(&self, table_id: &TableId) -> Result<u64, SystemError> {
-        let generation = self.generation_locked(table_id)?.saturating_add(1);
+        let atomic = self.generation_atomic_locked(table_id)?;
+        let generation = atomic.load(Ordering::Acquire).saturating_add(1);
         self.generations
             .insert(table_id, &PolicyGenerationRecord { generation })
             .into_system_error("write table policy generation")?;
+        atomic.store(generation, Ordering::Release);
         self.runtime.insert(
             table_id.clone(),
             TablePolicyRuntime {
-                generation,
+                generation: atomic,
                 compiled: None,
             },
         );

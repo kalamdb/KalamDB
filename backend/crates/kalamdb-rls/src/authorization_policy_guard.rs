@@ -1,8 +1,17 @@
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
 
 use kalamdb_commons::TableId;
 
 use crate::epochs::PolicyCatalogEpoch;
+
+#[derive(Clone)]
+enum PolicyEpochSource {
+    Atomic(Arc<AtomicU64>),
+    Trait(Arc<dyn PolicyCatalogEpoch>),
+}
 
 /// Captures the policy-catalog generation used by a bound live evaluator.
 ///
@@ -11,7 +20,7 @@ use crate::epochs::PolicyCatalogEpoch;
 pub struct AuthorizationPolicyGuard {
     table_id: TableId,
     expected_generation: u64,
-    source: Arc<dyn PolicyCatalogEpoch>,
+    source: PolicyEpochSource,
 }
 
 impl std::fmt::Debug for AuthorizationPolicyGuard {
@@ -26,15 +35,31 @@ impl std::fmt::Debug for AuthorizationPolicyGuard {
 
 impl AuthorizationPolicyGuard {
     pub fn capture(table_id: TableId, source: Arc<dyn PolicyCatalogEpoch>) -> Result<Self, String> {
+        if let Some(atomic) = source.policy_generation_atomic(&table_id)? {
+            let expected_generation = atomic.load(Ordering::Acquire);
+            return Ok(Self {
+                table_id,
+                expected_generation,
+                source: PolicyEpochSource::Atomic(atomic),
+            });
+        }
         let expected_generation = source.policy_generation(&table_id)?;
         Ok(Self {
             table_id,
             expected_generation,
-            source,
+            source: PolicyEpochSource::Trait(source),
         })
     }
 
+    #[inline]
     pub fn is_current(&self) -> bool {
-        self.source.policy_generation(&self.table_id).ok() == Some(self.expected_generation)
+        match &self.source {
+            PolicyEpochSource::Atomic(atomic) => {
+                atomic.load(Ordering::Acquire) == self.expected_generation
+            },
+            PolicyEpochSource::Trait(source) => {
+                source.policy_generation(&self.table_id).ok() == Some(self.expected_generation)
+            },
+        }
     }
 }

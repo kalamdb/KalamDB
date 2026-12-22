@@ -2,7 +2,7 @@
 //!
 //! Session policy binding and catalog generations for all table providers.
 
-use std::sync::Arc;
+use std::sync::{atomic::AtomicU64, Arc};
 
 use datafusion::{
     catalog::Session,
@@ -33,6 +33,15 @@ pub(crate) struct TablePoliciesEpoch(pub(crate) Arc<TablePoliciesTableProvider>)
 impl PolicyCatalogEpoch for TablePoliciesEpoch {
     fn policy_generation(&self, table_id: &TableId) -> Result<u64, String> {
         self.0.policy_generation(table_id).map_err(|error| {
+            format!("failed to read RLS policy generation for {table_id}: {error}")
+        })
+    }
+
+    fn policy_generation_atomic(
+        &self,
+        table_id: &TableId,
+    ) -> Result<Option<Arc<AtomicU64>>, String> {
+        self.0.policy_generation_atomic(table_id).map(Some).map_err(|error| {
             format!("failed to read RLS policy generation for {table_id}: {error}")
         })
     }

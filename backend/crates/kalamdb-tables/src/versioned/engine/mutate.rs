@@ -21,6 +21,13 @@ use super::{
     scope::{MutationGuard, TableScope},
 };
 
+type GuardedChange<S> = (
+    <S as TableScope>::RowId,
+    <S as TableScope>::Row,
+    Option<ChangeNotification>,
+    <VersionedTable<S> as MutationGuard>::Guard,
+);
+
 impl<S: TableScope> VersionedTable<S>
 where
     Self: MutationGuard
@@ -103,10 +110,13 @@ where
             Vec<kalamdb_store::Operation>,
             Vec<(S::RowId, Option<ChangeNotification>)>,
             Vec<(S::RowId, S::Row)>,
+            <Self as MutationGuard>::Guard,
         ),
         KalamDbError,
     > {
-        let _guard = self.begin_guard(&rows);
+        // Planned writes become visible later, in the applier's atomic batch.
+        // Return their exact mutation guards to cover that entire interval.
+        let guard = self.begin_guard(&rows);
         let (_row_ids, entries, operations) =
             self.collect_insert_batch_rows(actor, rows, versions, false, true).await?;
         let table_id = self.core.table_id().clone();
@@ -123,7 +133,7 @@ where
                 (row_key.clone(), notification)
             })
             .collect();
-        Ok((operations, applied, entries))
+        Ok((operations, applied, entries, guard))
     }
 
     pub(crate) async fn plan_insert_deferred(
@@ -133,7 +143,10 @@ where
         version: VersionId,
         hot_predecessor: Option<(S::RowId, S::Row)>,
         operations: &mut Vec<kalamdb_store::Operation>,
-    ) -> Result<(S::RowId, Option<ChangeNotification>, Row), KalamDbError> {
+    ) -> Result<
+        (S::RowId, Option<ChangeNotification>, Row, <Self as MutationGuard>::Guard),
+        KalamDbError,
+    > {
         self.insert_deferred_internal(actor, row_data, version, hot_predecessor, Some(operations))
             .await
     }
@@ -145,7 +158,10 @@ where
         version: VersionId,
         hot_predecessor: Option<(S::RowId, S::Row)>,
         planned_ops: Option<&mut Vec<kalamdb_store::Operation>>,
-    ) -> Result<(S::RowId, Option<ChangeNotification>, Row), KalamDbError> {
+    ) -> Result<
+        (S::RowId, Option<ChangeNotification>, Row, <Self as MutationGuard>::Guard),
+        KalamDbError,
+    > {
         let span = tracing::debug_span!(
             "table.insert",
             table_id = %self.core.table_id(),
@@ -160,7 +176,7 @@ where
                 self.core.non_null_columns(),
                 std::slice::from_ref(&row_data),
             )?;
-            let _guard = self.begin_guard([&row_data]);
+            let guard = self.begin_guard([&row_data]);
             let entity = S::make_row(scope, version, false, row_data);
             let row_key = S::make_row_id(scope, version);
             let failed = format!("Failed to insert {} table row", S::LABEL);
@@ -180,7 +196,7 @@ where
                 self.core.table_id().clone(),
                 || Self::notification_row(&entity),
             );
-            Ok((row_key, notification, entity.into_row()))
+            Ok((row_key, notification, entity.into_row(), guard))
         }
         .instrument(span)
         .await
@@ -194,7 +210,7 @@ where
         version: VersionId,
         known: Option<crate::versioned::AuthoritativeBaseline<S::RowId, S::Row>>,
         operations: &mut Vec<kalamdb_store::Operation>,
-    ) -> Result<Option<(S::RowId, S::Row, Option<ChangeNotification>)>, KalamDbError> {
+    ) -> Result<Option<GuardedChange<S>>, KalamDbError> {
         self.update_by_pk_value_deferred_with_hot_ops(
             actor,
             pk_value,
@@ -214,7 +230,7 @@ where
         version: VersionId,
         known: Option<crate::versioned::AuthoritativeBaseline<S::RowId, S::Row>>,
         planned_ops: Option<&mut Vec<kalamdb_store::Operation>>,
-    ) -> Result<Option<(S::RowId, S::Row, Option<ChangeNotification>)>, KalamDbError> {
+    ) -> Result<Option<GuardedChange<S>>, KalamDbError> {
         let span = tracing::debug_span!(
             "table.update",
             table_id = %self.core.table_id(),
@@ -262,7 +278,7 @@ where
             };
             let watched = crate::versioned::table_watch(&self.core, scope).any();
             let old_notification = watched.then(|| Self::notification_row(&row));
-            let _guard = self.begin_update_guard([(S::row_fields(&row), &new_fields)]);
+            let guard = self.begin_update_guard([(S::row_fields(&row), &new_fields)]);
             let previous = hot_key.map(|key| (key, row));
             let entity = S::make_row(scope, version, false, new_fields);
             let row_key = S::make_row_id(scope, version);
@@ -286,7 +302,7 @@ where
                     &self.core,
                 )
             });
-            Ok(Some((row_key, entity, notification)))
+            Ok(Some((row_key, entity, notification, guard)))
         }
         .instrument(span)
         .await
@@ -319,6 +335,7 @@ where
             None,
         )
         .await
+        .map(|result| result.map(|(key, row, notice, _guard)| (key, row, notice)))
     }
 
     pub(crate) async fn plan_delete_by_pk_value_deferred_with_hot(
@@ -328,7 +345,7 @@ where
         version: VersionId,
         known: Option<crate::versioned::AuthoritativeBaseline<S::RowId, S::Row>>,
         operations: &mut Vec<kalamdb_store::Operation>,
-    ) -> Result<Option<(S::RowId, S::Row, Option<ChangeNotification>)>, KalamDbError> {
+    ) -> Result<Option<GuardedChange<S>>, KalamDbError> {
         self.delete_by_pk_value_deferred_with_hot_ops(
             actor,
             pk_value,
@@ -346,7 +363,7 @@ where
         version: VersionId,
         known: Option<crate::versioned::AuthoritativeBaseline<S::RowId, S::Row>>,
         planned_ops: Option<&mut Vec<kalamdb_store::Operation>>,
-    ) -> Result<Option<(S::RowId, S::Row, Option<ChangeNotification>)>, KalamDbError> {
+    ) -> Result<Option<GuardedChange<S>>, KalamDbError> {
         let span = tracing::debug_span!(
             "table.delete",
             table_id = %self.core.table_id(),
@@ -375,7 +392,7 @@ where
                 },
                 crate::versioned::LoadedBaseline::Cold(row) => (None, row.into_row()),
             };
-            let _guard = self.begin_guard([&fields]);
+            let guard = self.begin_guard([&fields]);
             let entity = S::make_row(scope, version, true, fields);
             let row_key = S::make_row_id(scope, version);
             let failed = format!("Failed to delete {} table row", S::LABEL);
@@ -398,7 +415,7 @@ where
             } else {
                 None
             };
-            Ok(Some((row_key, entity, notification)))
+            Ok(Some((row_key, entity, notification, guard)))
         }
         .instrument(span)
         .await

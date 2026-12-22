@@ -1,21 +1,20 @@
-//! Keep only live principals. SQL binds still use the full generation fence.
+//! Keep only live principals. SQL binds use striped per-principal epochs.
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Weak,
+};
+
+use dashmap::DashMap;
 use datafusion::scalar::ScalarValue;
 use kalamdb_commons::{models::rows::Row, UserId};
 use kalamdb_rls::MembershipEpoch;
-use std::{
-    collections::HashMap,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex, Weak,
-    },
-};
 
 // Separate policies may bind the same principal with different keys, bounds or predicates.
 type Dependency = (String, Vec<String>);
-type Principals = HashMap<String, Weak<Lease>>;
+type Principals = Arc<DashMap<String, Weak<Lease>>>;
 
 #[derive(Default)]
-pub(super) struct LiveMemberships(Mutex<HashMap<Dependency, Principals>>);
+pub(super) struct LiveMemberships(DashMap<Dependency, Principals>);
 
 struct Lease {
     registry: Weak<LiveMemberships>,
@@ -25,9 +24,12 @@ struct Lease {
 }
 
 impl MembershipEpoch for Lease {
+    #[inline]
     fn authorization_generation(&self) -> u64 {
         0
     }
+
+    #[inline]
     fn has_active_authorization_mutations(&self) -> bool {
         self.stale.load(Ordering::Acquire)
     }
@@ -38,17 +40,11 @@ impl Drop for Lease {
         let Some(registry) = self.registry.upgrade() else {
             return;
         };
-        let mut columns = registry.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(users) = columns.get_mut(&self.dependency) {
-            // A new bind can replace a retiring lease before this drop acquires the lock.
-            if users
-                .get(self.principal.as_str())
-                .is_some_and(|w| std::ptr::eq(w.as_ptr(), self))
-            {
-                users.remove(self.principal.as_str());
-            }
+        if let Some(users) = registry.0.get(&self.dependency).map(|e| Arc::clone(e.value())) {
+            // A new bind can replace a retiring lease before this drop runs.
+            users.remove_if(self.principal.as_str(), |_, w| std::ptr::eq(w.as_ptr(), self));
             if users.is_empty() {
-                columns.remove(&self.dependency);
+                registry.0.remove_if(&self.dependency, |_, bucket| bucket.is_empty());
             }
         }
     }
@@ -61,10 +57,17 @@ impl LiveMemberships {
         inputs: Vec<String>,
         user: &UserId,
     ) -> Arc<dyn MembershipEpoch> {
-        let mut columns = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let dependency = (column.to_owned(), inputs);
-        let users = columns.entry(dependency.clone()).or_default();
-        if let Some(lease) = users.get(user.as_str()).and_then(Weak::upgrade) {
+        // Pin the outer bucket until registration completes. Lease::drop may
+        // otherwise detach an empty bucket between lookup and insertion.
+        let users = self
+            .0
+            .get(&dependency)
+            .unwrap_or_else(|| self.0.entry(dependency.clone()).or_default().downgrade());
+        // Simultaneous subscriptions for one user must share a lease. Replacing
+        // a still-live weak pointer would leave one session outside revocation.
+        let mut slot = users.entry(user.as_str().to_owned()).or_default();
+        if let Some(lease) = slot.upgrade() {
             return lease;
         }
         let lease = Arc::new(Lease {
@@ -73,11 +76,11 @@ impl LiveMemberships {
             principal: user.clone(),
             stale: AtomicBool::new(false),
         });
-        users.insert(user.as_str().to_owned(), Arc::downgrade(&lease));
+        *slot = Arc::downgrade(&lease);
         lease
     }
 
-    /// Caller holds the global write fence. Empty input means the mutation scope is unknown.
+    /// Caller holds the mutation guard. Empty input means the mutation scope is unknown.
     pub(super) fn invalidate<'a>(&self, rows: impl IntoIterator<Item = &'a Row>) {
         self.invalidate_by(rows, |row, column| row.values.get(column));
     }
@@ -107,49 +110,75 @@ impl LiveMemberships {
         images: impl IntoIterator<Item = (&'a T, Option<&'a T>)>,
         value: impl Fn(&'a T, &str) -> Option<&'a ScalarValue>,
     ) {
-        let mut retired = Vec::new();
-        let mut columns = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if columns.is_empty() {
+        if self.0.is_empty() {
             return;
         }
+        // Snapshot dependency entries so Lease::drop never contends on outer shards.
+        let deps: Vec<(Dependency, Principals)> = self
+            .0
+            .iter()
+            .map(|entry| (entry.key().clone(), Arc::clone(entry.value())))
+            .collect();
+        if deps.is_empty() {
+            return;
+        }
+        let mut retired = Vec::new();
         let mut known = false;
         for (row, other) in images {
             known = true;
-            for ((column, inputs), users) in columns.iter_mut() {
+            for ((column, inputs), users) in &deps {
                 if other.is_some_and(|other| {
                     std::iter::once(column).chain(inputs).all(|key| {
-                        matches!((value(row,key),value(other,key)), (Some(a),Some(b)) if a == b)
+                        matches!((value(row, key), value(other, key)), (Some(a), Some(b)) if a == b)
                     })
                 }) {
                     continue;
                 }
                 match value(row, column) {
-                    Some(ScalarValue::Utf8(Some(id)) | ScalarValue::LargeUtf8(Some(id))) => {
-                        if let Some(lease) = users.remove(id).and_then(|w| w.upgrade()) {
-                            retired.push(lease);
+                    Some(
+                        ScalarValue::Utf8(Some(id))
+                        | ScalarValue::LargeUtf8(Some(id))
+                        | ScalarValue::Utf8View(Some(id)),
+                    ) => {
+                        if let Some((_, weak)) = users.remove(id.as_str()) {
+                            if let Some(lease) = weak.upgrade() {
+                                retired.push(lease);
+                            }
                         }
                     },
-                    _ => retired.extend(users.drain().filter_map(|(_, w)| w.upgrade())),
+                    _ => drain_users(users, &mut retired),
                 }
             }
         }
         if !known {
-            for users in columns.values_mut() {
-                retired.extend(users.drain().filter_map(|(_, w)| w.upgrade()));
+            for (_, users) in &deps {
+                drain_users(users, &mut retired);
             }
         }
         for lease in &retired {
             lease.stale.store(true, Ordering::Release);
         }
-        // Lease::drop takes the lock. Never release the last strong reference inside it.
-        drop(columns);
+        // Drop strong references after retiring so Lease::drop runs outside any DashMap ref.
+        drop(retired);
+    }
+}
+
+fn drain_users(users: &DashMap<String, Weak<Lease>>, retired: &mut Vec<Arc<Lease>>) {
+    let keys: Vec<String> = users.iter().map(|entry| entry.key().clone()).collect();
+    for key in keys {
+        if let Some((_, weak)) = users.remove(&key) {
+            if let Some(lease) = weak.upgrade() {
+                retired.push(lease);
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::collections::BTreeMap;
+
+    use super::*;
 
     #[test]
     fn progress_preserves_live_access_but_key_bound_filter_and_principal_changes_retire_it() {
@@ -222,8 +251,8 @@ mod tests {
         assert!(c.has_active_authorization_mutations());
         assert!(rebound.has_active_authorization_mutations());
         drop((b, c, rebound));
-        assert!(registry.0.lock().unwrap().is_empty());
+        assert!(registry.0.is_empty());
         drop(watch("one-shot"));
-        assert!(registry.0.lock().unwrap().is_empty());
+        assert!(registry.0.is_empty());
     }
 }

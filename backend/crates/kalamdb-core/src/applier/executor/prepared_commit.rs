@@ -11,6 +11,7 @@ use kalamdb_commons::{
     schemas::TableType,
     TableId,
 };
+use kalamdb_rls::AuthorizationMutationGuard;
 use kalamdb_store::Operation;
 use kalamdb_system::FileRef;
 use kalamdb_tables::{KalamTableProvider, PlannedScopeFinish, SharedTableRow, UserTableRow};
@@ -92,8 +93,8 @@ pub(crate) struct PostCommitEffectPlan {
 
 /// Validated table writes for one commit domain, plus the effects that follow them.
 pub(crate) struct PreparedCommitBatch {
-    pub membership_fences:
-        std::collections::HashMap<TableId, kalamdb_rls::AuthorizationMutationGuard>,
+    /// Each planned write holds its affected principals until batch acceptance.
+    pub membership_fences: Vec<AuthorizationMutationGuard>,
     pub log_index: u64,
     pub storage_operations: Vec<Operation>,
     pub rows_affected: usize,

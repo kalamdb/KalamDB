@@ -57,7 +57,7 @@ use super::{
 type HotFuture<'a, K, V> =
     Pin<Box<dyn Future<Output = Result<Vec<(K, V)>, KalamDbError>> + Send + 'a>>;
 
-pub(super) struct ScanWithVersionResolutionParams<'a> {
+pub(crate) struct ScanWithVersionResolutionParams<'a> {
     pub actor: Option<&'a UserId>,
     pub filter: Option<&'a Expr>,
     pub since_seq: Option<VersionId>,
@@ -119,6 +119,13 @@ pub(crate) trait ScopeScan: Send + Sync {
         _filter: Option<&Expr>,
     ) -> Result<bool, KalamDbError> {
         Ok(true)
+    }
+    async fn rls_pushdown_filter(
+        &self,
+        _ctx: &Self::Context,
+        _filter: Option<&Expr>,
+    ) -> Result<Option<Expr>, KalamDbError> {
+        Ok(None)
     }
     async fn authorize_rows(
         &self,
@@ -325,7 +332,7 @@ where
         .await
     }
 
-    pub(super) async fn scan_with_version_resolution_to_kvs_result_async(
+    pub(crate) async fn scan_with_version_resolution_to_kvs_result_async(
         &self,
         params: ScanWithVersionResolutionParams<'_>,
     ) -> Result<MvccScanResult<S::RowId, S::Row>, KalamDbError> {
@@ -909,17 +916,15 @@ impl ScopeScan for VersionedTable<SharedScope> {
         &self,
         ctx: &Self::Context,
     ) -> Result<Option<Vec<ScalarValue>>, KalamDbError> {
-        let Some((_, relation)) = ctx.policies.single_membership_policy() else {
-            return Ok(None);
-        };
-        let [key] = relation.protected_keys.as_slice() else {
+        let Some(key) = ctx.policies.common_membership_protected_key() else {
             return Ok(None);
         };
         let table = self.core.table_def();
         if table.has_composite_key()
-            || !table.columns.iter().any(|col| {
-                col.column_id == *key && col.column_name == self.primary_key_field_name()
-            })
+            || !table
+                .columns
+                .iter()
+                .any(|col| col.column_id == key && col.column_name == self.primary_key_field_name())
         {
             return Ok(None);
         }
@@ -927,7 +932,7 @@ impl ScopeScan for VersionedTable<SharedScope> {
             .authorization
             .bind_authorization(&self.core, &ctx.policies, ctx.snapshot_commit_seq)
             .await?;
-        Ok(auth.bounded_membership_keys(128))
+        Ok(auth.bounded_membership_keys(1024))
     }
 
     async fn pre_authorize(
@@ -936,6 +941,14 @@ impl ScopeScan for VersionedTable<SharedScope> {
         filter: Option<&Expr>,
     ) -> Result<bool, KalamDbError> {
         self.authorization.pre_authorize_scan(&self.core, ctx, filter).await
+    }
+
+    async fn rls_pushdown_filter(
+        &self,
+        ctx: &Self::Context,
+        filter: Option<&Expr>,
+    ) -> Result<Option<Expr>, KalamDbError> {
+        self.authorization.rls_pushdown_filter(&self.core, ctx, filter).await
     }
 
     async fn authorize_rows(
@@ -1273,6 +1286,68 @@ where
         filter: Option<&Expr>,
     ) -> Result<bool, KalamDbError> {
         ScopeScan::pre_authorize(self, scan_context, filter).await
+    }
+
+    async fn rls_pushdown_filter(
+        &self,
+        scan_context: &Self::ScanContext,
+        filter: Option<&Expr>,
+    ) -> Result<Option<Expr>, KalamDbError> {
+        ScopeScan::rls_pushdown_filter(self, scan_context, filter).await
+    }
+
+    async fn scan_rows_by_pk_batch(
+        &self,
+        scan_context: &Self::ScanContext,
+        pk_values: &[ScalarValue],
+        storage_ordinals: Option<&[usize]>,
+        include_deleted: bool,
+    ) -> Result<Option<Vec<(S::RowId, S::Row)>>, KalamDbError> {
+        if pk_values.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        if self.snapshot_of(scan_context).is_some() || include_deleted {
+            return Ok(None);
+        }
+        let scope = self.storage_user(self.scan_actor(scan_context))?;
+        let mut prefixes = Vec::with_capacity(pk_values.len());
+        let mut pk_strings = Vec::with_capacity(pk_values.len());
+        for key in pk_values {
+            prefixes.push(S::pk_prefix(&self.pk_index, scope, key));
+            let Ok(text) = scalar_to_pk_string(key) else {
+                return Ok(None);
+            };
+            pk_strings.push(text);
+        }
+        let store = Arc::clone(&self.store);
+        let ordinals = storage_ordinals.map(|o| o.to_vec());
+        let hot = tokio::task::spawn_blocking(move || match ordinals {
+            Some(ref ordinals) => {
+                store.get_latest_many_by_index_prefixes_selected(0, &prefixes, ordinals)
+            },
+            None => store.get_latest_many_by_index_prefixes(0, &prefixes),
+        })
+        .await
+        .map_err(|e| KalamDbError::InvalidOperation(format!("PK batch lookup failed: {e}")))?
+        .map_err(|e| KalamDbError::InvalidOperation(format!("PK batch lookup failed: {e}")))?;
+
+        let mut rows = Vec::with_capacity(pk_values.len());
+        let mut missing = Vec::new();
+        for (entry, pk_str) in hot.into_iter().zip(&pk_strings) {
+            match entry {
+                Some((id, row)) => {
+                    if !S::row_deleted(&row) {
+                        rows.push((id, row));
+                    }
+                },
+                None => missing.push(pk_str.as_str()),
+            }
+        }
+        if !missing.is_empty() {
+            let cold = base::find_rows_by_pks(self, scope, &missing).await?;
+            rows.extend(cold.into_values());
+        }
+        Ok(Some(rows))
     }
 
     async fn authorize_resolved_rows(
