@@ -27,6 +27,7 @@
   "overrides": {
     "@kalamdb/orm": {
       "drizzle-orm": "$drizzle-orm"
-    }
+    },
+    "semver": ">=7.8.6"
   }
 }

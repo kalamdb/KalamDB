@@ -416,6 +416,7 @@ impl TableAuthorization {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn load_policy_set(
         &self,
         relation_provider: &SharedTableProvider,

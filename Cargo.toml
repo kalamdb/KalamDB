@@ -151,6 +151,8 @@ parquet = { version = ">=60.1.0", default-features = false, features = ["snap", 
 # content-encoding crates are not used; responses are not wrapped in
 # actix_web::middleware::Compress. actix-ws still enables the `ws` feature.
 actix-web = { version = "4.24.2", default-features = false, features = ["macros", "cookies", "http2", "unicode", "compat", "ws"] }
+# Pin for GHSA-5278-v7c3-446q (actix-http < 3.23.3).
+actix-http = "3.23.3"
 actix-ws = "0.4.1"
 actix-cors = "0.7.4"
 # actix-web / actix-server depend on actix-rt with default-features = false.

@@ -20,10 +20,11 @@ use moka::sync::Cache;
 
 /// Rate limiter for users and connections
 ///
-/// Provides three layers of rate limiting:
+/// Provides layered rate limiting:
 /// 1. Per-user query rate limiting (atomic window)
 /// 2. Per-user subscription limits (counter)
-/// 3. Per-connection message rate limiting (atomic window)
+/// 3. Per-connection application message rate limiting (atomic window)
+/// 4. Per-connection WebSocket control-frame rate limiting (atomic window)
 ///
 /// Uses Moka cache with TTL for automatic cleanup of inactive entries.
 pub struct RateLimiter {
@@ -33,6 +34,8 @@ pub struct RateLimiter {
     max_subscriptions_per_user: u32,
     /// Max messages per second per connection
     max_messages_per_sec: u32,
+    /// Max Ping/Pong control frames per second per connection
+    max_control_frames_per_sec: u32,
     /// Max auth requests per second per IP
     max_auth_requests_per_ip_per_sec: u32,
     /// User query windows. `UserId` is already an `Arc`, so a hit does not allocate.
@@ -43,6 +46,8 @@ pub struct RateLimiter {
     auth_ip_buckets: Cache<Arc<str>, Arc<AtomicRateWindow>>,
     /// Connection message rate windows - keyed by connection_id
     connection_message_buckets: Cache<ConnectionId, Arc<AtomicRateWindow>>,
+    /// Connection control-frame rate windows - keyed by connection_id
+    connection_control_buckets: Cache<ConnectionId, Arc<AtomicRateWindow>>,
 }
 
 impl RateLimiter {
@@ -75,15 +80,22 @@ impl RateLimiter {
             .time_to_idle(cache_ttl)
             .build();
 
+        let connection_control_buckets = Cache::builder()
+            .max_capacity(config.cache_max_entries)
+            .time_to_idle(cache_ttl)
+            .build();
+
         Self {
             max_queries_per_sec: config.max_queries_per_sec,
             max_subscriptions_per_user: config.max_subscriptions_per_user,
             max_messages_per_sec: config.max_messages_per_sec,
+            max_control_frames_per_sec: config.max_control_frames_per_sec,
             max_auth_requests_per_ip_per_sec: config.max_auth_requests_per_ip_per_sec,
             user_query_buckets,
             user_subscription_counts,
             auth_ip_buckets,
             connection_message_buckets,
+            connection_control_buckets,
         }
     }
 
@@ -161,6 +173,23 @@ impl RateLimiter {
         window.try_acquire()
     }
 
+    /// Check if a connection can process a Ping/Pong control frame.
+    ///
+    /// Separate from [`Self::check_message_rate`] so application traffic and
+    /// control-frame floods do not share a budget. Returns `true` when allowed.
+    #[inline]
+    pub fn check_control_frame_rate(&self, connection_id: &ConnectionId) -> bool {
+        if let Some(window) = self.connection_control_buckets.get(connection_id) {
+            return window.try_acquire();
+        }
+
+        let max_control = self.max_control_frames_per_sec;
+        let window = self.connection_control_buckets.get_with(connection_id.clone(), || {
+            Arc::new(AtomicRateWindow::per_second(max_control))
+        });
+        window.try_acquire()
+    }
+
     /// Check if a client IP can attempt authentication
     ///
     /// Returns `true` if allowed, `false` if rate limit exceeded.
@@ -184,6 +213,7 @@ impl RateLimiter {
     #[inline]
     pub fn cleanup_connection(&self, connection_id: &ConnectionId) {
         self.connection_message_buckets.invalidate(connection_id);
+        self.connection_control_buckets.invalidate(connection_id);
     }
 
     /// Get current rate limit stats for a user
@@ -292,6 +322,56 @@ mod tests {
     }
 
     #[test]
+    fn test_control_frame_rate_limiting_is_separate_from_messages() {
+        let config = RateLimitSettings {
+            max_messages_per_sec: 2,
+            max_control_frames_per_sec: 3,
+            ..Default::default()
+        };
+        let limiter = RateLimiter::with_config(&config);
+        let conn_id = ConnectionId::new("conn-control");
+
+        for _ in 0..3 {
+            assert!(limiter.check_control_frame_rate(&conn_id));
+        }
+        assert!(!limiter.check_control_frame_rate(&conn_id));
+
+        // Exhausting control frames must not spend the application message budget.
+        assert!(limiter.check_message_rate(&conn_id));
+        assert!(limiter.check_message_rate(&conn_id));
+        assert!(!limiter.check_message_rate(&conn_id));
+    }
+
+    #[test]
+    fn test_control_frame_flood_does_not_block_subscription_accounting() {
+        let config = RateLimitSettings {
+            max_control_frames_per_sec: 5,
+            max_subscriptions_per_user: 1_000,
+            ..Default::default()
+        };
+        let limiter = RateLimiter::with_config(&config);
+        let conn_id = ConnectionId::new("conn-flood");
+        let user_id = UserId::from("user-live");
+
+        for i in 0..1_000 {
+            assert!(
+                limiter.check_subscription_limit(&user_id),
+                "subscription {i} should still be under the live limit"
+            );
+            limiter.increment_subscription(&user_id);
+            if i < 5 {
+                assert!(limiter.check_control_frame_rate(&conn_id));
+            } else if i == 5 {
+                assert!(!limiter.check_control_frame_rate(&conn_id));
+            }
+        }
+
+        assert!(!limiter.check_subscription_limit(&user_id));
+        let (_queries, subs) = limiter.get_user_stats(&user_id);
+        assert_eq!(subs, 1_000);
+    }
+
+    #[test]
     fn test_connection_cleanup() {
         let limiter = RateLimiter::new();
         let conn_id = ConnectionId::new("conn-123");
@@ -300,12 +380,16 @@ mod tests {
         for _ in 0..5 {
             limiter.check_message_rate(&conn_id);
         }
+        for _ in 0..5 {
+            limiter.check_control_frame_rate(&conn_id);
+        }
 
         // Cleanup
         limiter.cleanup_connection(&conn_id);
 
         // Should be able to send again (new bucket created)
         assert!(limiter.check_message_rate(&conn_id));
+        assert!(limiter.check_control_frame_rate(&conn_id));
     }
 
     #[test]

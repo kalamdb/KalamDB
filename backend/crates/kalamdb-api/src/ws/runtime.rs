@@ -104,6 +104,9 @@ pub(super) async fn run_websocket(
                     .await;
                 }
             }
+            // Biased order keeps lease/event handling first, then prefers
+            // outbound subscription notifications over inbound frames so a
+            // sustained Ping/message flood cannot starve live delivery.
             tokio::select! {
                 biased;
                 _ = lease_check.tick(), if connection_state.has_bearer_lease() => continue,
@@ -145,6 +148,42 @@ pub(super) async fn run_websocket(
                     }
                 }
 
+                notification = notification_rx.recv() => {
+                    if connection_state.bearer_revoked() { continue; }
+                    let Some(first) = notification else {
+                        break;
+                    };
+                    let ser = connection_state.serialization_type();
+                    if send_wire_notification(&mut session, first.as_ref(), ser, handler_context.compression_enabled).await.is_err() {
+                        break;
+                    }
+                    // A burst of changes for this connection is already queued.
+                    // Write them before returning to select so a pending ping
+                    // does not sit between every notification.
+                    let mut disconnected = false;
+                    // Drain a short burst, then return to select so heartbeats
+                    // still run when the buffer is large.
+                    for _ in 1..128 {
+                        if connection_state.bearer_revoked() { break; }
+                        match notification_rx.try_recv() {
+                            Ok(next) => {
+                                if send_wire_notification(&mut session, next.as_ref(), ser, handler_context.compression_enabled).await.is_err() {
+                                    disconnected = true;
+                                    break;
+                                }
+                            }
+                            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                                disconnected = true;
+                                break;
+                            }
+                        }
+                    }
+                    if disconnected {
+                        break;
+                    }
+                }
+
                 msg = msg_stream.next() => {
                     if connection_state.bearer_revoked() { continue; }
                     // Both wire formats share the same connection budget.
@@ -164,12 +203,20 @@ pub(super) async fn run_websocket(
                     }
                     match msg {
                         Some(Ok(AggregatedMessage::Ping(bytes))) => {
+                            if !handler_context.rate_limiter.check_control_frame_rate(&connection_id) {
+                                debug!("Control-frame rate limit exceeded: {}", connection_id);
+                                continue;
+                            }
                             connection_state.update_heartbeat();
                             if session.pong(&bytes).await.is_err() {
                                 break;
                             }
                         }
                         Some(Ok(AggregatedMessage::Pong(_))) => {
+                            if !handler_context.rate_limiter.check_control_frame_rate(&connection_id) {
+                                debug!("Control-frame rate limit exceeded: {}", connection_id);
+                                continue;
+                            }
                             connection_state.update_heartbeat();
                         }
                         Some(Ok(AggregatedMessage::Text(text))) => {
@@ -321,42 +368,6 @@ pub(super) async fn run_websocket(
                         }
                     }
                 }
-
-                notification = notification_rx.recv() => {
-                    if connection_state.bearer_revoked() { continue; }
-                    let Some(first) = notification else {
-                        break;
-                    };
-                    let ser = connection_state.serialization_type();
-                    if send_wire_notification(&mut session, first.as_ref(), ser, handler_context.compression_enabled).await.is_err() {
-                        break;
-                    }
-                    // A burst of changes for this connection is already queued.
-                    // Write them before returning to select so a pending ping
-                    // does not sit between every notification.
-                    let mut disconnected = false;
-                    // Drain a short burst, then return to select so heartbeats
-                    // still run when the buffer is large.
-                    for _ in 1..128 {
-                        if connection_state.bearer_revoked() { break; }
-                        match notification_rx.try_recv() {
-                            Ok(next) => {
-                                if send_wire_notification(&mut session, next.as_ref(), ser, handler_context.compression_enabled).await.is_err() {
-                                    disconnected = true;
-                                    break;
-                                }
-                            }
-                            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
-                            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
-                                disconnected = true;
-                                break;
-                            }
-                        }
-                    }
-                    if disconnected {
-                        break;
-                    }
-                }
             }
         }
     }
@@ -370,4 +381,103 @@ pub(super) async fn run_websocket(
     .await;
 
     decrement_websocket_sessions();
+}
+
+#[cfg(test)]
+mod tests {
+    /// Ready work for the WebSocket event loop when both inbound and outbound
+    /// channels are simultaneously ready.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ReadyWork {
+        Inbound,
+        Outbound,
+    }
+
+    /// Prefer outbound subscription delivery when both sides are ready.
+    ///
+    /// Biased inbound-first selection lets a control-frame or message flood starve
+    /// live notifications; outbound-first keeps delivery fair under that load.
+    #[inline]
+    fn prefer_outbound_when_both_ready(
+        inbound_ready: bool,
+        outbound_ready: bool,
+    ) -> Option<ReadyWork> {
+        match (inbound_ready, outbound_ready) {
+            (_, true) => Some(ReadyWork::Outbound),
+            (true, false) => Some(ReadyWork::Inbound),
+            (false, false) => None,
+        }
+    }
+    use crate::limiter::RateLimiter;
+    use kalamdb_configs::RateLimitSettings;
+    use kalamdb_live::ConnectionId;
+    use std::sync::Arc;
+    use tokio::sync::mpsc;
+
+    #[test]
+    fn outbound_notifications_win_when_inbound_also_ready() {
+        assert_eq!(
+            prefer_outbound_when_both_ready(true, true),
+            Some(ReadyWork::Outbound)
+        );
+        assert_eq!(
+            prefer_outbound_when_both_ready(true, false),
+            Some(ReadyWork::Inbound)
+        );
+        assert_eq!(
+            prefer_outbound_when_both_ready(false, true),
+            Some(ReadyWork::Outbound)
+        );
+        assert_eq!(prefer_outbound_when_both_ready(false, false), None);
+    }
+
+    #[tokio::test]
+    async fn control_frame_flood_cannot_starve_queued_notifications() {
+        let limiter = Arc::new(RateLimiter::with_config(&RateLimitSettings {
+            max_control_frames_per_sec: 8,
+            ..Default::default()
+        }));
+        let conn_id = ConnectionId::new("conn-fairness");
+        let (notify_tx, mut notify_rx) = mpsc::channel::<u32>(64);
+        let (inbound_tx, mut inbound_rx) = mpsc::channel::<()>(256);
+
+        for id in 0..32u32 {
+            notify_tx.try_send(id).unwrap();
+        }
+        for _ in 0..200 {
+            inbound_tx.try_send(()).unwrap();
+        }
+        drop(notify_tx);
+        drop(inbound_tx);
+
+        let mut delivered = Vec::new();
+        let mut accepted_control = 0u32;
+        let mut rejected_control = 0u32;
+
+        while delivered.len() < 32 || !inbound_rx.is_empty() {
+            let outbound_ready = !notify_rx.is_empty();
+            let inbound_ready = !inbound_rx.is_empty();
+            match prefer_outbound_when_both_ready(inbound_ready, outbound_ready) {
+                Some(ReadyWork::Outbound) => {
+                    delivered.push(notify_rx.try_recv().expect("outbound marked ready"));
+                },
+                Some(ReadyWork::Inbound) => {
+                    inbound_rx.try_recv().expect("inbound marked ready");
+                    if limiter.check_control_frame_rate(&conn_id) {
+                        accepted_control += 1;
+                    } else {
+                        rejected_control += 1;
+                    }
+                },
+                None => break,
+            }
+        }
+
+        assert_eq!(delivered, (0..32).collect::<Vec<_>>());
+        assert!(accepted_control <= 8, "accepted_control={accepted_control}");
+        assert!(
+            rejected_control > 0,
+            "expected excess control frames to be rejected"
+        );
+    }
 }

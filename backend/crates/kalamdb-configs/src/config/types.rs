@@ -1478,6 +1478,12 @@ pub struct RateLimitSettings {
     #[serde(default = "default_rate_limit_messages_per_sec")]
     pub max_messages_per_sec: u32,
 
+    /// Maximum WebSocket Ping/Pong control frames per second per connection (default: 20).
+    /// Kept separate from application message limits so heartbeats stay responsive
+    /// without letting control-frame floods bypass rate limiting.
+    #[serde(default = "default_rate_limit_control_frames_per_sec")]
+    pub max_control_frames_per_sec: u32,
+
     /// Maximum concurrent subscriptions per user (default: 10)
     #[serde(default = "default_rate_limit_max_subscriptions")]
     pub max_subscriptions_per_user: u32,
@@ -1783,6 +1789,7 @@ impl Default for RateLimitSettings {
         Self {
             max_queries_per_sec: default_rate_limit_queries_per_sec(),
             max_messages_per_sec: default_rate_limit_messages_per_sec(),
+            max_control_frames_per_sec: default_rate_limit_control_frames_per_sec(),
             max_subscriptions_per_user: default_rate_limit_max_subscriptions(),
             max_auth_requests_per_ip_per_sec: default_rate_limit_auth_requests_per_ip_per_sec(),
             max_connections_per_ip: default_max_connections_per_ip(),

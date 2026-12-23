@@ -16,7 +16,7 @@ npm install @kalamdb/client
 # or
 yarn add @kalamdb/client
 # or
-pnpm add @kalamdb/client
+pnpm add @kalamdb/client   # requires pnpm >= 12.10.0 (CVE-2026-145650)
 ```
 
 For React live-query components and hooks:
