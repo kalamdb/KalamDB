@@ -12,6 +12,10 @@ use kalamdb_commons::{
     websocket::ChangeNotification,
     PolicyCommand, Role,
 };
+use kalamdb_rls::{
+    AuthorizationCacheMetrics, AuthorizationMutationGuard, BoundAuthorization,
+    BoundLiveAuthorization,
+};
 use kalamdb_store::Operation;
 
 /// Insert rows encoded into storage operations, with effects still unstaged.
@@ -20,12 +24,14 @@ pub struct PlannedInsertBatch<K, V> {
     pub applied: Vec<(K, Option<ChangeNotification>)>,
     pub entries: Vec<(K, V)>,
 }
-use kalamdb_rls::{AuthorizationCacheMetrics, BoundAuthorization, BoundLiveAuthorization};
 
-use super::KalamTableProvider;
+use super::{KalamTableProvider, ProviderKind, VersionedTableEngine};
 use crate::{
     error::KalamDbError,
-    shared_tables::{SharedTableIndexedStore, SharedTableProvider, SharedTableRow},
+    shared_tables::{
+        shared_table_authorization::TableAuthorization, SharedTableIndexedStore,
+        SharedTableProvider, SharedTableRow,
+    },
     user_tables::{UserTableIndexedStore, UserTableProvider, UserTableRow},
     utils::{
         base::{BaseTableProvider, TableProviderCore},
@@ -296,7 +302,7 @@ impl KalamTableProvider {
         rows: Vec<Row>,
         versions: &[VersionId],
     ) -> Result<PlannedInsertBatch<UserTableRowId, UserTableRow>, KalamDbError> {
-        let (operations, applied, entries) = self
+        let (operations, applied, entries, ()) = self
             .as_user()
             .ok_or_else(not_user)?
             .plan_insert_batch_prevalidated(Some(user_id), rows, versions)
@@ -312,17 +318,23 @@ impl KalamTableProvider {
         &self,
         rows: Vec<Row>,
         versions: &[VersionId],
-    ) -> Result<PlannedInsertBatch<SharedTableRowId, SharedTableRow>, KalamDbError> {
-        let (operations, applied, entries) = self
+    ) -> Result<
+        (PlannedInsertBatch<SharedTableRowId, SharedTableRow>, AuthorizationMutationGuard),
+        KalamDbError,
+    > {
+        let (operations, applied, entries, guard) = self
             .as_shared()
             .ok_or_else(not_shared)?
             .plan_insert_batch_prevalidated(None, rows, versions)
             .await?;
-        Ok(PlannedInsertBatch {
-            operations,
-            applied,
-            entries,
-        })
+        Ok((
+            PlannedInsertBatch {
+                operations,
+                applied,
+                entries,
+            },
+            guard,
+        ))
     }
 
     pub async fn finish_user_insert_batch(
@@ -380,6 +392,7 @@ impl KalamTableProvider {
             .ok_or_else(not_user)?
             .plan_insert_deferred(Some(user_id), row_data, version, previous, operations)
             .await
+            .map(|(key, notice, fields, ())| (key, notice, fields))
     }
 
     pub async fn plan_user_update(
@@ -403,6 +416,7 @@ impl KalamTableProvider {
                 operations,
             )
             .await
+            .map(|result| result.map(|(key, row, notice, ())| (key, row, notice)))
     }
 
     pub async fn plan_user_delete(
@@ -424,6 +438,7 @@ impl KalamTableProvider {
                 operations,
             )
             .await
+            .map(|result| result.map(|(key, row, notice, ())| (key, row, notice)))
     }
 
     pub async fn plan_shared_insert(
@@ -432,7 +447,10 @@ impl KalamTableProvider {
         version: VersionId,
         previous: Option<(SharedTableRowId, SharedTableRow)>,
         operations: &mut Vec<Operation>,
-    ) -> Result<(SharedTableRowId, Option<ChangeNotification>, Row), KalamDbError> {
+    ) -> Result<
+        (SharedTableRowId, Option<ChangeNotification>, Row, AuthorizationMutationGuard),
+        KalamDbError,
+    > {
         self.as_shared()
             .ok_or_else(not_shared)?
             .plan_insert_deferred(None, row_data, version, previous, operations)
@@ -446,8 +464,15 @@ impl KalamTableProvider {
         version: VersionId,
         known: Option<AuthoritativeBaseline<SharedTableRowId, SharedTableRow>>,
         operations: &mut Vec<Operation>,
-    ) -> Result<Option<(SharedTableRowId, SharedTableRow, Option<ChangeNotification>)>, KalamDbError>
-    {
+    ) -> Result<
+        Option<(
+            SharedTableRowId,
+            SharedTableRow,
+            Option<ChangeNotification>,
+            AuthorizationMutationGuard,
+        )>,
+        KalamDbError,
+    > {
         self.as_shared()
             .ok_or_else(not_shared)?
             .plan_update_by_pk_value_deferred_with_hot(
@@ -462,8 +487,15 @@ impl KalamTableProvider {
         version: VersionId,
         known: Option<AuthoritativeBaseline<SharedTableRowId, SharedTableRow>>,
         operations: &mut Vec<Operation>,
-    ) -> Result<Option<(SharedTableRowId, SharedTableRow, Option<ChangeNotification>)>, KalamDbError>
-    {
+    ) -> Result<
+        Option<(
+            SharedTableRowId,
+            SharedTableRow,
+            Option<ChangeNotification>,
+            AuthorizationMutationGuard,
+        )>,
+        KalamDbError,
+    > {
         self.as_shared()
             .ok_or_else(not_shared)?
             .plan_delete_by_pk_value_deferred_with_hot(None, pk_value, version, known, operations)
@@ -504,8 +536,40 @@ impl KalamTableProvider {
         self.as_shared().ok_or_else(not_shared)?.row_by_pk_value(pk_value).await
     }
 
+    fn policy_engine(&self) -> (&TableProviderCore, &TableAuthorization) {
+        match &self.kind {
+            ProviderKind::Versioned(VersionedTableEngine::User(table)) => {
+                (&table.core, &table.authorization)
+            },
+            ProviderKind::Versioned(VersionedTableEngine::Shared(table)) => {
+                (&table.core, &table.authorization)
+            },
+            ProviderKind::Stream(table) => (&table.core, &table.authorization),
+        }
+    }
+
+    pub fn bind_policies(
+        &self,
+        user_id: &UserId,
+        role: Role,
+        command: PolicyCommand,
+        check: bool,
+    ) -> Result<kalamdb_rls::BoundTablePolicies, KalamDbError> {
+        let (core, engine) = self.policy_engine();
+        engine.bind_policies(core, user_id, role, command, check)
+    }
+
+    pub async fn bind_live_authorization(
+        &self,
+        user_id: &UserId,
+        role: Role,
+    ) -> Result<BoundLiveAuthorization, KalamDbError> {
+        let (core, engine) = self.policy_engine();
+        engine.bind_live_authorization(core, user_id, role).await
+    }
+
     /// Bind once for a statement that needs to check multiple row images.
-    pub async fn bind_shared_authorization(
+    pub async fn bind_authorization(
         &self,
         user_id: &UserId,
         role: Role,
@@ -513,9 +577,31 @@ impl KalamTableProvider {
         check: bool,
         snapshot: Option<VersionId>,
     ) -> Result<BoundAuthorization, KalamDbError> {
-        let shared = self.as_shared().ok_or_else(not_shared)?;
-        let policies = shared.bind_policies(user_id, role, command, check)?;
-        shared.bind_authorization(&policies, snapshot).await
+        let (core, engine) = self.policy_engine();
+        let policies = engine.bind_policies(core, user_id, role, command, check)?;
+        engine.bind_authorization(core, &policies, snapshot).await
+    }
+
+    /// Evaluate a whole mutation before any rows are staged or applied.
+    pub async fn rows_authorized(
+        &self,
+        user_id: &UserId,
+        role: Role,
+        command: PolicyCommand,
+        check: bool,
+        rows: &[Row],
+        snapshot: Option<VersionId>,
+    ) -> Result<bool, KalamDbError> {
+        let (core, engine) = self.policy_engine();
+        let policies = engine.bind_policies(core, user_id, role, command, check)?;
+        if policies.bypasses_rls() {
+            return Ok(true);
+        }
+        if policies.is_default_deny() {
+            return Ok(false);
+        }
+        let auth = engine.bind_authorization(core, &policies, snapshot).await?;
+        Ok(auth.authorizes_all(rows))
     }
 
     pub async fn check_shared_rows_authorized(
@@ -538,19 +624,34 @@ impl KalamTableProvider {
         user_id: &UserId,
         role: Role,
     ) -> Result<BoundLiveAuthorization, KalamDbError> {
-        self.as_shared()
-            .ok_or_else(not_shared)?
-            .bind_live_authorization(user_id, role)
-            .await
+        self.as_shared().ok_or_else(not_shared)?;
+        self.bind_live_authorization(user_id, role).await
     }
 
-    pub async fn shared_select_authorizes_file_path(
+    pub async fn user_row_by_pk_value(
+        &self,
+        user_id: &UserId,
+        pk_value: &str,
+    ) -> Result<Option<Row>, KalamDbError> {
+        let user = self.as_user().ok_or_else(not_user)?;
+        let pk = crate::versioned::pk_column_scalar(
+            &user.core.schema_ref(),
+            user.core.primary_key_field_name(),
+            pk_value,
+        )?;
+        Ok(self.find_user_by_pk(user_id, &pk).await?.map(|(_, row)| row.fields))
+    }
+
+    pub async fn select_authorizes_file_path(
         &self,
         user_id: &UserId,
         role: Role,
         subfolder: &str,
         stored_name: &str,
     ) -> Result<bool, KalamDbError> {
+        if let Some(user) = self.as_user() {
+            return user.select_authorizes_file_path(user_id, role, subfolder, stored_name).await;
+        }
         self.as_shared()
             .ok_or_else(not_shared)?
             .select_authorizes_file_path(user_id, role, subfolder, stored_name)

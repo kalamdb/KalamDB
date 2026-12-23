@@ -110,7 +110,11 @@ impl SqlExecutor {
             PostgresExplainFormat::Json => postgres_explain_json_text(&batches),
             PostgresExplainFormat::Text => postgres_explain_text(&batches),
         };
-        let schema = Arc::new(Schema::new(vec![Field::new("QUERY PLAN", DataType::Utf8, false)]));
+        let mut field = Field::new("QUERY PLAN", DataType::Utf8, false);
+        if format == PostgresExplainFormat::Json {
+            field = field.with_metadata([("is_json".to_string(), "true".to_string())]);
+        }
+        let schema = Arc::new(Schema::new(vec![field]));
         let batch = RecordBatch::try_new(
             Arc::clone(&schema),
             vec![Arc::new(StringArray::from(vec![query_plan]))],

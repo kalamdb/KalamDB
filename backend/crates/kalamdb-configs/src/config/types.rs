@@ -149,6 +149,12 @@ pub struct SecuritySettings {
     #[serde(default)]
     pub server_write_only: std::collections::BTreeMap<String, Vec<String>>,
 
+    /// Versioned tables where non-admin clients must use current-state SYNC.
+    /// Historical SUBSCRIBE frames (including old_values) can contain information
+    /// withdrawn from the current row after a client went offline.
+    #[serde(default)]
+    pub sync_only: std::collections::BTreeMap<String, Vec<String>>,
+
     /// CORS configuration
     #[serde(default)]
     pub cors: CorsSettings,
@@ -171,6 +177,7 @@ impl Default for SecuritySettings {
     fn default() -> Self {
         Self {
             server_write_only: Default::default(),
+            sync_only: Default::default(),
             cors: CorsSettings::default(),
             trusted_proxy_ranges: Vec::new(),
             max_ws_message_size: default_max_ws_message_size(),
@@ -1471,6 +1478,12 @@ pub struct RateLimitSettings {
     #[serde(default = "default_rate_limit_messages_per_sec")]
     pub max_messages_per_sec: u32,
 
+    /// Maximum WebSocket Ping/Pong control frames per second per connection (default: 20).
+    /// Kept separate from application message limits so heartbeats stay responsive
+    /// without letting control-frame floods bypass rate limiting.
+    #[serde(default = "default_rate_limit_control_frames_per_sec")]
+    pub max_control_frames_per_sec: u32,
+
     /// Maximum concurrent subscriptions per user (default: 10)
     #[serde(default = "default_rate_limit_max_subscriptions")]
     pub max_subscriptions_per_user: u32,
@@ -1617,6 +1630,14 @@ pub struct AuthOidcSettings {
     #[serde(default = "default_auth_oidc_broker_device_flow_enabled")]
     pub broker_device_flow_enabled: bool,
 
+    /// Require a provisioned (issuer, subject) binding to an independent user ID.
+    #[serde(default)]
+    pub mapped_user_ids: bool,
+
+    /// Additional bearer-only issuer URLs and their exact client IDs.
+    #[serde(default)]
+    pub additional_issuers: std::collections::BTreeMap<String, String>,
+
     /// Auto-provision users on first successful external OIDC login.
     #[serde(default = "default_auth_oidc_auto_provision")]
     pub auto_provision: bool,
@@ -1642,6 +1663,7 @@ impl fmt::Debug for AuthOidcSettings {
             .field("scopes", &self.scopes)
             .field("device_authorization_endpoint", &self.device_authorization_endpoint)
             .field("broker_device_flow_enabled", &self.broker_device_flow_enabled)
+            .field("mapped_user_ids", &self.mapped_user_ids)
             .field("auto_provision", &self.auto_provision)
             .field("default_role", &self.default_role)
             .field("audience", &self.audience)
@@ -1690,6 +1712,8 @@ impl Default for AuthOidcSettings {
             scopes: default_auth_oidc_scopes(),
             device_authorization_endpoint: None,
             broker_device_flow_enabled: default_auth_oidc_broker_device_flow_enabled(),
+            mapped_user_ids: false,
+            additional_issuers: Default::default(),
             auto_provision: default_auth_oidc_auto_provision(),
             default_role: default_auth_oidc_default_role(),
             audience: None,
@@ -1765,6 +1789,7 @@ impl Default for RateLimitSettings {
         Self {
             max_queries_per_sec: default_rate_limit_queries_per_sec(),
             max_messages_per_sec: default_rate_limit_messages_per_sec(),
+            max_control_frames_per_sec: default_rate_limit_control_frames_per_sec(),
             max_subscriptions_per_user: default_rate_limit_max_subscriptions(),
             max_auth_requests_per_ip_per_sec: default_rate_limit_auth_requests_per_ip_per_sec(),
             max_connections_per_ip: default_max_connections_per_ip(),

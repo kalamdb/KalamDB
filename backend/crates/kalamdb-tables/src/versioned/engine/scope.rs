@@ -1,8 +1,7 @@
 //! What user and shared versioned tables do not share.
 //!
 //! Row identity, the key prefix, the primary-key index, and the vector hot
-//! store stay on the scope. Shared row-level security stays on
-//! [`SharedTableAuthorization`] and is absent for user scope.
+//! store stay on the scope. Both scopes enforce policies after version resolution.
 
 use std::sync::Arc;
 
@@ -25,13 +24,13 @@ use kalamdb_vector::{
 
 use crate::{
     error::KalamDbError,
-    shared_tables::shared_table_authorization::SharedTableAuthorization,
     utils::row_utils::ScanRow,
     versioned::pk_index::{new_shared_pk_index, new_user_pk_index, PkPrefix, VersionedPkIndex},
 };
 
 #[derive(Clone)]
 pub(crate) struct UserScanContext {
+    pub(crate) policies: BoundTablePolicies,
     pub(crate) user_id: UserId,
     pub(crate) allow_all_users: bool,
     pub(crate) snapshot_commit_seq: Option<VersionId>,
@@ -46,6 +45,10 @@ pub(crate) struct SharedScanContext {
 pub(crate) trait MutationGuard {
     type Guard: Send;
     fn begin_ordinal_guard(&self, rows: &[Vec<ScalarValue>]) -> Self::Guard;
+    fn begin_update_guard<'a>(
+        &self,
+        pairs: impl IntoIterator<Item = (&'a Row, &'a Row)>,
+    ) -> Self::Guard;
     fn begin_guard<'a>(&self, rows: impl IntoIterator<Item = &'a Row>) -> Self::Guard;
 }
 
@@ -53,7 +56,6 @@ pub(crate) trait TableScope: Clone + Send + Sync + 'static {
     type RowId: StorageKey + Clone + Send + Sync + 'static;
     type Row: VersionedRow + ScanRow + KSerializable + Clone + Send + Sync + 'static;
     type VectorOpId: StorageKey + Clone + Send + Sync + 'static;
-    type Auth: Clone + Send + Sync + 'static;
     type ScanContext: Clone + Send + Sync + 'static;
 
     const LABEL: &'static str;
@@ -70,7 +72,6 @@ pub(crate) trait TableScope: Clone + Send + Sync + 'static {
         table_id: &TableId,
         column_name: &str,
     ) -> IndexedEntityStore<Self::VectorOpId, VectorHotOp>;
-    fn new_auth() -> Self::Auth;
 
     fn storage_user(actor: Option<&UserId>) -> Result<Option<&UserId>, KalamDbError>;
     fn make_row_id(user: Option<&UserId>, version: VersionId) -> Self::RowId;
@@ -103,7 +104,6 @@ impl TableScope for UserScope {
     type RowId = UserTableRowId;
     type Row = UserTableRow;
     type VectorOpId = UserVectorHotOpId;
-    type Auth = ();
     type ScanContext = UserScanContext;
 
     const LABEL: &'static str = "user";
@@ -124,8 +124,6 @@ impl TableScope for UserScope {
     ) -> IndexedEntityStore<Self::VectorOpId, VectorHotOp> {
         new_indexed_user_vector_hot_store(backend, table_id, column_name)
     }
-
-    fn new_auth() -> Self::Auth {}
 
     fn storage_user(actor: Option<&UserId>) -> Result<Option<&UserId>, KalamDbError> {
         actor.map(Some).ok_or_else(|| {
@@ -202,7 +200,6 @@ impl TableScope for SharedScope {
     type RowId = kalamdb_commons::ids::SharedTableRowId;
     type Row = SharedTableRow;
     type VectorOpId = SharedVectorHotOpId;
-    type Auth = SharedTableAuthorization;
     type ScanContext = SharedScanContext;
 
     const LABEL: &'static str = "shared";
@@ -222,10 +219,6 @@ impl TableScope for SharedScope {
         column_name: &str,
     ) -> IndexedEntityStore<Self::VectorOpId, VectorHotOp> {
         new_indexed_shared_vector_hot_store(backend, table_id, column_name)
-    }
-
-    fn new_auth() -> Self::Auth {
-        SharedTableAuthorization::new()
     }
 
     fn storage_user(_actor: Option<&UserId>) -> Result<Option<&UserId>, KalamDbError> {

@@ -15,7 +15,7 @@ use kalamdb_commons::{
     constants::SystemColumnNames,
     conversions::arrow_json_conversion::{arrow_value_to_scalar, json_rows_to_arrow_batch},
     models::{rows::row::Row, TableId},
-    quote_sql_identifier,
+    quote_sql_identifier, try_pk_bucket_key,
 };
 use sqlparser::ast::Statement;
 use uuid::Uuid;
@@ -391,13 +391,17 @@ impl SqlExecutor {
         let mut post_by_pk = HashMap::with_capacity(all_post_rows.len());
         for row in all_post_rows {
             if let Some(pk_val) = row.values.get(&pk_col) {
-                post_by_pk.insert(pk_val.to_string(), row);
+                post_by_pk.insert(
+                    try_pk_bucket_key(pk_val).map_err(KalamDbError::InvalidOperation)?,
+                    row,
+                );
             }
         }
 
         let mut returned_rows = Vec::with_capacity(target_pks.len());
         for pk in target_pks {
-            if let Some(row) = post_by_pk.remove(&pk.to_string()) {
+            let key = try_pk_bucket_key(&pk).map_err(KalamDbError::InvalidOperation)?;
+            if let Some(row) = post_by_pk.remove(&key) {
                 returned_rows.push(row);
             }
         }
@@ -414,8 +418,20 @@ impl SqlExecutor {
     ) -> Result<Vec<Row>, KalamDbError> {
         let session = self.create_session_with_transaction_context(exec_ctx)?;
         let stmt = Self::parse_planned_statement(select_sql)?;
+        // Bind comparison literals just like the DML plan. Otherwise the
+        // pre-read compares a UUID column directly to an untyped string.
+        let shape = if params.is_empty() {
+            let mut candidate = stmt.clone();
+            kalamdb_sql::parameterize_literals(&mut candidate).map(|values| (candidate, values))
+        } else {
+            None
+        };
+        let (stmt, params) = match &shape {
+            Some((statement, values)) => (statement, values.as_slice()),
+            None => (&stmt, params),
+        };
         let df = self
-            .dataframe_from_statement(&session, &stmt)
+            .dataframe_from_statement(&session, stmt)
             .await
             .map_err(Self::datafusion_to_execution_error)?;
         let df = if params.is_empty() {

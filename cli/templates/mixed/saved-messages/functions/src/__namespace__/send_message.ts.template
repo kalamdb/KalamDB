@@ -1,0 +1,11 @@
+import { procedure } from "../generated/contracts";
+
+export const sendMessage = procedure.{{namespace_ident}}.sendMessage(async (ctx, input) => {
+  if (!input.content.trim()) throw new Error("A message cannot be empty");
+
+  // A retry uses the same message ID, even if the first reply was lost.
+  await ctx.db.execute(
+    "INSERT INTO {{namespace}}.messages (id, body) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING",
+    [input.message_id, input.content],
+  );
+});

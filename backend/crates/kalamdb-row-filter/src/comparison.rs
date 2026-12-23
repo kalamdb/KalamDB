@@ -37,6 +37,21 @@ pub(crate) fn compare_scalars(
         return Ok(false);
     }
 
+    // Live rows carry Arrow timestamps, while bound filters carry ISO text
+    // or KalamDB epoch microseconds. Compare only when one side is typed.
+    if timestamp_ns(left).is_some() || timestamp_ns(right).is_some() {
+        let lhs = instant_ns(left)?;
+        let rhs = instant_ns(right)?;
+        return Ok(match operator {
+            ComparisonOp::Eq => lhs == rhs,
+            ComparisonOp::NotEq => lhs != rhs,
+            ComparisonOp::Lt => lhs < rhs,
+            ComparisonOp::Gt => lhs > rhs,
+            ComparisonOp::LtEq => lhs <= rhs,
+            ComparisonOp::GtEq => lhs >= rhs,
+        });
+    }
+
     match operator {
         ComparisonOp::Eq => Ok(scalars_equal(left, right)),
         ComparisonOp::NotEq => Ok(!scalars_equal(left, right)),
@@ -75,4 +90,36 @@ where
     })?;
 
     Ok(compare(left_num, right_num))
+}
+
+fn timestamp_ns(value: &ScalarValue) -> Option<i128> {
+    match value {
+        ScalarValue::TimestampSecond(Some(n), _) => Some(i128::from(*n) * 1_000_000_000),
+        ScalarValue::TimestampMillisecond(Some(n), _) => Some(i128::from(*n) * 1_000_000),
+        ScalarValue::TimestampMicrosecond(Some(n), _) => Some(i128::from(*n) * 1_000),
+        ScalarValue::TimestampNanosecond(Some(n), _) => Some(i128::from(*n)),
+        _ => None,
+    }
+}
+
+fn instant_ns(value: &ScalarValue) -> RowFilterResult<i128> {
+    if let Some(ns) = timestamp_ns(value) {
+        return Ok(ns);
+    }
+    if let ScalarValue::Int64(Some(us)) = value {
+        return Ok(i128::from(*us) * 1_000);
+    }
+    let invalid = || RowFilterError::InvalidOperation("invalid timestamp comparison".into());
+    let text = scalar_as_str(value).ok_or_else(invalid)?;
+    let instant = text
+        .parse::<chrono::DateTime<chrono::Utc>>()
+        .or_else(|_| {
+            chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.f").map(|v| v.and_utc())
+        })
+        .or_else(|_| {
+            chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%dT%H:%M:%S%.f").map(|v| v.and_utc())
+        })
+        .map_err(|_| invalid())?;
+    Ok(i128::from(instant.timestamp()) * 1_000_000_000
+        + i128::from(instant.timestamp_subsec_nanos()))
 }

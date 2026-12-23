@@ -1550,6 +1550,19 @@ where
         self.collect_latest(index_idx, &refs, |key, bytes| self.codec.decode(key, bytes))
     }
 
+    /// Like [`Self::get_latest_many_by_index_prefixes`], decoding only `ordinals`.
+    pub fn get_latest_many_by_index_prefixes_selected(
+        &self,
+        index_idx: usize,
+        prefixes: &[Vec<u8>],
+        ordinals: &[usize],
+    ) -> Result<Vec<Option<(K, V)>>> {
+        let refs: Vec<&[u8]> = prefixes.iter().map(Vec::as_slice).collect();
+        self.collect_latest(index_idx, &refs, |key, bytes| {
+            self.codec.decode_selected(key, bytes, ordinals)
+        })
+    }
+
     /// Load `keys` with one multi-get. Missing keys are `None` in order.
     pub fn get_many_entities(&self, keys: &[K]) -> Result<Vec<Option<V>>> {
         if keys.is_empty() {

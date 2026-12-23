@@ -5,9 +5,9 @@ use core::ops::ControlFlow;
 use kalamdb_commons::stable_catalog_oid;
 use sqlparser::ast::{
     BinaryOperator, CastKind, DataType, DateTimeField, Expr, Function, FunctionArg,
-    FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident, ObjectName, ObjectNamePart,
-    Select, SelectItem, SetExpr, Statement, TableFactor, UnaryOperator, Value, VisitMut,
-    VisitorMut,
+    FunctionArgExpr, FunctionArgumentList, FunctionArguments, GroupByExpr, Ident, ObjectName,
+    ObjectNamePart, Query, Select, SelectItem, SetExpr, Statement, TableFactor, UnaryOperator,
+    Value, VisitMut, VisitorMut,
 };
 
 use super::{object_name_matches, sql_scan::starts_with_ignore_ascii_case};
@@ -21,6 +21,7 @@ pub fn needs_ast_operator_rewrite(sql: &str) -> bool {
         || sql.contains('~')
         || sql.contains("::")
         || sql.contains("typrelid")
+        || sql.contains("typbasetype")
         || contains_ast_function_or_keyword_trigger(sql)
 }
 
@@ -88,6 +89,32 @@ impl VisitorMut for DataFusionAstRewriter {
     type Break = ();
 
     fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
+        // A bound regclass name must reach the catalog lookup as text.
+        // The generic OID conversion below would cast it to BIGINT.
+        if let Expr::Function(call) = expr {
+            if object_name_matches(&call.name, "pg_get_viewdef")
+                || object_name_matches(&call.name, "pg_catalog.pg_get_viewdef")
+            {
+                if let FunctionArguments::List(list) = &mut call.args {
+                    if let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(arg))) =
+                        list.args.first_mut()
+                    {
+                        if let Expr::Cast {
+                            data_type,
+                            expr: inner,
+                            ..
+                        } = arg
+                        {
+                            if matches!(data_type, DataType::Regclass)
+                                || pg_custom_type_name(data_type).as_deref() == Some("regclass")
+                            {
+                                *arg = *inner.clone();
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if let Some(rewritten) = rewrite_regtype_text_cast(expr) {
             *expr = rewritten;
         }
@@ -109,6 +136,9 @@ impl VisitorMut for DataFusionAstRewriter {
         }
         if let Some(rewritten) = rewrite_pg_oid_cast_expr(expr) {
             *expr = rewritten;
+        }
+        if let Expr::Subquery(query) = expr {
+            aggregate_type_name_lookup(query);
         }
         if let Some(simplified) = simplify_dbeaver_typrelid_filter(expr) {
             *expr = simplified;
@@ -554,6 +584,59 @@ fn is_zero_literal(expr: &Expr) -> bool {
         &value.value,
         Value::Number(number, _) if number == "0" || number == "0.0"
     )
+}
+
+// PostgreSQL pg_type.oid is unique. DataFusion cannot infer that property
+// from a catalog view and requires an aggregate for a correlated scalar
+// lookup. MAX preserves the single matching name and NULL for no match.
+fn aggregate_type_name_lookup(query: &mut Query) {
+    let SetExpr::Select(select) = query.body.as_mut() else {
+        return;
+    };
+    let [source] = select.from.as_slice() else {
+        return;
+    };
+    let TableFactor::Table {
+        name,
+        alias: Some(alias),
+        ..
+    } = &source.relation
+    else {
+        return;
+    };
+    if !source.joins.is_empty()
+        || !object_name_matches(name, "pg_catalog.pg_type")
+        || query.with.is_some()
+        || query.limit_clause.is_some()
+        || query.order_by.is_some()
+        || !matches!(&select.group_by, GroupByExpr::Expressions(exprs, _) if exprs.is_empty())
+        || select.having.is_some()
+        || select.distinct.is_some()
+    {
+        return;
+    }
+    let Some(Expr::BinaryOp {
+        left,
+        op: BinaryOperator::Eq,
+        right,
+    }) = &select.selection
+    else {
+        return;
+    };
+    let Some(outer) = compound_field_alias(right, "typbasetype") else {
+        return;
+    };
+    if outer == alias.name.value
+        || compound_field_alias(left, "oid").as_ref() != Some(&alias.name.value)
+    {
+        return;
+    }
+    let [SelectItem::UnnamedExpr(column)] = select.projection.as_mut_slice() else {
+        return;
+    };
+    if compound_field_alias(column, "typname").as_ref() == Some(&alias.name.value) {
+        *column = make_function_call("max", vec![column.clone()]);
+    }
 }
 
 fn is_pg_class_relkind_subquery(expr: &Expr, typrelid_alias: &str) -> bool {

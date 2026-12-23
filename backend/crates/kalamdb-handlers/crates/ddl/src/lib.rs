@@ -18,7 +18,7 @@ use datafusion::arrow::datatypes::Schema as ArrowSchema;
 use kalamdb_commons::{
     models::{
         RoutineId, RoutineKind, RoutineNullSafety, RoutineParallelSafety, RoutineVolatility,
-        SchemaId, StorageId, TableName, TriggerId,
+        SchemaId, StorageId, TableId, TableName, TriggerId,
     },
     RoutineSecurityMode, TableType,
 };
@@ -33,9 +33,9 @@ use kalamdb_sql::{
         CreatePolicyStatement, CreateProcedureStatement, CreateTableStatement,
         CreateTriggerStatement, CreateTypeBody, CreateTypeStatement, CreateViewStatement,
         DescribeTableStatement, DropDomainStatement, DropPolicyStatement, DropProcedureStatement,
-        DropTableStatement, DropTriggerStatement, DropTypeStatement, ExecuteGrantee, ExecuteTarget,
-        GrantExecuteStatement, PolicyCommand, PolicyTarget, RevokeExecuteStatement,
-        ShowTableStatsStatement, ShowTablesStatement, TypeReference,
+        DropTableStatement, DropTriggerStatement, DropTypeStatement, DropViewStatement,
+        ExecuteGrantee, ExecuteTarget, GrantExecuteStatement, PolicyCommand, PolicyTarget,
+        RevokeExecuteStatement, ShowTableStatsStatement, ShowTablesStatement, TypeReference,
     },
 };
 
@@ -182,6 +182,16 @@ pub fn register_ddl_handlers(registry: &HandlerRegistry, app_context: Arc<AppCon
         }),
         view::CreateViewHandler::new(app_context.clone()),
         SqlStatementKind::CreateView
+    );
+
+    register_typed_handler!(
+        registry,
+        SqlStatementKind::DropView(DropViewStatement {
+            id: TableId::from_strings("_placeholder", "_placeholder"),
+            if_exists: false,
+        }),
+        view::DropViewHandler::new(app_context.clone()),
+        SqlStatementKind::DropView
     );
 
     register_typed_handler!(

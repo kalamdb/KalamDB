@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use arrow::{array::RecordBatch, datatypes::SchemaRef};
 use datafusion::{
     common::{
+        format::ExplainStatementOptions,
         tree_node::{TreeNode, TreeNodeRecursion},
         TableReference,
     },
@@ -13,7 +14,7 @@ use datafusion::{
     error::DataFusionError,
     logical_expr::LogicalPlan,
     prelude::SessionContext,
-    sql::parser::Statement as DfStatement,
+    sql::parser::{ExplainStatement, Statement as DfStatement},
 };
 use kalamdb_commons::{constants::SystemColumnNames, models::SchemaId, TableType};
 use kalamdb_session_datafusion::{missing_partition_user, PARTITION_USER_REQUIRED};
@@ -220,10 +221,20 @@ impl SqlExecutor {
         );
         let mut statement = statement.clone();
         hide_storage_columns_from_star(session, &mut statement).await;
-        let plan = session
-            .state()
-            .statement_to_plan(DfStatement::Statement(Box::new(statement)))
-            .await?;
+        // The generic sqlparser Explain variant loses parenthesized options
+        // in DataFusion. Preserve the already-normalized PGJSON/ANALYZE flags.
+        let statement = match statement {
+            Statement::Explain {
+                options: Some(options),
+                statement,
+                ..
+            } => DfStatement::Explain(ExplainStatement {
+                options: ExplainStatementOptions::from_utility_options(&options)?,
+                statement: Box::new(DfStatement::Statement(statement)),
+            }),
+            other => DfStatement::Statement(Box::new(other)),
+        };
+        let plan = session.state().statement_to_plan(statement).await?;
         if missing_partition_user(&session.state()) {
             check_partition_user_in_plan(&plan, &self.app_context)?;
         }

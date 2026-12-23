@@ -1,11 +1,15 @@
 //! Typed Dart procedure clients generated from [`ProcedureCatalog`].
 
-use kalamdb_sql::contracts::ContractSnapshot;
-use serde::Serialize;
+use std::collections::HashSet;
 
-use super::rows::{row_class_context, DartColumn, RowClassContext};
+use kalamdb_commons::TypeId;
+use kalamdb_sql::contracts::{ContractField, ContractSnapshot, ContractTypeKind};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+use super::rows::{escape_dart_string, row_class_context, DartColumn, RowClassContext};
 use crate::workflow::schema::{
-    naming::{pascal_case, AssignedNames},
+    naming::{pascal_case, snake_case, AssignedNames},
     output::line_docs,
     procedures::{ProcedureCatalog, ProcedureSpec},
     types::{render_field_type, TargetLang},
@@ -21,6 +25,7 @@ pub struct NamespaceContext {
     pub object_ident: String,
     pub class_name: String,
     pub procedures: Vec<MethodContext>,
+    pub has_queue: bool,
 }
 
 #[derive(Serialize)]
@@ -34,6 +39,10 @@ pub struct MethodContext {
     pub name: String,
     pub has_result: bool,
     pub return_block: String,
+    pub queue_version: Option<u64>,
+    pub local_path: String,
+    pub local_alias: String,
+    pub schema_path: String,
 }
 
 #[derive(Serialize)]
@@ -85,6 +94,7 @@ pub fn functions_context(
             .map(|namespace| NamespaceContext {
                 object_ident: namespace.object_ident.clone(),
                 class_name: namespace_client_class(namespace.schema),
+                has_queue: namespace.procedures.iter().any(queueable),
                 procedures: namespace
                     .procedures
                     .iter()
@@ -97,6 +107,69 @@ pub fn functions_context(
 
 fn namespace_client_class(schema: &str) -> String {
     format!("{}Functions", pascal_case(schema))
+}
+
+fn queueable(spec: &ProcedureSpec<'_>) -> bool {
+    spec.routine.schema != "pg_catalog"
+        && !spec
+            .routine
+            .language
+            .as_deref()
+            .is_some_and(|lang| lang.eq_ignore_ascii_case("internal"))
+}
+
+// Queue versions describe one wire signature, never the whole schema. A new
+// unrelated table must not strand requests saved by an earlier app version.
+fn queue_version(spec: &ProcedureSpec<'_>, snapshot: &ContractSnapshot) -> u64 {
+    fn field_hash(
+        field: &ContractField,
+        snapshot: &ContractSnapshot,
+        seen: &mut HashSet<TypeId>,
+        hash: &mut Sha256,
+    ) {
+        hash.update(field.name.as_bytes());
+        hash.update([0]);
+        hash.update(field.type_name.as_bytes());
+        hash.update([0, u8::from(field.not_null), u8::from(field.is_array)]);
+        if let Some(id) = &field.type_id {
+            hash.update(id.as_str().as_bytes());
+            if seen.insert(id.clone()) {
+                if let Some(ty) = snapshot.types.get(id.as_str()) {
+                    match &ty.kind {
+                        ContractTypeKind::Composite { fields } => {
+                            for member in fields {
+                                field_hash(member, snapshot, seen, hash);
+                            }
+                        },
+                        ContractTypeKind::Enum { labels } => {
+                            for label in labels {
+                                hash.update(label.as_bytes());
+                                hash.update([0]);
+                            }
+                        },
+                        ContractTypeKind::Domain { base_type, .. } => {
+                            field_hash(base_type, snapshot, seen, hash);
+                        },
+                        _ => {},
+                    }
+                }
+            }
+        }
+        hash.update([0xff]);
+    }
+
+    let mut hash = Sha256::new();
+    let mut seen = HashSet::new();
+    for param in spec.parameters() {
+        field_hash(param, snapshot, &mut seen, &mut hash);
+    }
+    if let Some(result) = spec.return_type() {
+        hash.update([0xfe]);
+        field_hash(result, snapshot, &mut seen, &mut hash);
+    }
+    // Stay inside the exact integer range on every Dart target.
+    let digest = hash.finalize();
+    digest[..6].iter().fold(0u64, |n, byte| n * 256 + u64::from(*byte)) + 1
 }
 
 fn method_context(
@@ -117,8 +190,16 @@ fn method_context(
         method_ident: spec.method_ident.clone(),
         has_params: spec.has_params(),
         request_ident: spec.request_ident(),
-        schema: spec.routine.schema.clone(),
-        name: spec.routine.name.clone(),
+        schema: escape_dart_string(&spec.routine.schema).replace('$', "\\$"),
+        name: escape_dart_string(&spec.routine.name).replace('$', "\\$"),
+        local_alias: format!("local_{}", snake_case(&spec.request_ident())),
+        local_path: format!(
+            "{}/{}.dart",
+            snake_case(&spec.routine.schema),
+            snake_case(&spec.routine.name)
+        ),
+        schema_path: String::new(),
+        queue_version: queueable(spec).then(|| queue_version(spec, snapshot)),
         has_result: spec.return_type().is_some(),
         return_block,
     }

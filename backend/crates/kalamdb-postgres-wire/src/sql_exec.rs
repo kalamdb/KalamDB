@@ -1,7 +1,10 @@
 use std::{ops::ControlFlow, sync::Arc};
 
 use datafusion::sql::sqlparser::ast::{Query, SetExpr, Statement, TableFactor, Visit, Visitor};
-use kalamdb_backend::manager::{BackendSessionError, BackendSessionManager};
+use kalamdb_backend::{
+    manager::{BackendSessionError, BackendSessionManager},
+    session::BackendSessionState,
+};
 use kalamdb_commons::{
     models::{TransactionId, UserId},
     schemas::TableType,
@@ -26,6 +29,7 @@ use pgwire::{
 
 use crate::{
     connection::WireConnectionState,
+    read_only::{allows_read_only, begin_read_only},
     row_encoder::{
         execution_result_to_responses_with_format_async,
         execution_result_to_responses_with_layout_async, CachedWireResultLayout,
@@ -103,7 +107,10 @@ impl WireSqlExecutor {
         statements: &[String],
     ) -> PgWireResult<Option<Vec<Response>>> {
         if statements.len() < 2
-            || self.session_manager.ensure_block_allows_work(state.session_id()).is_err()
+            || !matches!(
+                self.session_manager.block_state(state.session_id()),
+                Ok(BackendSessionState::InTransaction { read_only: false })
+            )
         {
             return Ok(None);
         }
@@ -233,7 +240,16 @@ impl WireSqlExecutor {
         cached_layout: Option<&CachedWireResultLayout>,
         delegated_user: Option<&UserId>,
     ) -> PgWireResult<Vec<Response>> {
-        if let Some(control) = connection_transaction_control(metadata) {
+        if let Some(mut control) = connection_transaction_control(metadata) {
+            if control == WireTransactionControl::Begin {
+                match begin_read_only(&metadata.sql) {
+                    Ok(true) => control = WireTransactionControl::BeginReadOnly,
+                    Ok(false) => {},
+                    Err(message) => {
+                        return self.statement_error(state, local_user_error("42601", message))
+                    },
+                }
+            }
             return self.execute_connection_transaction(state, control).await;
         }
 
@@ -247,8 +263,17 @@ impl WireSqlExecutor {
                 .transaction_id(state.session_id())
                 .map_err(|error| pg_error(error.to_string()))?
         } else {
-            match self.session_manager.active_transaction_for_work(state.session_id()) {
-                Ok(transaction_id) => transaction_id,
+            match self.session_manager.active_transaction_with_access(state.session_id()) {
+                Ok((_, true)) if !allows_read_only(metadata) => {
+                    return self.statement_error(
+                        state,
+                        local_user_error(
+                            "25006",
+                            "cannot execute this statement in a read-only transaction",
+                        ),
+                    );
+                },
+                Ok((transaction_id, _)) => transaction_id,
                 Err(error @ BackendSessionError::FailedBlock(_)) => {
                     return Ok(vec![Response::Error(Box::new(error_info(
                         "ERROR",
@@ -511,7 +536,9 @@ impl WireSqlExecutor {
             execute_transaction_control(self.session_manager(), state.session_id(), control).await;
         Ok(vec![match outcome {
             Ok(WireTransactionOutcome::Began { .. }) => {
-                state.session_config().begin();
+                state
+                    .session_config()
+                    .begin_with_access(control == WireTransactionControl::BeginReadOnly);
                 Response::TransactionStart(Tag::new("BEGIN"))
             },
             Ok(WireTransactionOutcome::Committed) => {

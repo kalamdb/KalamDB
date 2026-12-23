@@ -118,6 +118,7 @@ pub enum SqlStatementKind {
     AlterSchedule(AlterScheduleStatement),
     /// CREATE VIEW ...
     CreateView(CreateViewStatement),
+    DropView(DropViewStatement),
     /// ALTER TABLE <namespace>.<table> ...
     AlterTable(AlterTableStatement),
     /// DROP [USER|SHARED|STREAM] TABLE ...
@@ -366,6 +367,7 @@ impl SqlStatement {
             | SqlStatementKind::DropStorage(_)
             | SqlStatementKind::CreateTable(_)
             | SqlStatementKind::CreateView(_)
+            | SqlStatementKind::DropView(_)
             | SqlStatementKind::AlterTable(_)
             | SqlStatementKind::DropTable(_)
             | SqlStatementKind::CreatePolicy(_)
@@ -461,6 +463,7 @@ impl SqlStatement {
             SqlStatementKind::CheckStorage(_) => "STORAGE CHECK",
             SqlStatementKind::CreateTable(_) => "CREATE TABLE",
             SqlStatementKind::CreateView(_) => "CREATE VIEW",
+            SqlStatementKind::DropView(_) => "DROP VIEW",
             SqlStatementKind::AlterTable(_) => "ALTER TABLE",
             SqlStatementKind::DropTable(_) => "DROP TABLE",
             SqlStatementKind::ShowTables(_) => "SHOW TABLES",

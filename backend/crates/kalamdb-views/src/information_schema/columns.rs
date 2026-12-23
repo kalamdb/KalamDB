@@ -153,8 +153,14 @@ fn columns_extension(
             ..constants
         };
     };
-    let normalized = normalize_column_types(&meta.data_type);
-    let (info_udt_name, kdb_data_type) = if meta.logical_modifier.as_deref() == Some("geometry") {
+    let normalized = normalize_column_types(&meta.data_type, meta.logical_modifier.as_deref());
+    let mut constants = constants;
+    let (info_udt_name, kdb_data_type) = if let Some((namespace, name)) =
+        meta.named_type.as_deref().and_then(|id| id.split_once('.'))
+    {
+        constants.udt_schema = Some(namespace.to_owned());
+        (name, meta.named_type.as_deref().unwrap_or(name))
+    } else if meta.logical_modifier.as_deref() == Some("geometry") {
         ("geometry", normalized.kdb_data_type.as_str())
     } else if meta.character_maximum_length.is_some() {
         ("varchar", normalized.kdb_data_type.as_str())
@@ -207,8 +213,11 @@ fn rewrite_stock_column_types(
         let column = column_names.value(row);
         let arrow_type = arrow_data_types.value(row);
         if let Some(meta) = index.column(schema, table, column) {
-            let normalized = normalize_column_types(&meta.data_type);
-            let info_data_type = if meta.logical_modifier.as_deref() == Some("geometry") {
+            let normalized =
+                normalize_column_types(&meta.data_type, meta.logical_modifier.as_deref());
+            let info_data_type = if meta.named_type.is_some() {
+                "USER-DEFINED"
+            } else if meta.logical_modifier.as_deref() == Some("geometry") {
                 "geometry"
             } else if meta.character_maximum_length.is_some() {
                 "character varying"

@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 
 import 'auth.dart';
+import 'bridge_init_io.dart' if (dart.library.js_interop) 'bridge_init_web.dart';
 import 'cell_value.dart';
 import 'file_ref.dart';
 import 'logger.dart';
@@ -112,7 +113,7 @@ class KalamClient {
       return existing;
     }
 
-    final future = RustLib.init().then((_) {
+    final future = initializeBridge().then((_) {
       _isRustRuntimeInitialized = true;
     });
     _rustRuntimeInitInFlight = future;

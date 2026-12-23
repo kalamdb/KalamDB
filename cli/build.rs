@@ -12,40 +12,15 @@ fn main() {
     let version_toml_path = "../version.toml";
     let fallback = read_version_toml(version_toml_path);
 
-    // Capture Git commit hash (short version)
-    let commit_hash = Command::new("git")
-        .args(["rev-parse", "--short", "HEAD"])
-        .output()
-        .ok()
-        .and_then(|output| {
-            if output.status.success() {
-                String::from_utf8(output.stdout).ok()
-            } else {
-                None
-            }
-        })
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| fallback.0.clone());
-
-    // Capture build date/time in ISO 8601 format
-    let build_date = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC").to_string();
-
-    // Capture Git branch name
-    let branch = Command::new("git")
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .output()
-        .ok()
-        .and_then(|output| {
-            if output.status.success() {
-                String::from_utf8(output.stdout).ok()
-            } else {
-                None
-            }
-        })
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| fallback.1.clone());
+    let commit_hash = git_stdout(&["rev-parse", "--short", "HEAD"]).unwrap_or(fallback.0);
+    let branch = git_stdout(&["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or(fallback.1);
+    let build_date = git_stdout(&[
+        "log",
+        "-1",
+        "--format=%cd",
+        "--date=format-local:%Y-%m-%d %H:%M:%S UTC",
+    ])
+    .unwrap_or(fallback.2);
 
     // Set environment variables for use in the binary
     println!("cargo:rustc-env=GIT_COMMIT_HASH={}", commit_hash);
@@ -54,10 +29,28 @@ fn main() {
 
     // Re-run build script if .git/HEAD changes (new commits) or version.toml changes
     println!("cargo:rerun-if-changed=../.git/HEAD");
-    println!("cargo:rerun-if-changed=../.git/refs/heads/");
+    if let Ok(head) = fs::read_to_string("../.git/HEAD") {
+        if let Some(refname) = head.trim().strip_prefix("ref: ") {
+            println!("cargo:rerun-if-changed=../.git/{refname}");
+        }
+    }
     println!("cargo:rerun-if-changed=../version.toml");
     println!("cargo:rerun-if-changed=../versions.json");
     println!("cargo:rerun-if-changed=templates/");
+}
+
+fn git_stdout(args: &[&str]) -> Option<String> {
+    let output = Command::new("git").args(args).env("TZ", "UTC").output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(output.stdout).ok()?;
+    let text = text.trim();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text.to_string())
+    }
 }
 
 fn generate_embedded_templates(manifest_dir: &str, out_dir: &str) {

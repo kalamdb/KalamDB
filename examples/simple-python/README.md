@@ -1,6 +1,6 @@
 # simple-python
 
-The smallest KalamDB Python project: one table declared in `schema.sql`, typed
+The smallest KalamDB Python project: one table declared in `kalam/schema.sql`, typed
 bindings generated from it, and a script that inserts and reads rows.
 
 ## How the pieces fit
@@ -11,31 +11,34 @@ generated/kalam.py     kalam schema gen       row class, typed columns, table
 main.py                you write this         uses the generated bindings
 ```
 
-`generated/kalam.py` is committed so you can read it without running anything.
-Regenerate it whenever `schema.sql` changes:
-
-```bash
-kalam schema gen --languages python
-```
-
-The generated file contains no DDL. Creating and altering tables is the job of
-`schema.sql` plus `kalam db migrate`, so the client can never disagree with the
-server about what a table looks like.
-
 ## Run it
 
-```bash
-pip install kalamdb
-kalam dev                     # starts the server and applies schema.sql
-```
-
-`kalam dev` holds the terminal and shuts the server down when it stops, so leave
-it running and use a second terminal:
+Use a fresh local database, Python 3.12, Rust and the Kalam CLI. From the root of the KalamDB checkout, build the beta Python SDK in a virtual environment. The commands below use a macOS or Linux shell.
 
 ```bash
-export KALAMDB_PASSWORD=...   # whatever `kalam dev` printed
-python main.py
+python3.12 -m venv examples/simple-python/.venv
+source examples/simple-python/.venv/bin/activate
+python -m pip install maturin
+maturin develop --manifest-path link/sdks/python/Cargo.toml
+cd examples/simple-python
+kalam dev --agent
 ```
+
+Wait for `schema=synced` and leave that terminal open. The CLI creates the schema and generates `generated/kalam.py`. In a second terminal at the repository root, run
+
+```bash
+cd examples/simple-python
+source .venv/bin/activate
+# Create this ordinary account once, only on an isolated local server.
+kalam -c "CREATE USER 'notes_demo' WITH PASSWORD 'NotesDemo2026!' ROLE user"
+KALAMDB_PASSWORD='NotesDemo2026!' python main.py
+```
+
+On later runs, skip `CREATE USER`. The demo password is public. Keep the server local. The script defaults to `notes_demo` at `http://localhost:2900`. Set `KALAMDB_USER` and `KALAMDB_URL` to override those defaults.
+
+Expect a line like `2026-12-17  published  schema.sql is the source of truth`. The script deletes its own note after printing it. Stop the server with Ctrl+C in the first terminal.
+
+To regenerate bindings without starting the server, run `kalam schema gen --languages python`. Apply schema changes separately with `kalam dev`.
 
 ## What you get from the generated code
 

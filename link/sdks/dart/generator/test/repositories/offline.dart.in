@@ -1,0 +1,196 @@
+import 'package:repository_probe/db/tables/kalam_feeds.dart';
+import 'dart:io';
+import 'dart:convert';
+
+import 'package:drift/drift.dart' show Value, innerJoin;
+import 'package:drift/native.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:kalam_sync/kalam_sync.dart';
+import 'package:repository_probe/db/database.dart';
+import 'package:repository_probe/db/news_actions.dart';
+import 'package:repository_probe/db/tables/catalog.repository.dart';
+import 'package:repository_probe/db/tables/drafts.repository.dart';
+import 'package:repository_probe/db/tables/news.repository.dart';
+import 'package:repository_probe/db/tables/properties.repository.dart';
+import 'package:repository_probe/generated/kalam.dart';
+
+class Offline implements KalamSyncTransport {
+  @override
+  Stream<KalamTransportConnection> get connectionStates => const Stream.empty();
+  @override
+  Future<void> dispose() async {}
+  @override
+  dynamic noSuchMethod(Invocation i) => super.noSuchMethod(i);
+}
+
+class Recorder implements KalamClient {
+  final queries = <String>[];
+  final parameters = <List<dynamic>?>[];
+  @override
+  Future<QueryResponse> query(
+    String sql, {
+    List<dynamic>? params,
+    String? namespace,
+  }) async {
+    queries.add(sql);
+    parameters.add(params);
+    return const QueryResponse(success: true, results: []);
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation i) => super.noSuchMethod(i);
+}
+
+class CheckedStock extends LocalCatalogRepository {
+  CheckedStock(super.db, super.session);
+  @override
+  bool canWrite(Catalog? before, Catalog? after) => (after?.stock ?? -1) >= 0;
+}
+
+class Api implements NewsApi {
+  final calls = <String>[];
+  bool reject = false;
+  @override
+  Future<void> send(String operation, String key, NewsRef ref) async {
+    if (reject) throw const KalamPermanentActionException('declined');
+    calls.add('$operation:$key:${ref.id}');
+  }
+}
+
+void main() {
+ test('Generated startup and triggered feeds separate scope, epoch and parameters',(){
+  final feed=KalamFeeds.news.consumer(check:(){},receive:(news,_,__)async{expect(news.title,'Hello');});
+  expect(feed.params,isNull);
+  expect(feed.id,'demo.news');
+  KalamEventConsumer scoped(String id,String revision)=>KalamFeeds.catalog.forScope(id,epoch:revision,check:(){},receive:(item,_,__)async{expect(item.stock,1);});
+  final a=scoped("room'1",'a');
+  expect(a.sql,endsWith(r'WHERE "id" = $1'));
+  expect(a.params,["room'1"]);
+  expect(a.id,isNot(scoped("room'1",'b').id));
+  expect(a.id,isNot(scoped("room'2",'a').id));
+  expect(()=>scoped('','a'),throwsArgumentError);
+  expect(()=>scoped('s',' '),throwsArgumentError);
+ });
+
+  test('a repository binds all commands once, excluding local actions', () async {
+    final db = AppDatabase(NativeDatabase.memory());
+    addTearDown(db.close);
+    late KalamActionRunner runner;
+    final repo = NewsInbox(db, outbox: () => runner);
+    final api = Api();
+    final definitions = repo.actionDefinitions(api, check: () {});
+    expect(definitions.map((d)=>d.key), ['news.copy','NewsInbox.report']);
+    runner = KalamActionRunner(accountKey:'a',store:KalamSyncStore(db),
+        registry:KalamActionRegistry.of(definitions));
+    addTearDown(runner.dispose);
+    final ref=NewsRef(id:'first',posted:DateTime.utc(2026));
+    await repo.insertRemote(News(id:ref.id,posted:ref.posted,title:'NEWS'),const VersionId(11));
+    await repo.hide(ref);
+    expect((await repo.getById(ref.id))!.searchText,'hidden');
+    expect(await runner.watchPending().first,isEmpty);
+    await repo.copy(ref,actionId:'op1');
+    await repo.copy(ref,actionId:'op1');
+    await repo.report(ref,actionId:'op2');
+    expect((await repo.getById(ref.id))!.searchText,'copied');
+    expect(api.calls,isEmpty);
+    expect(await runner.flush(),2);
+    expect(api.calls,['copy:op1:first','report:op2:first']);
+    api.reject=true;
+    await repo.copy(ref,actionId:'op3');
+    await runner.flush();
+    expect((await repo.getById(ref.id))!.searchText,'news');
+    expect((await runner.watchFailed().first).single.id,'op3');
+    await runner.discard('op3');
+    api.reject=false;
+    await repo.report(ref,actionId:'op4');
+    await repo.insertRemote(News(id:ref.id,posted:DateTime.utc(2027),title:'NEW'),const VersionId(12));
+    await runner.flush();
+    expect(api.calls,hasLength(2));
+  });
+
+  test('device-only data survives restart without an outbox entry', () async {
+    final tmp = Directory.systemTemp.createTempSync();
+    addTearDown(() => tmp.deleteSync(recursive: true));
+    AppDatabase open() =>
+        AppDatabase(NativeDatabase(File('${tmp.path}/test.db')));
+    final first = open();
+    await LocalDraftsRepository(first)
+        .put(const Drafts(id: 'key', body: 'device'));
+    await first.close();
+    final db = open();
+    addTearDown(db.close);
+    final drafts = LocalDraftsRepository(db);
+    expect((await drafts.watchById('key').first)?.body, 'device');
+    expect(await drafts.delete('key'), 1);
+    expect(await drafts.getById('key'), isNull);
+    expect(await db.customSelect('SELECT * FROM kalam_actions').get(), isEmpty);
+  });
+
+  test('DML uses bound values, rejects disallowed rows and reconciles a remote patch', () async {
+    final db = AppDatabase(NativeDatabase.memory());
+    final client = Recorder();
+    final session = Kalam.fromComponents(
+      identity: const KalamAccountIdentity(
+        serverUrl: 'local',
+        subject: 'alice',
+      ),
+      database: db,
+      transport: Offline(),
+      dmlClient: client,
+    );
+    addTearDown(session.dispose);
+    final catalog = CheckedStock(db, session);
+    await catalog.insertRemote(
+      const Catalog(id: 'p', stock: 7, label: 'pen'),
+      const VersionId(1),
+    );
+    await expectLater(
+      catalog.update('p', stock: const Value(-1)),
+      throwsStateError,
+    );
+    expect(await session.outbox.watchPending().first, isEmpty);
+    expect((await catalog.getById('p'))!.stock, 7);
+    await expectLater(
+      catalog.update('p', stock: const Value(7)),
+      throwsArgumentError,
+    );
+    final action = await catalog.update('p', stock: const Value(6));
+    expect(jsonDecode(action.payloadJson)['values'], {'stock': 6});
+    expect((await catalog.getById('p'))!.stock, 6);
+    expect(client.queries, isEmpty);
+    expect(await session.outbox.flush(), 1);
+    expect(client.queries.single, startsWith('UPDATE'));
+    expect(client.parameters.single, [6, 'p']);
+    await catalog.consumer().apply!(
+      const KalamRemoteChange(
+        kind: KalamChangeKind.update,
+        seq: VersionId(2),
+        row: {'id': 'p', 'stock': 8},
+      ),
+    );
+    expect((await catalog.getById('p'))!.label, 'pen');
+    expect((await catalog.getById('p'))!.stock, 8);
+    final props = LocalPropertiesRepository(db, session);
+    await props.upsert(const Properties(id: 'language', value: 'ar'));
+    await props.update('language', value: const Value('en'));
+    await props.delete('language');
+    expect(await session.outbox.flush(), 3);
+    expect(client.queries[1], contains('ON CONFLICT'));
+    expect(client.queries.last, startsWith('DELETE'));
+    expect(await props.getById('language'), isNull);
+    final feed = LocalNewsRepository(db);
+    await feed.insertRemote(
+      News(id: 'p', posted: DateTime.utc(2026), title: 'NEWS'),
+      const VersionId(3),
+    );
+    expect((await feed.getById('p'))!.searchText, 'news');
+    final joined = await feed.query().join([
+      innerJoin(catalog.table, catalog.table.id.equalsExp(feed.table.id)),
+    ]).getSingle();
+    expect(joined.readTable(catalog.table).stock, 8);
+    expect(joined.readTable(feed.table).title, 'NEWS');
+    expect(await feed.changedSince(const VersionId(3)), isEmpty);
+    expect((await feed.timeline().list()).single.id, 'p');
+    expect(await session.outbox.watchPending().first, isEmpty);
+  });
+}

@@ -1,13 +1,14 @@
-//! Shared-table RLS orchestration: policy binding, membership loading, and scan authorization.
+//! Table RLS orchestration: policy binding, membership loading, and scan authorization.
 
 use std::{
     collections::{HashMap, HashSet},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc,
+        Arc, RwLock,
     },
 };
 
+use dashmap::DashMap;
 use datafusion::{
     error::{DataFusionError, Result as DataFusionResult},
     logical_expr::{col, lit, Expr},
@@ -15,61 +16,248 @@ use datafusion::{
 };
 use kalamdb_commons::{
     ids::{SharedTableRowId, VersionId},
+    models::row_level_security::MembershipLowerBound,
     models::{rows::Row, schemas::ColumnDefinition, UserId},
-    AuthorizationRelation, PolicyCommand, PolicyProgram, Role, TableId,
+    AuthorizationRelation, PolicyCommand, PredicateOperator, Role, TableId, TableType,
 };
 use kalamdb_rls::{
     extract_authorization_constraint, AuthorizationCache, AuthorizationCacheMetrics,
-    AuthorizationDependencyGuard, AuthorizationMutationGuard, AuthorizationPolicyGuard,
-    AuthorizationSet, BoundAuthorization, BoundLiveAuthorization, BoundTablePolicies,
+    AuthorizationDependencyGuard, AuthorizationKeys, AuthorizationMutationGuard,
+    AuthorizationPolicyGuard, AuthorizationSet, BoundAuthorization, BoundLiveAuthorization,
+    BoundPolicy, BoundTablePolicies, ClockScopedCache, EpochCounter, EpochTarget, MembershipEpoch,
+    PrincipalEpochView, StripedEpochTable,
 };
+use tokio::sync::OnceCell;
 
 use super::live_memberships::LiveMemberships;
-use crate::versioned::engine::{SharedScanContext, SharedTableProvider};
-
-fn snapshot_as_u64(snapshot: Option<VersionId>) -> Option<u64> {
-    snapshot.map(|v| v.as_u64())
-}
-
 use crate::{
     error::KalamDbError,
     rls::TablePoliciesEpoch,
     shared_tables::SharedTableRow,
     utils::base::{self, BaseTableProvider, TableProviderCore},
+    versioned::engine::{
+        scan::ScanWithVersionResolutionParams, SharedScanContext, SharedTableProvider,
+    },
 };
 
-#[derive(Clone)]
-pub(crate) struct SharedTableAuthorization {
-    cache: Arc<AuthorizationCache>,
-    live: Arc<LiveMemberships>,
-    data_generation: Arc<AtomicU64>,
-    active_mutations: Arc<AtomicU64>,
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct RelationScopeKey {
+    principal_column: String,
+    inputs: Vec<String>,
 }
 
-impl SharedTableAuthorization {
+/// Relation-level key shared across protected tables & policies that read the
+/// same shape from a relation table (e.g. `shared_messages` and
+/// `shared_conversations_preview` reading `shared_conversation_users`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SharedKeysScope {
+    principal_column: u64,
+    relation_keys: Vec<u64>,
+    bound_relation_column: Option<u64>,
+    static_predicates: Vec<(u64, bool, String)>,
+    principal_id: UserId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SharedKeysCacheKey {
+    scope: SharedKeysScope,
+    relation_generation: u64,
+    snapshot_commit_seq: Option<u64>,
+}
+
+type SharedKeysCache =
+    ClockScopedCache<SharedKeysScope, SharedKeysCacheKey, Arc<AuthorizationKeys>>;
+type InFlightLoadCell = Arc<OnceCell<Result<Arc<AuthorizationKeys>, String>>>;
+
+/// Writers increment the current counter while holding the registry read lock.
+/// When a new dependency is registered, only earlier writers need to drain.
+/// Keep that barrier visible to every binder, even after a timeout or cancellation.
+#[derive(Default)]
+struct ScopeRegistry {
+    entries: Vec<(RelationScopeKey, Arc<StripedEpochTable>)>,
+    active: Arc<AtomicU64>,
+    draining: Vec<(usize, Arc<AtomicU64>)>,
+}
+
+impl ScopeRegistry {
+    fn ready(&self, key: &RelationScopeKey) -> Option<Arc<StripedEpochTable>> {
+        let index = self.entries.iter().position(|(existing, _)| existing == key)?;
+        if self
+            .draining
+            .iter()
+            .any(|(first, counter)| index >= *first && counter.load(Ordering::Acquire) != 0)
+        {
+            return None;
+        }
+        Some(Arc::clone(&self.entries[index].1))
+    }
+
+    fn register(&mut self, key: &RelationScopeKey) {
+        self.draining.retain(|(_, counter)| counter.load(Ordering::Acquire) != 0);
+        if self.entries.iter().any(|(existing, _)| existing == key) {
+            return;
+        }
+        if self.active.load(Ordering::Acquire) != 0 {
+            self.draining.push((self.entries.len(), std::mem::take(&mut self.active)));
+        }
+        self.entries.push((key.clone(), Arc::default()));
+    }
+}
+
+/// Declared before the caller's cell handle so the last waiter releases its
+/// reference before checking the map. This also runs on future cancellation.
+struct LoadCleanup<'a> {
+    loads: &'a DashMap<SharedKeysCacheKey, InFlightLoadCell>,
+    key: &'a SharedKeysCacheKey,
+}
+
+impl Drop for LoadCleanup<'_> {
+    fn drop(&mut self) {
+        // New waiters acquire their handle under the same shard lock.
+        self.loads.remove_if(self.key, |_, cell| Arc::strong_count(cell) == 1);
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct TableAuthorization {
+    cache: Arc<AuthorizationCache>,
+    shared_keys: Arc<SharedKeysCache>,
+    in_flight_loads: Arc<DashMap<SharedKeysCacheKey, InFlightLoadCell>>,
+    live: Arc<LiveMemberships>,
+    table_global: Arc<EpochCounter>,
+    scopes: Arc<RwLock<ScopeRegistry>>,
+}
+
+impl TableAuthorization {
     pub fn new() -> Self {
         Self {
-            live: Arc::default(),
             cache: Arc::new(AuthorizationCache::default()),
-            data_generation: Arc::new(AtomicU64::new(0)),
-            active_mutations: Arc::new(AtomicU64::new(0)),
+            shared_keys: Arc::new(SharedKeysCache::default()),
+            in_flight_loads: Arc::new(DashMap::new()),
+            live: Arc::default(),
+            table_global: Arc::new(EpochCounter::new()),
+            scopes: Arc::default(),
         }
     }
 
     pub fn authorization_generation(&self) -> u64 {
-        self.data_generation.load(Ordering::Acquire)
+        self.table_global.generation()
     }
 
     pub fn has_active_authorization_mutations(&self) -> bool {
-        self.active_mutations.load(Ordering::Acquire) != 0
+        self.table_global.has_active_mutations()
+    }
+
+    async fn ensure_scope(
+        &self,
+        key: RelationScopeKey,
+    ) -> Result<Arc<StripedEpochTable>, KalamDbError> {
+        if let Some(table) = self.peek_scope(&key) {
+            return Ok(table);
+        }
+        self.scopes
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .register(&key);
+        wait_until_idle(|| self.peek_scope(&key).is_none()).await?;
+        // The registry only grows. New writers cannot enter a retired counter.
+        self.peek_scope(&key).ok_or_else(|| {
+            KalamDbError::InvalidOperation("RLS scope unavailable after registration".into())
+        })
+    }
+
+    fn peek_scope(&self, key: &RelationScopeKey) -> Option<Arc<StripedEpochTable>> {
+        self.scopes.read().unwrap_or_else(std::sync::PoisonError::into_inner).ready(key)
+    }
+
+    fn begin_scoped_images<'a, T: 'a>(
+        &self,
+        images: impl IntoIterator<Item = (&'a T, Option<&'a T>)>,
+        value: impl Fn(&'a T, &str) -> Option<&'a ScalarValue>,
+    ) -> AuthorizationMutationGuard {
+        let registry = self.scopes.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let scopes = &registry.entries;
+        if scopes.is_empty() {
+            return AuthorizationMutationGuard::begin_one(
+                Arc::clone(&registry.active),
+                Some(EpochTarget::TableGlobal(Arc::clone(&self.table_global))),
+            );
+        }
+        let images: Vec<(&'a T, Option<&'a T>)> = images.into_iter().collect();
+        let mut targets = Vec::with_capacity(scopes.len());
+        for (scope_key, table) in scopes.iter() {
+            if images.is_empty() {
+                targets.push(EpochTarget::ScopeGlobal(Arc::clone(table)));
+                continue;
+            }
+            let mut bump_global = false;
+            let mut stripes = Vec::new();
+            for &(row, other) in &images {
+                if other.is_some_and(|other| {
+                    std::iter::once(&scope_key.principal_column).chain(&scope_key.inputs).all(
+                        |col_name| {
+                            matches!(
+                                (value(row, col_name), value(other, col_name)),
+                                (Some(a), Some(b)) if a == b
+                            )
+                        },
+                    )
+                }) {
+                    continue;
+                }
+                match value(row, &scope_key.principal_column) {
+                    Some(
+                        ScalarValue::Utf8(Some(id))
+                        | ScalarValue::LargeUtf8(Some(id))
+                        | ScalarValue::Utf8View(Some(id)),
+                    ) => {
+                        stripes.push(StripedEpochTable::stripe_index(id.as_str()));
+                    },
+                    _ => {
+                        bump_global = true;
+                        break;
+                    },
+                }
+            }
+            if bump_global {
+                targets.push(EpochTarget::ScopeGlobal(Arc::clone(table)));
+            } else {
+                stripes.sort_unstable();
+                stripes.dedup();
+                for stripe in stripes {
+                    targets.push(EpochTarget::ScopeStripe(Arc::clone(table), stripe));
+                }
+            }
+        }
+        // Increment counters while holding `scopes.read()` so one-time scope
+        // registration observes every pre-existing mutation.
+        AuthorizationMutationGuard::begin_many(Arc::clone(&registry.active), targets)
     }
 
     pub fn begin_mutation<'a>(
         &self,
         rows: impl IntoIterator<Item = &'a Row>,
     ) -> AuthorizationMutationGuard {
-        let guard = self.begin_commit();
+        let rows: Vec<&'a Row> = rows.into_iter().collect();
+        let guard = self
+            .begin_scoped_images(rows.iter().copied().map(|row| (row, None)), |row, col| {
+                row.values.get(col)
+            });
         self.live.invalidate(rows);
+        guard
+    }
+
+    pub(crate) fn begin_update<'a>(
+        &self,
+        pairs: impl IntoIterator<Item = (&'a Row, &'a Row)>,
+    ) -> AuthorizationMutationGuard {
+        let pairs: Vec<(&'a Row, &'a Row)> = pairs.into_iter().collect();
+        let images = pairs
+            .iter()
+            .copied()
+            .flat_map(|(before, after)| [(before, Some(after)), (after, Some(before))]);
+        let guard = self.begin_scoped_images(images, |row, col| row.values.get(col));
+        self.live.invalidate_updates(pairs);
         guard
     }
 
@@ -78,15 +266,18 @@ impl SharedTableAuthorization {
         rows: &[Vec<ScalarValue>],
         ordinal: impl Fn(&str) -> Option<usize>,
     ) -> AuthorizationMutationGuard {
-        let guard = self.begin_commit();
+        let guard = self.begin_scoped_images(rows.iter().map(|row| (row, None)), |row, column| {
+            row.get(ordinal(column)?)
+        });
         self.live.invalidate_by(rows, |row, column| row.get(ordinal(column)?));
         guard
     }
 
     pub(crate) fn begin_commit(&self) -> AuthorizationMutationGuard {
-        AuthorizationMutationGuard::begin(
-            Arc::clone(&self.data_generation),
-            Arc::clone(&self.active_mutations),
+        let registry = self.scopes.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        AuthorizationMutationGuard::begin_one(
+            Arc::clone(&registry.active),
+            Some(EpochTarget::TableGlobal(Arc::clone(&self.table_global))),
         )
     }
 
@@ -106,8 +297,18 @@ impl SharedTableAuthorization {
             return Ok(BoundTablePolicies::admin_bypass(user_id.clone()));
         }
 
+        // SHARED is always protected. For partitioned tables the first
+        // policy adds default-deny inside the existing owner boundary.
+        let unconfigured = || match core.table_type() {
+            TableType::User | TableType::Stream => {
+                BoundTablePolicies::admin_bypass(user_id.clone())
+            },
+            TableType::Shared | TableType::System => {
+                BoundTablePolicies::default_deny(user_id.clone())
+            },
+        };
         let Some(provider) = core.services.table_policies.as_ref() else {
-            return Ok(BoundTablePolicies::default_deny(user_id.clone()));
+            return Ok(unconfigured());
         };
 
         let compiled = provider
@@ -121,7 +322,7 @@ impl SharedTableAuthorization {
             })?;
 
         if compiled.policies.is_empty() {
-            return Ok(BoundTablePolicies::default_deny(user_id.clone()));
+            return Ok(unconfigured());
         }
 
         Ok(if check {
@@ -138,7 +339,7 @@ impl SharedTableAuthorization {
 
     pub async fn bind_authorization(
         &self,
-        host: &SharedTableProvider,
+        host: &TableProviderCore,
         policies: &BoundTablePolicies,
         snapshot_commit_seq: Option<VersionId>,
     ) -> Result<BoundAuthorization, KalamDbError> {
@@ -147,90 +348,59 @@ impl SharedTableAuthorization {
 
     async fn bind_scoped(
         &self,
-        host: &SharedTableProvider,
+        host: &TableProviderCore,
         policies: &BoundTablePolicies,
         snapshot_commit_seq: Option<VersionId>,
         live: bool,
     ) -> Result<BoundAuthorization, KalamDbError> {
         let mut leases = Vec::new();
         let mut sets = HashMap::new();
-        let mut dependencies = HashMap::new();
+        let mut dependencies: HashMap<(TableId, RelationScopeKey), AuthorizationDependencyGuard> =
+            HashMap::new();
         for policy in policies.policies() {
-            let PolicyProgram::AuthorizationRelation(relation) = &policy.program else {
+            let Some(relation) = policy.program.relation() else {
                 continue;
             };
             let relation_provider = resolve_relation_provider(host, &relation.relation_table)?;
-            let dependency =
-                dependencies.entry(relation.relation_table.clone()).or_insert_with(|| {
-                    AuthorizationDependencyGuard::capture(
-                        relation.relation_table.clone(),
-                        Arc::new(relation_provider.clone()),
-                    )
-                });
-            // Subscribe before reading the set. The global dependency below rejects
-            // any write racing registration or the snapshot, including cache hits.
+            let bound = policy.program.lower_bound();
+            let (scope_key, principal_epoch) =
+                prepare_policy_epoch(&relation_provider, relation, bound, policies.principal())
+                    .await?;
+
+            let dep_key = (relation.relation_table.clone(), scope_key.clone());
+            let dependency = dependencies.entry(dep_key).or_insert_with(|| {
+                AuthorizationDependencyGuard::capture(
+                    relation.relation_table.clone(),
+                    Arc::clone(&principal_epoch) as Arc<dyn MembershipEpoch>,
+                )
+            });
+
+            // Subscribe before reading the set so concurrent writes fail closed.
             if live {
-                let column = relation_provider
-                    .core
-                    .table_def()
-                    .columns
-                    .iter()
-                    .find(|c| c.column_id == relation.principal_column)
-                    .ok_or_else(|| {
-                        KalamDbError::InvalidOperation("Missing membership principal".into())
-                    })?;
                 leases.push(AuthorizationDependencyGuard::capture(
                     relation.relation_table.clone(),
-                    relation_provider
-                        .authorization
-                        .live
-                        .watch(&column.column_name, policies.principal()),
+                    relation_provider.authorization.live.watch(
+                        &scope_key.principal_column,
+                        scope_key.inputs.clone(),
+                        policies.principal(),
+                    ),
                 ));
             }
-            let relation_generation = dependency.expected_generation();
-            if !dependency.is_current() {
-                return Err(KalamDbError::InvalidOperation(format!(
-                    "RLS relation {} is changing; authorization fails closed",
-                    relation.relation_table
-                )));
-            }
-            let cache_key = policies.authorization_cache_key(
-                policy,
-                policies.principal(),
-                &relation.relation_table,
-                relation_generation,
-                snapshot_as_u64(snapshot_commit_seq),
-            );
-            if let Some(set) = self.cache.get(&cache_key) {
-                if relation_provider.authorization.authorization_generation() == relation_generation
-                    && !relation_provider.authorization.has_active_authorization_mutations()
-                {
-                    sets.insert(policy.policy_id.clone(), set);
-                    continue;
-                }
-            }
-
-            let set = Arc::new(
-                self.load_membership_authorization_set(
+            if let Some(set) = self
+                .load_policy_set(
                     &relation_provider,
-                    relation_provider.core.table_def(),
+                    policies,
+                    policy,
                     relation,
-                    policies.principal(),
+                    bound,
+                    dependency,
                     snapshot_commit_seq,
+                    false,
                 )
-                .await?,
-            );
-            if relation_provider.authorization.authorization_generation() != relation_generation
-                || relation_provider.authorization.has_active_authorization_mutations()
+                .await?
             {
-                return Err(KalamDbError::InvalidOperation(format!(
-                    "RLS relation {} changed while authorization was built; authorization fails \
-                     closed",
-                    relation.relation_table
-                )));
+                sets.insert(policy.policy_id.clone(), set);
             }
-            self.cache.insert(cache_key, Arc::clone(&set));
-            sets.insert(policy.policy_id.clone(), set);
         }
         let dependencies = dependencies.into_values().collect::<Vec<_>>();
         if dependencies.iter().any(|dependency| !dependency.is_current()) {
@@ -239,98 +409,151 @@ impl SharedTableAuthorization {
             ));
         }
         Ok(BoundAuthorization::new(
-            Arc::clone(host.core.table_def()),
+            Arc::clone(host.table_def()),
             policies.clone(),
             sets,
             if live { leases } else { dependencies },
         ))
     }
 
-    async fn load_membership_authorization_set(
+    #[allow(clippy::too_many_arguments)]
+    async fn load_policy_set(
         &self,
         relation_provider: &SharedTableProvider,
-        relation_table: &kalamdb_commons::schemas::TableDefinition,
+        policies: &BoundTablePolicies,
+        policy: &BoundPolicy,
         relation: &AuthorizationRelation,
-        principal: &UserId,
+        bound: Option<MembershipLowerBound>,
+        dependency: &AuthorizationDependencyGuard,
         snapshot_commit_seq: Option<VersionId>,
-    ) -> Result<AuthorizationSet, KalamDbError> {
-        let principal_filter =
-            indexed_principal_filter(relation_provider, relation_table, relation, principal);
-
-        let mut required_column_ids = relation.relation_keys.clone();
-        required_column_ids.push(relation.principal_column);
-        required_column_ids
-            .extend(relation.static_predicates.iter().map(|predicate| predicate.column_id));
-        required_column_ids.sort_unstable();
-        required_column_ids.dedup();
-        let mut cold_columns = required_column_ids
-            .into_iter()
-            .filter_map(|column_id| {
-                relation_table
-                    .columns
-                    .iter()
-                    .find(|column| column.column_id == column_id)
-                    .map(|column| column.column_name.clone())
-            })
-            .collect::<Vec<_>>();
-        let primary_key = relation_provider.primary_key_field_name().to_string();
-        if !cold_columns.iter().any(|column| column == &primary_key) {
-            cold_columns.push(primary_key);
+        skip_unindexed_miss: bool,
+    ) -> Result<Option<Arc<AuthorizationSet>>, KalamDbError> {
+        let relation_generation = dependency.expected_generation();
+        if !dependency.is_current() {
+            return Err(KalamDbError::InvalidOperation(format!(
+                "RLS relation {} is changing; authorization fails closed",
+                relation.relation_table
+            )));
         }
-        let relation_rows = relation_provider
-            .scan_with_version_resolution_to_kvs_async(
-                base::system_user_id(),
-                principal_filter.as_ref(),
-                None,
-                None,
-                false,
-                Some(&cold_columns),
+        let cache_key = policies.authorization_cache_key(
+            policy,
+            policies.principal(),
+            &relation.relation_table,
+            relation_generation,
+            snapshot_commit_seq.map(VersionId::as_u64),
+        );
+        if let Some(set) = self.cache.get(&cache_key) {
+            if dependency.is_current() {
+                return Ok(Some(set));
+            }
+        }
+        if skip_unindexed_miss {
+            let relation_table = relation_provider.core.table_def();
+            let is_indexed = relation_provider.core.primary_key_column_id()
+                == relation.principal_column
+                || principal_is_scalar_indexed(relation_table, relation.principal_column);
+            if !is_indexed {
+                return Ok(None);
+            }
+        }
+        let shared_keys = relation_provider
+            .authorization
+            .load_or_get_shared_keys(
+                relation_provider,
+                relation,
+                bound,
+                policies.principal(),
+                relation_generation,
                 snapshot_commit_seq,
             )
             .await?;
-        if principal_filter.is_some() {
-            // Prefix scan can return stale versions after the principal column
-            // changes. Resolve the distinct keys in one batch before binding.
-            let pk_name = relation_provider.primary_key_field_name();
-            let mut seen = HashSet::new();
-            let mut pk_values = Vec::new();
-            for (_, row) in &relation_rows {
-                let Some(pk) = row.fields.get(pk_name) else {
-                    continue;
-                };
-                if !seen.insert(pk.clone()) {
-                    continue;
-                }
-                let Ok(text) = kalamdb_commons::conversions::scalar_to_pk_string(pk) else {
-                    continue;
-                };
-                pk_values.push(text);
-            }
-            let targets = relation_provider.load_mutation_targets(None, &pk_values).await?;
-            let mut winners = Vec::new();
-            for target in targets {
-                if let Some((_, winner)) = crate::versioned::optional_live_row(target) {
-                    winners.push(winner.fields);
-                }
-            }
-            return Ok(AuthorizationSet::from_relation_rows(
-                relation.clone(),
-                relation_table,
-                principal,
-                winners.iter(),
-            ));
+        if !dependency.is_current() {
+            return Err(KalamDbError::InvalidOperation(format!(
+                "RLS relation {} changed while authorization was built; authorization fails closed",
+                relation.relation_table
+            )));
         }
-        Ok(AuthorizationSet::from_relation_rows(
-            relation.clone(),
-            relation_table,
-            principal,
-            relation_rows.iter().map(|(_, row)| &row.fields),
-        ))
+        let set =
+            Arc::new(AuthorizationSet::from_shared_keys(relation.clone(), bound, shared_keys));
+        self.cache.insert(cache_key, Arc::clone(&set));
+        Ok(Some(set))
+    }
+
+    async fn load_or_get_shared_keys(
+        &self,
+        relation_provider: &SharedTableProvider,
+        relation: &AuthorizationRelation,
+        bound: Option<MembershipLowerBound>,
+        principal: &UserId,
+        relation_generation: u64,
+        snapshot_commit_seq: Option<VersionId>,
+    ) -> Result<Arc<AuthorizationKeys>, KalamDbError> {
+        let scope = SharedKeysScope {
+            principal_column: relation.principal_column,
+            relation_keys: relation.relation_keys.clone(),
+            bound_relation_column: bound.map(|b| b.relation_column),
+            static_predicates: relation
+                .static_predicates
+                .iter()
+                .map(|p| {
+                    (
+                        p.column_id,
+                        matches!(p.operator, PredicateOperator::Eq),
+                        format!("{:?}", p.value),
+                    )
+                })
+                .collect(),
+            principal_id: principal.clone(),
+        };
+        let shared_key = SharedKeysCacheKey {
+            scope: scope.clone(),
+            relation_generation,
+            snapshot_commit_seq: snapshot_commit_seq.map(VersionId::as_u64),
+        };
+        if let Some(keys) = self.shared_keys.get(&shared_key) {
+            return Ok(keys);
+        }
+
+        // Singleflight: coalesce concurrent misses for the same principal & relation shape.
+        let _cleanup = LoadCleanup {
+            loads: &self.in_flight_loads,
+            key: &shared_key,
+        };
+        let cell = Arc::clone(
+            self.in_flight_loads
+                .entry(shared_key.clone())
+                .or_insert_with(|| Arc::new(OnceCell::new()))
+                .value(),
+        );
+        cell.get_or_init(|| async {
+            // Another load may have completed between the first cache check
+            // and joining this flight. Only the initializer publishes keys.
+            if let Some(keys) = self.shared_keys.get(&shared_key) {
+                return Ok(keys);
+            }
+            let set = load_membership_authorization_set(
+                relation_provider,
+                relation_provider.core.table_def(),
+                relation,
+                bound,
+                principal,
+                snapshot_commit_seq,
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+            let keys = set.shared_keys();
+            self.shared_keys
+                .insert(scope, shared_key.clone(), Arc::clone(&keys), keys.key_count());
+            Ok(keys)
+        })
+        .await
+        .clone()
+        .map_err(KalamDbError::InvalidOperation)
     }
 
     pub async fn ensure_rows_authorized(
         &self,
-        host: &SharedTableProvider,
+        host: &TableProviderCore,
         policies: &BoundTablePolicies,
         rows: &[Row],
         snapshot_commit_seq: Option<VersionId>,
@@ -349,14 +572,14 @@ impl SharedTableAuthorization {
             Err(DataFusionError::Plan(format!(
                 "row-level security {} policy denied row on {}",
                 operation,
-                host.core.table_id()
+                host.table_id()
             )))
         }
     }
 
     pub async fn check_rows_authorized(
         &self,
-        host: &SharedTableProvider,
+        host: &TableProviderCore,
         user_id: &UserId,
         role: Role,
         command: PolicyCommand,
@@ -364,7 +587,7 @@ impl SharedTableAuthorization {
         rows: &[Row],
         snapshot_commit_seq: Option<VersionId>,
     ) -> Result<(), KalamDbError> {
-        let policies = self.bind_policies(host.core.as_ref(), user_id, role, command, check)?;
+        let policies = self.bind_policies(host, user_id, role, command, check)?;
         self.ensure_rows_authorized(
             host,
             &policies,
@@ -378,25 +601,23 @@ impl SharedTableAuthorization {
 
     pub async fn bind_live_authorization(
         &self,
-        host: &SharedTableProvider,
+        host: &TableProviderCore,
         user_id: &UserId,
         role: Role,
     ) -> Result<BoundLiveAuthorization, KalamDbError> {
         let policy_guard = host
-            .core
             .services
             .table_policies
             .as_ref()
             .map(|provider| {
                 AuthorizationPolicyGuard::capture(
-                    host.core.table_id().clone(),
+                    host.table_id().clone(),
                     Arc::new(TablePoliciesEpoch(Arc::clone(provider))),
                 )
             })
             .transpose()
             .map_err(KalamDbError::InvalidOperation)?;
-        let policies =
-            self.bind_policies(host.core.as_ref(), user_id, role, PolicyCommand::Select, false)?;
+        let policies = self.bind_policies(host, user_id, role, PolicyCommand::Select, false)?;
         let authorization = self.bind_scoped(host, &policies, None, true).await?;
         if policy_guard.as_ref().is_some_and(|guard| !guard.is_current()) {
             return Err(KalamDbError::InvalidOperation(
@@ -406,24 +627,9 @@ impl SharedTableAuthorization {
         Ok(BoundLiveAuthorization::new(authorization, policy_guard))
     }
 
-    pub fn authorization_cold_columns(
-        &self,
-        host: &SharedTableProvider,
-        scan_context: &SharedScanContext,
-        cold_columns: Option<&[String]>,
-    ) -> Option<Vec<String>> {
-        let mut columns = cold_columns?.to_vec();
-        push_missing_column_names(
-            &mut columns,
-            &host.core.table_def().columns,
-            &scan_context.policies.required_column_ids(),
-        );
-        Some(columns)
-    }
-
     pub fn authorization_plan_details(
         &self,
-        host: &SharedTableProvider,
+        host: &TableProviderCore,
         scan_context: &SharedScanContext,
         filter: Option<&Expr>,
     ) -> Option<String> {
@@ -444,18 +650,30 @@ impl SharedTableAuthorization {
                 .protected_keys
                 .first()
                 .and_then(|column_id| {
-                    host.core
-                        .table_def()
-                        .columns
-                        .iter()
-                        .find(|column| column.column_id == *column_id)
+                    host.table_def().columns.iter().find(|column| column.column_id == *column_id)
                 })
                 .and_then(|column| extract_authorization_constraint(filter, &column.column_name));
             let cache_hit = resolve_relation_provider(host, &relation.relation_table)
                 .ok()
                 .is_some_and(|relation_provider| {
-                    let generation = relation_provider.authorization.authorization_generation();
-                    !relation_provider.authorization.has_active_authorization_mutations()
+                    let Ok(scope_key) = relation_scope_key(
+                        relation_provider.core.table_def(),
+                        relation,
+                        policy.program.lower_bound(),
+                    ) else {
+                        return false;
+                    };
+                    let Some(scope_table) = relation_provider.authorization.peek_scope(&scope_key)
+                    else {
+                        return false;
+                    };
+                    let epoch = PrincipalEpochView::new(
+                        Arc::clone(&relation_provider.authorization.table_global),
+                        scope_table,
+                        scan_context.policies.principal().as_str(),
+                    );
+                    let generation = epoch.authorization_generation();
+                    !epoch.has_active_authorization_mutations()
                         && self
                             .cache
                             .peek(&scan_context.policies.authorization_cache_key(
@@ -463,7 +681,7 @@ impl SharedTableAuthorization {
                                 scan_context.policies.principal(),
                                 &relation.relation_table,
                                 generation,
-                                snapshot_as_u64(scan_context.snapshot_commit_seq),
+                                scan_context.snapshot_commit_seq.map(VersionId::as_u64),
                             ))
                             .is_some()
                 });
@@ -478,6 +696,20 @@ impl SharedTableAuthorization {
                 &scan_context.policies,
             ));
         }
+        if let Some(protected_col_id) = scan_context.policies.common_membership_protected_key() {
+            let strategy = host
+                .table_def()
+                .columns
+                .iter()
+                .find(|column| column.column_id == protected_col_id)
+                .and_then(|column| extract_authorization_constraint(filter, &column.column_name))
+                .map(|constraint| format!("{:?}", constraint.strategy))
+                .unwrap_or_else(|| "CachedAuthorizationSet".to_string());
+            return Some(append_policy_explain(
+                &format!("RlsAuthorization strategy={strategy}"),
+                &scan_context.policies,
+            ));
+        }
         Some(append_policy_explain(
             "RlsAuthorization strategy=RowLocal",
             &scan_context.policies,
@@ -486,7 +718,7 @@ impl SharedTableAuthorization {
 
     pub async fn pre_authorize_scan(
         &self,
-        host: &SharedTableProvider,
+        host: &TableProviderCore,
         scan_context: &SharedScanContext,
         filter: Option<&Expr>,
     ) -> Result<bool, KalamDbError> {
@@ -496,81 +728,98 @@ impl SharedTableAuthorization {
         if scan_context.policies.is_default_deny() {
             return Ok(false);
         }
-        let Some((policy, relation)) = scan_context.policies.single_membership_policy() else {
-            return Ok(true);
-        };
-        let [protected_column_id] = relation.protected_keys.as_slice() else {
+        let Some(protected_column_id) = scan_context.policies.common_membership_protected_key()
+        else {
             return Ok(true);
         };
         let Some(protected_column) = host
-            .core
             .table_def()
             .columns
             .iter()
-            .find(|column| column.column_id == *protected_column_id)
+            .find(|column| column.column_id == protected_column_id)
         else {
             return Ok(false);
         };
-        let Some(constraint) =
-            extract_authorization_constraint(filter, &protected_column.column_name)
-        else {
-            return Ok(true);
-        };
+        let constraint = extract_authorization_constraint(filter, &protected_column.column_name);
 
-        let relation_provider = match resolve_relation_provider(host, &relation.relation_table) {
-            Ok(provider) => provider,
-            Err(_) => return Ok(false),
-        };
-        let relation_generation = relation_provider.authorization.authorization_generation();
-        if relation_provider.authorization.has_active_authorization_mutations() {
-            return Ok(false);
-        }
-        let cache_key = scan_context.policies.authorization_cache_key(
-            policy,
-            scan_context.policies.principal(),
-            &relation.relation_table,
-            relation_generation,
-            snapshot_as_u64(scan_context.snapshot_commit_seq),
-        );
-        let Some(set) = self.cache.get(&cache_key) else {
-            if relation_provider.core.primary_key_column_id() != relation.principal_column {
+        let mut any_match = false;
+        let mut any_non_empty = false;
+        for policy in scan_context.policies.policies() {
+            let Some(relation) = policy.program.relation() else {
                 return Ok(true);
-            }
-            let set = Arc::new(
-                self.load_membership_authorization_set(
-                    &relation_provider,
-                    relation_provider.core.table_def(),
-                    relation,
-                    scan_context.policies.principal(),
-                    scan_context.snapshot_commit_seq,
-                )
-                .await?,
+            };
+            let relation_provider = resolve_relation_provider(host, &relation.relation_table)?;
+            let bound = policy.program.lower_bound();
+            let (_, principal_epoch) = prepare_policy_epoch(
+                &relation_provider,
+                relation,
+                bound,
+                scan_context.policies.principal(),
+            )
+            .await?;
+            let dependency = AuthorizationDependencyGuard::capture(
+                relation.relation_table.clone(),
+                principal_epoch as Arc<dyn MembershipEpoch>,
             );
-            if relation_provider.authorization.authorization_generation() != relation_generation
-                || relation_provider.authorization.has_active_authorization_mutations()
-            {
-                return Ok(false);
+            let Some(set) = self
+                .load_policy_set(
+                    &relation_provider,
+                    &scan_context.policies,
+                    policy,
+                    relation,
+                    bound,
+                    &dependency,
+                    scan_context.snapshot_commit_seq,
+                    true,
+                )
+                .await?
+            else {
+                return Ok(true);
+            };
+            any_non_empty |= !set.is_empty();
+            if let Some(ref constraint) = constraint {
+                any_match |= constraint
+                    .values
+                    .iter()
+                    .any(|value| set.contains_key(std::slice::from_ref(value)));
             }
-            self.cache.insert(cache_key, Arc::clone(&set));
-            return Ok(constraint
-                .values
-                .iter()
-                .any(|value| set.contains_key(std::slice::from_ref(value))));
-        };
-        if relation_provider.authorization.authorization_generation() != relation_generation
-            || relation_provider.authorization.has_active_authorization_mutations()
-        {
-            return Ok(false);
         }
-        Ok(constraint
-            .values
-            .iter()
-            .any(|value| set.contains_key(std::slice::from_ref(value))))
+        Ok(if constraint.is_some() {
+            any_match
+        } else {
+            any_non_empty
+        })
+    }
+
+    /// Derive an optional leakproof lower-bound filter (`sequence >= floor`)
+    /// from bounded membership policies for Parquet/index pruning.
+    pub async fn rls_pushdown_filter(
+        &self,
+        host: &TableProviderCore,
+        scan_context: &SharedScanContext,
+        filter: Option<&Expr>,
+    ) -> Result<Option<Expr>, KalamDbError> {
+        if scan_context.policies.bypasses_rls()
+            || scan_context.policies.is_default_deny()
+            || !scan_context
+                .policies
+                .policies()
+                .iter()
+                .all(|policy| policy.program.lower_bound().is_some())
+        {
+            return Ok(None);
+        }
+        let authorization = self
+            .bind_authorization(host, &scan_context.policies, scan_context.snapshot_commit_seq)
+            .await?;
+        Ok(authorization
+            .membership_lower_bound_pushdown(filter)
+            .map(|(column_name, floor)| col(column_name.as_ref()).gt_eq(lit(floor))))
     }
 
     pub async fn authorize_resolved_rows(
         &self,
-        host: &SharedTableProvider,
+        host: &TableProviderCore,
         scan_context: &SharedScanContext,
         rows: Vec<(SharedTableRowId, SharedTableRow)>,
     ) -> Result<Vec<(SharedTableRowId, SharedTableRow)>, KalamDbError> {
@@ -591,6 +840,180 @@ impl SharedTableAuthorization {
     }
 }
 
+async fn wait_until_idle(busy: impl Fn() -> bool) -> Result<(), KalamDbError> {
+    for millis in [1, 2, 4, 8, 16, 32] {
+        if !busy() {
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(millis)).await;
+    }
+    if busy() {
+        return Err(KalamDbError::InvalidOperation(
+            "RLS dependency still changing; authorization fails closed".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn prepare_policy_epoch(
+    relation_provider: &SharedTableProvider,
+    relation: &AuthorizationRelation,
+    bound: Option<MembershipLowerBound>,
+    principal: &UserId,
+) -> Result<(RelationScopeKey, Arc<PrincipalEpochView>), KalamDbError> {
+    let scope_key = relation_scope_key(relation_provider.core.table_def(), relation, bound)?;
+    let scope_table = relation_provider.authorization.ensure_scope(scope_key.clone()).await?;
+    let epoch = Arc::new(PrincipalEpochView::new(
+        Arc::clone(&relation_provider.authorization.table_global),
+        scope_table,
+        principal.as_str(),
+    ));
+    wait_until_idle(|| epoch.has_active_authorization_mutations()).await?;
+    Ok((scope_key, epoch))
+}
+
+async fn load_membership_authorization_set(
+    relation_provider: &SharedTableProvider,
+    relation_table: &kalamdb_commons::schemas::TableDefinition,
+    relation: &AuthorizationRelation,
+    bound: Option<MembershipLowerBound>,
+    principal: &UserId,
+    snapshot_commit_seq: Option<VersionId>,
+) -> Result<AuthorizationSet, KalamDbError> {
+    // A mutable secondary key can move between versions. A current PK read
+    // cannot repair a historical scan, so resolve that snapshot without pruning.
+    let principal_is_pk = relation_table
+        .columns
+        .iter()
+        .any(|column| column.column_id == relation.principal_column && column.is_primary_key);
+    let principal_filter = if snapshot_commit_seq.is_some() && !principal_is_pk {
+        None
+    } else {
+        indexed_principal_filter(relation_provider, relation_table, relation, principal)
+    };
+
+    let mut required_column_ids = relation.relation_keys.clone();
+    required_column_ids.push(relation.principal_column);
+    required_column_ids.extend(bound.map(|limit| limit.relation_column));
+    required_column_ids
+        .extend(relation.static_predicates.iter().map(|predicate| predicate.column_id));
+
+    // Resolve current membership versions and tombstones even on a projected Parquet scan.
+    let mut cold_columns =
+        base::compute_metadata_only_cold_columns(relation_provider.primary_key_field_name());
+    push_missing_column_names(&mut cold_columns, &relation_table.columns, &required_column_ids);
+    let storage_ordinals = relation_storage_ordinals(relation_provider, &cold_columns);
+
+    let relation_rows = relation_provider
+        .scan_with_version_resolution_to_kvs_result_async(ScanWithVersionResolutionParams {
+            actor: None,
+            filter: principal_filter.as_ref(),
+            since_seq: None,
+            limit: None,
+            keep_deleted: false,
+            cold_columns: Some(&cold_columns),
+            snapshot_commit_seq,
+            include_diagnostics: false,
+            storage_ordinals,
+        })
+        .await?
+        .rows;
+
+    // A composite PK component cannot move within a physical identity.
+    // Its projected MVCC winners are final, including cold rows and tombstones.
+    if principal_filter.is_some() && !principal_is_pk {
+        // Secondary prefix scan can return stale cold versions after the
+        // principal column changes and flushes to a newer Parquet segment.
+        let pk_name = relation_provider.primary_key_field_name();
+        let mut seen = HashSet::new();
+        let mut pk_values = Vec::new();
+        for (_, row) in &relation_rows {
+            let Some(pk) = row.fields.get(pk_name) else {
+                continue;
+            };
+            if seen.insert(pk.clone()) {
+                if let Ok(text) = kalamdb_commons::conversions::scalar_to_pk_string(pk) {
+                    pk_values.push(text);
+                }
+            }
+        }
+        let targets = relation_provider.load_mutation_targets(None, &pk_values).await?;
+        let winners: Vec<Row> = targets
+            .into_iter()
+            .filter_map(crate::versioned::optional_live_row)
+            .map(|(_, winner)| winner.fields)
+            .collect();
+        return Ok(AuthorizationSet::from_memberships(
+            relation.clone(),
+            bound,
+            relation_table,
+            principal,
+            winners.iter(),
+        ));
+    }
+    Ok(AuthorizationSet::from_memberships(
+        relation.clone(),
+        bound,
+        relation_table,
+        principal,
+        relation_rows.iter().map(|(_, row)| &row.fields),
+    ))
+}
+
+fn relation_storage_ordinals(
+    relation_provider: &SharedTableProvider,
+    column_names: &[String],
+) -> Option<Vec<usize>> {
+    let storage = relation_provider.core.storage_schema();
+    if storage.fields.is_empty() {
+        return None;
+    }
+    let mut ordinals = Vec::with_capacity(column_names.len());
+    for name in column_names {
+        if let Some(idx) = storage.fields.iter().position(|f| f.name == *name) {
+            if !ordinals.contains(&idx) {
+                ordinals.push(idx);
+            }
+        }
+    }
+    let covers_all = storage
+        .fields
+        .iter()
+        .enumerate()
+        .all(|(i, f)| f.dropped || ordinals.contains(&i));
+    (!covers_all).then_some(ordinals)
+}
+
+fn relation_scope_key(
+    relation_table: &kalamdb_commons::schemas::TableDefinition,
+    relation: &AuthorizationRelation,
+    bound: Option<MembershipLowerBound>,
+) -> Result<RelationScopeKey, KalamDbError> {
+    let name_of = |id: u64, msg: &str| {
+        relation_table
+            .columns
+            .iter()
+            .find(|c| c.column_id == id)
+            .map(|c| c.column_name.clone())
+            .ok_or_else(|| KalamDbError::InvalidOperation(msg.into()))
+    };
+    let principal_column = name_of(relation.principal_column, "Missing membership principal")?;
+    let mut inputs = relation
+        .relation_keys
+        .iter()
+        .copied()
+        .chain(bound.map(|b| b.relation_column))
+        .chain(relation.static_predicates.iter().map(|p| p.column_id))
+        .map(|id| name_of(id, "Missing membership dependency"))
+        .collect::<Result<Vec<_>, _>>()?;
+    inputs.sort();
+    inputs.dedup();
+    Ok(RelationScopeKey {
+        principal_column,
+        inputs,
+    })
+}
+
 /// Append policy column names that are not already in `names`.
 pub(crate) fn push_missing_column_names(
     names: &mut Vec<String>,
@@ -608,19 +1031,18 @@ pub(crate) fn push_missing_column_names(
 }
 
 pub(crate) fn resolve_relation_provider(
-    host: &SharedTableProvider,
+    host: &TableProviderCore,
     relation_table: &TableId,
 ) -> Result<SharedTableProvider, KalamDbError> {
-    let provider = host
-        .core
-        .services
-        .schema_registry
-        .get_table_provider(relation_table)
-        .ok_or_else(|| {
-            KalamDbError::InvalidOperation(format!(
-                "RLS relation provider {relation_table} is unavailable"
-            ))
-        })?;
+    let provider =
+        host.services
+            .schema_registry
+            .get_table_provider(relation_table)
+            .ok_or_else(|| {
+                KalamDbError::InvalidOperation(format!(
+                    "RLS relation provider {relation_table} is unavailable"
+                ))
+            })?;
     crate::as_shared_table(provider.as_ref()).cloned().ok_or_else(|| {
         KalamDbError::InvalidOperation(format!(
             "RLS relation {relation_table} must be a shared table"
@@ -635,18 +1057,27 @@ fn append_policy_explain(details: &str, policies: &BoundTablePolicies) -> String
     }
 }
 
+fn principal_is_scalar_indexed(
+    relation_table: &kalamdb_commons::schemas::TableDefinition,
+    principal_column: u64,
+) -> bool {
+    relation_table.scalar_indexes.iter().any(|index| {
+        index
+            .columns
+            .first()
+            .is_some_and(|column_id| column_id.as_u64() == principal_column)
+    })
+}
+
 fn indexed_principal_filter(
     relation_provider: &SharedTableProvider,
     relation_table: &kalamdb_commons::schemas::TableDefinition,
     relation: &AuthorizationRelation,
     principal: &UserId,
 ) -> Option<Expr> {
-    let indexed = relation_table.scalar_indexes.iter().any(|index| {
-        index
-            .columns
-            .first()
-            .is_some_and(|column_id| column_id.as_u64() == relation.principal_column)
-    });
+    let indexed = principal_is_scalar_indexed(relation_table, relation.principal_column)
+        || (relation_provider.core.primary_key_column_id() == relation.principal_column
+            && !relation_table.has_composite_key());
     if !indexed {
         return None;
     }
@@ -664,4 +1095,75 @@ fn indexed_principal_filter(
         kalamdb_commons::conversions::parse_string_as_scalar(principal.as_str(), &data_type)
             .ok()?;
     Some(col(column.column_name.as_str()).eq(lit(scalar)))
+}
+
+#[cfg(test)]
+mod registration_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn waits_for_short_commit_and_fails_closed_on_busy_relation() {
+        let auth = TableAuthorization::new();
+        let previous = auth.authorization_generation();
+        let mutation = auth.begin_commit();
+        let (ready, ()) =
+            tokio::join!(wait_until_idle(|| auth.has_active_authorization_mutations()), async {
+                tokio::task::yield_now().await;
+                drop(mutation);
+            });
+        ready.unwrap();
+        assert_ne!(previous, auth.authorization_generation());
+
+        let _pending = auth.begin_commit();
+        assert!(wait_until_idle(|| auth.has_active_authorization_mutations()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn unrelated_principal_and_non_rls_updates_do_not_bump_alice_epoch() {
+        let auth = TableAuthorization::new();
+        let scope = auth
+            .ensure_scope(RelationScopeKey {
+                principal_column: "user_id".into(),
+                inputs: vec!["conversation_id".into(), "eligible_from_sequence".into()],
+            })
+            .await
+            .unwrap();
+        let alice =
+            PrincipalEpochView::new(Arc::clone(&auth.table_global), Arc::clone(&scope), "alice");
+        let bob =
+            PrincipalEpochView::new(Arc::clone(&auth.table_global), Arc::clone(&scope), "bob");
+        let (alice_gen, bob_gen) =
+            (alice.authorization_generation(), bob.authorization_generation());
+        let seat = |user: &str, floor: i64, read: i64| {
+            Row::from_vec(vec![
+                ("user_id".into(), ScalarValue::from(user)),
+                ("conversation_id".into(), ScalarValue::from("conv-1")),
+                ("eligible_from_sequence".into(), ScalarValue::Int64(Some(floor))),
+                ("last_read_sequence".into(), ScalarValue::Int64(Some(read))),
+            ])
+        };
+
+        {
+            let _guard = auth.begin_mutation([&seat("bob", 10, 1)]);
+            assert!(bob.has_active_authorization_mutations());
+            assert!(!alice.has_active_authorization_mutations());
+        }
+        assert_eq!(alice.authorization_generation(), alice_gen);
+        assert_ne!(bob.authorization_generation(), bob_gen);
+
+        let before = seat("alice", 10, 1);
+        let read_only = seat("alice", 10, 50);
+        {
+            let _guard = auth.begin_update([(&before, &read_only)]);
+            assert!(!alice.has_active_authorization_mutations());
+        }
+        assert_eq!(alice.authorization_generation(), alice_gen);
+
+        let floor_changed = seat("alice", 25, 50);
+        {
+            let _guard = auth.begin_update([(&read_only, &floor_changed)]);
+            assert!(alice.has_active_authorization_mutations());
+        }
+        assert_ne!(alice.authorization_generation(), alice_gen);
+    }
 }

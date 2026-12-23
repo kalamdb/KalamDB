@@ -406,6 +406,7 @@ pub enum UserModification {
     SetEmail(String),
     SetStorageMode(StorageMode),
     SetStorageId(Option<StorageId>),
+    SetOidc(String),
 }
 
 impl UserModification {
@@ -413,6 +414,7 @@ impl UserModification {
     /// Masks passwords to prevent credential leakage in audit logs.
     pub fn display_for_audit(&self) -> String {
         match self {
+            UserModification::SetOidc(_) => "SetOidc([REDACTED])".to_string(),
             UserModification::SetPassword(_) => "SetPassword([REDACTED])".to_string(),
             UserModification::SetRole(role) => format!("SetRole({:?})", role),
             UserModification::SetEmail(email) => format!("SetEmail({})", email),
@@ -480,7 +482,16 @@ impl AlterUserStatement {
 
         // Modification type: PASSWORD, ROLE, EMAIL, STORAGE_MODE, or STORAGE_ID
         let mod_token = iter.next().unwrap_or(&Token::EOF);
-        let modification = if is_keyword(mod_token, "PASSWORD") {
+        let modification = if is_keyword(mod_token, "OIDC") {
+            let payload =
+                extract_identifier(iter.next().unwrap_or(&Token::EOF)).ok_or_else(|| {
+                    UserCommandError {
+                        message: "Expected quoted OIDC binding set".to_string(),
+                        hint: None,
+                    }
+                })?;
+            UserModification::SetOidc(payload)
+        } else if is_keyword(mod_token, "PASSWORD") {
             let pwd = extract_identifier(iter.next().unwrap_or(&Token::EOF)).ok_or_else(|| {
                 UserCommandError {
                     message: "Expected password value after SET PASSWORD".to_string(),

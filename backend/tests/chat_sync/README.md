@@ -9,12 +9,17 @@ tests=backend/tests/chat_sync
 node "$tests/check.mjs" "$server"
 node "$tests/check.mjs" "$server" --large-list
 node "$tests/check.mjs" "$server" --eviction
+node "$tests/progress.mjs" "$server" --progress
 cargo build --locked -p kalam-link-dart
 node "$tests/check.mjs" "$server" link/sdks/dart/sync target/debug/libkalam_link_dart.dylib
 bash "$tests/matrix.sh" "$server" "$(mktemp -d)/runs"
 ```
 
 For comparisons, save the baseline binary before rebuilding. Use the same matrix script for each binary in sequence with separate new output directories. The script preserves failed trials, continues to the next case and returns a failing exit code if any trial failed.
+
+## Membership progress
+
+The progress fixture configures `[security.sync_only]` with `masky = ["shared_conversation_users"]`. Ordinary subscribers must use storage SYNC for this table. The test checks two concurrent sessions, peer and outsider visibility, duplicate progress, withdrawal of read status, historical SUBSCRIBE rejection and real removal followed by a new grant. A valid prior SYNC token must return current membership without historical row images. Use the same configuration on every serving node before issuing user sessions.
 
 ## Contracts
 

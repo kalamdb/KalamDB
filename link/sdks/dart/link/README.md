@@ -1,142 +1,189 @@
-# kalam_link — Realtime SQL database client for Flutter
+# kalam_link · Typed queries, live rows and SQL functions for Flutter
 
-The official [KalamDB](https://kalamdb.org) **Flutter database SDK**. Execute SQL queries over HTTP, subscribe to live database rows over WebSocket, and sign in with JWT or OIDC authentication. Generate typed table queries and procedure clients from your schema.
+Start with a SQL table and function. Generate Dart once and use the same types for a one-time read, a realtime subscription and a server call.
 
-**Need an offline-first Flutter app?** Choose [`kalam_sync`](https://pub.dev/packages/kalam_sync) instead. It includes `kalam_link` and adds a local SQLite/Drift database cache, reactive offline reads, optimistic writes, and a durable action outbox.
+```dart
+final items = KalamTables.items.bind(client);
+final toBuy = items.query().filter(ItemsColumns.purchased.eq(false));
 
-| Your use case | Package |
+final List<Items> now = await toBuy.get();
+final Stream<List<Items>> changes = toBuy.live();
+final remaining = await KalamFunctions(client).shop.countItems(
+  const CountItemsRequest(isPurchased: false),
+);
+```
+
+[Commented example](https://pub.dev/packages/kalam_link/example) · [Flutter setup](https://kalamdb.org/docs/dart-sdk/setup) · [Server quick start](https://kalamdb.org/docs/server/getting-started)
+
+| Start here if you need | Package |
 | --- | --- |
-| Connected SQL queries, auth and live subscriptions | **`kalam_link`** |
-| Offline-first storage, realtime synchronization and queued writes | **[`kalam_sync`](https://pub.dev/packages/kalam_sync)** |
+| An authenticated connection, SQL or live queries | **kalam_link** |
+| Generated table bindings, offline reads and queued writes | [kalam_sync](https://pub.dev/packages/kalam_sync) includes Link |
+| A custom operation that survives a restart | [kalam_sync_generator](https://pub.dev/packages/kalam_sync_generator) |
 
-**Platforms:** the current package declares Android and iOS support. Other platforms should not be assumed supported without checking published native artifacts. A running KalamDB server is required for remote operations.
+## Development workflow
 
-**Post-quantum TLS:** hybrid X25519MLKEM768 depends on the TLS stack in the packaged native client (rustls with the aws-lc-rs provider), not on Dart application code. Prefer a KalamDB server and reverse proxy that offer the hybrid group; see `docs/security/tls-and-secrets.md`.
+### 1. Choose your setup
 
-→ **[Docs](https://kalamdb.org/docs/dart-sdk)** · [Setup](https://kalamdb.org/docs/dart-sdk/setup) · [Kalam Sync](https://kalamdb.org/docs/dart-sdk/sync) · [GitHub](https://github.com/kalamdb/KalamDB)
+**Only need SQL?** Run `flutter pub add kalam_link`, import `package:kalam_link/kalam_link.dart` and follow [connection setup](#connect-to-kalamdb) and [parameterized SQL](#run-sql-directly).
 
-## Key features
-
-- SQL queries with bound parameters.
-- Realtime subscriptions and live row events over WebSocket.
-- JWT and OIDC authentication.
-- Generated typed table and procedure clients.
-- Self-hosted KalamDB server support.
-
-[Documentation](https://kalamdb.org/docs/dart-sdk/setup) · [Source](https://github.com/kalamdb/KalamDB/tree/main/link/sdks/dart/link) · [Report an issue](https://github.com/kalamdb/KalamDB/issues)
-
-## Install
+**Want the generated API above?** Use the [Kalam CLI](https://kalamdb.org/docs/cli/init) and Flutter for Android or iOS. The generated Dart file imports `kalam_sync` for its table specs, even when you only call the server. Binding a spec to `client` uses Link directly without opening SQLite.
 
 ```bash
-flutter pub add kalam_link
+mkdir shop && cd shop
+kalam init --yes --name shop --languages dart --template simple-live
+flutter pub add kalam_sync:^0.9.2+2
 ```
 
-Point the client at a running KalamDB. Server install and first-user setup are in the [server quick start](https://kalamdb.org/docs/server/getting-started) and [`kalam init`](https://kalamdb.org/docs/cli/init).
+For an existing Kalam project, keep your `kalam.toml`. These examples assume the `shop` namespace.
 
-## Get started
+### 2. Define the table and function together
+
+Put this in `schema.sql`. In the starter, append it to keep the sample Users screen working, or replace that screen with the [shopping-list widget](https://kalamdb.org/docs/dart-sdk/sync#shopping-list-screen).
+
+```sql
+CREATE TABLE items (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  purchased BOOLEAN NOT NULL
+) WITH (TYPE='USER');
+
+CREATE FUNCTION shop.count_items(is_purchased BOOLEAN)
+RETURNS BIGINT
+LANGUAGE SQL
+AS $$ SELECT COUNT(*) FROM shop.items WHERE purchased = is_purchased $$;
+```
+
+### 3. Generate the API and apply the schema
+
+```bash
+kalam schema gen --languages dart
+kalam dev
+```
+
+The first command reads your SQL and writes `lib/generated/kalam.dart`. The second starts the development environment and watches for edits. Review the migration and approve it when prompted. The server needs the matching function before you can invoke it.
+
+| From SQL | In the generated file |
+| --- | --- |
+| `items` | `Items` with `String id`, `String name` and `bool purchased` |
+| `id TEXT PRIMARY KEY` | `KalamTables.items` with row codec and key metadata |
+| `purchased BOOLEAN NOT NULL` | `ItemsColumns.purchased` of type `KalamColumn<bool>` |
+| `shop.count_items(is_purchased BOOLEAN)` | `CountItemsRequest(isPurchased: ...)` and `api.shop.countItems(...)` |
+
+The CLI generates a request class and a result type. This excerpt omits the JSON codec.
 
 ```dart
-import 'package:flutter/widgets.dart';
-import 'package:kalam_link/kalam_link.dart';
-
-Future<void> main() async {
-  WidgetsFlutterBinding.ensureInitialized();
-  await KalamClient.init();
-  runApp(const MyApp());
+final class CountItemsRequest {
+  const CountItemsRequest({this.isPurchased});
+  final bool? isPurchased;
 }
+
+typedef CountItemsResult = int?;
+// ShopFunctions exposes Future<CountItemsResult> countItems(CountItemsRequest input).
 ```
 
-`KalamClient.init(timeout: ...)` retries after a failed or timed-out load. `KalamClient.isSupportedPlatform` is true on Android and iOS.
+Need to send a command offline? The same CLI generates `kalamSchema.open`, `db.queue` and editable `db.local` handlers for application routines. [Save a message and its API request together](https://pub.dev/packages/kalam_sync#send-a-message-offline). Use direct calls for results you need immediately.
 
-Remote table reads use the same `query` and `live` calls. Bind a `KalamRemoteTable`, then `query().where(...).limit(...).get()`. `live()` sends the filter only. TypeScript table access stays on Drizzle.
+After changing SQL, regenerate and check affected call sites with `flutter analyze`. In CI, `kalam schema gen --languages dart --check` detects stale generated code without rewriting it.
 
-Connect after the first frame — not before `runApp()`:
+## Connect to KalamDB
 
-```dart
-final client = await KalamClient.connect(
-  url: 'http://localhost:2900',
-  authProvider: () async => Auth.basic('root', 'kalamdb123'),
-);
-
-final result = await client.query(
-  r'SELECT id, title FROM app.tasks WHERE done = $1',
-  params: [false],
-);
-
-for (final row in result.rows) {
-  print('${row['id']?.asInt()} ${row['title']?.asString()}');
-}
-
-final tasks = client.liveTable<Map<String, KalamCellValue>>('app.tasks');
-await for (final rows in tasks) {
-  print('rows=${rows.length}');
-  break;
-}
-
-await client.dispose();
-```
-
-Live SQL must stay `SELECT ... FROM ... WHERE ...`. Prefer `live()` / `liveTable()` for UI lists; use `liveEvents()` when you need raw insert/update/delete events.
-
-## Auth
-
-```dart
-authProvider: () async => Auth.jwt(await tokens.freshAccessToken()),
-```
-
-`Auth.basic(user, password)` exchanges credentials for a JWT on connect. Call `refreshAuth()` when the token rotates.
-
-For Keycloak or any KalamDB-configured OIDC issuer, obtain an ID token in the app (for example with `flutter_appauth`), then exchange it for KalamDB tokens:
-
-```dart
-final session = await client.exchangeOidcToken(idToken);
-```
-
-The client then uses the returned KalamDB access token for SQL, files, and live rows. See [Authentication](https://kalamdb.org/docs/dart-sdk/auth) and [Keycloak](https://kalamdb.org/docs/server/integrations/keycloak).
-
-## Procedures
-
-Do not call procedures through a generic string API on `KalamClient`. Run `kalam schema gen --languages dart` and use the generated typed client, which wraps `query('CALL ...')`:
-
-```dart
-final db = KalamFunctions(client);
-final user = await db.chat.createMessage(
-  ChatCreateMessageRequest(userId: 'u1', body: 'hello'),
-);
-```
-
-Edit `schema.sql`, regenerate, and keep using the generated types. REST `POST /v1/functions/...` is a server HTTP path, not a Dart SDK method.
-
-## Local-first Flutter
+For the generated path, add these imports to `lib/main.dart`. Sync re-exports Link.
 
 ```dart
 import 'package:kalam_sync/kalam_sync.dart';
-
-final kalam = await Kalam.open(
-  url: 'http://localhost:2900',
-  subject: signedInUser.id,
-  authProvider: () async => Auth.jwt(await tokens.freshAccessToken()),
-);
-
-runApp(KalamScope(kalam: kalam, child: const App()));
+import 'generated/kalam.dart';
 ```
 
-Docs: [Kalam Sync](https://kalamdb.org/docs/dart-sdk/sync).
+Call `WidgetsFlutterBinding.ensureInitialized()` and `await KalamClient.init()` at startup. Render the app before doing network I/O. Connect after sign-in and reuse the client across screens.
 
-## Examples
+```dart
+Future<KalamClient> connect(String url, Future<String> Function() jwt) {
+  return KalamClient.connect(
+    url: url,
+    authProvider: () async => Auth.jwt(await jwt()),
+  );
+}
+```
 
-Protocol demos (need a running server; defaults `root` / `kalamdb123`):
+If you already opened a default `Kalam` session, get its client with `await db.client`. The session owns that client. For a standalone connection, cancel listeners and `await client.dispose()` on logout.
+
+## Read once or keep listening
+
+```dart
+final toBuy = KalamTables.items.bind(client).query()
+    .filter(ItemsColumns.purchased.eq(false));
+
+// Read a page from the server.
+final firstPage = await toBuy.limit(20).get();
+
+// For a live screen, listen to this stream instead of polling.
+final updates = toBuy.live();
+```
+
+Pass `updates` to a `StreamBuilder<List<Items>>`. Each emission is the current list. Use `client.liveEvents()` for individual insert, update and delete events. A single primary key lets the SDK match updates to rows.
+
+Dart rejects `ItemsColumns.purchased.eq('false')` because the column expects a boolean. Nullable columns support `eq(null)` and `neq(null)`. Dynamic filters can use `.where((c) => c.col('name').eq(value))`.
+
+A live query sends the filter to the server. It sorts and limits the matching rows locally. Narrow the filter to bound memory. For a persistent list and optimistic edits use [`db.table(KalamTables.items).watchLive()`](https://pub.dev/packages/kalam_sync).
+
+## Call your SQL function
+
+```dart
+final api = KalamFunctions(client);
+final int? remaining = await api.shop.countItems(
+  const CountItemsRequest(isPurchased: false),
+);
+```
+
+Two unpurchased rows give `2`. The count stays fixed until the next call. A direct call needs connectivity. [Queue a summary for later](https://pub.dev/packages/kalam_sync_generator/example) if it must survive a restart.
+
+The CLI generates the following method inside `ShopFunctions`. The request codec maps `isPurchased` to `is_purchased`. Link uses the existing authentication to invoke the function.
+
+```dart
+// Generated in lib/generated/kalam.dart. You only write the call above.
+Future<CountItemsResult> countItems(CountItemsRequest input) async {
+  final result = await _client.invokeRoutine(
+    schema: 'shop',
+    name: 'count_items',
+    epoch: kalamContractEpoch,
+    arguments: input.toJson(),
+  );
+  return _asIntOrNull(result);
+}
+```
+
+## Run SQL directly
+
+With Link alone, use bound parameters for values. Check the response before reading the rows.
+
+```dart
+final result = await client.query(
+  r'SELECT id, name FROM shop.items WHERE purchased = $1',
+  params: [false],
+);
+if (!result.success) throw StateError('Could not load items');
+final names = result.rows.map((row) => row['name']?.asString());
+```
+
+## Authentication and platforms
+
+- Supply a fresh JWT from your auth provider. `Auth.basic(user, password)` exchanges credentials for a JWT. Use `refreshAuth()` when credentials rotate.
+- With a configured OIDC issuer, call `await client.exchangeOidcToken(idToken)`. See [Authentication](https://kalamdb.org/docs/dart-sdk/auth) and [Keycloak](https://kalamdb.org/docs/server/integrations/keycloak).
+- On iOS, Flutter can use Swift Package Manager or CocoaPods. Both use the bundled arm64 library for iPhone and Apple Silicon simulators. If Xcode has cached the old package layout after an upgrade, run `flutter clean` and `flutter pub get`.
+- Android and iOS are the supported Flutter plugin platforms. `KalamClient.isSupportedPlatform` reports support. `KalamClient.init(timeout: ...)` can be retried after a failed load.
+- Hybrid X25519MLKEM768 depends on the packaged native TLS provider and the server or reverse proxy.
+
+## More examples
+
+The [protocol demos](https://github.com/kalamdb/KalamDB/tree/main/link/sdks/dart/link/example) create sample tables on a running development server. Set `KALAMDB_URL`, `KALAMDB_USER` and `KALAMDB_PASSWORD` locally before running them.
 
 ```bash
 dart run example/simple-events/main.dart
 dart run example/chat-app/main.dart
 ```
 
-New Flutter apps: `kalam init --languages dart`. See [`example/README.md`](example/README.md).
-
-## License
-
-Apache-2.0. See [LICENSE](LICENSE).
+[Source](https://github.com/kalamdb/KalamDB/tree/main/link/sdks/dart/link) · [Report an issue](https://github.com/kalamdb/KalamDB/issues) · [Apache-2.0 license](https://github.com/kalamdb/KalamDB/blob/main/link/sdks/dart/link/LICENSE)
 
 ## SDK checks and release troubleshooting
 
@@ -152,34 +199,3 @@ or web support from the presence of bridge build artifacts.
 If a just-published version is missing from your local hosted cache, try
 `flutter pub cache add kalam_link --version <published-version>`, then
 `flutter pub get`. Confirm the release exists and your version constraint allows it.
-
-## Generated typed remote queries
-
-After `kalam schema gen --languages dart`, reuse the generated table codecs and
-primary key directly:
-
-```dart
-final inventory = KalamTables.inventory.bind(client);
-final query = inventory.query()
-    .filter(InventoryColumns.sku.eq('sku-1'))
-    .limit(20);
-final rows = await query.get();
-final updates = query.live();
-```
-
-`InventoryColumns.sku` is `KalamColumn<String>`, so passing a number fails Dart
-analysis. Existing `.where((c) => c.col('sku').eq(value))` remains available for
-dynamic queries. `eq(null)` and `neq(null)` produce `IS NULL` and `IS NOT NULL`
-when the column type permits null. Values use bound parameters.
-
-`orderBy` on a remote live query sorts the matching rows locally before applying
-`limit`. The limit controls the displayed rows, not retained memory. Use a narrow
-filter for large datasets. Scalar string ordering is local and does not promise
-server collation equivalence. Use `kalam_sync` for durable local projections and
-offline actions; `bind(client)` uses remote transport and does not add persistence.
-
-Generated Dart table specs require one declared primary key. Keyless tables still
-get row codecs, but no sync spec or guessed key. Composite primary keys are rejected
-by schema compilation to match current server support. Array codecs preserve null
-arrays and encode/decode each supported scalar, enum, composite, and timestamp
-element; null array elements are not represented by the current contract.

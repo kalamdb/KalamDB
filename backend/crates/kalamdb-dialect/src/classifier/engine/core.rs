@@ -365,6 +365,9 @@ impl SqlStatement {
             },
 
             // View operations - DataFusion compatibility (authorization handled in handler)
+            ["DROP", "VIEW", ..] => Self::wrap(sql, || {
+                DropViewStatement::parse(sql, default_namespace).map(SqlStatementKind::DropView)
+            }),
             _ if is_create_view(&word_refs) => {
                 match CreateViewStatement::parse(sql, default_namespace) {
                     Ok(stmt) => Ok(Self::new(sql.to_string(), SqlStatementKind::CreateView(stmt))),
@@ -1157,6 +1160,7 @@ impl SqlStatement {
 
             SqlStatementKind::CreateTable(_)
             | SqlStatementKind::CreateView(_)
+            | SqlStatementKind::DropView(_)
             | SqlStatementKind::CreateType(_)
             | SqlStatementKind::AlterType(_)
             | SqlStatementKind::DropType(_)

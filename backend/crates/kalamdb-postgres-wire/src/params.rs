@@ -43,13 +43,14 @@ where
         // JDBC `setInt` binds INT4 (4 bytes). DataFusion often infers INT8 for
         // integer placeholders, which then fails with "failed to fill whole buffer".
         Type::INT2 | Type::INT4 | Type::INT8 => decode_integer_parameter(portal, index),
-        Type::UUID if portal.parameter_format.is_binary(index) => {
-            let value = portal.parameter::<Vec<u8>>(index, &Type::BYTEA)?;
-            match value {
-                None => Ok(ScalarValue::Null),
-                Some(bytes) => uuid::Uuid::from_slice(&bytes)
-                    .map(|id| ScalarValue::Utf8(Some(id.hyphenated().to_string())))
-                    .map_err(|error| PgWireError::FailedToParseParameter(Box::new(error))),
+        Type::UUID => {
+            let binary = portal.parameter_format.is_binary(index);
+            if binary {
+                let value = portal.parameter::<Vec<u8>>(index, &Type::BYTEA)?;
+                uuid_parameter(value.as_deref(), true)
+            } else {
+                let value = portal.parameter::<String>(index, &Type::TEXT)?;
+                uuid_parameter(value.as_deref().map(str::as_bytes), false)
             }
         },
         Type::NUMERIC if portal.parameter_format.is_binary(index) => {
@@ -107,6 +108,21 @@ where
     }
     let text: Option<String> = portal.parameter(index, &Type::TEXT)?;
     Ok(text_scalar(text))
+}
+
+/// Preserve the declared UUID type even inside row constructors. DataFusion
+/// cannot infer an individual placeholder's type from a composite IN predicate.
+fn uuid_parameter(value: Option<&[u8]>, binary: bool) -> PgWireResult<ScalarValue> {
+    let Some(raw) = value else {
+        return Ok(ScalarValue::FixedSizeBinary(16, None));
+    };
+    let id = if binary {
+        uuid::Uuid::from_slice(raw)
+    } else {
+        uuid::Uuid::try_parse_ascii(raw)
+    }
+    .map_err(|error| PgWireError::FailedToParseParameter(Box::new(error)))?;
+    Ok(ScalarValue::FixedSizeBinary(16, Some(id.into_bytes().to_vec())))
 }
 
 fn text_scalar(value: Option<String>) -> ScalarValue {
@@ -167,7 +183,54 @@ fn numeric_to_text(bytes: &[u8]) -> Result<String, &'static str> {
 
 #[cfg(test)]
 mod tests {
-    use super::numeric_to_text;
+    use super::{numeric_to_text, uuid_parameter, ScalarValue};
+    use arrow::array::{FixedSizeBinaryArray, StringArray};
+    use arrow::record_batch::RecordBatch;
+    use datafusion::prelude::SessionContext;
+
+    #[tokio::test]
+    async fn uuid_bind_in_composite_key_lookup() {
+        let id = uuid::Uuid::from_u128(42);
+        let ctx = SessionContext::new();
+        let batch = RecordBatch::try_from_iter(vec![
+            (
+                "chat",
+                std::sync::Arc::new(StringArray::from(vec!["room"])) as arrow::array::ArrayRef,
+            ),
+            (
+                "msg",
+                std::sync::Arc::new(
+                    FixedSizeBinaryArray::try_from_iter([id.as_bytes()].into_iter()).unwrap(),
+                ),
+            ),
+        ])
+        .unwrap();
+        ctx.register_batch("stars", batch).unwrap();
+        for binary in [true, false] {
+            let text = id.to_string();
+            let bytes: &[u8] = if binary {
+                id.as_bytes()
+            } else {
+                text.as_bytes()
+            };
+            let param = uuid_parameter(Some(bytes), binary).unwrap();
+            let result = ctx
+                .sql("SELECT chat FROM stars WHERE (chat, msg) IN (($1, $2))")
+                .await
+                .unwrap()
+                .with_param_values(vec![ScalarValue::Utf8(Some("room".into())), param])
+                .unwrap()
+                .collect()
+                .await
+                .unwrap();
+            assert_eq!(result.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+            assert_eq!(
+                uuid_parameter(None, binary).unwrap(),
+                ScalarValue::FixedSizeBinary(16, None)
+            );
+            assert!(uuid_parameter(Some(b"bad"), binary).is_err());
+        }
+    }
 
     #[test]
     fn numeric_binary_bind_preserves_scale_weight_and_sign() {

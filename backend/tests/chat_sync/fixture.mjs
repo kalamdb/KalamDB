@@ -20,7 +20,7 @@ portPicker.close();
 const password = 'Local-' + randomBytes(20).toString('hex');
 // Synthetic accounts on a private loopback server share a single source IP.
 const loadSettings =
-  ['--load', '--reconnect', '--storage-sync'].includes(process.argv[3])
+  ['--progress', '--load', '--reconnect', '--storage-sync'].includes(process.argv[3])
     ? `
 [auth.local]
 bcrypt_cost = 4
@@ -45,6 +45,7 @@ enabled = false
 [performance]
 [logging]
 logs_path = "./logs"
+${process.argv[3] === '--progress' ? '[security.sync_only]\nmasky = ["shared_conversation_users"]' : ''}
 [security.server_write_only]
 masky = ["test_user", "test_stream"]
 [security.cors]

@@ -11,11 +11,56 @@ use sqlparser::ast::{
     TableFactor, TableWithJoins,
 };
 
-pub(crate) fn disambiguate_order_by_output_names(statement: &mut Statement) {
+pub(crate) fn disambiguate_output_names(statement: &mut Statement) {
     let Statement::Query(query) = statement else {
         return;
     };
+    if let SetExpr::Select(select) = query.body.as_mut() {
+        disambiguate_scalar_subqueries(select);
+    }
     lift_colliding_order_by(query);
+}
+
+// DataFusion names every scalar subquery "<subquery>", even when they read
+// different tables. A cast to the same type still collides. Preserve the first
+// name and any explicit aliases, giving only later collisions an internal name.
+fn disambiguate_scalar_subqueries(select: &mut Select) {
+    if select.projection.len() < 2 || !select.from.is_empty() {
+        return;
+    }
+    let subquery_type = |item: &SelectItem| match item {
+        SelectItem::UnnamedExpr(Expr::Subquery(_)) => Some(None),
+        SelectItem::UnnamedExpr(Expr::Cast {
+            expr, data_type, ..
+        }) if matches!(expr.as_ref(), Expr::Subquery(_)) => Some(Some(data_type.clone())),
+        _ => None,
+    };
+    let mut seen = Vec::new();
+    for index in 0..select.projection.len() {
+        let Some(kind) = subquery_type(&select.projection[index]) else {
+            continue;
+        };
+        if !seen.contains(&kind) {
+            seen.push(kind);
+            continue;
+        }
+        let mut name = format!("kalam_subquery_{index}");
+        while select
+            .projection
+            .iter()
+            .filter_map(output_ident)
+            .any(|id| id.value.eq_ignore_ascii_case(&name))
+        {
+            name.push('_');
+        }
+        let item = &mut select.projection[index];
+        if let SelectItem::UnnamedExpr(expr) = item {
+            *item = SelectItem::ExprWithAlias {
+                expr: expr.clone(),
+                alias: Ident::new(name),
+            };
+        }
+    }
 }
 
 fn lift_colliding_order_by(query: &mut Query) {

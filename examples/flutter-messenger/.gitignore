@@ -1,0 +1,17 @@
+# KalamDB project state
+.env
+.kalam/
+kalam/cli/logs/
+kalam/cli/dev.session.json
+kalam/server/
+kalam/.schema-baseline.sql
+
+# Dart
+.dart_tool/
+build/
+.flutter-plugins-dependencies
+
+*.iml
+.idea/
+
+/lib/generated/

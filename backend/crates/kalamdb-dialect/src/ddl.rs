@@ -31,6 +31,7 @@ pub mod describe_table;
 pub mod drop_domain;
 pub mod drop_namespace;
 pub mod drop_table;
+pub mod drop_view;
 pub mod export_commands;
 pub mod flush_commands;
 pub mod grant_execute;
@@ -96,6 +97,7 @@ pub use describe_table::DescribeTableStatement;
 pub use drop_domain::{DropDomainStatement, QualifiedDomainName};
 pub use drop_namespace::DropSchemaStatement;
 pub use drop_table::{DropTableStatement, TableKind};
+pub use drop_view::DropViewStatement;
 pub use export_commands::{ExportUserDataStatement, ShowExportStatement};
 pub use flush_commands::{FlushAllTablesStatement, FlushTableStatement};
 pub use grant_execute::{

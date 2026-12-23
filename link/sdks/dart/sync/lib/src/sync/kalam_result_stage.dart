@@ -85,6 +85,8 @@ final class KalamResultStage {
           );
         }
         await project(page.rows);
+        if (replace) await consumer.onReplaced?.call();
+        if (applied > 0) await consumer.onBatch?.call(context);
       },
     );
     await discard();

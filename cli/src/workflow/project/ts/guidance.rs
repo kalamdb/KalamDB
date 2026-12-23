@@ -31,7 +31,7 @@ pub fn init_missing_package_managers(installed: &[PackageManager]) -> String {
          fix:\n{}\n\nAfter installing one, verify it works:\nnpm --version\npnpm --version",
         bullet_list(&[
             "Install Node.js from https://nodejs.org (includes npm)",
-            "Or install pnpm: https://pnpm.io/installation",
+            "Or install pnpm >= 12.10.0: https://pnpm.io/installation (CVE-2026-145650)",
             "Or install bun: https://bun.sh",
             "Open a new terminal so PATH updates are picked up",
             "Rerun: kalam init --yes --languages typescript",

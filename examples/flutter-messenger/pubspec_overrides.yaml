@@ -1,0 +1,5 @@
+dependency_overrides:
+  kalam_sync:
+    path: ../../link/sdks/dart/sync
+  kalam_link:
+    path: ../../link/sdks/dart/link

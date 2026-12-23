@@ -2,7 +2,7 @@
 
 mod mutate;
 mod provider;
-mod scan;
+pub(crate) mod scan;
 mod scope;
 mod shared;
 mod sql;

@@ -11,7 +11,7 @@ use super::sql_scan::{
     matching_paren, skip_ascii_whitespace, starts_with_ignore_ascii_case,
 };
 
-const PG_CATALOG_RELATION_SUFFIXES: &str = "aggregate|am|amop|amproc|attrdef|attribute|auth_members|authid|cast|class|collation|constraint|conversion|database|db_role_setting|default_acl|depend|description|enum|event_trigger|extension|foreign_data_wrapper|foreign_server|foreign_table|get_keywords|index|inherits|init_privs|language|largeobject|largeobject_metadata|matviews|namespace|opclass|operator|opfamily|parameter_acl|partitioned_table|policy|proc|publication|publication_namespace|publication_rel|range|replication_origin|replication_slots|rewrite|roles|seclabel|sequence|settings|shdepend|shdescription|shseclabel|stat_activity|stat_gssapi|stat_user_tables|statistic|statistic_ext|statistic_ext_data|subscription|subscription_rel|tables|tablespace|transform|trigger|ts_config|ts_config_map|ts_dict|ts_parser|ts_template|type|user_mapping|views";
+const PG_CATALOG_RELATION_SUFFIXES: &str = "aggregate|am|amop|amproc|attrdef|attribute|auth_members|authid|cast|class|collation|constraint|conversion|database|db_role_setting|default_acl|depend|description|enum|event_trigger|extension|foreign_data_wrapper|foreign_server|foreign_table|get_keywords|index|inherits|init_privs|language|largeobject|largeobject_metadata|locks|matviews|namespace|opclass|operator|opfamily|parameter_acl|partitioned_table|policy|prepared_statements|proc|publication|publication_namespace|publication_rel|range|replication_origin|replication_slots|rewrite|roles|seclabel|sequence|settings|shdepend|shdescription|shseclabel|stat_activity|stat_gssapi|stat_user_tables|statistic|statistic_ext|statistic_ext_data|subscription|subscription_rel|tables|tablespace|transform|trigger|ts_config|ts_config_map|ts_dict|ts_parser|ts_template|type|user_mapping|views";
 
 static UNQUALIFIED_PG_CATALOG_TABLE_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(&format!(r"(?i)(^|[\s,(])pg_({PG_CATALOG_RELATION_SUFFIXES})\b"))
@@ -32,7 +32,7 @@ static DBEAVER_TYPRELID_FILTER_RE: Lazy<Regex> = Lazy::new(|| {
 });
 /// `pg_catalog.name(` spellings DataFusion resolves only as unqualified names.
 const PG_CATALOG_FUNC_NAMES: &str = concat!(
-    "col_description|format_type|pg_get_expr|pg_get_indexdef|",
+    "col_description|format_type|pg_get_expr|pg_get_indexdef|pg_get_viewdef|pg_get_triggerdef|",
     "pg_get_function_result|pg_get_functiondef|pg_get_function_identity_arguments|",
     "pg_get_function_arguments|obj_description|has_function_privilege|",
     "has_table_privilege|has_schema_privilege"

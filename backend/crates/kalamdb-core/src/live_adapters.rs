@@ -117,6 +117,15 @@ fn live_authorization_bind_error(error: TableError) -> LiveError {
 
 #[async_trait]
 impl LiveAuthorizationBinder for LiveAuthorizationBinderAdapter {
+    fn requires_storage_sync(&self, table_id: &TableId) -> bool {
+        self.app_context
+            .config()
+            .security
+            .sync_only
+            .get(table_id.namespace_id().as_str())
+            .is_some_and(|tables| tables.iter().any(|name| name == table_id.table_name().as_str()))
+    }
+
     async fn bind(
         &self,
         table_id: &TableId,
@@ -134,15 +143,15 @@ impl LiveAuthorizationBinder for LiveAuthorizationBinderAdapter {
             .schema_registry()
             .get_kalam_provider(table_id)
             .ok_or_else(|| LiveError::TableNotFound(table_id.to_string()))?;
-        if !provider.is_shared() {
-            return Err(LiveError::InvalidOperation(format!(
-                "Shared-table RLS provider unavailable for {table_id}"
-            )));
-        }
         let bound = provider
-            .bind_shared_live_authorization(user_id, role)
+            .bind_live_authorization(user_id, role)
             .await
             .map_err(live_authorization_bind_error)?;
+        // USER and STREAM already route by partition. Evaluate the same
+        // principal-bound row policies during replay and live delivery.
+        if !provider.is_shared() {
+            return Ok((Arc::new(TableLiveAuthorization { bound }), LiveRoute::Broadcast));
+        }
         let live_route = match bound.live_route().map_err(LiveError::InvalidOperation)? {
             LiveAuthorizationRoute::Broadcast => LiveRoute::Broadcast,
             LiveAuthorizationRoute::Deny => LiveRoute::Deny,

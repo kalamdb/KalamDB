@@ -294,6 +294,9 @@ fn validate_auth(config: &ServerConfig) -> anyhow::Result<()> {
         return Ok(());
     }
 
+    if oidc.mapped_user_ids && oidc.auto_provision {
+        anyhow::bail!("auth.oidc.mapped_user_ids requires auto_provision = false");
+    }
     let issuer = oidc.issuer_str().ok_or_else(|| {
         anyhow::anyhow!("auth.oidc.issuer is required when auth.oidc.enabled = true")
     })?;
@@ -304,6 +307,21 @@ fn validate_auth(config: &ServerConfig) -> anyhow::Result<()> {
     oidc.client_id_str().ok_or_else(|| {
         anyhow::anyhow!("auth.oidc.client_id is required when auth.oidc.enabled = true")
     })?;
+
+    for (url, client) in &oidc.additional_issuers {
+        if !oidc.mapped_user_ids
+            || url == issuer
+            || url.trim() != url
+            || !(url.starts_with("https://") || url.starts_with("http://127.0.0.1:"))
+            || client.trim().is_empty()
+            || client.trim() != client
+            || !config.auth.jwt_trusted_issuers.split(',').any(|i| i.trim() == url)
+        {
+            anyhow::bail!(
+                "additional_issuers requires mapped mode, distinct trusted issuers and client IDs"
+            );
+        }
+    }
 
     if oidc.scopes.iter().all(|scope| scope.trim() != "openid") {
         return Err(anyhow::anyhow!("auth.oidc.scopes must include the 'openid' scope"));
@@ -597,6 +615,21 @@ mod tests {
             ..Default::default()
         };
         config.validate().expect("unified auth config should validate");
+    }
+
+    #[test]
+    fn mapped_oidc_rejects_automatic_provisioning() {
+        let mut config = ServerConfig::default();
+        let oidc = &mut config.auth.oidc;
+        assert!(!oidc.mapped_user_ids);
+        oidc.enabled = true;
+        oidc.issuer = Some("https://securetoken.google.com/masky-test".into());
+        oidc.client_id = Some("masky-test".into());
+        oidc.mapped_user_ids = true;
+        oidc.auto_provision = true;
+        assert!(config.validate().unwrap_err().to_string().contains("auto_provision"));
+        config.auth.oidc.auto_provision = false;
+        config.validate().unwrap();
     }
 
     #[test]

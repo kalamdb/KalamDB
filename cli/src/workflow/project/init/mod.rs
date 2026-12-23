@@ -62,12 +62,17 @@ pub struct InitTemplateInfo {
 
 pub fn list_init_templates() -> Vec<InitTemplateInfo> {
     let mut templates = Vec::new();
-    for language in ["typescript", "dart"] {
+    for language in ["typescript", "dart", "mixed"] {
         for template in templates::templates_for_language(language) {
             templates.push(InitTemplateInfo {
                 id: template.id.to_string(),
                 kind: "embedded".to_string(),
-                language: language.to_string(),
+                language: if language == "mixed" {
+                    "dart,typescript"
+                } else {
+                    language
+                }
+                .to_string(),
                 description: template.description.to_string(),
             });
         }
@@ -124,8 +129,26 @@ where
     let name = prompts::resolve_project_name(&options, output.use_color)?;
     let schema_mode = prompts::resolve_schema_mode(&options, output.use_color)?;
     let languages = prompts::resolve_languages(&options, output.use_color)?;
-    let starter =
-        resolve_starter(&languages, options.template.as_deref(), options.yes, output.use_color)?;
+    let mixed =
+        dart::is_enabled(&languages) && crate::workflow::project::ts::is_enabled(&languages);
+    let saved_messages = mixed
+        && matches!(options.template.as_deref(), None | Some("simple-live" | "saved-messages"))
+        && ![
+            "schema.sql",
+            "lib/main.dart",
+            "pubspec.yaml",
+            "package.json",
+        ]
+        .iter()
+        .any(|path| options.cwd.join(path).exists());
+    let starter = if saved_messages {
+        let template = templates::find_template("mixed", "saved-messages").ok_or_else(|| {
+            CLIError::ConfigurationError("missing Saved Messages template".into())
+        })?;
+        Some(ProjectStarter::Embedded(template))
+    } else {
+        resolve_starter(&languages, options.template.as_deref(), options.yes, output.use_color)?
+    };
     let dart_template = if crate::workflow::project::ts::is_enabled(&languages) {
         dart::resolve_starter(&languages, None, true, output.use_color)?
     } else {
@@ -136,8 +159,11 @@ where
             output.use_color,
         )?
     };
-    let package_manager =
-        resolve_package_manager(&languages, options.package_manager, options.yes, output)?;
+    let preferred = options.package_manager.or_else(|| {
+        (saved_messages && options.yes && PackageManager::Npm.is_available())
+            .then_some(PackageManager::Npm)
+    });
+    let package_manager = resolve_package_manager(&languages, preferred, options.yes, output)?;
     if let Some(ProjectStarter::Repository(example)) = starter {
         let download = {
             let _spinner =
@@ -159,8 +185,11 @@ where
     let server_mode = prompts::resolve_server_mode(&options, output.use_color)?;
     let server_url = prompts::resolve_server_url(&options, server_mode, output.use_color)?;
 
-    let config =
+    let mut config =
         build_config(&name, schema_mode, &languages, server_mode, &server_url, package_manager)?;
+    if saved_messages {
+        config.dev.processes.insert("app".into(), DART_DEV_COMMAND.into());
+    }
     config.validate().map_err(map_init_config_validation_error)?;
     if let Some(connection) = config.connection.get("dev") {
         if connection.namespace.as_str() != name {
@@ -194,7 +223,15 @@ where
         dart::maybe_bootstrap_flutter_project(&options.cwd, &package_name, output)
             .map_err(|error| map_init_stage_error("bootstrapping Flutter project", error))?;
     }
-    finish_init(output, &name, &options.cwd, options.yes)?;
+    if saved_messages && !output.json {
+        output.status(
+            "Saved Messages: start an Android emulator or iOS simulator and run kalam dev.",
+        );
+        output.detail(
+            "Use the development password from .env. Guide: https://kalamdb.org/docs/dart-sdk/sync",
+        );
+    }
+    finish_init(output, &name, &options.cwd, options.yes && !saved_messages)?;
     Ok(())
 }
 
@@ -337,6 +374,47 @@ mod tests {
 
     fn block_on_init<T>(future: impl std::future::Future<Output = T>) -> T {
         tokio::runtime::Runtime::new().expect("tokio runtime").block_on(future)
+    }
+
+    #[test]
+    fn mixed_init_runs_saved_messages_without_editing_generated_files() {
+        env_lock::with_var(SKIP_PACKAGE_INSTALL_ENV, "1", || {
+            for template in [None, Some("simple-live"), Some("saved-messages")] {
+                let temp = TempDir::new().unwrap();
+                let output = WorkflowOutput::new(false, WorkflowLoggingPolicy::disabled());
+                let root = temp.path();
+                block_on_init(run_init(
+                    InitOptions {
+                        name: Some("my-app".into()),
+                        schema_mode: Some(SchemaMode::Sql),
+                        languages: Some(vec!["typescript".into(), "flutter".into()]),
+                        template: template.map(String::from),
+                        package_manager: None,
+                        server_mode: Some(ServerMode::Local),
+                        server_url: None,
+                        yes: true,
+                        cwd: root.to_path_buf(),
+                    },
+                    &output,
+                ))
+                .unwrap();
+                let read = |p: &str| fs::read_to_string(root.join(p)).unwrap();
+                assert!(read("kalam.toml").contains(r#"app = "flutter run""#));
+                assert!(read("schema.sql").contains("CREATE PROCEDURE my_app.send_message"));
+                assert!(read("lib/main.dart").contains("db.local.myApp.sendMessage("));
+                assert!(read("lib/generated/kalam.dart").contains("late final myApp ="));
+                assert!(read("lib/kalam_local/my_app/send_message.dart")
+                    .contains("local.messages.insert("));
+                assert!(read("functions/src/my_app/send_message.ts")
+                    .contains("ON CONFLICT (id) DO NOTHING"));
+                assert!(read("functions/src/my_app/count_messages.ts")
+                    .contains("procedure.myApp.countMessages"));
+                assert!(read("functions/src/generated/registry.ts").contains("my_app.send_message"));
+                assert!(read("package.json").contains("esbuild"));
+                assert!(read("test/widget_test.dart").contains("package:my_app/main.dart"));
+                assert!(!root.join("src/index.ts").exists());
+            }
+        });
     }
 
     #[test]

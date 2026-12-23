@@ -362,6 +362,12 @@ void main() {
       }
       expect(transport.acknowledged[subscriptionId], isNotEmpty);
       final checkpoint = await waitForCheckpoint(session.kalam, subscriptionId);
+      // SQLite publishes rows before the transport's asynchronous ack.
+      await waitForCondition(
+        () => transport.acknowledged[subscriptionId]!.last == checkpoint.seq,
+        timeout: const Duration(seconds: 10),
+        poll: const Duration(milliseconds: 20),
+      );
       expect(checkpoint.seq, transport.acknowledged[subscriptionId]!.last);
     },
     skip: skipIfNoIntegration,

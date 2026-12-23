@@ -97,7 +97,7 @@ pub fn parse_statement_for_datafusion(
         }
         lower_fetch_only(query);
     }
-    super::sort_alias::disambiguate_order_by_output_names(&mut statement);
+    super::sort_alias::disambiguate_output_names(&mut statement);
     Ok(statement)
 }
 

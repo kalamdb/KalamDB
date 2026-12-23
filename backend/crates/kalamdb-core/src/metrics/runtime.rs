@@ -1,8 +1,8 @@
 // Re-export runtime metrics from kalamdb-observability
 use kalamdb_functions::FunctionMemoryCensus;
 pub use kalamdb_observability::{
-    collect_runtime_metrics, RuntimeMetrics, BUILD_DATE, GIT_BRANCH, GIT_COMMIT_HASH,
-    SERVER_VERSION,
+    build_date, collect_runtime_metrics, git_branch, git_commit_hash, install_build_stamp,
+    BuildStamp, RuntimeMetrics, SERVER_VERSION,
 };
 use kalamdb_observability::{
     collect_system_stats, CacheMetrics, ClusterMetrics, EntityCounts, LiveQueryMetrics,

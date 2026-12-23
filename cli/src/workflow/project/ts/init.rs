@@ -21,6 +21,7 @@ use crate::{
             },
         },
         prompts::prompt_select,
+        schema::naming::namespace_object_ident,
     },
 };
 
@@ -177,10 +178,12 @@ pub async fn apply_scaffold(
     namespace: &str,
     output: &WorkflowOutput,
 ) -> Result<()> {
+    let namespace_ident = namespace_object_ident(namespace);
     let replacements = [
         ("project_name", project_name),
         ("server_url", server_url),
         ("namespace", namespace),
+        ("namespace_ident", namespace_ident.as_str()),
         (
             "kalam_sdk_version",
             crate::versions_manifest::scaffold_typescript_package_version("@kalamdb/client"),
@@ -191,7 +194,7 @@ pub async fn apply_scaffold(
         ),
     ];
     for file in template.files {
-        let destination_path = root.join(file.project_path);
+        let destination_path = root.join(file.project_path.replace("__namespace__", namespace));
         if destination_path.exists() {
             continue;
         }
@@ -216,7 +219,10 @@ pub async fn apply_scaffold(
         )?;
         output.detail(format!("created {}", display_project_path(root, &destination_path)));
     }
-    repository_examples::pin_sdk_dependencies(root).await?;
+    // Dart handles workspace overrides without rewriting an app's pubspec.
+    if template.language != "dart" {
+        repository_examples::pin_sdk_dependencies(root).await?;
+    }
     Ok(())
 }
 

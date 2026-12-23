@@ -1,17 +1,22 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:kalam_link/kalam_link.dart' show KalamPredicate;
+
 import '../models/kalam_action_draft.dart';
 import '../models/kalam_action_record.dart';
 import '../models/kalam_change.dart';
-import '../models/kalam_optimistic_row.dart';
+import '../models/kalam_id.dart';
 import '../models/kalam_optimistic_mutation.dart';
+import '../models/kalam_optimistic_row.dart';
 import '../models/kalam_row_sync_state.dart';
 import '../models/kalam_sync_mode.dart';
 import '../models/kalam_synced_row.dart';
 import '../store/kalam_sync_store.dart';
 import '../sync/kalam_event_consumer.dart';
+import '../sync/kalam_sync_coordinator.dart';
 import '../transport/kalam_remote_change.dart';
+import 'kalam_projection.dart';
 import 'kalam_replica_overlay.dart';
 import 'kalam_table_spec.dart';
 
@@ -25,11 +30,18 @@ final class KalamTableBinding<T> {
     required this.spec,
     required this.accountKey,
     required this.store,
+    KalamSyncCoordinator? coordinator,
     KalamRowWatch<T>? watchLocal,
     KalamRowUpsert<T>? upsertLocal,
     KalamRowDelete? deleteLocal,
     Future<void> Function()? clearLocal,
-  }) : _clearLocal =
+  }) : _coordinator = coordinator,
+       _custom =
+           watchLocal != null ||
+           upsertLocal != null ||
+           deleteLocal != null ||
+           clearLocal != null,
+       _clearLocal =
            clearLocal ??
            (upsertLocal == null
                ? () => store.deleteCachedRows(
@@ -79,6 +91,86 @@ final class KalamTableBinding<T> {
   final KalamReplicaOverlay<T> _overlay;
   final Future<void> Function()? _clearLocal;
 
+  final KalamSyncCoordinator? _coordinator;
+  final bool _custom;
+
+  KalamSyncCoordinator get _session {
+    if (_custom || _coordinator == null) {
+      throw StateError('Use explicit subscriptions for custom table storage.');
+    }
+    return _coordinator;
+  }
+
+  Stream<List<T>> watchLive() => _session.watchShared(consumer(), watch());
+
+  Stream<List<KalamSyncedRow<T>>> watchLiveWithSyncState() =>
+      _session.watchShared(consumer(), watchWithSyncState());
+
+  KalamProjection<T> filter(KalamPredicate predicate) => KalamProjection(
+    source: spec,
+    predicate: predicate,
+    sync: _session,
+    store: store,
+    accountKey: accountKey,
+  );
+
+  /// Cancel live listeners, clear server-owned cache state, then reattach
+  /// for a fresh result. Pending requests and overlays are preserved.
+  Future<void> clearCache() => _session.clearCache(
+    tableId: spec.tableId,
+    subscriptionId: spec.subscriptionId,
+  );
+
+  /// Read the local view including pending writes and tombstones.
+  Future<T?> getById(String rowKey) async {
+    if (!_custom) {
+      final json = await store.readVisibleRow(
+        accountKey: accountKey,
+        tableId: spec.tableId,
+        rowKey: rowKey,
+      );
+      return json == null
+          ? null
+          : spec.decode(jsonDecode(json) as Map<String, Object?>);
+    }
+    for (final row in await watch().first) {
+      if (spec.keyOf(row) == rowKey) return row;
+    }
+    return null;
+  }
+
+  /// Capture the changed columns only. The caller supplies the original row
+  /// and an edited copy with the same primary key.
+  Future<KalamActionRecord> patch(T before, T after, {String? actionId}) {
+    if (spec.keyOf(before) != spec.keyOf(after)) {
+      throw ArgumentError('Primary key changed');
+    }
+    final original = spec.encode(before);
+    final changes = Map<String, Object?>.of(spec.encode(after))
+      ..removeWhere(
+        (key, value) =>
+            key == spec.keyColumn ||
+            (original.containsKey(key) &&
+                jsonEncode(original[key]) == jsonEncode(value)),
+      );
+    if (changes.isEmpty) throw ArgumentError('No changed columns');
+    return _write('update', after, actionId ?? newKalamId(), changes: changes);
+  }
+
+  /// Atomic local enqueue. Remote execution remains per row.
+  Future<List<KalamActionRecord>> insertAll(
+    Iterable<T> rows, {
+    String Function(T)? actionId,
+  }) {
+    _requireBidirectional();
+    return store.database.transaction(
+      () async => [
+        for (final row in rows)
+          await insert(row, actionId: actionId?.call(row)),
+      ],
+    );
+  }
+
   Future<void> _replace() async {
     if (_clearLocal != null) {
       await _clearLocal();
@@ -122,8 +214,17 @@ final class KalamTableBinding<T> {
     );
   }
 
-  Future<KalamActionRecord> insert(T row, {required String actionId}) {
-    return _write('insert', row, actionId);
+  Future<KalamActionRecord> insert(T row, {String? actionId}) {
+    return _write('insert', row, actionId ?? newKalamId());
+  }
+
+  /// Insert or update all non-key values on servers that permit ON CONFLICT.
+  Future<KalamActionRecord> upsert(T row, {String? actionId}) {
+    final values = spec.encode(row);
+    if (!values.containsKey(spec.keyColumn) || values.length < 2) {
+      throw ArgumentError('Upsert needs a primary key and writable columns.');
+    }
+    return _write('upsert', row, actionId ?? newKalamId());
   }
 
   KalamOptimisticMutation optimisticInsert(T row) {
@@ -152,11 +253,15 @@ final class KalamTableBinding<T> {
     );
   }
 
-  Future<KalamActionRecord> update(T row, {required String actionId}) {
-    return _write('update', row, actionId);
+  Future<KalamActionRecord> update(T row, {String? actionId}) {
+    return _write('update', row, actionId ?? newKalamId());
   }
 
-  Future<KalamActionRecord> delete(String rowKey, {required String actionId}) {
+  Future<KalamActionRecord> deleteById(String rowKey, {String? actionId}) =>
+      delete(rowKey, actionId: actionId);
+
+  Future<KalamActionRecord> delete(String rowKey, {String? actionId}) {
+    actionId ??= newKalamId();
     _requireBidirectional();
     final payload = <String, Object?>{
       'operation': 'delete',
@@ -219,7 +324,12 @@ final class KalamTableBinding<T> {
     );
   }
 
-  Future<KalamActionRecord> _write(String operation, T row, String actionId) {
+  Future<KalamActionRecord> _write(
+    String operation,
+    T row,
+    String actionId, {
+    Map<String, Object?>? changes,
+  }) {
     _requireBidirectional();
     final rowKey = spec.keyOf(row);
     final values = spec.encode(row);
@@ -234,7 +344,7 @@ final class KalamTableBinding<T> {
           'table': spec.tableId,
           'keyColumn': spec.keyColumn,
           'rowKey': rowKey,
-          'values': values,
+          'values': changes ?? values,
         }),
         orderingKey: '${spec.tableId}/$rowKey',
       ),
@@ -252,6 +362,7 @@ final class KalamTableBinding<T> {
     if (change.kind == KalamChangeKind.delete) {
       await _deleteLocal(change.rowKey);
       await store.removeRowState(
+        seq: change.seq,
         accountKey: accountKey,
         tableId: spec.tableId,
         rowKey: change.rowKey,
@@ -291,6 +402,10 @@ Stream<R> _combine<A, B, R>(
   B? latestSecond;
   var hasFirst = false;
   var hasSecond = false;
+  var done = 0;
+  void finish() {
+    if (++done == 2) unawaited(controller.close());
+  }
 
   void emit() {
     if (hasFirst && hasSecond) {
@@ -300,16 +415,24 @@ Stream<R> _combine<A, B, R>(
 
   controller = StreamController<R>(
     onListen: () {
-      firstSubscription = first.listen((value) {
-        latestFirst = value;
-        hasFirst = true;
-        emit();
-      }, onError: controller.addError);
-      secondSubscription = second.listen((value) {
-        latestSecond = value;
-        hasSecond = true;
-        emit();
-      }, onError: controller.addError);
+      firstSubscription = first.listen(
+        (value) {
+          latestFirst = value;
+          hasFirst = true;
+          emit();
+        },
+        onError: controller.addError,
+        onDone: finish,
+      );
+      secondSubscription = second.listen(
+        (value) {
+          latestSecond = value;
+          hasSecond = true;
+          emit();
+        },
+        onError: controller.addError,
+        onDone: finish,
+      );
     },
     onCancel: () async {
       await firstSubscription?.cancel();

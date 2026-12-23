@@ -27,6 +27,7 @@ const SDK_BUILD_TIMEOUT: Duration = Duration::from_secs(900);
 const EXPECTED_BOOT_CASES: &[(&str, &str)] = &[
     ("simple-live", "typescript"),
     ("simple-live", "dart"),
+    ("saved-messages", "dart,typescript"),
     ("live-okf-context-sync", "typescript"),
     ("realtime-ops-feed", "typescript"),
     ("chat-with-ai", "typescript"),
@@ -95,6 +96,11 @@ template_boot_test!(
     "typescript"
 );
 template_boot_test!(test_project_workflow_init_template_simple_live_dart, "simple-live", "dart");
+template_boot_test!(
+    test_project_workflow_init_template_saved_messages,
+    "saved-messages",
+    "dart,typescript"
+);
 template_boot_test!(
     test_project_workflow_init_template_live_okf_context_sync,
     "live-okf-context-sync",

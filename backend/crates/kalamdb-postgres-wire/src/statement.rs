@@ -13,7 +13,9 @@ use kalamdb_core::{
         ExecutionContext,
     },
 };
-use kalamdb_sql::classifier::SqlStatementKind;
+use kalamdb_sql::{
+    classifier::SqlStatementKind, rewrite_explain_for_datafusion, PostgresExplainFormat,
+};
 use pgwire::{
     api::{
         portal::Format,
@@ -138,6 +140,28 @@ impl KalamQueryParser {
                     vec![WireResultColumn {
                         name,
                         datatype: Type::TEXT,
+                    }],
+                    None,
+                );
+            }
+        }
+
+        // Parenthesized EXPLAIN returns a single reshaped column. Describe
+        // must agree with the execution result, including the JSON wire OID.
+        if sql.trim_start().get(..7).is_some_and(|s| s.eq_ignore_ascii_case("explain")) {
+            if let Ok(Some(explain)) = rewrite_explain_for_datafusion(sql) {
+                let datatype = match explain.format {
+                    PostgresExplainFormat::Json => Type::JSON,
+                    PostgresExplainFormat::Text => Type::TEXT,
+                };
+                let params = (0..count)
+                    .map(|i| hinted_types.get(i).cloned().flatten().unwrap_or(Type::TEXT))
+                    .collect();
+                return (
+                    params,
+                    vec![WireResultColumn {
+                        name: "QUERY PLAN".into(),
+                        datatype,
                     }],
                     None,
                 );

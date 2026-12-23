@@ -1,0 +1,15 @@
+// Yours to edit. Schema generation never replaces an existing local function.
+import 'package:kalam_sync/kalam_sync.dart';
+
+import '{{{schema_path}}}';
+
+/// Return one local change. The SDK persists it with the backend request.
+/// Keep this builder pure and use local.<table>.insert(row) or .delete(key).
+KalamOptimisticMutation applyLocal(
+  KalamLocalContext local,
+{{#if has_params}}
+  {{request_ident}} input,
+{{/if}}
+) {
+  throw UnimplementedError('Implement {{method_ident}} locally or use db.queue.');
+}

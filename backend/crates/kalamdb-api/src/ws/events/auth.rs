@@ -117,6 +117,9 @@ pub(in crate::ws) async fn apply_pending_upgrade_auth(
 ) -> Result<(), String> {
     match pending.auth_task.await {
         Ok(Ok(result)) => {
+            if let Some(lease) = result.user.bearer_lease {
+                connection_state.set_bearer_lease(lease);
+            }
             complete_ws_auth(
                 connection_state,
                 result.user.user_id,
@@ -246,6 +249,9 @@ async fn authenticate_ws_request(
             },
         };
 
+        if let Some(lease) = auth_result.bearer_lease {
+            connection_state.set_bearer_lease(lease);
+        }
         tracing::Span::current().record("user_id", auth_result.user_id.as_str());
         tracing::Span::current().record("role", format!("{:?}", auth_result.role).as_str());
 

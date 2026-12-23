@@ -102,8 +102,58 @@ impl PackageManager {
     }
 
     pub fn is_available(self) -> bool {
-        resolve_program_on_path(self.program()).is_some()
+        if resolve_program_on_path(self.program()).is_none() {
+            return false;
+        }
+        match self {
+            // CVE-2026-145650: pnpm < 12.10.0 is unsafe when the global virtual
+            // store feature is enabled. Treat older installs as unavailable.
+            Self::Pnpm => !matches!(pnpm_version_status(), PnpmVersionStatus::TooOld(_)),
+            Self::Npm | Self::Yarn | Self::Bun => true,
+        }
     }
+}
+
+/// Minimum pnpm version that addresses CVE-2026-145650.
+pub const MIN_PNPM_VERSION: (u32, u32, u32) = (12, 10, 0);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PnpmVersionStatus {
+    Ok,
+    TooOld((u32, u32, u32)),
+    Unknown,
+}
+
+fn pnpm_version_status() -> PnpmVersionStatus {
+    match pnpm_version_tuple() {
+        Some(version) if version >= MIN_PNPM_VERSION => PnpmVersionStatus::Ok,
+        Some(version) => PnpmVersionStatus::TooOld(version),
+        // If `pnpm --version` cannot be parsed, keep the binary discoverable
+        // and let install-time failures surface the real error.
+        None => PnpmVersionStatus::Unknown,
+    }
+}
+
+fn pnpm_version_tuple() -> Option<(u32, u32, u32)> {
+    let output = std::process::Command::new("pnpm").arg("--version").output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_semver_triple(stdout.trim())
+}
+
+fn parse_semver_triple(version: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = version.trim_start_matches('v').split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts
+        .next()
+        .and_then(|part| part.split(|c: char| !c.is_ascii_digit()).next())
+        .unwrap_or("0")
+        .parse()
+        .ok()?;
+    Some((major, minor, patch))
 }
 
 /// Package managers currently available on `PATH`.
@@ -200,6 +250,11 @@ pub fn resolve_package_manager_for_init(
     options: PackageManagerInitOptions<'_>,
 ) -> Result<PackageManager> {
     if let Some(manager) = options.explicit {
+        if manager == PackageManager::Pnpm {
+            if let PnpmVersionStatus::TooOld(version) = pnpm_version_status() {
+                return Err(pnpm_version_too_old_error(version));
+            }
+        }
         if !manager.is_available() {
             return Err(package_manager_missing_error(Some(manager)));
         }
@@ -312,6 +367,24 @@ fn package_manager_missing_error(requested: Option<PackageManager>) -> CLIError 
     ))
 }
 
+fn pnpm_version_too_old_error(version: (u32, u32, u32)) -> CLIError {
+    let (major, minor, patch) = version;
+    let (min_major, min_minor, min_patch) = MIN_PNPM_VERSION;
+    CLIError::ConfigurationError(init_stage_context(
+        "selecting a JavaScript package manager",
+        format!(
+            "pnpm {major}.{minor}.{patch} is below the minimum supported version \
+             {min_major}.{min_minor}.{min_patch} (CVE-2026-145650).\n\nHow to fix:\n{}",
+            crate::workflow::project::guidance::bullet_list(&[
+                "Upgrade pnpm: npm install -g pnpm@latest",
+                "Or install from https://pnpm.io/installation",
+                "Verify with: pnpm --version",
+                "Then rerun: kalam init --package-manager pnpm",
+            ])
+        ),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -359,20 +432,40 @@ mod tests {
 
     fn write_fake_package_manager_executable(bin_dir: &Path, manager: PackageManager) {
         let name = manager.as_str();
+        let script = if manager == PackageManager::Pnpm {
+            // Emit a patched pnpm version so availability checks pass in tests.
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 12.10.0; fi\nexit 0\n"
+        } else {
+            "#!/bin/sh\nexit 0\n"
+        };
         #[cfg(windows)]
         {
-            fs::write(bin_dir.join(format!("{name}.cmd")), "@echo off\r\nexit /b 0\r\n").unwrap();
+            let cmd = if manager == PackageManager::Pnpm {
+                "@echo off\r\nif \"%~1\"==\"--version\" echo 12.10.0\r\nexit /b 0\r\n"
+            } else {
+                "@echo off\r\nexit /b 0\r\n"
+            };
+            fs::write(bin_dir.join(format!("{name}.cmd")), cmd).unwrap();
             // Node.js also ships an extensionless shim; keep it present so resolution
             // and install behavior match real Windows setups.
-            fs::write(bin_dir.join(name), "#!/usr/bin/env node\nexit 0\n").unwrap();
+            fs::write(bin_dir.join(name), script).unwrap();
         }
         #[cfg(not(windows))]
         {
             let path = bin_dir.join(name);
-            fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::write(&path, script).unwrap();
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         }
+    }
+
+    #[test]
+    fn parse_semver_triple_reads_pnpm_style_versions() {
+        assert_eq!(parse_semver_triple("12.10.0"), Some((12, 10, 0)));
+        assert_eq!(parse_semver_triple("v12.10.1"), Some((12, 10, 1)));
+        assert_eq!(parse_semver_triple("12.9.0"), Some((12, 9, 0)));
+        assert!(parse_semver_triple("12.9.0").unwrap() < MIN_PNPM_VERSION);
+        assert!(parse_semver_triple("12.10.0").unwrap() >= MIN_PNPM_VERSION);
     }
 
     fn isolated_bin_dir(managers: &[PackageManager]) -> (TempDir, PathBuf) {

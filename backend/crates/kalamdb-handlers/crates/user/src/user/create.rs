@@ -5,7 +5,7 @@ use std::sync::Arc;
 use kalamdb_auth::security::password::{
     hash_password, validate_password_characters, validate_password_with_policy, PasswordPolicy,
 };
-use kalamdb_commons::{AuthType, UserId};
+use kalamdb_commons::{AuthType, Role, UserId};
 use kalamdb_core::{
     app_context::AppContext,
     error::KalamDbError,
@@ -46,6 +46,11 @@ impl TypedStatementHandler<CreateUserStatement> for CreateUserHandler {
         context: &ExecutionContext,
     ) -> Result<ExecutionResult, KalamDbError> {
         if statement.mode == CreateUserMode::OidcInvite {
+            if self.app_context.config().auth.oidc.mapped_user_ids {
+                return Err(KalamDbError::InvalidOperation(
+                    "Mapped OIDC users require explicit provisioning".to_string(),
+                ));
+            }
             return self.create_oidc_invite(statement, context).await;
         }
 
@@ -141,7 +146,21 @@ impl TypedStatementHandler<CreateUserStatement> for CreateUserHandler {
                     })?
                     .to_string();
 
-                if subject != user_id.as_str() {
+                let oidc = &self.app_context.config().auth.oidc;
+                if oidc.mapped_user_ids {
+                    if !context.is_admin()
+                        || !oidc.enabled
+                        || oidc.auto_provision
+                        || statement.role != Role::User
+                        || (oidc.issuer_str() != Some(issuer.as_str())
+                            && !oidc.additional_issuers.contains_key(&issuer))
+                        || subject.trim().is_empty()
+                    {
+                        return Err(KalamDbError::InvalidOperation(
+                            "Expected an explicit ordinary user binding for the configured OIDC issuer".to_string(),
+                        ));
+                    }
+                } else if subject != user_id.as_str() {
                     return Err(KalamDbError::InvalidOperation(
                         "OIDC user_id must match the OIDC subject claim".to_string(),
                     ));

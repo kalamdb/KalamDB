@@ -20,16 +20,15 @@ impl BoundLiveAuthorization {
         }
     }
 
+    #[inline]
     pub fn is_current(&self) -> bool {
         self.policy_guard.as_ref().is_none_or(AuthorizationPolicyGuard::is_current)
             && self.authorization.is_current()
     }
 
+    #[inline]
     pub fn authorizes(&self, row: &Row) -> bool {
-        if !self.is_current() {
-            return false;
-        }
-        self.authorization.authorizes(row) && self.is_current()
+        self.is_current() && self.authorization.authorizes_unchecked(row) && self.is_current()
     }
 
     pub fn live_route(&self) -> Result<LiveAuthorizationRoute, String> {

@@ -8,7 +8,7 @@ export default defineConfig({
     dedupe: ['drizzle-orm', '@kalamdb/client'],
   },
   server: {
-    host: true,
+    host: '127.0.0.1',
     port: 5174,
     strictPort: true,
     fs: {

@@ -27,7 +27,7 @@ if (
   throw Error('Invalid extra rows or open room');
 const mode = process.argv[10] ?? 'serial';
 if (
-  !['serial', 'burst', 'churn', 'rooms'].includes(mode) ||
+  !['serial', 'burst', 'churn', 'rooms', 'slow'].includes(mode) ||
   !['index', 'pk'].includes(process.argv[7] ?? 'pk')
 )
   throw Error('Invalid trial mode or index');
@@ -36,15 +36,20 @@ const common = ['wide', 'idle', ...Array.from({ length: groups - 2 }, (_, i) => 
 const rows = (i) => (i < 4 ? [...common, 'narrow'] : common);
 // Exercise many simultaneous open rooms, with disjoint sets of active readers.
 if (mode === 'rooms' && count % groups !== 0) throw Error('Use an even distribution of readers per room');
-const { addUser, connect, inbox, isolated, sql } = await import('./fixture.mjs');
+const { addUser, connect, inbox, isolated, sql, subscribe, waitFor } = await import('./fixture.mjs');
 const activeRooms = [...common];
-const watched = (i) => (mode === 'rooms' ? activeRooms[i % groups] : i < 4 ? selected : 'idle');
+function watched(i) {
+  if (mode === 'slow') return i < 4 ? 'narrow' : i < 8 ? 'wide' : 'idle';
+  if (mode === 'rooms') return activeRooms[i % groups];
+  return i < 4 ? selected : 'idle';
+}
 const clients = [];
 const quant = (a, p) => Number([...a].sort((x, y) => x - y)[Math.ceil(a.length * p) - 1].toFixed(2));
 const stats = (a) => ({ p50: quant(a, 0.5), p95: quant(a, 0.95) });
 let seq = 10,
   fault;
 const pending = new Map();
+let candidates = 0, deliveries = 0;
 async function chunks(array, size, action) {
   for (let i = 0; i < array.length; i += size)
     await Promise.all(array.slice(i, i + size).map((item, j) => action(item, i + j)));
@@ -57,7 +62,7 @@ function onEvent(i, e) {
     const run = pending.get(key);
     if (
       !run ||
-      (mode === 'rooms' ? watched(i) !== run.room : i >= run.expected) ||
+      (['rooms', 'slow'].includes(mode) ? watched(i) !== run.room : i >= run.expected) ||
       run.got.has(i) ||
       row.conversation_id !== run.room ||
       e.subscription_id !== run.id
@@ -66,6 +71,7 @@ function onEvent(i, e) {
       continue;
     }
     run.got.add(i);
+    deliveries++;
     if (run.got.size === run.expected) {
       run.elapsed = performance.now() - run.start;
       run.finish();
@@ -177,6 +183,9 @@ async function update(id, room, insert = false) {
     got: new Set(),
     expected: mode === 'rooms' ? count / groups : id === 'list' && room === 'wide' ? clients.length : 4,
   };
+  // Count eligible primary subscriptions from the fixture's key sets.
+  // This excludes server-internal work and the two diagnostic readers.
+  candidates += record.expected;
   const complete = new Promise((ok) => (record.finish = ok));
   pending.set(n, record);
   const query = insert
@@ -220,6 +229,79 @@ async function measure(pid, id, room, burst = false) {
     }),
   );
 }
+// One intentionally slow application queue and one disconnected reader.
+// Compare both with exact expected revisions, independently of the live clients.
+async function slowReader(pid) {
+  const query = "SELECT * FROM masky.shared_messages WHERE conversation_id = 'narrow'";
+  const detached = await connect(people[1]);
+  const checkpoint = (await subscribe(detached, 'resume', query))().at(-1).batch_control;
+  detached.socket.close();
+  const slow = await connect(people[0]);
+  await subscribe(slow, 'slow', query);
+  const expected = new Set();
+  const observed = new Set();
+  const lag = [];
+  const started = performance.now();
+  const before = usage(pid);
+  let backlog = 0, peak = 0, queue = Promise.resolve();
+  function collect(seen, row) {
+    const key = Number(row.message_revision);
+    if (row.conversation_id !== 'narrow' || !expected.has(key) || seen.has(key))
+      throw Error('Forbidden or duplicate revision ' + key);
+    seen.add(key);
+  }
+  slow.socket.addEventListener('message', () => {
+    const e = slow.events.at(-1);
+    if (e?.type !== 'change' || e.subscription_id !== 'slow') return;
+    for (const row of e.rows) {
+      const queued = performance.now();
+      peak = Math.max(peak, ++backlog);
+      queue = queue.then(async () => {
+        await sleep(8);
+        collect(observed, row);
+        lag.push(performance.now() - queued);
+        backlog--;
+      });
+    }
+  });
+  const latency = [];
+  for (let wave = 0; wave < samples; wave++) {
+    await chunks(Array.from({length: 8}), 8, async (_, i) => {
+      const room = i % 2 ? 'narrow' : 'wide';
+      if (room === 'narrow') expected.add(seq + 1);
+      latency.push(await update('open', room, true));
+    });
+  }
+  const resumed = await connect(people[1]);
+  const replay = await subscribe(resumed, 'resume', query, {
+    from: checkpoint.last_seq_id, version_domain: checkpoint.version_domain,
+    replay_pages: true, batch_size: 32,
+  });
+  let pages = 1;
+  while (replay().at(-1)?.batch_control?.status !== 'replay_ready') {
+    const last = replay().at(-1)?.batch_control;
+    if (!last?.has_more || ++pages > samples * 8) throw Error('Replay failed to advance');
+    const count = replay().length;
+    resumed.send({type: 'next_batch', subscription_id: 'resume', last_seq_id: last.last_seq_id});
+    await waitFor(() => replay().slice(count).some(e => ['initial_data_batch','error'].includes(e.type)), 'page');
+  }
+  const recovered = new Set();
+  for (const event of replay()) {
+    if (event.type === 'initial_data_batch' && event.rows?.length) throw Error('Unexpected snapshot');
+    if (event.type === 'change') for (const row of event.rows) collect(recovered, row);
+  }
+  await waitFor(() => observed.size === expected.size && backlog === 0, 'queue drain', 30000);
+  await queue;
+  if (recovered.size !== expected.size || fault || slow.socket.readyState !== WebSocket.OPEN ||
+      clients.some(c => c.socket.readyState !== WebSocket.OPEN)) throw Error(fault || 'Gap or disconnect');
+  const after = usage(pid);
+  console.log('slow', JSON.stringify({
+    writes: latency.length, live: stats(latency), eligibleLive: latency.length * 4,
+    slow: observed.size, replayed: recovered.size, pages, peak, queueMS: stats(lag),
+    elapsedMS: Math.round(performance.now() - started),
+    cpuMS: Math.round((after.cpu - before.cpu) * 1000), rssStart: before.mb, rssEnd: after.mb,
+  }));
+}
 await isolated(async ({ pid }) => {
   await prepare();
   const baseline = usage(pid);
@@ -231,6 +313,10 @@ await isolated(async ({ pid }) => {
     console.log('attached', JSON.stringify({
       command, clients: n, subscriptions: n * 2, rssMiB: resident, deltaMiB: resident - baseline.mb,
     }));
+    if (mode === 'slow') {
+      await slowReader(pid);
+      continue;
+    }
     if (mode === 'rooms') {
       // Warm every room. Then issue eight independent writes per wave.
       for (const room of activeRooms) await update('open', room, true);
@@ -299,5 +385,6 @@ await isolated(async ({ pid }) => {
   }
   await sleep(400);
   if (fault) throw Error(fault);
-  console.log('verified', seq - 10, 'updates');
+  if (candidates !== deliveries) throw Error('Missing primary deliveries');
+  console.log('verified', seq - 10, 'updates', { candidates, deliveries });
 });

@@ -254,6 +254,12 @@ pub fn default_rate_limit_messages_per_sec() -> u32 {
     50 // 50 messages per second per WebSocket connection
 }
 
+pub fn default_rate_limit_control_frames_per_sec() -> u32 {
+    // Separate from application messages so Ping/Pong heartbeats stay cheap
+    // under normal load while hostile control-frame floods are bounded.
+    20
+}
+
 pub fn default_rate_limit_max_subscriptions() -> u32 {
     10 // 10 concurrent subscriptions per user
 }

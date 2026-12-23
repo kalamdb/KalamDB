@@ -10,13 +10,13 @@ use datafusion::{
     arrow::{datatypes::SchemaRef, record_batch::RecordBatch},
     catalog::Session,
     error::{DataFusionError, Result as DataFusionResult},
-    logical_expr::{utils::expr_to_columns, Expr},
+    logical_expr::{utils::expr_to_columns, Expr, Operator},
     physical_expr::PhysicalExpr,
     scalar::ScalarValue,
 };
 use kalamdb_commons::{
-    constants::SystemColumnNames, ids::VersionId, models::rows::Row, schemas::TableDefinition,
-    try_pk_bucket_key, StorageKey, UserId,
+    constants::SystemColumnNames, ids::VersionId, models::rows::Row, scalar_to_pk_string,
+    schemas::TableDefinition, try_pk_bucket_key, StorageKey, UserId,
 };
 use kalamdb_datafusion_sources::exec::{
     finalize_deferred_batches, flatten_deferred_output, prefers_version, DeferredBatchOutput,
@@ -62,6 +62,11 @@ where
 {
     type ScanContext: Clone + Send + Sync + 'static;
 
+    /// Recheck staged row images after merging them with committed rows.
+    async fn overlay_policy_filter(&self, _state: &dyn Session) -> DataFusionResult<Option<Expr>> {
+        Ok(None)
+    }
+
     fn scan_source_name(&self) -> &'static str;
 
     fn build_scan_context(&self, state: &dyn Session) -> Result<Self::ScanContext, KalamDbError>;
@@ -94,6 +99,30 @@ where
         Ok(true)
     }
 
+    /// Optional leakproof lower-bound filter (e.g. `sequence >= floor`) derived
+    /// from bounded RLS membership policies for Parquet/index pruning.
+    async fn rls_pushdown_filter(
+        &self,
+        _scan_context: &Self::ScanContext,
+        _filter: Option<&Expr>,
+    ) -> Result<Option<Expr>, KalamDbError> {
+        Ok(None)
+    }
+
+    /// Batched hot+cold lookup for bounded primary-key candidates.
+    ///
+    /// Returns `Ok(None)` when the caller should fall back to the full MVCC scan
+    /// (for example on snapshot reads or explicit tombstone queries).
+    async fn scan_rows_by_pk_batch(
+        &self,
+        _scan_context: &Self::ScanContext,
+        _pk_values: &[ScalarValue],
+        _storage_ordinals: Option<&[usize]>,
+        _include_deleted: bool,
+    ) -> Result<Option<Vec<(K, V)>>, KalamDbError> {
+        Ok(None)
+    }
+
     async fn authorized_pk_candidates(
         &self,
         _ctx: &Self::ScanContext,
@@ -101,11 +130,13 @@ where
         Ok(None)
     }
 
-    /// Fetch bounded membership keys directly from hot storage. If any winner
-    /// needs a cold read or an older snapshot, use the normal MVCC plan for all keys.
+    /// Fetch bounded membership keys directly by PK (batched hot multi-get plus
+    /// targeted cold PK read for flushed rows). Falls back to the full MVCC scan
+    /// only when a snapshot bound or explicit tombstone query requires it.
     async fn try_membership_rows(
         &self,
         ctx: &Self::ScanContext,
+        projection: Option<&[usize]>,
         filter: Option<&Expr>,
     ) -> Result<Option<Vec<(K, V)>>, KalamDbError> {
         // Snapshot SQL includes _deleted = false. Checking only for the column
@@ -120,10 +151,20 @@ where
         let Some(keys) = self.authorized_pk_candidates(ctx).await? else {
             return Ok(None);
         };
+        let include_deleted = filter.is_some_and(needs_tombstones);
+        let storage_ordinals = storage_ordinals_for_scan(self, ctx, projection, filter);
+        if let Some(rows) = self
+            .scan_rows_by_pk_batch(ctx, &keys, storage_ordinals.as_deref(), include_deleted)
+            .await?
+        {
+            return self.authorize_resolved_rows(ctx, rows).await.map(Some);
+        }
         let snapshot = self.scan_snapshot_commit_seq(ctx);
         let mut rows = Vec::with_capacity(keys.len());
         for key in keys {
-            let Some((id, row)) = self.scan_latest_hot_pk_entry(ctx, &key, None).await? else {
+            let Some((id, row)) =
+                self.scan_latest_hot_pk_entry(ctx, &key, storage_ordinals.as_deref()).await?
+            else {
                 return Ok(None);
             };
             if snapshot.is_some_and(|bound| {
@@ -133,7 +174,7 @@ where
             }
             if row.deleted_flag() {
                 // Explicit tombstone reads must retain the normal MVCC semantics.
-                if filter.is_some_and(filter_uses_deleted_column) {
+                if include_deleted {
                     return Ok(None);
                 }
                 continue;
@@ -302,7 +343,7 @@ where
             && !include_diagnostics
             && self.can_try_pk_fast_path(scan_context)
         {
-            if let Some(rows) = self.try_membership_rows(scan_context, filter).await? {
+            if let Some(rows) = self.try_membership_rows(scan_context, projection, filter).await? {
                 let batch = rows_to_arrow_batch(&schema, rows, projection, |_, _| {})?;
                 return Ok(DeferredBatchOutput::new(batch));
             }
@@ -314,8 +355,7 @@ where
             (None, None)
         };
 
-        let keep_deleted =
-            since_seq.is_some() || filter.map(filter_uses_deleted_column).unwrap_or(false);
+        let keep_deleted = since_seq.is_some() || filter.is_some_and(needs_tombstones);
         if unanswered_pk.is_none()
             && since_seq.is_none()
             && until_seq.is_none()
@@ -346,12 +386,23 @@ where
                 ));
             }
         }
+        let effective_filter = augmented_scan_filter(
+            self,
+            scan_context,
+            filter,
+            authorization_filter,
+            keep_deleted,
+            since_seq,
+        )
+        .await?;
+        let scan_filter = effective_filter.as_ref().or(filter);
         let cold_columns = compute_cold_columns(projection, &schema, pk_name);
-        let storage_ordinals = storage_ordinals_for_scan(self, scan_context, projection, filter);
+        let storage_ordinals =
+            storage_ordinals_for_scan(self, scan_context, projection, scan_filter);
         let scan_result = if include_diagnostics {
             self.scan_kvs_with_diagnostics_projected(
                 scan_context,
-                filter,
+                scan_filter,
                 since_seq,
                 limit,
                 keep_deleted,
@@ -364,7 +415,7 @@ where
                 rows: self
                     .scan_kvs_with_context_projected(
                         scan_context,
-                        filter,
+                        scan_filter,
                         since_seq,
                         limit,
                         keep_deleted,
@@ -473,7 +524,7 @@ where
             && !include_diagnostics
             && self.can_try_pk_fast_path(scan_context)
         {
-            if let Some(rows) = self.try_membership_rows(scan_context, filter).await? {
+            if let Some(rows) = self.try_membership_rows(scan_context, projection, filter).await? {
                 return materialize_scan_rows(&schema, rows, projection, |_, _| {}).map(Some);
             }
         }
@@ -483,14 +534,24 @@ where
         } else {
             (None, None)
         };
-        let keep_deleted =
-            since_seq.is_some() || filter.map(filter_uses_deleted_column).unwrap_or(false);
+        let keep_deleted = since_seq.is_some() || filter.is_some_and(needs_tombstones);
+        let effective_filter = augmented_scan_filter(
+            self,
+            scan_context,
+            filter,
+            authorization_filter,
+            keep_deleted,
+            since_seq,
+        )
+        .await?;
+        let scan_filter = effective_filter.as_ref().or(filter);
         let cold_columns = compute_cold_columns(projection, &schema, pk_name);
-        let storage_ordinals = storage_ordinals_for_scan(self, scan_context, projection, filter);
+        let storage_ordinals =
+            storage_ordinals_for_scan(self, scan_context, projection, scan_filter);
         let scan_result = if include_diagnostics {
             self.scan_kvs_with_diagnostics_projected(
                 scan_context,
-                filter,
+                scan_filter,
                 since_seq,
                 limit,
                 keep_deleted,
@@ -503,7 +564,7 @@ where
                 rows: self
                     .scan_kvs_with_context_projected(
                         scan_context,
-                        filter,
+                        scan_filter,
                         since_seq,
                         limit,
                         keep_deleted,
@@ -719,6 +780,28 @@ where
     }
 }
 
+/// Ordinary snapshots explicitly require live rows. Keep tombstones for
+/// unknown shapes (especially OR), and for incremental scans at the call site.
+fn needs_tombstones(filter: &Expr) -> bool {
+    fn excludes_deleted(expr: &Expr) -> bool {
+        let deleted =
+            |e: &Expr| matches!(e, Expr::Column(c) if c.name == SystemColumnNames::DELETED);
+        match expr {
+            Expr::Not(e) | Expr::IsFalse(e) => deleted(e),
+            Expr::BinaryExpr(b) if b.op == Operator::And => {
+                excludes_deleted(&b.left) || excludes_deleted(&b.right)
+            },
+            Expr::BinaryExpr(b) if b.op == Operator::Eq => {
+                let is_false =
+                    |e: &Expr| matches!(e, Expr::Literal(ScalarValue::Boolean(Some(false)), _));
+                (deleted(&b.left) && is_false(&b.right)) || (deleted(&b.right) && is_false(&b.left))
+            },
+            _ => false,
+        }
+    }
+    filter_uses_deleted_column(filter) && !excludes_deleted(filter)
+}
+
 /// Check if a filter expression references the _deleted column
 pub fn filter_uses_deleted_column(filter: &Expr) -> bool {
     let mut columns = HashSet::new();
@@ -858,8 +941,11 @@ pub fn typed_pk_literal_from_filter(
 ) -> Option<ScalarValue> {
     let pk_literal = filter.and_then(|expr| extract_pk_equality_literal(expr, pk_name))?;
     let pk_scalar = if let Ok(field) = schema.field_with_name(pk_name) {
+        if field.data_type() == &pk_literal.data_type() {
+            return Some(pk_literal);
+        }
         kalamdb_commons::conversions::parse_string_as_scalar(
-            &pk_literal.to_string(),
+            &scalar_to_pk_string(&pk_literal).ok()?,
             field.data_type(),
         )
         .ok()
@@ -917,6 +1003,35 @@ fn filter_column_names(filter: Option<&Expr>) -> Vec<String> {
         return Vec::new();
     }
     columns.into_iter().map(|column| column.name).collect()
+}
+
+/// Return an owned predicate only when RLS augments the original filter.
+async fn augmented_scan_filter<P, K, V>(
+    provider: &P,
+    scan_context: &P::ScanContext,
+    filter: Option<&Expr>,
+    authorization_filter: Option<&Expr>,
+    keep_deleted: bool,
+    since_seq: Option<VersionId>,
+) -> Result<Option<Expr>, KalamDbError>
+where
+    P: DeferredMvccScanProvider<K, V>,
+    K: StorageKey + Clone + Send + Sync + 'static,
+    V: ScanRow + Send + Sync + 'static,
+{
+    let rls_bound = if !keep_deleted
+        && since_seq.is_none()
+        && provider.requires_row_authorization(scan_context)
+    {
+        provider.rls_pushdown_filter(scan_context, authorization_filter).await?
+    } else {
+        None
+    };
+    Ok(match (filter, rls_bound) {
+        (Some(existing), Some(bound)) => Some(existing.clone().and(bound)),
+        (None, Some(bound)) => Some(bound),
+        (_, None) => None,
+    })
 }
 
 fn storage_ordinals_for_scan<P, K, V>(
@@ -1048,9 +1163,8 @@ where
 
     // Merge cold when the manifest has segments, is missing, or failed to load.
     // Manual `STORAGE FLUSH` can materialize Parquet even without FLUSH_POLICY.
-    let cold =
-        find_row_by_pk(provider, provider.scan_cold_scope(scan_context), &pk_scalar.to_string())
-            .await?;
+    let key = scalar_to_pk_string(pk_scalar).map_err(KalamDbError::InvalidOperation)?;
+    let cold = find_row_by_pk(provider, provider.scan_cold_scope(scan_context), &key).await?;
     if let Some(snapshot) = snapshot_bound {
         if let Some((key, row)) = cold {
             if !cold_row_needs_version_scan(&row, snapshot)

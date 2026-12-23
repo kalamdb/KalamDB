@@ -181,3 +181,20 @@ fn explicitly_rejects_in_subquery() {
         .expect_err("subquery filters need an execution context");
     assert_eq!(error, RowFilterError::UnsupportedSubquery);
 }
+
+#[test]
+fn live_timestamp_boundary_matches_utc_snapshot() {
+    let row = Row::from_vec(vec![
+        ("created_at".into(), ScalarValue::TimestampMicrosecond(Some(1_000_001), None)),
+        ("later".into(), ScalarValue::TimestampNanosecond(Some(1_000_001_001), None)),
+    ]);
+    let check = |sql| parse_where_clause(sql).unwrap().matches(&row);
+    assert!(check("created_at >= '1970-01-01T00:00:01.000001Z'").unwrap());
+    assert!(check("created_at = '1970-01-01T01:00:01.000001+01:00'").unwrap());
+    assert!(check("created_at BETWEEN 1000000 AND 1000001").unwrap());
+    assert!(!check("created_at >= '1970-01-01T00:00:01.000002Z'").unwrap());
+    assert!(check("created_at < later").unwrap());
+    assert!(check("'1970-01-01 00:00:01' < created_at").unwrap());
+    assert!(check("created_at >= 'invalid'").is_err());
+    assert!(!check("created_at >= NULL").unwrap());
+}

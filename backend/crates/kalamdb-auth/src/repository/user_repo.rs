@@ -18,6 +18,11 @@ use crate::{
 pub trait UserRepository: Send + Sync {
     async fn get_user_by_id(&self, user_id: &UserId) -> AuthResult<User>;
 
+    /// Resolve a verified external identity without falling back to a subject or email.
+    async fn get_oidc_user(&self, _issuer: &str, _subject: &str) -> AuthResult<Option<User>> {
+        Ok(None)
+    }
+
     /// Get an active pending OIDC invite by normalized email address.
     async fn get_active_oidc_invite_by_email(
         &self,
@@ -83,6 +88,10 @@ impl CachedUsersRepo {
 
 #[async_trait::async_trait]
 impl UserRepository for CachedUsersRepo {
+    async fn get_oidc_user(&self, issuer: &str, subject: &str) -> AuthResult<Option<User>> {
+        self.inner.get_oidc_user(issuer, subject).await
+    }
+
     async fn get_user_by_id(&self, user_id: &UserId) -> AuthResult<User> {
         if let Some(entry) = self.cache.get(user_id) {
             return match entry {
@@ -158,6 +167,16 @@ impl CoreUsersRepo {
 
 #[async_trait::async_trait]
 impl UserRepository for CoreUsersRepo {
+    async fn get_oidc_user(&self, issuer: &str, subject: &str) -> AuthResult<Option<User>> {
+        let provider = Arc::clone(&self.provider);
+        let issuer = issuer.to_owned();
+        let subject = subject.to_owned();
+        tokio::task::spawn_blocking(move || provider.get_oidc_user(&issuer, &subject))
+            .await
+            .map_err(|e| AuthError::DatabaseError(e.to_string()))?
+            .map_err(|e| AuthError::DatabaseError(e.to_string()))
+    }
+
     async fn get_user_by_id(&self, user_id: &UserId) -> AuthResult<User> {
         let user_id = user_id.clone();
         let provider = Arc::clone(&self.provider);

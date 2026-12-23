@@ -41,7 +41,7 @@ pub async fn oidc_code_exchange_handler(
     }
 
     let oidc = &app_context.config().auth.oidc;
-    if !oidc.enabled {
+    if oidc.mapped_user_ids || !oidc.enabled {
         return HttpResponse::NotImplemented()
             .json(AuthErrorResponse::new("oidc_unavailable", "OIDC login is not configured"));
     }
@@ -132,6 +132,9 @@ async fn complete_oidc_login(
     id_token: String,
     connection_info: kalamdb_commons::models::ConnectionInfo,
 ) -> HttpResponse {
+    if config.oidc.mapped_user_ids {
+        return HttpResponse::Forbidden().finish();
+    }
     let auth_result = match authenticate(
         AuthRequest::Jwt { token: id_token },
         &connection_info,
