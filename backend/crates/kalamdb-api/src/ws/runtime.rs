@@ -416,18 +416,9 @@ mod tests {
 
     #[test]
     fn outbound_notifications_win_when_inbound_also_ready() {
-        assert_eq!(
-            prefer_outbound_when_both_ready(true, true),
-            Some(ReadyWork::Outbound)
-        );
-        assert_eq!(
-            prefer_outbound_when_both_ready(true, false),
-            Some(ReadyWork::Inbound)
-        );
-        assert_eq!(
-            prefer_outbound_when_both_ready(false, true),
-            Some(ReadyWork::Outbound)
-        );
+        assert_eq!(prefer_outbound_when_both_ready(true, true), Some(ReadyWork::Outbound));
+        assert_eq!(prefer_outbound_when_both_ready(true, false), Some(ReadyWork::Inbound));
+        assert_eq!(prefer_outbound_when_both_ready(false, true), Some(ReadyWork::Outbound));
         assert_eq!(prefer_outbound_when_both_ready(false, false), None);
     }
 
@@ -475,9 +466,6 @@ mod tests {
 
         assert_eq!(delivered, (0..32).collect::<Vec<_>>());
         assert!(accepted_control <= 8, "accepted_control={accepted_control}");
-        assert!(
-            rejected_control > 0,
-            "expected excess control frames to be rejected"
-        );
+        assert!(rejected_control > 0, "expected excess control frames to be rejected");
     }
 }
