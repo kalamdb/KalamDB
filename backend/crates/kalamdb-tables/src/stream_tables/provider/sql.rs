@@ -151,9 +151,10 @@ impl TableProvider for StreamTableEngine {
         let (user_id, role) =
             extract_user_context(state).map_err(|e| DataFusionError::Execution(e.to_string()))?;
 
-        // This path changes only the local log. Replicas would keep the events, so
-        // refuse before any event is removed.
-        if self.core.services.cluster_coordinator.is_cluster_mode().await {
+        // This path changes only the local log. A peer would keep the events, so
+        // refuse before any event is removed. A cluster section with no peers is
+        // still one node, and that node can delete its own log.
+        if self.core.services.cluster_coordinator.has_remote_cluster_peers().await {
             return Err(DataFusionError::Plan(
                 "DELETE with a SQL predicate is not supported for STREAM tables in cluster mode"
                     .to_string(),

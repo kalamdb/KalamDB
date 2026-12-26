@@ -1588,6 +1588,10 @@ impl ClusterCoordinator for AppContext {
         self.is_cluster_mode()
     }
 
+    async fn has_remote_cluster_peers(&self) -> bool {
+        self.config.cluster.as_ref().is_some_and(|cluster| !cluster.peers.is_empty())
+    }
+
     async fn is_meta_leader(&self) -> bool {
         if !self.is_cluster_mode() {
             return true; // Single-node mode: always the leader
