@@ -510,12 +510,24 @@ Use one policy for the foreground session and any bounded background pass.
 final schema = kalamSchema.withActions(definitions, outboxPolicy: KalamOutboxPolicy(
   sequential: true,
   retryOnReconnect: true,
+  // Optional example for an application using Dio.
+  classifyError: (error) {
+    if (error is! DioException || error.type != DioExceptionType.badResponse) {
+      return null;
+    }
+    final status = error.response?.statusCode;
+    return status == null ? null : KalamActionFailure.http(status);
+  },
   recoverFailed: (row) => row.actionKey == 'example.save' &&
       row.lastError == 'Legacy transport outage',
 ));
 ```
 
 Sequential mode executes one action at a time in account queue order across ordering keys. A delayed ordered head holds later ordered writes. Permanent failure blocks dependent writes on that key. Independent actions remain eligible during backoff. Omit the policy to retain parallel delivery across keys.
+
+Use `classifyError` to map exceptions from your HTTP client once for the whole outbox. `KalamActionFailure.http` saves only the status and rejects most 4xx responses immediately. A 401, 408, 425, 429 or 5xx uses the action's normal retry budget. Pass `retryable: true` for an explicitly temporary conflict. Return `null` to retain the default behavior for an unrecognized error. Explicit permanent and transient action exceptions take precedence. Keep endpoint fallback, authorization and token refresh in your application.
+
+The coordinator processes disconnects while an executor is waiting. An in-flight action can finish and persist its receipt. The worker checks connectivity before claiming the next action. Use `KalamSyncState.errorSource` to distinguish connection, subscription, batch delivery and outbox failures. A change to `pendingActions` can repeat an existing feed error. Inspect `failedActions` separately for rejected queue entries.
 
 On startup and reconnection, scheduled retries can run immediately. A queued first attempt still respects `notBefore`. Only explicitly opted-in failed rows get a fresh attempt budget. Recovery preserves the original ID, payload, position and completed steps. Use this predicate for known replay-safe failures from older builds. Throw `KalamTransientActionException` for new temporary outages.
 

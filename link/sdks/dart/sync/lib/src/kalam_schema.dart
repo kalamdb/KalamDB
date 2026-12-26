@@ -3,9 +3,14 @@ import 'package:kalam_link/kalam_link.dart';
 
 import 'actions/kalam_action_definition.dart';
 import 'actions/kalam_outbox_policy.dart';
+import 'actions/kalam_runner_factory.dart';
+import 'kalam_batch.dart';
+import 'models/kalam_account_identity.dart';
+import 'transport/kalam_link_transport.dart';
 import 'flutter/kalam_database_factory.dart';
 import 'kalam.dart';
 import 'models/kalam_catch_up_result.dart';
+import 'sync/kalam_catch_up.dart' show KalamBatchRunner;
 import 'sync/kalam_event_consumer.dart';
 import 'tables/kalam_table_spec.dart';
 import 'transport/kalam_sync_transport.dart';
@@ -63,6 +68,43 @@ final class KalamSchema {
     databaseConstructor: databaseConstructor,
     openExecutor: openExecutor,
   );
+
+  /// Run several dependent pulls or delivery steps without installing live
+  /// listeners. Borrows [database] and owns the transport and runner until
+  /// [work] returns. Serialize outbox delivery with other account workers.
+  Future<T> withBatch<T>({
+    required KalamAccountIdentity identity,
+    required GeneratedDatabase database,
+    required AuthProvider authProvider,
+    required Future<T> Function(KalamBatch batch) work,
+    KalamTransportFactory? transportFactory,
+  }) async {
+    if (transportFactory == null) await Kalam.ensureInitialized();
+    final transport = transportFactory != null
+        ? await transportFactory()
+        : KalamLinkTransport.deferred(
+            url: identity.serverUrl,
+            authProvider: authProvider,
+          );
+    try {
+      final runner = createKalamRunner(
+        identity: identity,
+        database: database,
+        transport: transport,
+        actionDefinitions: actions,
+        outboxPolicy: outboxPolicy,
+      );
+      final batch = KalamBatchRunner(transport, runner);
+      try {
+        return await work(batch);
+      } finally {
+        await batch.close();
+        await runner.dispose();
+      }
+    } finally {
+      await transport.dispose();
+    }
+  }
 
   /// Run a bounded background pass with the same generated registry.
   /// Only one worker should flush a given account's outbox at a time.

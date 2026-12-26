@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:kalam_link/kalam_link.dart';
 
 import '../models/kalam_action_draft.dart';
+import '../models/kalam_action_failure.dart';
 import '../models/kalam_action_record.dart';
 import '../models/kalam_action_status.dart';
 import '../models/kalam_optimistic_row.dart';
@@ -51,6 +52,26 @@ final class KalamActionRunner {
   /// Set when [enqueue] finishes writing. Cleared when a flush observes an
   /// empty eligible outbox. Lets resume drain work before watchActions catches up.
   bool outboxDirty = false;
+
+  /// Whether a background worker still has delivery work, including delayed
+  /// retries and failures eligible for recovery on the next connection.
+  /// A permanent rejection only blocks later actions on its named key.
+  Future<bool> needsDelivery() async {
+    if (_disposed) throw StateError('KalamActionRunner is disposed.');
+    final rows = await store.watchActions(accountKey, activeOnly: true).first;
+    if (rows.isEmpty) return false;
+    final blocked = <String>{};
+    for (final row in rows) {
+      final key = registry.orderingGroup(row);
+      if (row.isTerminal) {
+        if (policy.recoverFailed?.call(row) == true) return true;
+        if (key != null && key.isNotEmpty) blocked.add(key);
+      } else if (!blocked.contains(key)) {
+        return true;
+      }
+    }
+    return false;
+  }
 
   Stream<List<KalamActionRecord>> watchPending() => store
       .watchActions(accountKey, activeOnly: true)
@@ -316,6 +337,7 @@ final class KalamActionRunner {
     }
 
     Map<String, Object?>? request;
+    var executing = false;
     Future<void> reject(String reason, {String? code}) =>
         store.database.transaction(() async {
           if (request != null) await definition.undo(request);
@@ -327,6 +349,9 @@ final class KalamActionRunner {
         throw const FormatException('Action payload must be a JSON object.');
       }
       request = decoded;
+      // Classify executor failures only. A local completion error after
+      // successful publication must not be mistaken for a server rejection.
+      executing = true;
       await definition.executePayload(
         KalamActionContext(
           actionId: action.id,
@@ -337,19 +362,36 @@ final class KalamActionRunner {
         ),
         decoded,
       );
+      executing = false;
       await store.completeAction(action.id, _clock());
     } on KalamPermanentActionException catch (error) {
       await reject(error.message, code: error.code);
     } catch (error) {
-      if (error is! KalamTransientActionException &&
-          action.attemptCount >= definition.retryPolicy.maxAttempts) {
-        await reject(error.toString());
+      final transient = error is KalamTransientActionException;
+      final failure = executing && !transient ? _classify(error) : null;
+      final reason = failure?.message ?? error.toString();
+      if (failure?.retryable == false ||
+          (!transient &&
+              action.attemptCount >= definition.retryPolicy.maxAttempts)) {
+        await reject(reason, code: failure?.code);
       } else {
         final retryAt = _clock().add(
           definition.retryPolicy.delayForAttempt(action.attemptCount),
         );
-        await store.scheduleRetry(action.id, error.toString(), retryAt);
+        await store.scheduleRetry(action.id, reason, retryAt);
       }
+    }
+  }
+
+  KalamActionFailure? _classify(Object error) {
+    try {
+      return policy.classifyError?.call(error);
+    } catch (_) {
+      // A faulty mapper cannot strand the claim or leak the original error.
+      return const KalamActionFailure(
+        message: 'Action error classification failed',
+        retryable: true,
+      );
     }
   }
 }

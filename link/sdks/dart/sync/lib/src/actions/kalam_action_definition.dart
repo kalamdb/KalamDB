@@ -3,6 +3,7 @@ import 'package:kalam_link/kalam_link.dart';
 
 import 'kalam_action_codec.dart';
 import 'kalam_action_context.dart';
+import '../models/kalam_action_failure.dart';
 import '../models/kalam_retry_policy.dart';
 
 typedef KalamActionExecutor<T> =
@@ -43,9 +44,7 @@ final class KalamActionDefinition<T> {
           await invoke(await context.requireClient(), request);
         } on KalamRoutineException catch (error) {
           final status = error.statusCode;
-          if (status >= 400 &&
-              status < 500 &&
-              !const {401, 408, 425, 429}.contains(status)) {
+          if (KalamActionFailure.isPermanentHttpStatus(status)) {
             throw KalamPermanentActionException(
               error.message,
               code: error.code,

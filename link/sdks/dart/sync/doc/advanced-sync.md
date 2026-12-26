@@ -76,7 +76,49 @@ final result = await kalamSchema.catchUp(
 - **Event replay** needs retained insert, update and delete history. A restart or log eviction can expire the cursor. Preserve unsent writes and reconcile the authorized data, including absent rows. Retrying the expired cursor cannot recover missing history.
 - **Snapshot mode** scans current rows, filters against the checkpoint and stops after the final initial batch. It can miss deletions and intermediate changes. An initial snapshot marker or a quiet socket does not prove replay is complete.
 - **Scheduling** belongs to the app. Check `timedOut`, `hasMore` and `appliedByConsumer`. Coalesce work per account and retry incomplete passes even without another push. In-flight transactions can finish after the deadline. A second `Future.timeout` cannot cancel them and can race cleanup.
-- **Ownership** stays with the caller for an injected transport or database. To reuse the session, pass `transport: db.transport` and choose consumer IDs that are not active. A standalone pass closes its own transport.
+- **Automatic mode** chooses a snapshot for an event consumer with no saved checkpoint. A resumed consumer still requires the replay barrier. Consumers run in the supplied order. Use this only when a current snapshot is a valid initial state. The default remains replay.
+- **Ownership** stays with the caller for an injected transport or database. A standalone pass closes its own transport.
+
+### Reuse an active session
+
+Forward a silent hint to the foreground owner if one exists. Live subscriptions already receive their changes. For an inactive projection, use the existing session and its registered actions.
+
+```dart
+final result = await db.sync.pull(
+  consumers: inactiveConsumers,
+  mode: KalamCatchUpMode.automatic,
+  timeout: const Duration(seconds: 4),
+);
+```
+
+One pull can run per session. The coordinator rejects IDs used by live consumers or cache resets, and reserves the requested IDs until their last projection finishes. Await `db.sync.cancelPull()` before giving a newly visible view priority. Pause and disposal also interrupt network waits and drain writes started by a bounded pull. After pause, await `db.sync.drainProjections()` before handing the database to a second engine. A live projector can outlast the transport idle deadline. Check `remainingConsumerIds` before treating a pull as complete.
+
+### Reuse a headless worker
+
+Use `kalamSchema.withBatch` when later pulls depend on rows from an earlier pull. It borrows the app database and owns one transport and one runner until the callback finishes. It installs no live listeners. Await each operation inside the callback and pass the remaining time from a single wake budget to each pull.
+
+```dart
+await kalamSchema.withBatch(
+  identity: identity,
+  database: database,
+  authProvider: loadAuth,
+  work: (batch) async {
+    final result = await batch.pull(
+      consumers: accountConsumers,
+      mode: KalamCatchUpMode.automatic,
+      timeout: remaining(),
+    );
+    if (result.hasMore) return;
+    final feeds = await authorizedConsumers(await batch.client);
+    final budget = remaining();
+    if (budget > Duration.zero && feeds.isNotEmpty) {
+      await batch.pull(consumers: feeds, timeout: budget);
+    }
+  },
+);
+```
+
+Only the designated outbox owner should call `batch.actions.flush()`. The app must coordinate ownership across engines and accounts. A timeout waiting for another engine does not transfer ownership.
 
 ## Shutdown and replay load
 
