@@ -16,7 +16,7 @@ use crate::{
         },
         AlterTableStatement, DdlResult,
     },
-    parser::KalamParser,
+    parser::{utils::sql_tokens::SqlTokens, KalamParser},
 };
 
 static ALTER_CREATE_SCALAR_INDEX_RE: Lazy<Regex> = Lazy::new(|| {
@@ -60,7 +60,7 @@ pub fn parse_alter_table_scalar_index(
             .map(|m| m.as_str())
             .ok_or_else(|| "missing table reference in CREATE INDEX".to_string())?;
         let unique = caps.get(2).is_some();
-        let if_not_exists = sql.to_ascii_uppercase().contains("IF NOT EXISTS");
+        let if_not_exists = SqlTokens::tokenize(sql)?.contains("IF NOT EXISTS");
         let name = caps
             .get(3)
             .map(|m| m.as_str().to_string())
@@ -84,7 +84,7 @@ pub fn parse_alter_table_scalar_index(
         }));
     }
 
-    if sql.to_ascii_uppercase().contains("DROP VECTOR INDEX") {
+    if SqlTokens::tokenize(sql)?.contains("DROP VECTOR INDEX") {
         return Ok(None);
     }
 
@@ -93,7 +93,7 @@ pub fn parse_alter_table_scalar_index(
             .get(1)
             .map(|m| m.as_str())
             .ok_or_else(|| "missing table reference in DROP INDEX".to_string())?;
-        let if_exists = sql.to_ascii_uppercase().contains("IF EXISTS");
+        let if_exists = SqlTokens::tokenize(sql)?.contains("IF EXISTS");
         let name = caps
             .get(2)
             .map(|m| m.as_str().to_string())
@@ -130,7 +130,7 @@ fn parse_create_index_on_regex(
         "expected CREATE [UNIQUE] INDEX [IF NOT EXISTS] name ON table (columns)".to_string()
     })?;
     let unique = caps.get(1).is_some();
-    let if_not_exists = sql.to_ascii_uppercase().contains("IF NOT EXISTS");
+    let if_not_exists = SqlTokens::tokenize(sql)?.contains("IF NOT EXISTS");
     let name = caps
         .get(2)
         .map(|m| m.as_str().to_string())
@@ -399,7 +399,7 @@ fn without_alter_index_if_exists(sql: &str) -> (bool, std::borrow::Cow<'_, str>)
 }
 
 fn reject_vector_using(sql: &str) -> DdlResult<()> {
-    if sql.to_ascii_uppercase().contains(" USING ") {
+    if SqlTokens::tokenize(sql)?.contains("USING") {
         Err("scalar CREATE INDEX cannot mix USING COSINE/L2/DOT; that form is vector-only"
             .to_string())
     } else {

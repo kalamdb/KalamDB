@@ -6,7 +6,10 @@
 //! Backs up the entire database to either a server-side directory or a
 //! `.tar.gz` / `.tgz` archive.
 
-use crate::ddl::DdlResult;
+use crate::ddl::{
+    parsing::{parse_quoted_value, strip_keyword_ci},
+    DdlResult,
+};
 
 /// BACKUP DATABASE statement
 ///
@@ -32,34 +35,12 @@ impl BackupDatabaseStatement {
     /// Supports syntax:
     /// - BACKUP DATABASE TO 'path'
     pub fn parse(sql: &str) -> DdlResult<Self> {
-        let sql_trimmed = sql.trim();
-        let sql_upper = sql_trimmed.to_uppercase();
-
-        if !sql_upper.starts_with("BACKUP DATABASE") {
-            return Err("Expected BACKUP DATABASE statement".to_string());
-        }
-
-        // Strip the prefix (case-insensitive)
-        let remaining = &sql_trimmed["BACKUP DATABASE".len()..];
-        let remaining = remaining.trim();
-
-        // Expect TO keyword
-        let remaining_upper = remaining.to_uppercase();
-        if !remaining_upper.starts_with("TO") {
-            return Err("Expected TO clause in BACKUP DATABASE".to_string());
-        }
-
-        let path_part = remaining["TO".len()..].trim();
-
-        // Extract path from quotes (single or double)
-        let backup_path = if path_part.len() >= 2
-            && ((path_part.starts_with('\'') && path_part.ends_with('\''))
-                || (path_part.starts_with('"') && path_part.ends_with('"')))
-        {
-            path_part[1..path_part.len() - 1].to_string()
-        } else {
-            return Err("Backup path must be quoted".to_string());
-        };
+        let rest = strip_keyword_ci(sql, "BACKUP DATABASE")
+            .ok_or_else(|| "Expected BACKUP DATABASE statement".to_string())?;
+        let path = strip_keyword_ci(rest, "TO")
+            .ok_or_else(|| "Expected TO clause in BACKUP DATABASE".to_string())?;
+        let backup_path =
+            parse_quoted_value(path).map_err(|_| "Backup path must be quoted".to_string())?;
 
         if backup_path.is_empty() {
             return Err("Backup path cannot be empty".to_string());

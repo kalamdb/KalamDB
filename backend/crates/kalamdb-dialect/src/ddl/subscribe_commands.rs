@@ -51,15 +51,20 @@
 //! ```
 
 use kalamdb_commons::{
-    ids::VersionDomain, websocket::SubscriptionOptions, SchemaId, TableId, TableName,
+    ids::VersionDomain, quote_sql_identifier, websocket::SubscriptionOptions, SchemaId, TableId,
+    TableName,
 };
 use sqlparser::{
     ast::{ObjectName, ObjectNamePart, SetExpr, Statement, TableFactor},
     tokenizer::Token,
 };
 
-use super::DdlResult;
-use crate::parser::{query_parser::QueryParser, KalamParser};
+use super::{create_type::split_top_level, parsing::parse_quoted_value, DdlResult};
+use crate::parser::{
+    query_parser::QueryParser,
+    utils::{normalize_sql, sql_tokens::SqlTokens},
+    KalamParser,
+};
 
 /// SUBSCRIBE TO statement for live query subscriptions.
 ///
@@ -173,10 +178,7 @@ impl SubscribeStatement {
         }
 
         let select_query = if was_unqualified {
-            select_sql.replace(
-                &format!("FROM {}", table_name.as_str()),
-                &format!("FROM {}.{}", namespace.as_str(), table_name.as_str()),
-            )
+            Self::qualify_table(&select_sql, &namespace)?
         } else {
             select_sql
         };
@@ -189,54 +191,51 @@ impl SubscribeStatement {
         })
     }
 
+    /// Insert `namespace.` before the unqualified table of the top-level FROM clause.
+    fn qualify_table(select_sql: &str, namespace: &SchemaId) -> DdlResult<String> {
+        let tokens = SqlTokens::tokenize(select_sql)?;
+        let from = tokens
+            .find("FROM", 0)
+            .ok_or_else(|| "SUBSCRIBE TO requires a FROM clause".to_string())?;
+        let table_start = tokens.span(from.end..from.end + 1).start;
+        let (before, table) = select_sql.split_at(table_start);
+        let namespace = namespace.as_str();
+        let plain = namespace.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+            && !namespace.starts_with(|ch: char| ch.is_ascii_digit());
+        if plain {
+            Ok(format!("{before}{namespace}.{table}"))
+        } else {
+            Ok(format!("{before}{}.{table}", quote_sql_identifier(namespace)))
+        }
+    }
+
     /// Extract OPTIONS clause from SUBSCRIBE TO SQL, return modified SQL and parsed options.
     ///
     /// Uses sqlparser tokenizer to find OPTIONS keyword, avoiding false matches in strings.
     fn extract_options_clause(
         sql: &str,
     ) -> DdlResult<(String, SubscriptionOptions, ResumeDomainParts)> {
-        let tokens = KalamParser::tokenize(sql)
+        let tokens = SqlTokens::tokenize(sql)
             .map_err(|e| format!("Failed to tokenize SUBSCRIBE TO: {}", e))?;
 
-        let mut saw_options = false;
-        let mut has_options_clause = false;
-        for token in tokens.iter().filter(|token| !matches!(token, Token::Whitespace(_))) {
-            if saw_options {
-                has_options_clause = matches!(token, Token::LParen);
-                break;
-            }
-            saw_options =
-                matches!(token, Token::Word(word) if word.value.eq_ignore_ascii_case("OPTIONS"));
-        }
-
-        if saw_options && !has_options_clause {
-            return Err("OPTIONS clause must be wrapped in parentheses, e.g., OPTIONS \
-                        (last_rows=10)"
-                .to_string());
-        }
-
-        if !has_options_clause {
+        let Some(clause) = tokens.find("OPTIONS", 0) else {
             return Ok((
                 sql.to_string(),
                 SubscriptionOptions::default(),
                 ResumeDomainParts::default(),
             ));
+        };
+        if tokens.token(clause.end) != Some(&Token::LParen) {
+            return Err("OPTIONS clause must be wrapped in parentheses, e.g., OPTIONS \
+                        (last_rows=10)"
+                .to_string());
         }
 
-        // Find actual OPTIONS keyword position in SQL (case-insensitive)
-        let sql_upper = sql.to_uppercase();
-        let options_idx = sql_upper
-            .rfind(" OPTIONS ")
-            .or_else(|| sql_upper.rfind(" OPTIONS("))
-            .ok_or_else(|| "OPTIONS keyword not found in SQL".to_string())?;
-
-        // Split SQL at OPTIONS
-        let before_options = sql[..options_idx].trim();
-        let after_options_start = options_idx + " OPTIONS".len(); // " OPTIONS".len() == 8
-        let after_options = sql[after_options_start..].trim();
+        let before_options = tokens.text(0..clause.start);
+        let after_options = normalize_sql(tokens.text_from(clause.end));
 
         // Parse OPTIONS (don't modify SQL here, will be processed later)
-        let (options, domain_parts) = parse_subscribe_options(after_options)?;
+        let (options, domain_parts) = parse_subscribe_options(&after_options)?;
 
         Ok((before_options.to_string(), options, domain_parts))
     }
@@ -354,18 +353,6 @@ impl ResumeDomainParts {
     }
 }
 
-fn unquote_option(value: &str) -> String {
-    let value = value.trim();
-    let bytes = value.as_bytes();
-    if bytes.len() >= 2
-        && ((bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\'')
-            || (bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"'))
-    {
-        return value[1..value.len() - 1].to_string();
-    }
-    value.to_string()
-}
-
 fn parse_subscribe_options(
     options_str: &str,
 ) -> DdlResult<(SubscriptionOptions, ResumeDomainParts)> {
@@ -387,13 +374,13 @@ fn parse_subscribe_options(
     let mut from = None;
     let mut domain_parts = ResumeDomainParts::default();
 
-    for part in inner.split(',') {
+    for part in split_top_level(inner, ',') {
         let part = part.trim();
         if part.is_empty() {
             continue;
         }
         if let Some((key, value)) = part.split_once('=') {
-            let key = key.trim().to_lowercase();
+            let key = key.trim().to_ascii_lowercase();
             let value = value.trim();
 
             match key.as_str() {
@@ -418,7 +405,8 @@ fn parse_subscribe_options(
                     from = VersionId::try_from_i64(seq_val).ok();
                 },
                 "history_incarnation" => {
-                    domain_parts.history_incarnation = Some(unquote_option(value));
+                    domain_parts.history_incarnation =
+                        Some(parse_quoted_value(value).unwrap_or_else(|_| value.to_string()));
                 },
                 "scope_id" => {
                     domain_parts.scope_id = Some(

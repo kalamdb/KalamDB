@@ -7,7 +7,7 @@
 use sqlparser::{
     ast::{Expr, Statement},
     parser::{Parser, ParserError},
-    tokenizer::{Token, Tokenizer},
+    tokenizer::{Token, TokenWithSpan, Tokenizer},
 };
 
 use crate::{
@@ -46,15 +46,20 @@ impl KalamParser {
             .map_err(|error| ParserError::TokenizerError(error.to_string()))
     }
 
+    /// Tokenize `sql` with `KalamDbDialect`, keeping the source span of each token.
+    pub fn tokenize_with_location(sql: &str) -> Result<Vec<TokenWithSpan>, ParserError> {
+        let dialect = KalamDbDialect::new();
+        Tokenizer::new(&dialect, sql)
+            .with_unescape(parser_options().unescape)
+            .tokenize_with_location()
+            .map_err(|error| ParserError::TokenizerError(error.to_string()))
+    }
+
     fn parse_with_locations(sql: &str) -> Result<Vec<Statement>, ParserError> {
         let dialect = KalamDbDialect::new();
-        let options = parser_options();
-        let tokens = Tokenizer::new(&dialect, sql)
-            .with_unescape(options.unescape)
-            .tokenize_with_location()
-            .map_err(|error| ParserError::TokenizerError(error.to_string()))?;
+        let tokens = Self::tokenize_with_location(sql)?;
         Parser::new(&dialect)
-            .with_options(options)
+            .with_options(parser_options())
             .with_recursion_limit(DEFAULT_SQL_RECURSION_LIMIT)
             .with_tokens_with_locations(tokens)
             .parse_statements()

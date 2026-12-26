@@ -4,7 +4,7 @@
 //! - EXPORT USER DATA   — triggers an async export of all user tables
 //! - SHOW EXPORT        — returns the latest export job status / download link
 
-use crate::ddl::DdlResult;
+use crate::ddl::{parsing::strip_keyword_ci, DdlResult};
 
 /// EXPORT USER DATA statement
 ///
@@ -17,14 +17,9 @@ pub struct ExportUserDataStatement;
 impl ExportUserDataStatement {
     /// Parse an `EXPORT USER DATA` statement from SQL
     pub fn parse(sql: &str) -> DdlResult<Self> {
-        let sql_upper = sql.trim().to_uppercase();
-
-        if !sql_upper.starts_with("EXPORT USER DATA") {
-            return Err("Expected EXPORT USER DATA statement".to_string());
-        }
-
         // Nothing beyond the keywords is expected
-        let remaining = sql.trim()["EXPORT USER DATA".len()..].trim();
+        let remaining = strip_keyword_ci(sql, "EXPORT USER DATA")
+            .ok_or_else(|| "Expected EXPORT USER DATA statement".to_string())?;
         if !remaining.is_empty() {
             return Err(format!("Unexpected tokens after EXPORT USER DATA: '{}'", remaining));
         }
@@ -43,13 +38,8 @@ pub struct ShowExportStatement;
 impl ShowExportStatement {
     /// Parse a `SHOW EXPORT` statement from SQL
     pub fn parse(sql: &str) -> DdlResult<Self> {
-        let sql_upper = sql.trim().to_uppercase();
-
-        if !sql_upper.starts_with("SHOW EXPORT") {
-            return Err("Expected SHOW EXPORT statement".to_string());
-        }
-
-        let remaining = sql.trim()["SHOW EXPORT".len()..].trim();
+        let remaining = strip_keyword_ci(sql, "SHOW EXPORT")
+            .ok_or_else(|| "Expected SHOW EXPORT statement".to_string())?;
         if !remaining.is_empty() {
             return Err(format!("Unexpected tokens after SHOW EXPORT: '{}'", remaining));
         }

@@ -2,7 +2,7 @@
 
 use kalamdb_commons::models::{RoutineId, SchemaId, TopicId, TriggerId};
 
-use crate::ddl::{create_type::split_qualified_ident, DdlResult};
+use crate::ddl::{create_type::split_qualified_ident, parsing::take_keyword_ci, DdlResult};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateTriggerStatement {
@@ -124,10 +124,7 @@ impl DropTriggerStatement {
             return Err("Expected DROP TRIGGER statement".to_string());
         }
         let mut rest = trimmed["DROP TRIGGER".len()..].trim_start();
-        let if_exists = rest.len() >= 9 && rest[..9].eq_ignore_ascii_case("IF EXISTS");
-        if if_exists {
-            rest = rest["IF EXISTS".len()..].trim_start();
-        }
+        let if_exists = take_keyword_ci(&mut rest, "IF EXISTS");
         let (qual, _) = split_qualified_ident(rest)?;
         let namespace_id = qual.namespace_or(default_namespace);
         Ok(Self {
