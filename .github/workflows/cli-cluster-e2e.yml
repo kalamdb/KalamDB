@@ -146,7 +146,7 @@ jobs:
 
       - name: Upload compilation timings
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: cluster-cargo-timings
           path: target/cargo-timings/
@@ -154,7 +154,7 @@ jobs:
 
       - name: Upload cluster logs
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: cli-cluster-e2e-logs
           path: |

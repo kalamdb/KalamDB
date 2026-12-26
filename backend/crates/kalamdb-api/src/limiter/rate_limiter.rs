@@ -150,10 +150,7 @@ impl RateLimiter {
     #[inline]
     pub fn decrement_subscription(&self, user_id: &UserId) {
         if let Some(count) = self.user_subscription_counts.get(user_id) {
-            #[allow(deprecated)]
-            count
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(1)))
-                .ok();
+            count.update(Ordering::Relaxed, Ordering::Relaxed, |v| v.saturating_sub(1));
         }
     }
 

@@ -167,7 +167,7 @@ where
         tokio::select! {
             _ = tasks.join_next(), if !tasks.is_empty() => {},
             result = listener.accept() => {
-                let (socket, _addr): (_, SocketAddr) = result?;
+                let (socket, addr): (_, SocketAddr) = result?;
                 let handlers = handlers.clone();
                 let tls_acceptor = tls_acceptor.clone();
                 let proxy_protocol = proxy_protocol.clone();
@@ -177,14 +177,16 @@ where
                             Ok(socket) => socket,
                             Err(error) => {
                                 warn!(
-                                    "PostgreSQL wire PROXY protocol rejected a connection: {error}"
+                                    "PostgreSQL wire PROXY protocol rejected a connection from {addr}: {error}"
                                 );
                                 return;
                             },
                         },
                         None => socket.into(),
                     };
-                    let _ = process_socket(socket, tls_acceptor, handlers).await;
+                    if let Err(error) = process_socket(socket, tls_acceptor, handlers).await {
+                        warn!("PostgreSQL wire connection from {addr} failed: {error}");
+                    }
                 });
             },
             _ = &mut shutdown => {

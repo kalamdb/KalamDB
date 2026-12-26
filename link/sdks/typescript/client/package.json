@@ -50,11 +50,11 @@
     "prepublishOnly": "npm run build"
   },
   "dependencies": {
-    "ws": "^8.23.0"
+    "ws": "^8.23.3"
   },
   "devDependencies": {
-    "@playwright/test": "^1.65.1",
-    "@types/node": "^26.6.5",
+    "@playwright/test": "^1.66.0",
+    "@types/node": "^26.6.12",
     "typescript": "^6.0.3"
   },
   "keywords": [
