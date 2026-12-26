@@ -48,14 +48,8 @@ where
         // integer placeholders, which then fails with "failed to fill whole buffer".
         Type::INT2 | Type::INT4 | Type::INT8 => decode_integer_parameter(portal, index),
         Type::UUID => {
-            let binary = portal.parameter_format.is_binary(index);
-            if binary {
-                let value = portal.parameter::<Vec<u8>>(index, &Type::BYTEA)?;
-                uuid_parameter(value.as_deref(), true)
-            } else {
-                let value = portal.parameter::<String>(index, &Type::TEXT)?;
-                uuid_parameter(value.as_deref().map(str::as_bytes), false)
-            }
+            let value: Option<uuid::Uuid> = portal.parameter(index, &Type::UUID)?;
+            Ok(uuid_parameter(value))
         },
         Type::NUMERIC if portal.parameter_format.is_binary(index) => {
             let value = portal.parameter::<Vec<u8>>(index, &Type::BYTEA)?;
@@ -116,17 +110,11 @@ where
 
 /// Preserve the declared UUID type even inside row constructors. DataFusion
 /// cannot infer an individual placeholder's type from a composite IN predicate.
-fn uuid_parameter(value: Option<&[u8]>, binary: bool) -> PgWireResult<ScalarValue> {
-    let Some(raw) = value else {
-        return Ok(ScalarValue::FixedSizeBinary(16, None));
-    };
-    let id = if binary {
-        uuid::Uuid::from_slice(raw)
-    } else {
-        uuid::Uuid::try_parse_ascii(raw)
+fn uuid_parameter(value: Option<uuid::Uuid>) -> ScalarValue {
+    match value {
+        None => ScalarValue::FixedSizeBinary(16, None),
+        Some(id) => ScalarValue::FixedSizeBinary(16, Some(id.as_bytes().to_vec())),
     }
-    .map_err(|error| PgWireError::FailedToParseParameter(Box::new(error)))?;
-    Ok(ScalarValue::FixedSizeBinary(16, Some(id.into_bytes().to_vec())))
 }
 
 fn text_scalar(value: Option<String>) -> ScalarValue {
@@ -210,30 +198,18 @@ mod tests {
         ])
         .unwrap();
         ctx.register_batch("stars", batch).unwrap();
-        for binary in [true, false] {
-            let text = id.to_string();
-            let bytes: &[u8] = if binary {
-                id.as_bytes()
-            } else {
-                text.as_bytes()
-            };
-            let param = uuid_parameter(Some(bytes), binary).unwrap();
-            let result = ctx
-                .sql("SELECT chat FROM stars WHERE (chat, msg) IN (($1, $2))")
-                .await
-                .unwrap()
-                .with_param_values(vec![ScalarValue::Utf8(Some("room".into())), param])
-                .unwrap()
-                .collect()
-                .await
-                .unwrap();
-            assert_eq!(result.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
-            assert_eq!(
-                uuid_parameter(None, binary).unwrap(),
-                ScalarValue::FixedSizeBinary(16, None)
-            );
-            assert!(uuid_parameter(Some(b"bad"), binary).is_err());
-        }
+        let param = uuid_parameter(Some(id));
+        let result = ctx
+            .sql("SELECT chat FROM stars WHERE (chat, msg) IN (($1, $2))")
+            .await
+            .unwrap()
+            .with_param_values(vec![ScalarValue::Utf8(Some("room".into())), param])
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(result.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+        assert_eq!(uuid_parameter(None), ScalarValue::FixedSizeBinary(16, None));
     }
 
     #[test]

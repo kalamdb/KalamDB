@@ -15,8 +15,8 @@ use pgwire::{
             finish_authentication, protocol_negotiation, save_startup_parameters_to_metadata,
             DefaultServerParameterProvider, ServerParameterProvider, StartupHandler,
         },
-        ClientInfo, PidSecretKeyGenerator, RandomPidSecretKeyGenerator, METADATA_DATABASE,
-        METADATA_USER,
+        ClientInfo, ConnectionManager, PidSecretKeyGenerator, RandomPidSecretKeyGenerator,
+        METADATA_DATABASE, METADATA_USER,
     },
     error::{ErrorInfo, PgWireError, PgWireResult},
     messages::{startup::Authentication, PgWireBackendMessage, PgWireFrontendMessage},
@@ -59,6 +59,7 @@ fn is_wire_catalog_database(name: &str) -> bool {
 pub struct KalamStartupHandler<P = DefaultServerParameterProvider> {
     session_manager: Arc<BackendSessionManager>,
     user_repo: Arc<dyn UserRepository>,
+    connection_manager: Arc<ConnectionManager>,
     parameter_provider: P,
     pid_secret_key_generator: Arc<dyn PidSecretKeyGenerator>,
     prepared_statement_limit: usize,
@@ -96,10 +97,12 @@ impl KalamStartupHandler {
     pub fn new(
         session_manager: Arc<BackendSessionManager>,
         user_repo: Arc<dyn UserRepository>,
+        connection_manager: Arc<ConnectionManager>,
     ) -> Self {
         Self {
             session_manager,
             user_repo,
+            connection_manager,
             parameter_provider: DefaultServerParameterProvider::default(),
             pid_secret_key_generator: Arc::new(RandomPidSecretKeyGenerator::default()),
             prepared_statement_limit: DEFAULT_PREPARED_STATEMENT_LIMIT,
@@ -115,11 +118,13 @@ where
     pub fn with_parameter_provider(
         session_manager: Arc<BackendSessionManager>,
         user_repo: Arc<dyn UserRepository>,
+        connection_manager: Arc<ConnectionManager>,
         parameter_provider: P,
     ) -> Self {
         Self {
             session_manager,
             user_repo,
+            connection_manager,
             parameter_provider,
             pid_secret_key_generator: Arc::new(RandomPidSecretKeyGenerator::default()),
             prepared_statement_limit: DEFAULT_PREPARED_STATEMENT_LIMIT,
@@ -211,7 +216,11 @@ where
 
                 let is_dba = matches!(auth.role, Role::Dba | Role::System);
                 let (pid, secret_key) = self.pid_secret_key_generator.generate(client);
-                client.set_pid_and_secret_key(pid, secret_key);
+                client.set_pid_and_secret_key(pid, secret_key.clone());
+                let (connection_handle, connection_guard) =
+                    self.connection_manager.register(pid, secret_key);
+                client.session_extensions().insert(connection_handle);
+                client.session_extensions().insert(connection_guard);
                 client.session_extensions().insert(WireConnectionState::with_limits(
                     session_id.clone(),
                     auth,

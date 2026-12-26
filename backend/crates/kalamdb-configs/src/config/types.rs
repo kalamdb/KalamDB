@@ -1289,6 +1289,16 @@ pub struct PostgresWireSettings {
     /// An explicit `SELECT _version` still works when this is false.
     #[serde(default = "default_postgres_wire_show_system_columns")]
     pub show_system_columns: bool,
+
+    /// Require a HAProxy PROXY protocol v1/v2 header on every wire connection.
+    /// Default: false. Direct PostgreSQL clients cannot connect while this is on.
+    #[serde(default)]
+    pub proxy_protocol: bool,
+
+    /// Direct peer IPs or CIDR ranges allowed to send PROXY protocol headers.
+    /// Required when `proxy_protocol` is true.
+    #[serde(default)]
+    pub trusted_proxy_ranges: Vec<String>,
 }
 
 /// PostgreSQL extension gRPC bridge settings.
@@ -1314,6 +1324,8 @@ impl Default for PostgresWireSettings {
             prepared_statement_limit: default_postgres_wire_prepared_statement_limit(),
             portal_limit: default_postgres_wire_portal_limit(),
             show_system_columns: default_postgres_wire_show_system_columns(),
+            proxy_protocol: false,
+            trusted_proxy_ranges: Vec::new(),
         }
     }
 }

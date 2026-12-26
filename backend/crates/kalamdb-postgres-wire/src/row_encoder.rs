@@ -382,7 +382,7 @@ fn try_encode_scalar_value(
         ScalarValue::Time64Microsecond(Some(v)) => encode_time_micros(encoder, *v)?,
         ScalarValue::Time64Nanosecond(Some(v)) => encode_time_micros(encoder, *v / 1_000)?,
         ScalarValue::FixedSizeBinary(16, Some(bytes)) => {
-            encode_uuid(encoder, bytes, field)?;
+            encode_uuid(encoder, bytes)?;
         },
         _ => return Ok(false),
     }
@@ -640,7 +640,7 @@ fn encode_array_value(
         },
         DataType::FixedSizeBinary(16) => {
             let array = downcast_array::<FixedSizeBinaryArray>(array, "fixed_size_binary(16)")?;
-            return encode_uuid(encoder, array.value(row_index), field);
+            return encode_uuid(encoder, array.value(row_index));
         },
         _ => {},
     }
@@ -659,19 +659,10 @@ fn encode_array_value(
     encoder.encode_field(&value)
 }
 
-fn encode_uuid(encoder: &mut DataRowEncoder, bytes: &[u8], field: &FieldInfo) -> PgWireResult<()> {
+fn encode_uuid(encoder: &mut DataRowEncoder, bytes: &[u8]) -> PgWireResult<()> {
     let uuid = uuid::Uuid::from_slice(bytes)
         .map_err(|error| encode_value_error(format!("invalid UUID bytes: {error}")))?;
-    if field.format() == FieldFormat::Binary {
-        encoder.encode_field_with_type_and_format(
-            &uuid.as_bytes().as_slice(),
-            &Type::BYTEA,
-            FieldFormat::Binary,
-            field.format_options(),
-        )
-    } else {
-        encoder.encode_field(&uuid.hyphenated().to_string())
-    }
+    encoder.encode_field(&uuid)
 }
 
 fn encode_list_array_value(

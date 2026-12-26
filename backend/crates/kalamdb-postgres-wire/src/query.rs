@@ -228,6 +228,7 @@ impl SimpleQueryHandler for KalamQueryHandler {
         C: ClientInfo + ClientPortalStore + Unpin + Send + Sync,
         C::PortalStore: pgwire::api::store::PortalStore,
     {
+        client.set_cancel_on_disconnect(true);
         let state = client
             .session_extensions()
             .get::<WireConnectionState>()
@@ -477,6 +478,7 @@ impl ExtendedQueryHandler for KalamQueryHandler {
         C: ClientInfo + ClientPortalStore + Unpin + Send + Sync,
         C::PortalStore: pgwire::api::store::PortalStore<Statement = Self::Statement>,
     {
+        client.set_cancel_on_disconnect(true);
         let state = client
             .session_extensions()
             .get::<WireConnectionState>()

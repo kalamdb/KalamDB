@@ -227,6 +227,23 @@ fn validate_jobs(config: &ServerConfig) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn validate_postgres_wire(config: &ServerConfig) -> anyhow::Result<()> {
+    if !config.postgres_wire.proxy_protocol {
+        return Ok(());
+    }
+
+    let networks = parse_trusted_proxy_entries(&config.postgres_wire.trusted_proxy_ranges)
+        .map_err(|error| {
+            anyhow::anyhow!("Invalid postgres_wire.trusted_proxy_ranges configuration: {}", error)
+        })?;
+    if networks.is_empty() {
+        return Err(anyhow::anyhow!(
+            "postgres_wire.proxy_protocol requires postgres_wire.trusted_proxy_ranges"
+        ));
+    }
+    Ok(())
+}
+
 fn validate_security(config: &ServerConfig) -> anyhow::Result<()> {
     parse_trusted_proxy_entries(&config.security.trusted_proxy_ranges).map_err(|error| {
         anyhow::anyhow!("Invalid security.trusted_proxy_ranges configuration: {}", error)
@@ -515,6 +532,7 @@ impl ServerConfig {
         validate_jobs(self)?;
         validate_auth(self)?;
         validate_security(self)?;
+        validate_postgres_wire(self)?;
         validate_cluster_tls(self)?;
         Ok(())
     }

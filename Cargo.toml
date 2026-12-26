@@ -101,8 +101,8 @@ tokio-stream = { version = "0.1.19", features = ["net"] }
 # instead of compiling ring as the default provider.
 # Note: native-tls requires OpenSSL which is difficult to cross-compile for aarch64
 reqwest = { version = "0.12.28", default-features = false, features = ["json", "rustls-tls-native-roots-no-provider", "http2", "multipart", "stream"] }
-hyper = { version = "1.11.1", default-features = false, features = ["client", "http1"] }
-hyper-util = { version = "0.1.21", default-features = false, features = ["client", "client-legacy", "http1", "tokio"] }
+hyper = { version = "1.13.1", default-features = false, features = ["client", "http1"] }
+hyper-util = { version = "0.1.22", default-features = false, features = ["client", "client-legacy", "http1", "tokio"] }
 url = "2.5.9"
 
 # WebSocket
@@ -119,7 +119,7 @@ ctor = "1.0.15"
 
 # Time handling
 croner = "5.1.2"
-chrono-tz = "0.10"
+chrono-tz = "0.10.4"
 chrono = { version = "0.4.46", features = ["serde"] }
 
 # Storage
@@ -150,17 +150,17 @@ parquet = { version = ">=60.1.0", default-features = false, features = ["snap", 
 # Cookies, routing macros, HTTP/2, and WebSocket stay on. The three default
 # content-encoding crates are not used; responses are not wrapped in
 # actix_web::middleware::Compress. actix-ws still enables the `ws` feature.
-actix-web = { version = "4.24.2", default-features = false, features = ["macros", "cookies", "http2", "unicode", "compat", "ws"] }
+actix-web = { version = "4.25.0", default-features = false, features = ["macros", "cookies", "http2", "unicode", "compat", "ws"] }
 # Pin for GHSA-5278-v7c3-446q (actix-http < 3.23.3).
-actix-http = "3.23.3"
+actix-http = "3.24.0"
 actix-ws = "0.5.0"
 actix-cors = "0.7.4"
 # actix-web / actix-server depend on actix-rt with default-features = false.
 # Pin net+signal here and depend on this crate from kalamdb-api so unification
 # enables TcpStream and Unix signal handlers.
 actix-rt = { version = "2.16.1", features = ["macros", "net", "signal"] }
-actix-files = "0.7.10"
-actix-multipart = "0.8.11"
+actix-files = "0.7.11"
+actix-multipart = "0.8.12"
 
 # UUID generation. v4/v7 require randomness; browser wasm has no getrandom,
 # so `js` selects WebCrypto when the crate is built for wasm32-unknown-unknown.
@@ -190,7 +190,7 @@ rustyline = { version = "19.0.0" }
 shlex = "2.0.1"
 
 # System
-num_cpus = "1.16"
+num_cpus = "1.17.0"
 sysinfo = { version = "0.40.5", default-features = false, features = ["system", "disk"] }
 hostname = "0.4"
 
@@ -214,7 +214,7 @@ http = "1.6.0"
 tower = { version = "0.5.3", features = ["util"] }
 tonic = { version = "0.14.11" }
 tonic-prost = "0.14.11"
-tonic-build = "0.14.9"
+tonic-build = "0.14.11"
 prost = "0.14.6"
 prost-types = "0.14.6"
 
@@ -261,17 +261,17 @@ regex = "1.13.2"
 dashmap = "6.2.1"
 arc-swap = "1.9.5"
 smallvec = "1.16.7"
-pgwire = { version = "0.43.0", default-features = false, features = ["server-api-aws-lc-rs", "pg-type-chrono"] }
+pgwire = { version = "0.44.0", default-features = false, features = ["server-api-aws-lc-rs", "pg-type-chrono", "pg-type-uuid"] }
 bytes = "1.12.2"
 http-body = "1.1.0"
 http-body-util = "0.1.5"
-cc = "1.15.0"
-proc-macro2 = "1.0.107"
+cc = "1.16.0"
+proc-macro2 = "1.0.109"
 quote = "1.0.47"
 syn = { version = "3.0.10", features = ["full", "extra-traits"] }
 
 # Object storage abstraction (S3/GCS/Azure/local)
-object_store = { version = "0.14.2" }
+object_store = { version = "0.14.3" }
  
 # Vector ANN engines
 usearch = "2.26.6"
@@ -281,23 +281,23 @@ tokio-util = "0.7.20"
 hex = "0.4"
 hmac = "0.13.0"
 sha2 = "0.11.3"
-oxc_allocator = "=0.162.0"
-oxc_ast = "=0.162.0"
-oxc_parser = "=0.162.0"
-oxc_span = "=0.162.0"
+oxc_allocator = "=0.164.0"
+oxc_ast = "=0.164.0"
+oxc_parser = "=0.164.0"
+oxc_span = "=0.164.0"
 storekey = "0.11"
 moka = { version = "0.12.16", features = ["future", "sync"] }
 ntest = "0.10.0"
 ipnet = "2.12.3"
-wasm-bindgen = { version = "0.2.130" }
-wasm-bindgen-test = "0.3.50"
-wasm-bindgen-futures = { version = "0.4.80" }
-js-sys = { version = "0.3.105" }
+wasm-bindgen = { version = "0.2.131" }
+wasm-bindgen-test = "0.3.81"
+wasm-bindgen-futures = { version = "0.4.81" }
+js-sys = { version = "0.3.108" }
 libc = "0.2.192"
 libmimalloc-sys = { version = "3.7.3" }
 mimalloc = { version = "3.7.3", default-features = false, features = ["no_thp"] }
-web-sys = { version = "0.3.106" }
-tsify = { version = "0.5.6", default-features = false, features = ["js"] }
+web-sys = { version = "0.3.108" }
+tsify = { version = "0.5.8", default-features = false, features = ["js"] }
 serde-wasm-bindgen = "0.6.5"
 flate2 = "1.1.11"
 tar = "0.4.47"

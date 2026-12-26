@@ -4,10 +4,14 @@ use log::{info, warn};
 use pgwire::{
     api::{
         auth::StartupHandler,
+        cancel::{CancelHandler, DefaultCancelHandler},
         query::{ExtendedQueryHandler, SimpleQueryHandler},
-        PgWireServerHandlers,
+        ConnectionManager, PgWireServerHandlers,
     },
-    tokio::{process_socket, tokio_rustls::rustls, TlsAcceptor},
+    tokio::{
+        ensure_proxy_protocol, process_socket, tokio_rustls::rustls, ProxyProtocolConfig,
+        TlsAcceptor,
+    },
 };
 use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
 use tokio::{net::TcpListener, task::JoinSet};
@@ -33,16 +37,19 @@ impl PostgresWireListenerConfig {
 pub struct KalamWireHandlers {
     startup_handler: Arc<KalamStartupHandler>,
     query_handler: Arc<KalamQueryHandler>,
+    cancel_handler: Arc<DefaultCancelHandler>,
 }
 
 impl KalamWireHandlers {
     pub fn new(
         startup_handler: Arc<KalamStartupHandler>,
         query_handler: Arc<KalamQueryHandler>,
+        connection_manager: Arc<ConnectionManager>,
     ) -> Self {
         Self {
             startup_handler,
             query_handler,
+            cancel_handler: Arc::new(DefaultCancelHandler::new(connection_manager)),
         }
     }
 }
@@ -59,6 +66,10 @@ impl PgWireServerHandlers for KalamWireHandlers {
     fn startup_handler(&self) -> Arc<impl StartupHandler> {
         self.startup_handler.clone()
     }
+
+    fn cancel_handler(&self) -> Arc<impl CancelHandler> {
+        self.cancel_handler.clone()
+    }
 }
 
 pub(crate) async fn bind_listener(
@@ -71,13 +82,22 @@ pub(crate) async fn run_bound_listener_until_shutdown<F>(
     listener: TcpListener,
     handlers: Arc<KalamWireHandlers>,
     tls_acceptor: Option<TlsAcceptor>,
+    proxy_protocol: Option<ProxyProtocolConfig>,
     connection_drain_timeout: Duration,
     shutdown: F,
 ) -> std::io::Result<()>
 where
     F: Future<Output = ()> + Send,
 {
-    accept_loop(listener, handlers, tls_acceptor, connection_drain_timeout, shutdown).await
+    accept_loop(
+        listener,
+        handlers,
+        tls_acceptor,
+        proxy_protocol,
+        connection_drain_timeout,
+        shutdown,
+    )
+    .await
 }
 
 pub(crate) fn load_tls_acceptor(
@@ -133,6 +153,7 @@ async fn accept_loop<F>(
     listener: TcpListener,
     handlers: Arc<KalamWireHandlers>,
     tls_acceptor: Option<TlsAcceptor>,
+    proxy_protocol: Option<ProxyProtocolConfig>,
     connection_drain_timeout: Duration,
     shutdown: F,
 ) -> std::io::Result<()>
@@ -149,7 +170,20 @@ where
                 let (socket, _addr): (_, SocketAddr) = result?;
                 let handlers = handlers.clone();
                 let tls_acceptor = tls_acceptor.clone();
+                let proxy_protocol = proxy_protocol.clone();
                 tasks.spawn(async move {
+                    let socket = match proxy_protocol {
+                        Some(config) => match ensure_proxy_protocol(socket, &config).await {
+                            Ok(socket) => socket,
+                            Err(error) => {
+                                warn!(
+                                    "PostgreSQL wire PROXY protocol rejected a connection: {error}"
+                                );
+                                return;
+                            },
+                        },
+                        None => socket.into(),
+                    };
                     let _ = process_socket(socket, tls_acceptor, handlers).await;
                 });
             },
