@@ -251,19 +251,6 @@ pub(crate) trait BaseTableProvider<K: StorageKey, V>: Send + Sync {
         version: VersionId,
     ) -> Result<bool, KalamDbError>;
 
-    /// Delete a row by searching for matching ID field value.
-    ///
-    /// Returns `true` if a row was deleted, `false` if the row did not exist.
-    async fn delete_by_id_field(
-        &self,
-        user_id: &UserId,
-        id_value: &str,
-        version: VersionId,
-    ) -> Result<bool, KalamDbError> {
-        // Directly delete by PK value - handles both hot and cold storage
-        self.delete_by_pk_value(user_id, id_value, version).await
-    }
-
     // ===========================
     // DataFusion TableProvider Default Implementations
     // ===========================

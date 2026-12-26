@@ -1,7 +1,8 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{hash_map::DefaultHasher, BTreeMap, HashMap, HashSet},
     fmt,
     fs::{self, File, OpenOptions},
+    hash::{Hash, Hasher},
     io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, RwLock},
@@ -44,6 +45,9 @@ const MAX_OPEN_SEGMENTS: usize = 256;
 /// Number of cold segment writers to close when the cache exceeds its cap.
 const SEGMENT_EVICT_BATCH: usize = 32;
 
+/// Locks that serialize deletes. Users share a lock when their hashes collide.
+const DELETE_LOCKS: usize = 64;
+
 /// Suffix for a per-user stream log file inside a window/shard directory.
 const USER_LOG_FILE_SUFFIX: &str = ".log";
 
@@ -84,6 +88,9 @@ pub struct FileStreamLogStore {
     /// A shared guard for appends, exclusive for window-retention cleanup.
     /// Prevents appending to an unlinked segment file during TTL eviction.
     window_lifecycle: RwLock<()>,
+    /// Keeps "find the live event" and "write its tombstone" atomic between
+    /// deletes for one user, so two deletes cannot both claim the same event.
+    delete_locks: [Mutex<()>; DELETE_LOCKS],
 }
 
 impl fmt::Debug for FileStreamLogStore {
@@ -102,6 +109,7 @@ impl FileStreamLogStore {
             schema,
             segments: DashMap::new(),
             window_lifecycle: RwLock::new(()),
+            delete_locks: std::array::from_fn(|_| Mutex::new(())),
         }
     }
 
@@ -170,6 +178,88 @@ impl FileStreamLogStore {
         let path = self.log_path(user_id, window_start);
         let encoded = self.encode_delete_frame(row_id, timestamp_millis)?;
         self.append_encoded_bytes(&path, &encoded, 1)
+    }
+
+    /// Remove the live events in `versions` and push each removed event to `removed`.
+    ///
+    /// One pass over the user's windows finds the original records. Tombstones are
+    /// then written to the window that holds each event, one append per window.
+    /// Events that are missing, already deleted, or older than `not_before` are
+    /// left out of `removed` and get no tombstone.
+    ///
+    /// When a later window fails, `removed` still holds the events whose
+    /// tombstones were written, so the caller can report them and retry the rest.
+    pub fn remove_events(
+        &self,
+        table_id: &TableId,
+        user_id: &UserId,
+        versions: &HashSet<VersionId>,
+        not_before: u64,
+        removed: &mut Vec<(StreamTableRowId, StreamTableRow)>,
+    ) -> Result<()> {
+        self.ensure_table(table_id)?;
+        if versions.is_empty() {
+            return Ok(());
+        }
+        let _deleting = self.delete_locks[Self::delete_lock_index(user_id)]
+            .lock()
+            .map_err(|err| StreamLogError::Io(format!("stream delete lock: {err}")))?;
+
+        let entries = self.list_log_files_for_user_in_range(user_id, not_before, u64::MAX)?;
+        let mut live: HashMap<VersionId, (usize, StreamTableRowId, StreamTableRow)> =
+            HashMap::new();
+        let mut gone: HashSet<VersionId> = HashSet::new();
+        for (window, entry) in entries.iter().enumerate() {
+            self.flush_segment(&entry.path);
+            let visited = self.visit_frames(&entry.path, |payload| {
+                if !Self::frame_version(payload)?.is_some_and(|version| versions.contains(&version))
+                {
+                    return Ok(true);
+                }
+                match self.decode_frame_payload(payload)? {
+                    StreamLogRecord::Put { row_id, row } => {
+                        if row._timestamp.max(0) as u64 >= not_before {
+                            live.insert(row_id.version(), (window, row_id, row));
+                        }
+                    },
+                    StreamLogRecord::Delete { row_id, .. } => {
+                        gone.insert(row_id.version());
+                    },
+                }
+                Ok(true)
+            });
+            match visited {
+                Ok(_) => {},
+                // TTL cleanup removed the window, so none of its events are left.
+                Err(_) if !entry.path.is_file() => {},
+                Err(err) => return Err(err),
+            }
+        }
+
+        let mut by_window: BTreeMap<usize, Vec<(StreamTableRowId, StreamTableRow)>> =
+            BTreeMap::new();
+        for (version, (window, row_id, row)) in live {
+            if !gone.contains(&version) {
+                by_window.entry(window).or_default().push((row_id, row));
+            }
+        }
+        for (window, mut events) in by_window {
+            events.sort_unstable_by_key(|(row_id, row)| (row._timestamp, row_id.version()));
+            let mut encoded = Vec::with_capacity(events.len() * 64);
+            for (row_id, row) in &events {
+                Self::append_delete_frame(&mut encoded, row_id, row._timestamp)?;
+            }
+            if self.append_tombstones(&entries[window].path, &encoded, events.len() as u32)? {
+                removed.append(&mut events);
+            }
+        }
+        Ok(())
+    }
+
+    fn delete_lock_index(user_id: &UserId) -> usize {
+        let mut hash = DefaultHasher::new();
+        user_id.hash(&mut hash);
+        (hash.finish() as usize) % DELETE_LOCKS
     }
 
     pub fn append_row(
@@ -530,14 +620,33 @@ impl FileStreamLogStore {
         timestamp_millis: i64,
     ) -> Result<Vec<u8>> {
         let mut encoded = Vec::with_capacity(64);
+        Self::append_delete_frame(&mut encoded, row_id, timestamp_millis)?;
+        Ok(encoded)
+    }
+
+    fn append_delete_frame(
+        out: &mut Vec<u8>,
+        row_id: &StreamTableRowId,
+        timestamp_millis: i64,
+    ) -> Result<()> {
         kalamdb_serialization::append_stream_delete_frame(
-            &mut encoded,
+            out,
             row_id.user_id.as_str(),
             row_id.version().as_i64(),
             timestamp_millis,
         )
-        .map_err(|e| StreamLogError::Serialization(e.to_string()))?;
-        Ok(encoded)
+        .map_err(|e| StreamLogError::Serialization(e.to_string()))
+    }
+
+    /// Version of a frame without decoding its row. `None` when the version is invalid.
+    fn frame_version(payload: &[u8]) -> Result<Option<VersionId>> {
+        let version = match kalamdb_serialization::decode_raw_stream_record(payload)
+            .map_err(|e| StreamLogError::Serialization(e.to_string()))?
+        {
+            kalamdb_serialization::RawStreamRecord::Put { version, .. }
+            | kalamdb_serialization::RawStreamRecord::Delete { version, .. } => version,
+        };
+        Ok(VersionId::try_from_i64(version).ok())
     }
 
     fn decode_frame_payload(&self, payload: &[u8]) -> Result<StreamLogRecord> {
@@ -590,6 +699,33 @@ impl FileStreamLogStore {
             .window_lifecycle
             .read()
             .map_err(|err| StreamLogError::Io(format!("stream append lock: {err}")))?;
+        self.write_segment(path, encoded, record_count, false)
+    }
+
+    /// Append tombstones to a window that still exists.
+    ///
+    /// Returns `false` when TTL cleanup removed the window first. Recreating it
+    /// would leave a file that holds only tombstones.
+    fn append_tombstones(&self, path: &Path, encoded: &[u8], record_count: u32) -> Result<bool> {
+        let _lifecycle = self
+            .window_lifecycle
+            .read()
+            .map_err(|err| StreamLogError::Io(format!("stream append lock: {err}")))?;
+        if !path.is_file() {
+            return Ok(false);
+        }
+        self.write_segment(path, encoded, record_count, true)?;
+        Ok(true)
+    }
+
+    /// Write frames to a segment. The caller holds `window_lifecycle`.
+    fn write_segment(
+        &self,
+        path: &Path,
+        encoded: &[u8],
+        record_count: u32,
+        flush: bool,
+    ) -> Result<()> {
         let seg = self.get_or_create_writer(path)?;
         let mut guard = seg
             .lock()
@@ -597,6 +733,9 @@ impl FileStreamLogStore {
         guard.writer.write_all(encoded).map_err(|e| StreamLogError::Io(e.to_string()))?;
         guard.record_count += record_count;
         guard.last_write = Instant::now();
+        if flush {
+            guard.writer.flush().map_err(|e| StreamLogError::Io(e.to_string()))?;
+        }
         Ok(())
     }
 
@@ -613,6 +752,13 @@ impl FileStreamLogStore {
     fn visit_records<F>(&self, path: &Path, mut visitor: F) -> Result<bool>
     where
         F: FnMut(StreamLogRecord) -> Result<bool>,
+    {
+        self.visit_frames(path, |payload| visitor(self.decode_frame_payload(payload)?))
+    }
+
+    fn visit_frames<F>(&self, path: &Path, mut visitor: F) -> Result<bool>
+    where
+        F: FnMut(&[u8]) -> Result<bool>,
     {
         let file = File::open(path).map_err(|e| StreamLogError::Io(e.to_string()))?;
         let mut reader = BufReader::new(file);
@@ -644,8 +790,7 @@ impl FileStreamLogStore {
                     return Err(StreamLogError::Io(err.to_string()));
                 },
             }
-            let record = self.decode_frame_payload(&payload)?;
-            if !visitor(record)? {
+            if !visitor(&payload)? {
                 return Ok(false);
             }
         }
@@ -1037,7 +1182,7 @@ impl Drop for FileStreamLogStore {
 #[cfg(test)]
 mod tests {
     use std::{
-        collections::{BTreeMap, HashMap},
+        collections::{BTreeMap, HashMap, HashSet},
         fs,
         path::PathBuf,
         sync::Arc,
@@ -1054,7 +1199,8 @@ mod tests {
 
     use super::{FileStreamLogStore, MAX_OPEN_SEGMENTS};
     use crate::{
-        config::StreamLogConfig, store_trait::StreamLogStore, time_bucket::StreamTimeBucket,
+        config::StreamLogConfig, record::StreamLogRecord, store_trait::StreamLogStore,
+        time_bucket::StreamTimeBucket,
     };
 
     fn temp_base_dir(prefix: &str) -> PathBuf {
@@ -1486,6 +1632,111 @@ mod tests {
         for (row_id, row) in &rows {
             assert_eq!(read.get(row_id).expect("row present"), row);
         }
+
+        let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn remove_events_tombstones_each_event_in_its_own_window() {
+        let base_dir = temp_base_dir("kalamdb_streams_remove_events");
+        let table_id = TableId::new(SchemaId::new("test_ns"), TableName::new("events"));
+        let store = create_store(
+            base_dir.clone(),
+            table_id.clone(),
+            ShardRouter::new(4, 1),
+            StreamTimeBucket::Hour,
+        );
+        let user_id = UserId::new("user-remove");
+        let hour = 60 * 60 * 1000_i64;
+        let later = 1_700_000_000_000_i64;
+        let earlier = later - 3 * hour;
+        let rows: Vec<_> = [(1, earlier), (2, earlier), (3, later), (4, later)]
+            .into_iter()
+            .map(|(sequence, timestamp)| {
+                let version = version_from_local(sequence);
+                (
+                    StreamTableRowId::new(user_id.clone(), version),
+                    build_row(&user_id, version, timestamp),
+                )
+            })
+            .collect();
+        store.append_puts(&table_id, &user_id, &rows).unwrap();
+
+        // Version 99 does not exist. It must not be counted or get a tombstone.
+        let targets = HashSet::from([
+            version_from_local(1),
+            version_from_local(3),
+            version_from_local(99),
+        ]);
+        let mut removed = Vec::new();
+        store.remove_events(&table_id, &user_id, &targets, 0, &mut removed).unwrap();
+        let removed: Vec<_> =
+            removed.iter().map(|(id, row)| (id.version(), row._timestamp)).collect();
+        assert_eq!(
+            removed,
+            [
+                (version_from_local(1), earlier),
+                (version_from_local(3), later)
+            ]
+        );
+
+        let mut repeated = Vec::new();
+        store.remove_events(&table_id, &user_id, &targets, 0, &mut repeated).unwrap();
+        assert!(repeated.is_empty(), "a repeated delete removes nothing");
+
+        for (timestamp, version) in [(earlier, 1), (later, 3)] {
+            let path = store.log_path(&user_id, store.window_start_ms(timestamp as u64));
+            let mut tombstones = Vec::new();
+            store
+                .visit_records(&path, |record| {
+                    if let StreamLogRecord::Delete { row_id, timestamp } = record {
+                        tombstones.push((row_id.version(), timestamp));
+                    }
+                    Ok(true)
+                })
+                .unwrap();
+            assert_eq!(tombstones, [(version_from_local(version), timestamp)]);
+        }
+        assert_eq!(
+            store.list_log_files_for_user(&user_id).unwrap().len(),
+            2,
+            "the missing event must not create a window"
+        );
+
+        let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn remove_events_leaves_expired_windows_alone() {
+        let base_dir = temp_base_dir("kalamdb_streams_remove_expired");
+        let table_id = TableId::new(SchemaId::new("test_ns"), TableName::new("events"));
+        let store = create_store(
+            base_dir.clone(),
+            table_id.clone(),
+            ShardRouter::new(4, 1),
+            StreamTimeBucket::Hour,
+        );
+        let user_id = UserId::new("user-expired");
+        let timestamp = 1_700_000_000_000_i64;
+        let version = version_from_local(1);
+        let row_id = StreamTableRowId::new(user_id.clone(), version);
+        store
+            .append_row(&table_id, &user_id, &row_id, &build_row(&user_id, version, timestamp))
+            .unwrap();
+        let targets = HashSet::from([version]);
+
+        let mut removed = Vec::new();
+        store
+            .remove_events(&table_id, &user_id, &targets, timestamp as u64 + 1, &mut removed)
+            .unwrap();
+        assert!(removed.is_empty(), "an expired event is not removed by DELETE");
+
+        // Cleanup can win between the lookup and the tombstone write.
+        let path = store.log_path(&user_id, store.window_start_ms(timestamp as u64));
+        store.delete_old_logs_with_count(u64::MAX).unwrap();
+        let tombstone = store.encode_delete_frame(&row_id, timestamp).unwrap();
+        assert!(!store.append_tombstones(&path, &tombstone, 1).unwrap());
+        assert!(!path.exists(), "a delete must not recreate an expired window");
 
         let _ = fs::remove_dir_all(&base_dir);
     }

@@ -8,7 +8,11 @@
 //! - StreamTableRow: Minimal structure with user_id, _seq, fields (JSON)
 //! - Ordering: (user_id, _seq) for deterministic scans
 
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    sync::Arc,
+};
 
 use kalamdb_commons::{
     ids::{StreamTableRowId, VersionId},
@@ -120,19 +124,20 @@ impl StreamLogStoreBackend {
         }
     }
 
-    fn append_delete(
+    fn remove_events(
         &self,
         table_id: &TableId,
         user_id: &UserId,
-        key: &StreamTableRowId,
-        timestamp_millis: i64,
+        versions: &HashSet<VersionId>,
+        not_before: u64,
+        removed: &mut Vec<(StreamTableRowId, StreamTableRow)>,
     ) -> Result<()> {
         match self {
             Self::Memory(store) => store
-                .append_delete(table_id, user_id, key, timestamp_millis)
+                .remove_events(table_id, user_id, versions, not_before, removed)
                 .map_err(map_stream_error),
             Self::File(store) => store
-                .append_delete(table_id, user_id, key, timestamp_millis)
+                .remove_events(table_id, user_id, versions, not_before, removed)
                 .map_err(map_stream_error),
         }
     }
@@ -168,6 +173,11 @@ impl StreamLogStoreBackend {
 
 fn map_stream_error(error: kalamdb_streams::StreamLogError) -> StorageError {
     StorageError::IoError(error.to_string())
+}
+
+/// Oldest ingestion timestamp that the TTL still keeps visible.
+fn first_visible_ms(ttl_ms: Option<u64>, now_ms: u64) -> u64 {
+    ttl_ms.map(|ttl| now_ms.saturating_sub(ttl).saturating_add(1)).unwrap_or(0)
 }
 
 /// Store for stream tables.
@@ -273,11 +283,31 @@ impl StreamTableStore {
         Ok(found)
     }
 
-    /// Delete a row by key (append tombstone).
+    /// Delete one event by key. A missing event is not an error.
     pub fn delete(&self, key: &StreamTableRowId) -> Result<()> {
-        let timestamp_millis = self.get(key)?.map(|row| row._timestamp).unwrap_or(0);
-        self.log_store
-            .append_delete(&self.table_id, key.user_id(), key, timestamp_millis)
+        self.remove_events(key.user_id(), &HashSet::from([key.version()]), None, 0, &mut Vec::new())
+    }
+
+    /// Hard-delete exactly the events in `versions` that are still visible to `user_id`.
+    ///
+    /// Each event that this call removed is pushed to `removed`, also when the call
+    /// returns an error part-way. Events that expired or that another delete took
+    /// are skipped, so a retry removes only what is left.
+    pub fn remove_events(
+        &self,
+        user_id: &UserId,
+        versions: &HashSet<VersionId>,
+        ttl_ms: Option<u64>,
+        now_ms: u64,
+        removed: &mut Vec<(StreamTableRowId, StreamTableRow)>,
+    ) -> Result<()> {
+        self.log_store.remove_events(
+            &self.table_id,
+            user_id,
+            versions,
+            first_visible_ms(ttl_ms, now_ms),
+            removed,
+        )
     }
 
     /// Delete old logs for this table before a timestamp.
@@ -410,8 +440,7 @@ impl StreamTableStore {
     where
         F: FnMut(Vec<(StreamTableRowId, StreamTableRow)>) -> Result<bool>,
     {
-        let start_time =
-            ttl_ms.map(|ttl| now_ms.saturating_sub(ttl).saturating_add(1)).unwrap_or(0);
+        let start_time = first_visible_ms(ttl_ms, now_ms);
         self.log_store.walk_ordered(
             &self.table_id,
             WalkOrderedParams {

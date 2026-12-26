@@ -658,14 +658,11 @@ impl DmlExecutor {
             Ok(deleted_count)
         } else if let Some(provider) = provider_arc.as_stream() {
             let mut deleted_count = 0;
-            for (pk_value, version) in pk_values.iter().zip(versions.iter().copied()) {
-                if provider
-                    .delete_by_id_field(user_id, pk_value, version)
+            for pk_value in pk_values {
+                deleted_count += provider
+                    .delete_events_by_pk_value(user_id, pk_value)
                     .await
-                    .map_err(|e| ApplierError::Execution(format!("Failed to delete row: {}", e)))?
-                {
-                    deleted_count += 1;
-                }
+                    .map_err(|e| ApplierError::Execution(format!("Failed to delete row: {}", e)))?;
             }
             log::debug!("DmlExecutor: Deleted {} stream rows from {}", deleted_count, table_id);
             Ok(deleted_count)
