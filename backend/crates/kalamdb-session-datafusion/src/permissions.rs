@@ -7,8 +7,10 @@ use kalamdb_commons::{
     models::{ReadContext, Role, SchemaId, TableId, TableName, UserId},
     schemas::TableDefinition,
 };
+pub use kalamdb_session::permissions::PARTITION_USER_REQUIRED;
 use kalamdb_session::{
-    can_access_system_table, can_access_user_table, can_write_user_table, SessionError,
+    can_access_system_table, can_access_user_table, can_write_user_table,
+    permissions::SYSTEM_ROLE_REQUIRED, SessionError,
 };
 
 use crate::context::SessionUserContext;
@@ -78,12 +80,9 @@ pub fn check_system_table_access(
     if can_access_system_table(role) {
         Ok(())
     } else {
-        Err(deny_table(table_id, role, "System tables require 'dba' or 'system' role."))
+        Err(deny_table(table_id, role, SYSTEM_ROLE_REQUIRED))
     }
 }
-
-pub const PARTITION_USER_REQUIRED: &str =
-    "permission denied: USER and STREAM table access requires a selected user on PGWire";
 
 pub fn missing_partition_user(session: &dyn Session) -> bool {
     extract_session_context(session).is_ok_and(|context| context.missing_partition_user)

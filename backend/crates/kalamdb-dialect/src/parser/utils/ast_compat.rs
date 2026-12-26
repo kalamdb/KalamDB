@@ -30,6 +30,9 @@ fn contains_ast_function_or_keyword_trigger(sql: &str) -> bool {
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
+            b'o' | b'O' if starts_with_ignore_ascii_case(bytes, i, b"operator") => {
+                return true;
+            },
             b'u' | b'U' => {
                 if starts_with_ignore_ascii_case(bytes, i, b"unnest") {
                     return true;
@@ -122,6 +125,20 @@ impl VisitorMut for DataFusionAstRewriter {
     }
 
     fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
+        // PostgreSQL drivers qualify catalog comparisons to avoid search_path overrides.
+        if let Expr::BinaryOp { op, .. } = expr {
+            if let BinaryOperator::PGCustomBinaryOperator(parts) = op {
+                if let [schema, operator] = parts.as_slice() {
+                    if schema.eq_ignore_ascii_case("pg_catalog") {
+                        match operator.as_str() {
+                            "=" => *op = BinaryOperator::Eq,
+                            ">" => *op = BinaryOperator::Gt,
+                            _ => {},
+                        }
+                    }
+                }
+            }
+        }
         if let Some(rewritten) = rewrite_extract_expr(expr) {
             *expr = rewritten;
         }

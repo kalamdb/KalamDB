@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use async_trait::async_trait;
-use datafusion::arrow::compute::concat_batches;
+use datafusion::arrow::{compute::concat_batches, datatypes::Schema};
 use datafusion::{
     arrow::{datatypes::SchemaRef, record_batch::RecordBatch},
     catalog::{SchemaProvider, Session},
@@ -12,6 +12,7 @@ use datafusion::{
     logical_expr::{Expr, TableProviderFilterPushDown},
     physical_plan::ExecutionPlan,
 };
+use kalamdb_commons::constants::PG_CATALOG_WIRE_TYPE;
 use kalamdb_commons::{constants::LOGICAL_DATABASE_NAME, Role, SystemTable};
 use kalamdb_session_datafusion::SessionConfigValues;
 use kalamdb_system::SystemTablesRegistry;
@@ -21,6 +22,28 @@ use crate::{
     error::RegistryError,
     system::sessions::SessionsSnapshotCallback,
 };
+
+/// Retain catalog semantics through projections and placeholder inference without
+/// changing DataFusion's integer and string storage types.
+fn catalog_schema(schema: SchemaRef, oids: &[&str], chars: &[&str]) -> SchemaRef {
+    let fields = schema
+        .fields()
+        .iter()
+        .map(|field| {
+            let kind = if oids.contains(&field.name().as_str()) {
+                "oid"
+            } else if chars.contains(&field.name().as_str()) {
+                "char"
+            } else {
+                return Arc::clone(field);
+            };
+            let mut metadata = field.metadata().clone();
+            metadata.insert(PG_CATALOG_WIRE_TYPE, kind);
+            Arc::new(field.as_ref().clone().with_metadata(metadata))
+        })
+        .collect::<Vec<_>>();
+    Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
+}
 
 pub mod attrdef;
 pub mod attribute;
@@ -51,9 +74,9 @@ mod relations;
 
 pub use oid::proc_oid;
 pub(crate) use oid::{
-    catalog_type_oid, class_oid, named_column_attnums, namespace_oid, oid_for_qualified_type_id,
-    primary_constraint_oid, primary_index_oid, primary_index_relname, primary_key_attnums,
-    scalar_index_attnums, scalar_index_oid, stable_oid,
+    catalog_type_oid, class_oid, named_column_attnums, namespace_oid, primary_constraint_oid,
+    primary_index_oid, primary_index_relname, primary_key_attnums, scalar_index_attnums,
+    scalar_index_oid, stable_oid,
 };
 pub(crate) use relations::{
     include_explicit_namespaces, pg_relkind, relation_is_view, supplemental_catalog_definitions,

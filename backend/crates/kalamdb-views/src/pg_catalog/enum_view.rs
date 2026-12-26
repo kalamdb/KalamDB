@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use datafusion::arrow::{
     array::{ArrayRef, Float64Builder, Int64Builder, StringBuilder},
@@ -11,7 +11,7 @@ use kalamdb_system::SystemTablesRegistry;
 
 use crate::{
     error::RegistryError,
-    pg_catalog::{catalog_type_oid, stable_oid, PgCatalogView},
+    pg_catalog::{stable_oid, PgCatalogView},
 };
 
 #[table(
@@ -33,7 +33,10 @@ struct PgEnumRow {
 }
 
 fn schema() -> SchemaRef {
-    PgEnumRow::arrow_schema()
+    static SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
+        super::catalog_schema(PgEnumRow::arrow_schema(), &["oid", "enumtypid"], &[])
+    });
+    Arc::clone(&SCHEMA)
 }
 
 #[derive(Debug)]
@@ -75,7 +78,7 @@ impl PgCatalogView for PgEnumView {
             if namespace.is_empty() || catalog_type.name.is_empty() {
                 continue;
             }
-            let enumtypid = catalog_type_oid(namespace, &catalog_type.name);
+            let enumtypid = i64::from(catalog_type.type_id.pg_oid());
             let mut fields =
                 catalog_stores.list_type_fields(&catalog_type.type_id).map_err(|error| {
                     RegistryError::Other(format!("failed to list enum fields: {error}"))

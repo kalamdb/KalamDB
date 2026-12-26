@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use datafusion::arrow::{
     array::{ArrayRef, BooleanBuilder, Int64Builder, StringBuilder},
@@ -15,8 +15,8 @@ use kalamdb_system::SystemTablesRegistry;
 use crate::{
     error::RegistryError,
     pg_catalog::{
-        class_oid, oid_for_qualified_type_id, type_mapping::pg_attribute_type, views::SqlView,
-        visible_table_definitions, PgCatalogView,
+        class_oid, type_mapping::pg_attribute_type, views::SqlView, visible_table_definitions,
+        PgCatalogView,
     },
 };
 
@@ -73,7 +73,10 @@ struct PgAttributeRow {
 }
 
 fn schema() -> SchemaRef {
-    PgAttributeRow::arrow_schema()
+    static SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
+        super::catalog_schema(PgAttributeRow::arrow_schema(), &["attrelid", "atttypid"], &[])
+    });
+    Arc::clone(&SCHEMA)
 }
 
 pub(crate) fn column_order() -> &'static [&'static str] {
@@ -148,8 +151,7 @@ impl PgCatalogView for PgAttributeView {
                 let (type_oid, typmod) = column
                     .logical_type
                     .named_type_id()
-                    .and_then(|id| oid_for_qualified_type_id(id.as_str()))
-                    .map(|oid| (oid, -1))
+                    .map(|id| (i64::from(id.pg_oid()), -1))
                     .unwrap_or_else(|| {
                         pg_attribute_type(
                             &column.data_type(),

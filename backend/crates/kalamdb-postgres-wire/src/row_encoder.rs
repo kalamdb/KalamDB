@@ -30,7 +30,7 @@ use pgwire::{
 };
 
 use crate::pg_types::{
-    logical_type_ref_for_field, pg_type_for_logical_type, unsupported_arrow_type_error,
+    logical_type_ref_for_field, pg_type_with_catalog_metadata, unsupported_arrow_type_error,
 };
 
 pub fn execution_result_to_responses(result: ExecutionResult) -> PgWireResult<Vec<Response>> {
@@ -69,7 +69,7 @@ pub(crate) fn build_cached_result_layout(schema: SchemaRef) -> Option<CachedWire
             supports_direct_scalar = false;
         }
         let logical_type = logical_type_ref_for_field(field).ok()?;
-        let pg_type = pg_type_for_logical_type(&logical_type).ok()?;
+        let pg_type = pg_type_with_catalog_metadata(field, &logical_type).ok()?;
         text_fields.push(FieldInfo::new(
             field.name().clone(),
             None,
@@ -229,7 +229,7 @@ fn field_infos_for_schema(
     let mut field_infos = Vec::with_capacity(schema_ref.fields().len());
     for (index, field) in schema_ref.fields().iter().enumerate() {
         let logical_type = logical_type_ref_for_field(field)?;
-        let pg_type = pg_type_for_logical_type(&logical_type)?;
+        let pg_type = pg_type_with_catalog_metadata(field, &logical_type)?;
         let format = column_format.map(|fmt| fmt.format_for(index)).unwrap_or(FieldFormat::Text);
         field_infos.push(FieldInfo::new(field.name().clone(), None, None, pg_type, format));
         logical_types.push(logical_type);
@@ -349,7 +349,7 @@ fn try_encode_scalar_value(
         ScalarValue::Int8(Some(v)) => encoder.encode_field(&(*v as i16))?,
         ScalarValue::Int16(Some(v)) => encoder.encode_field(v)?,
         ScalarValue::Int32(Some(v)) => encoder.encode_field(v)?,
-        ScalarValue::Int64(Some(v)) => encoder.encode_field(v)?,
+        ScalarValue::Int64(Some(v)) => encode_integer(encoder, *v, field)?,
         ScalarValue::UInt8(Some(v)) => encoder.encode_field(&(*v as i32))?,
         ScalarValue::UInt16(Some(v)) => encoder.encode_field(&(*v as i32))?,
         ScalarValue::UInt32(Some(v)) => encoder.encode_field(&(*v as i64))?,
@@ -425,24 +425,23 @@ fn streamed_batches_to_query_response(
         let logical_types = logical_types.clone();
         let rows: Pin<
             Box<dyn Stream<Item = PgWireResult<pgwire::messages::data::DataRow>> + Send>,
-        > =
-            match batch_result {
-                Ok(batch) => Box::pin(stream::iter(EncodedRows {
-                    batches: vec![batch].into_iter(),
-                    columns: Vec::new(),
-                    rows_in_batch: 0,
-                    row: 0,
-                    encoder: DataRowEncoder::new(Arc::clone(&fields)),
-                    fields,
-                    logical_types,
-                })),
-                Err(error) => {
-                    let sqlstate = kalamdb_core::error::KalamDbError::sqlstate_for_message(&error);
-                    Box::pin(stream::iter(vec![Err(PgWireError::UserError(Box::new(
-                        ErrorInfo::new("ERROR".to_string(), sqlstate.to_string(), error),
-                    )))]))
-                },
-            };
+        > = match batch_result {
+            Ok(batch) => Box::pin(stream::iter(EncodedRows {
+                batches: vec![batch].into_iter(),
+                columns: Vec::new(),
+                rows_in_batch: 0,
+                row: 0,
+                encoder: DataRowEncoder::new(Arc::clone(&fields)),
+                fields,
+                logical_types,
+            })),
+            Err(error) => {
+                let sqlstate = kalamdb_core::error::KalamDbError::sqlstate_for_message(&error);
+                Box::pin(stream::iter(vec![Err(PgWireError::UserError(Box::new(
+                    crate::sql_exec::error_info("ERROR", sqlstate, error),
+                )))]))
+            },
+        };
         rows
     });
     Ok(QueryResponse::new(fields, Box::pin(row_stream)))
@@ -504,6 +503,20 @@ impl EncodedRows {
     }
 }
 
+fn encode_integer(encoder: &mut DataRowEncoder, value: i64, field: &FieldInfo) -> PgWireResult<()> {
+    if field.datatype() == &Type::OID {
+        let oid = u32::try_from(value).map_err(|_| {
+            PgWireError::UserError(Box::new(ErrorInfo::new(
+                "ERROR".into(),
+                "22003".into(),
+                "catalog OID is out of range".into(),
+            )))
+        })?;
+        return encoder.encode_field(&oid);
+    }
+    encoder.encode_field(&value)
+}
+
 fn encode_array_value(
     encoder: &mut DataRowEncoder,
     array: &dyn Array,
@@ -528,7 +541,7 @@ fn encode_array_value(
         return encoder.encode_field(&array.value(row_index));
     }
     if let Some(array) = array.as_any().downcast_ref::<Int64Array>() {
-        return encoder.encode_field(&array.value(row_index));
+        return encode_integer(encoder, array.value(row_index), field);
     }
     if let Some(array) = array.as_any().downcast_ref::<UInt8Array>() {
         return encoder.encode_field(&(array.value(row_index) as i32));

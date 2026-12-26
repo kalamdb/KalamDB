@@ -17,7 +17,10 @@ use kalamdb_core::{
         SqlImpersonationService,
     },
 };
-use kalamdb_session::session_settings::LOCAL_USER_SETTING;
+use kalamdb_session::{
+    permissions::{PARTITION_USER_REQUIRED, SYSTEM_ROLE_REQUIRED},
+    session_settings::LOCAL_USER_SETTING,
+};
 use kalamdb_sql::{classifier::SqlStatementKind, PostgresSetting};
 use pgwire::{
     api::{
@@ -728,12 +731,32 @@ fn sql_error_info(error: &kalamdb_core::error::KalamDbError) -> ErrorInfo {
     info
 }
 
-fn error_info(
+pub(crate) fn error_info(
     severity: impl Into<String>,
     code: impl Into<String>,
     message: impl Into<String>,
 ) -> ErrorInfo {
-    ErrorInfo::new(severity.into(), code.into(), message.into())
+    let mut info = ErrorInfo::new(severity.into(), code.into(), message.into());
+    if info.message.ends_with(PARTITION_USER_REQUIRED) {
+        info.code = "42501".into();
+        // Some GUI clients only display the primary message.
+        info.message.push_str(
+            ". Connect as the target user to browse, or use EXECUTE AS '<username>' (SELECT ...) for a single table.",
+        );
+        info.hint = Some(
+            "Select an ordinary user. Run EXECUTE AS outside a transaction for STREAM tables. \
+             For USER tables you can also run BEGIN, SET LOCAL kalam.user_id = '<username>', \
+             the query, then COMMIT on the same connection."
+                .into(),
+        );
+    } else if info.message.ends_with(SYSTEM_ROLE_REQUIRED) {
+        info.code = "42501".into();
+        info.message.push_str(" Reconnect using a DBA or system account.");
+        info.hint = Some(
+            "Run SELECT current_user to check which login reached KalamDB, especially through a gateway.".into(),
+        );
+    }
+    info
 }
 
 #[cfg(test)]
@@ -771,5 +794,23 @@ mod tests {
             info.detail.as_deref(),
             Some("Key (author)=(999) is not present in table \"authors\".")
         );
+    }
+}
+
+#[cfg(test)]
+mod permission_hint_regression {
+    use super::{error_info, PARTITION_USER_REQUIRED, SYSTEM_ROLE_REQUIRED};
+
+    #[test]
+    fn permission_hints_survive_clients_that_only_display_the_primary_message() {
+        let partition = error_info("ERROR", "42501", PARTITION_USER_REQUIRED);
+        assert_eq!(partition.code, "42501");
+        assert!(partition.message.contains("EXECUTE AS"));
+        assert!(partition.hint.unwrap().contains("outside a transaction for STREAM"));
+        let system = error_info("ERROR", "42501", SYSTEM_ROLE_REQUIRED);
+        assert_eq!(system.code, "42501");
+        assert!(system.message.contains("DBA"));
+        assert!(system.hint.unwrap().contains("current_user"));
+        assert!(error_info("ERROR", "42501", "permission denied").hint.is_none());
     }
 }

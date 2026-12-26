@@ -32,13 +32,6 @@ pub(crate) fn catalog_type_oid(namespace: &str, name: &str) -> i64 {
     stable_oid(&["type", namespace, name])
 }
 
-/// OID for a qualified type id (`namespace.name`). Unqualified ids return `None`.
-#[inline]
-pub(crate) fn oid_for_qualified_type_id(type_id: &str) -> Option<i64> {
-    let (namespace, name) = type_id.split_once('.')?;
-    Some(catalog_type_oid(namespace, name))
-}
-
 #[inline]
 pub(crate) fn primary_index_oid(namespace: &str, table: &str) -> i64 {
     stable_oid(&["class", namespace, table, "pkey"])

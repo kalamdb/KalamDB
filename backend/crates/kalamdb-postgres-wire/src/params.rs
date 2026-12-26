@@ -36,6 +36,10 @@ where
     S: Clone,
 {
     match *parameter_type {
+        Type::OID => {
+            let value: Option<u32> = portal.parameter(index, &Type::OID)?;
+            Ok(ScalarValue::Int64(value.map(i64::from)))
+        },
         Type::BOOL => {
             let value: Option<bool> = portal.parameter(index, &Type::BOOL)?;
             Ok(value.map_or(ScalarValue::Null, |value| ScalarValue::Boolean(Some(value))))

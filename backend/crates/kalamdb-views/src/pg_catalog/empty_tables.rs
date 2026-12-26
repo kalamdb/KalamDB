@@ -181,7 +181,10 @@ pub fn empty_pg_catalog_table_defs() -> Vec<(&'static str, SchemaRef)> {
         ("pg_tablespace", PgTablespaceRow::arrow_schema()),
         ("pg_trigger", PgTriggerRow::arrow_schema()),
         ("pg_extension", PgExtensionRow::arrow_schema()),
-        ("pg_range", PgRangeRow::arrow_schema()),
+        (
+            "pg_range",
+            super::catalog_schema(PgRangeRow::arrow_schema(), &["rngtypid", "rngsubtype"], &[]),
+        ),
         ("pg_sequence", PgSequenceRow::arrow_schema()),
     ]
 }
