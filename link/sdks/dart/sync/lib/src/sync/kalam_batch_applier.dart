@@ -16,13 +16,29 @@ Future<int> applyKalamBatch({
   required KalamRemoteBatch batch,
   bool Function(int applied)? shouldAcknowledge,
 }) async {
+  final result = batch.result;
+  if (result != null) {
+    final count = await result.stage.apply(result.page, context);
+    if (shouldAcknowledge?.call(count) ?? true) await batch.acknowledge();
+    return count;
+  }
   var changes = batch.changes;
   final checkpoint = batch.checkpoint;
   if (changes.isEmpty) {
     // An initial-snapshot marker is not a replay watermark. Advancing past it
     // can discard changes that the server has not delivered yet.
     if (checkpoint != null) {
-      throw StateError('An empty sync delivery cannot advance its checkpoint');
+      if (!batch.replayComplete || checkpoint.versionDomain == null) {
+        throw StateError(
+          'An empty sync delivery cannot advance its checkpoint',
+        );
+      }
+      await store.applyAndCheckpoint(
+        accountKey: accountKey,
+        subscriptionId: consumer.id,
+        seq: checkpoint,
+        apply: () => null,
+      );
     }
     if (shouldAcknowledge?.call(0) ?? true) await batch.acknowledge();
     return 0;
@@ -49,6 +65,7 @@ Future<int> applyKalamBatch({
     accountKey: accountKey,
     subscriptionId: consumer.id,
     seq: checkpoint,
+    syncToken: batch.syncToken,
     apply: (committed) async {
       var appliedThrough = committed?.seq;
       for (final change in changes) {

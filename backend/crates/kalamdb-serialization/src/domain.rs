@@ -99,6 +99,8 @@ pub enum DomainMessageKind {
     WsCursor = 0x29,
     WsReset = 0x2A,
     WsError = 0x2B,
+    WsSync = 0x2C,
+    WsSyncAck = 0x2D,
 
     // Internal durable storage kinds (0x40..=0x4F)
     DurableRow = 0x40,
@@ -129,6 +131,8 @@ impl DomainMessageKind {
             0x29 => Ok(Self::WsCursor),
             0x2A => Ok(Self::WsReset),
             0x2B => Ok(Self::WsError),
+            0x2C => Ok(Self::WsSync),
+            0x2D => Ok(Self::WsSyncAck),
             0x40 => Ok(Self::DurableRow),
             0x41 => Ok(Self::DurableCatalog),
             0x42 => Ok(Self::DurableStream),
@@ -153,6 +157,8 @@ impl DomainMessageKind {
                 self,
                 Self::WsAuth
                     | Self::WsSubscribe
+                    | Self::WsSync
+                    | Self::WsSyncAck
                     | Self::WsUnsubscribe
                     | Self::WsPing
                     | Self::WsSnapshotBegin

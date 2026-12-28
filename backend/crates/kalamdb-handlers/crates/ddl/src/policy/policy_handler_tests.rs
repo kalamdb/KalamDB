@@ -17,7 +17,7 @@ use kalamdb_core::{
         executor::{handler_registry::HandlerRegistry, handlers::TypedStatementHandler},
         SqlExecutor,
     },
-    test_helpers::{create_test_session_simple, test_app_context_simple},
+    test_helpers::{create_test_session_simple, test_app_context, test_app_context_simple},
 };
 use kalamdb_sql::ddl::{AlterPolicyStatement, CreatePolicyStatement, DropPolicyStatement};
 use kalamdb_tables::utils::TableRowDml;
@@ -865,7 +865,7 @@ async fn plan_cache_binds_current_user_after_lookup() {
 
 #[tokio::test]
 async fn user_on_conflict_on_shared_tables_is_rejected() {
-    let app_context = test_app_context_simple();
+    let app_context = test_app_context();
     let mut definition = shared_table("documents_on_conflict");
     app_context
         .system_columns_service()
@@ -889,18 +889,33 @@ async fn user_on_conflict_on_shared_tables_is_rejected() {
 
     let executor =
         SqlExecutor::new(app_context.clone(), std::sync::Arc::new(HandlerRegistry::new()));
-    let error = executor
+    let alice = app_execution_context(&app_context, "alice", Role::User);
+    let inserted = executor
         .execute(
             "INSERT INTO chat.documents_on_conflict (id, owner_id) VALUES ('doc-a', 'alice') ON \
              CONFLICT (id) DO UPDATE SET owner_id = EXCLUDED.owner_id",
-            &app_execution_context(&app_context, "alice", Role::User),
+            &alice,
+            Vec::new(),
+        )
+        .await
+        .expect("policy-legal ON CONFLICT must succeed");
+    assert!(
+        format!("{inserted:?}").contains("rows_affected: 1"),
+        "expected one upserted row, got {inserted:?}"
+    );
+
+    let denied = executor
+        .execute(
+            "INSERT INTO chat.documents_on_conflict (id, owner_id) VALUES ('doc-a', 'bob') ON \
+             CONFLICT (id) DO UPDATE SET owner_id = EXCLUDED.owner_id",
+            &alice,
             Vec::new(),
         )
         .await
         .expect_err("User ON CONFLICT must not bypass shared-table RLS");
     assert!(
-        error.to_string().contains("ON CONFLICT"),
-        "expected ON CONFLICT rejection, got {error}"
+        denied.to_string().contains("ON CONFLICT"),
+        "expected ON CONFLICT rejection, got {denied}"
     );
 }
 

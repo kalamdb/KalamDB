@@ -742,33 +742,41 @@ fn parse_contract_table(
                 return Err(ContractError::new("invalid table constraint"));
             }
             if let Some(TableConstraint::PrimaryKey(key)) = constraint {
-                if key.columns.len() != 1 {
-                    return Err(ContractError::new("Composite PRIMARY KEYs are not supported yet"));
+                if primary_key.is_some() || key.columns.is_empty() {
+                    return Err(ContractError::new("Invalid or multiple PRIMARY KEY definitions"));
                 }
-                if primary_key.is_some() {
-                    return Err(ContractError::new("Multiple PRIMARY KEY definitions found"));
+                let mut names = Vec::with_capacity(key.columns.len());
+                for part in key.columns {
+                    let Expr::Identifier(column) = &part.column.expr else {
+                        return Err(ContractError::new("PRIMARY KEY must name a column"));
+                    };
+                    names.push(fold_ident(&column.value));
                 }
-                let Expr::Identifier(column) = &key.columns[0].column.expr else {
-                    return Err(ContractError::new("PRIMARY KEY must name a column"));
-                };
-                primary_key = Some(fold_ident(&column.value));
+                primary_key = Some(names);
             }
             continue;
         }
         fields.push(parse_table_column(part, &schema)?);
     }
-    if let Some(key) = primary_key {
+    if let Some(keys) = primary_key {
         if fields.iter().any(|field| field.primary_key) {
             return Err(ContractError::new("Multiple PRIMARY KEY definitions found"));
         }
-        let field = fields.iter_mut().find(|field| field.name == key).ok_or_else(|| {
-            ContractError::new(format!("PRIMARY KEY references unknown column '{key}'"))
-        })?;
-        field.primary_key = true;
-        field.primary_key_ordinal = Some(1);
-        field.not_null = true;
-    }
-    if fields.iter().filter(|field| field.primary_key).count() > 1 {
+        for (index, key) in keys.iter().enumerate() {
+            let field = fields.iter_mut().find(|field| &field.name == key).ok_or_else(|| {
+                ContractError::new(format!("PRIMARY KEY references unknown column '{key}'"))
+            })?;
+            if field.primary_key {
+                return Err(ContractError::new(format!("Duplicate PRIMARY KEY column '{key}'")));
+            }
+            field.primary_key = true;
+            field.primary_key_ordinal = Some(
+                u16::try_from(index + 1)
+                    .map_err(|_| ContractError::new("Too many PRIMARY KEY columns"))?,
+            );
+            field.not_null = true;
+        }
+    } else if fields.iter().filter(|field| field.primary_key).count() > 1 {
         return Err(ContractError::new("Multiple PRIMARY KEY definitions found"));
     }
     for (index, field) in fields.iter_mut().enumerate() {

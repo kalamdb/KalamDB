@@ -126,6 +126,11 @@ python-sdk-test-server/
 /benchv2/pgwire-speed/setups/kalamdb/data/
 /benchv2/pgwire-speed/setups/kalamdb/logs/
 /benchv2/pgwire-speed/setups/postgres/
+/benchv2/shared-tier-speed/results/
+/benchv2/shared-tier-speed/logs/
+/benchv2/shared-tier-speed/target/
+/benchv2/shared-tier-speed/setups/kalamdb/data/
+/benchv2/shared-tier-speed/setups/kalamdb/logs/
 /link/kalam-client/sdks/typescript/.wasm-cargo-home
 /link/kalam-client/sdks/typescript/.wasm-target
 /link/kalam-client/sdks/typescript/client/.wasm-cargo-home

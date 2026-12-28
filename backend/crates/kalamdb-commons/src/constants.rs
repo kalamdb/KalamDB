@@ -46,7 +46,7 @@ impl SystemColumnNames {
     /// Reserved name. Not a stored column.
     pub const COMMIT_SEQ: &'static str = "_commit_seq";
 
-    /// Stable identity for a table created without a primary key.
+    /// Stable identity for a table with no primary key or a composite key.
     ///
     /// Stored in the row payload. Hidden from `SELECT *`, implicit `INSERT`
     /// column lists, and the client catalogs.

@@ -1,0 +1,104 @@
+import 'dart:io';
+
+import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:drift/native.dart';
+import 'package:kalam_sync/drift.dart' show KalamSyncDatabase;
+import 'package:kalam_sync/kalam_sync.dart';
+import 'package:kalam_sync/src/sync/kalam_batch_applier.dart';
+import 'package:kalam_link/src/generated/frb_generated.dart';
+import 'package:kalam_sync/src/transport/kalam_link_transport.dart';
+
+void main() {
+  test('group checkpoint', () async {
+    final env = Platform.environment;
+    await RustLib.init(externalLibrary: ExternalLibrary.open(env['BRIDGE']!));
+    final transport = await KalamLinkTransport.connect(
+      url: env['API']!,
+      authProvider: () async => Auth.jwt(env['TOKEN']!),
+    );
+    addTearDown(transport.dispose);
+    final db = KalamSyncDatabase(NativeDatabase(File(env['SAVE']!)));
+    addTearDown(db.close);
+    await db.customStatement(
+      'CREATE TABLE IF NOT EXISTS replica (id TEXT PRIMARY KEY, body TEXT)',
+    );
+    final store = KalamSyncStore(db);
+    const account = 'alice';
+    const id = 'probe_group';
+    final from = (await store.readCheckpoint(
+      accountKey: account,
+      subscriptionId: id,
+    ))?.seq;
+    final context = KalamConsumeContext(
+      actions: KalamActionRunner(
+        store: store,
+        registry: KalamActionRegistry([]),
+        accountKey: account,
+      ),
+    );
+    final changes = <String>[];
+    final q = env['QUERY']!;
+    final consumer = KalamEventConsumer(
+      id: id,
+      sql: q,
+      apply: (change) async {
+        changes.add(change.kind.name);
+        final key = change.row['message_id'] as String;
+        if (change.kind == KalamChangeKind.delete) {
+          await db.customStatement('DELETE FROM replica WHERE id = ?', [key]);
+        } else {
+          await db.customStatement(
+            'INSERT OR REPLACE INTO replica (id,body) VALUES (?,?)',
+            [key, change.row['body']],
+          );
+        }
+      },
+    );
+    final stream = transport.subscribe(
+      sql: q,
+      subscriptionId: 'probe_group',
+      from: from,
+      batchSize: 2,
+    );
+    await for (final b in stream.timeout(const Duration(seconds: 7))) {
+      print(
+        'batch ${b.changes.map((e) => e.kind.name).toList()} cp=${b.checkpoint} snapshot=${b.snapshotComplete} replay=${b.replayComplete}',
+      );
+      await applyKalamBatch(
+        accountKey: account,
+        store: store,
+        consumer: consumer,
+        context: context,
+        batch: b,
+      );
+      if (from == null && b.snapshotComplete) {
+        expect(changes, ['insert']);
+        expect(
+          (await store.readCheckpoint(
+            accountKey: account,
+            subscriptionId: id,
+          ))?.seq.versionDomain,
+          isNotNull,
+        );
+        expect(b.checkpoint?.versionDomain, isNotNull);
+        return;
+      }
+      if (from != null && b.replayComplete) {
+        expect(changes, ['insert', 'update', 'delete']);
+        final row = await db
+            .customSelect('SELECT id,body FROM replica')
+            .getSingle();
+        expect(row.data, {'id': 'group12', 'body': 'edited'});
+        final saved = await store.readCheckpoint(
+          accountKey: account,
+          subscriptionId: id,
+        );
+        expect(saved!.seq.versionDomain, from.versionDomain);
+        expect(saved.seq.value, greaterThan(from.value));
+        return;
+      }
+    }
+    fail('ended without expected marker');
+  });
+}

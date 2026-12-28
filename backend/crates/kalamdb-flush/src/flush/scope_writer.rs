@@ -1,11 +1,14 @@
 use std::sync::Arc;
 
 use datafusion::arrow::{datatypes::SchemaRef, record_batch::RecordBatch};
-use kalamdb_commons::{models::rows::Row, schemas::TableType, TableId, UserId};
+use kalamdb_commons::{ids::VersionId, schemas::TableType, TableId, UserId};
 use kalamdb_filestore::StorageCached;
 
 use super::base::{helpers, FlushScopeHook, FlushTableMetadata};
-use crate::{error::FlushResultExt, FlushError, FlushManifestHelper, Result};
+use crate::{
+    compaction::merge_column_stats, error::FlushResultExt, flush_helper::TombstoneColdMask,
+    FlushError, FlushManifestHelper, Result,
+};
 
 pub(crate) struct FlushScopeWriteResult {
     pub rows_count: usize,
@@ -43,24 +46,34 @@ impl<'a> FlushScopeWriter<'a> {
         }
     }
 
-    pub(crate) fn rows_to_record_batch(&self, rows: Vec<(Vec<u8>, Row)>) -> Result<RecordBatch> {
-        helpers::rows_into_arrow_batch(self.schema, rows)
+    pub(crate) fn schema(&self) -> &SchemaRef {
+        self.schema
+    }
+
+    pub(crate) fn cold_mask(&self, user_id: Option<&UserId>, pk: &str) -> TombstoneColdMask {
+        let column = TombstoneColdMask::pk_column_id(&self.metadata.indexed_columns, pk);
+        self.manifest_helper.cold_mask(self.table_id, user_id, column)
+    }
+
+    pub(crate) fn note_retained_hot(&self, user_id: Option<&UserId>) {
+        if let Err(err) = self.manifest_helper.note_retained_hot(self.table_id, user_id) {
+            log::warn!("Failed to restart flush interval for {}: {err}", self.table_id);
+        }
+    }
+
+    pub(crate) fn mark_pending(&self, user_id: Option<&UserId>) -> Result<()> {
+        self.manifest_helper.mark_pending(self.table_id, user_id)
     }
 
     pub(crate) fn write_scope(
         &self,
         user_id: Option<&UserId>,
-        rows: Vec<(Vec<u8>, Row)>,
+        rows_count: usize,
+        min_version: VersionId,
+        max_version: VersionId,
+        batches: impl Iterator<Item = Result<RecordBatch>>,
+        before_publish: impl FnOnce() -> Result<()>,
     ) -> Result<FlushScopeWriteResult> {
-        if rows.is_empty() {
-            return Err(FlushError::InvalidOperation(
-                "flush scope writer requires at least one row".to_string(),
-            ));
-        }
-
-        let rows_count = rows.len();
-        let batch = self.rows_to_record_batch(rows)?;
-
         if let Some(user_id) = user_id {
             let storage_path = self
                 .storage_cached
@@ -81,23 +94,24 @@ impl<'a> FlushScopeWriter<'a> {
             }
         }
 
-        let (min_version, max_version) = FlushManifestHelper::extract_version_range(&batch);
-        let column_stats =
-            FlushManifestHelper::extract_column_stats(&batch, &self.metadata.indexed_columns);
-        let row_count = batch.num_rows() as u64;
+        let mut column_stats = Default::default();
+        let batches = batches.inspect(|result| {
+            if let Ok(batch) = result {
+                merge_column_stats(
+                    &mut column_stats,
+                    FlushManifestHelper::extract_column_stats(
+                        batch,
+                        &self.metadata.indexed_columns,
+                    ),
+                );
+            }
+        });
+        let row_count = rows_count as u64;
         let schema_version = helpers::get_schema_version(self.metadata, self.table_id);
 
         let (batch_filename, temp_filename) =
             self.manifest_helper.with_flush_scope_lock(self.table_id, user_id, || {
-                if let Err(err) = self.manifest_helper.mark_syncing(self.table_id, user_id) {
-                    log::warn!(
-                        "⚠️  Failed to mark manifest as syncing for {} (user_id={:?}): {} \
-                         (continuing)",
-                        self.table_id,
-                        user_id.map(UserId::as_str),
-                        err
-                    );
-                }
+                self.manifest_helper.mark_syncing(self.table_id, user_id)?;
                 self.manifest_helper.reserve_flush_batch(
                     self.table_id,
                     user_id,
@@ -117,20 +131,17 @@ impl<'a> FlushScopeWriter<'a> {
             .full_path;
 
         log::debug!("📝 [ATOMIC] Writing Parquet to temp path: {}, rows={}", temp_path, rows_count);
-        let result = match self
-            .storage_cached
-            .write_parquet_with_compression_sync(
-                self.table_type,
-                self.table_id,
-                user_id,
-                &temp_filename,
-                self.schema.clone(),
-                vec![batch.clone()],
-                Some(self.metadata.bloom_filter_columns.clone()),
-                self.metadata.compression,
-            )
-            .into_flush_error("Filestore error")
-        {
+        let result = match self.storage_cached.write_ordered_parquet_sync(
+            self.table_type,
+            self.table_id,
+            user_id,
+            &temp_filename,
+            self.schema.clone(),
+            batches,
+            row_count,
+            Some(self.metadata.bloom_filter_columns.clone()),
+            self.metadata.compression,
+        ) {
             Ok(result) => result,
             Err(error) => {
                 self.abandon_failed_upload(
@@ -145,10 +156,28 @@ impl<'a> FlushScopeWriter<'a> {
             },
         };
 
+        if let Err(error) = before_publish() {
+            self.abandon_failed_upload(
+                user_id,
+                &temp_filename,
+                &batch_filename,
+                min_version,
+                max_version,
+                schema_version,
+            );
+            return Err(error);
+        }
+
         log::debug!("📝 [ATOMIC] Renaming {} -> {}", temp_path, destination_path);
         if let Err(error) = self
             .storage_cached
-            .rename_sync(self.table_type, self.table_id, user_id, &temp_filename, &batch_filename)
+            .publish_parquet_sync(
+                self.table_type,
+                self.table_id,
+                user_id,
+                &temp_filename,
+                &batch_filename,
+            )
             .into_flush_error("Failed to rename Parquet file to final location")
         {
             self.abandon_failed_upload(
@@ -169,7 +198,7 @@ impl<'a> FlushScopeWriter<'a> {
                 batch_filename,
                 min_version,
                 max_version,
-                column_stats.clone(),
+                column_stats,
                 row_count,
                 result.size_bytes,
                 schema_version,
@@ -209,8 +238,8 @@ impl<'a> FlushScopeWriter<'a> {
         user_id: Option<&UserId>,
         temp_filename: &str,
         batch_filename: &str,
-        min_version: kalamdb_commons::ids::VersionId,
-        max_version: kalamdb_commons::ids::VersionId,
+        min_version: VersionId,
+        max_version: VersionId,
         schema_version: u32,
     ) {
         if let Err(error) =

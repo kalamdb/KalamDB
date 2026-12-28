@@ -842,22 +842,17 @@ impl SchemaRegistry {
         // Resolve PK field (required for User/Shared; Stream falls back to `_version`)
         let pk_field = match table_def.table_type {
             TableType::Stream => table_def
-                .columns
-                .iter()
-                .find(|c| c.is_primary_key)
+                .storage_key_column()
                 .map(|c| c.column_name.clone())
                 .unwrap_or_else(|| SystemColumnNames::VERSION.to_string()),
-            _ => table_def
-                .columns
-                .iter()
-                .find(|c| c.is_primary_key)
-                .map(|c| c.column_name.clone())
-                .ok_or_else(|| {
+            _ => {
+                table_def.storage_key_column().map(|c| c.column_name.clone()).ok_or_else(|| {
                     KalamDbError::InvalidOperation(format!(
                         "Table {} has no primary key defined",
                         table_id
                     ))
-                })?,
+                })?
+            },
         };
 
         let tables_schema_registry =

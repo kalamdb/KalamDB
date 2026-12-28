@@ -46,7 +46,10 @@ async def run_agent(
         multiplier: Backoff multiplier per retry (default 2.0).
         poll_idle_sleep_ms: Sleep when no records are available (default 500).
         ack_on_failed: If True, commit offset even on permanent failure.
-            If False, the record stays in the topic for re-processing.
+            If False, the failed record is never committed. Commits are
+            cumulative, so the loop holds it and the rest of its batch, and
+            retries them before polling for newer records. `on_failed` runs
+            each time the record exhausts `max_attempts`.
         stop_signal: Optional asyncio.Event — loop exits when set.
 
     Example:
@@ -64,25 +67,29 @@ async def run_agent(
     """
 
     async with await client.consume(topic=topic, group_id=group_id, start=start) as consumer:
+        pending: list[dict[str, Any]] = []
         while True:
             if stop_signal is not None and stop_signal.is_set():
                 _log.info("run_agent stopping (signal)")
                 return
 
-            try:
-                records = await consumer.poll()
-            except Exception as e:
-                _log.error("poll failed: %s", e)
-                await asyncio.sleep(poll_idle_sleep_ms / 1000.0)
-                continue
+            if pending:
+                records = pending
+                pending = []
+            else:
+                try:
+                    records = await consumer.poll()
+                except Exception as e:
+                    _log.error("poll failed: %s", e)
+                    await asyncio.sleep(poll_idle_sleep_ms / 1000.0)
+                    continue
 
             if not records:
                 await asyncio.sleep(poll_idle_sleep_ms / 1000.0)
                 continue
 
             any_marked = False
-            stop_committing = False
-            for record in records:
+            for index, record in enumerate(records):
                 if stop_signal is not None and stop_signal.is_set():
                     break
                 success = await _process_one(
@@ -98,16 +105,19 @@ async def run_agent(
                     await consumer.mark_processed(record)
                     any_marked = True
                 else:
-                    # Record failed and ack_on_failed is False — stop advancing
-                    # the offset so this record gets redelivered next poll.
-                    stop_committing = True
+                    # Committing any later offset would also ack this record,
+                    # so hold it and everything after it.
+                    pending = records[index:]
                     break
 
-            if any_marked and not stop_committing:
+            if any_marked:
                 try:
                     await consumer.commit()
                 except Exception as e:
                     _log.error("commit failed: %s", e)
+
+            if pending:
+                await asyncio.sleep(max_backoff_ms / 1000.0)
 
 
 async def _process_one(

@@ -300,29 +300,33 @@ impl CreateTableStatement {
                 let mut arrow_fields = Vec::new();
                 let mut column_defaults = HashMap::new();
                 let mut column_type_refs = HashMap::new();
-                let mut primary_key_column = None;
+                let mut primary_key_columns = Vec::new();
 
                 // Check table constraints for PRIMARY KEY
                 for constraint in constraints {
                     match constraint {
                         TableConstraint::PrimaryKey(pk) => {
-                            let columns = &pk.columns;
-                            if columns.len() != 1 {
-                                return Err(
-                                    "Composite PRIMARY KEYs are not supported yet".to_string()
-                                );
-                            }
-                            if primary_key_column.is_some() {
+                            if !primary_key_columns.is_empty() {
                                 return Err("Multiple PRIMARY KEY definitions found".to_string());
                             }
-                            // Handle OrderByExpr
-                            let col_expr = &columns[0].column.expr;
-                            if let sqlparser::ast::Expr::Identifier(ident) = col_expr {
-                                primary_key_column = Some(ident.value.clone());
-                            } else {
+                            if pk.columns.is_empty() {
+                                return Err("PRIMARY KEY requires a column".to_string());
+                            }
+                            if pk.columns.len() > 1
+                                && !matches!(table_type, TableType::User | TableType::Shared)
+                            {
                                 return Err(
-                                    "Complex expressions in PRIMARY KEY not supported".to_string()
+                                    "Composite PRIMARY KEY requires a USER or SHARED table"
+                                        .to_string(),
                                 );
+                            }
+                            for key in pk.columns {
+                                let sqlparser::ast::Expr::Identifier(ident) = &key.column.expr
+                                else {
+                                    return Err("Complex expressions in PRIMARY KEY not supported"
+                                        .to_string());
+                                };
+                                primary_key_columns.push(ident.value.clone());
                             }
                         },
                         TableConstraint::Unique { .. } => {},
@@ -377,12 +381,12 @@ impl CreateTableStatement {
                     for option in col.options {
                         match &option.option {
                             ColumnOption::PrimaryKey(..) => {
-                                if primary_key_column.is_some() {
+                                if !primary_key_columns.is_empty() {
                                     return Err(
                                         "Multiple PRIMARY KEY definitions found".to_string()
                                     );
                                 }
-                                primary_key_column = Some(col_name.clone());
+                                primary_key_columns.push(col_name.clone());
                                 col_is_nullable = false; // PKs cannot be null
                             },
                             ColumnOption::Unique(_) => {},
@@ -447,28 +451,31 @@ impl CreateTableStatement {
                     return Err("Table must have at least one column".to_string());
                 }
 
-                // Ensure PK column exists and is not null
-                if let Some(ref pk) = primary_key_column {
-                    let mut found = false;
-                    for field in &mut arrow_fields {
-                        if field.name() == pk {
-                            found = true;
-                            // Force PK to be non-nullable
-                            if field.is_nullable() {
-                                let data_type = field.data_type().clone();
-                                let metadata = field.metadata().clone();
-                                *field = Field::new(pk, data_type, false).with_metadata(metadata);
-                            }
-                            break;
-                        }
+                let table_has_composite_key = primary_key_columns.len() > 1;
+                let mut seen = HashSet::new();
+                for (position, pk) in primary_key_columns.iter_mut().enumerate() {
+                    let field = arrow_fields
+                        .iter_mut()
+                        .find(|field| field.name().eq_ignore_ascii_case(pk))
+                        .ok_or_else(|| {
+                            format!("PRIMARY KEY column '{pk}' not found in column list")
+                        })?;
+                    if !seen.insert(field.name().clone()) {
+                        return Err(format!("Duplicate PRIMARY KEY column '{pk}'"));
                     }
-                    if !found {
-                        return Err(format!(
-                            "PRIMARY KEY column '{}' not found in column list",
-                            pk
-                        ));
+                    pk.clone_from(field.name());
+                    *field = field.clone().with_nullable(false);
+                    if table_has_composite_key {
+                        field
+                            .metadata_mut()
+                            .insert(Self::KEY_POSITION.to_owned(), position.to_string());
                     }
                 }
+                let primary_key_column = if table_has_composite_key {
+                    None
+                } else {
+                    primary_key_columns.pop()
+                };
 
                 Ok(CreateTableStatement {
                     table_name,

@@ -307,6 +307,18 @@ final class KalamSyncStore {
         .go();
   }
 
+  Future<void> clearSyncedStates({
+    required String accountKey,
+    required String tableId,
+  }) =>
+      (database.delete(_tables.kalamRowStates)..where(
+            (row) =>
+                row.accountKey.equals(accountKey) &
+                row.tableId.equals(tableId) &
+                row.phase.equals(KalamRowSyncPhase.synced.name),
+          ))
+          .go();
+
   Future<void> deleteCachedRow({
     required String accountKey,
     required String tableId,
@@ -432,13 +444,56 @@ final class KalamSyncStore {
             ))
             .getSingleOrNull();
     if (stored == null) return null;
+    final result = stored.seq.startsWith('{')
+        ? jsonDecode(stored.seq) as Map<String, dynamic>
+        : null;
     return KalamCheckpoint(
       accountKey: stored.accountKey,
       subscriptionId: stored.subscriptionId,
-      seq: VersionId.parse(stored.seq),
+      seq: VersionId.parseCheckpoint(
+        result?['applied'] as String? ?? stored.seq,
+      ),
+      result: result == null ? null : SyncCheckpoint.fromJson(result),
       updatedAt: stored.updatedAt.toUtc(),
     );
   }
+
+  String _encodeResult(VersionId applied, SyncCheckpoint receipt) =>
+      jsonEncode({...receipt.toJson(), 'applied': applied.encodeCheckpoint()});
+
+  /// A replacement can move backwards or change history, even to no rows.
+  /// Keep the live high-water mark separate from the server's receipt.
+  Future<void> commitResult({
+    required String accountKey,
+    required String subscriptionId,
+    required KalamCheckpoint? expected,
+    required SyncCheckpoint receipt,
+    required bool replace,
+    required Future<void> Function() apply,
+  }) => database.transaction(() async {
+    final current = await readCheckpoint(
+      accountKey: accountKey,
+      subscriptionId: subscriptionId,
+    );
+    if (current?.result?.token != expected?.result?.token ||
+        current?.seq != expected?.seq) {
+      throw StateError('A newer sync already committed');
+    }
+    final previous = current?.seq;
+    await apply();
+    var applied = receipt.from ?? const VersionId.zero();
+    if (!replace && previous != null && previous > applied) applied = previous;
+    await database
+        .into(_tables.kalamCheckpoints)
+        .insertOnConflictUpdate(
+          KalamCheckpointsCompanion.insert(
+            accountKey: accountKey,
+            subscriptionId: subscriptionId,
+            seq: _encodeResult(applied, receipt),
+            updatedAt: _clock(),
+          ),
+        );
+  });
 
   /// Runs [apply] and advances its checkpoint in one SQLite transaction.
   ///
@@ -463,12 +518,23 @@ final class KalamSyncStore {
     required String subscriptionId,
     required VersionId seq,
     required FutureOr<Object?> Function(KalamCheckpoint? current) apply,
+    String? syncToken,
   }) {
     return database.transaction(() async {
       final current = await readCheckpoint(
         accountKey: accountKey,
         subscriptionId: subscriptionId,
       );
+      if (syncToken != null && current?.result?.token != syncToken) {
+        throw StateError('A newer sync already committed');
+      }
+      if (current != null &&
+          current.seq.versionDomain != null &&
+          current.seq.versionDomain != seq.versionDomain) {
+        throw StateError(
+          'Checkpoint domain changed. Reconcile the replica before resuming.',
+        );
+      }
       if (current != null && current.seq >= seq) return false;
 
       await apply(current);
@@ -479,7 +545,9 @@ final class KalamSyncStore {
             KalamCheckpointsCompanion.insert(
               accountKey: accountKey,
               subscriptionId: subscriptionId,
-              seq: seq.toString(),
+              seq: current?.result == null
+                  ? seq.encodeCheckpoint()
+                  : _encodeResult(seq, current!.result!),
               updatedAt: now,
             ),
           );
@@ -505,7 +573,7 @@ final class KalamSyncStore {
             KalamCheckpointsCompanion.insert(
               accountKey: accountKey,
               subscriptionId: subscriptionId,
-              seq: seq.toString(),
+              seq: seq.encodeCheckpoint(),
               updatedAt: _clock(),
             ),
           );

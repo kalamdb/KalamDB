@@ -8,6 +8,12 @@ use crate::{
     websocket_protocol::ProtocolOptions,
 };
 
+mod sync_ack;
+mod sync_mode;
+
+pub use sync_ack::SyncAck;
+pub use sync_mode::SyncMode;
+
 /// Type of change that occurred in the database.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -211,10 +217,13 @@ pub struct SubscriptionRequest {
     pub options: Option<SubscriptionOptions>,
 }
 
-/// WebSocket message types sent from server to client for the SDK transport.
+/// Server-side frame. Link uses the same wire model with its SDK cell type.
+pub type ServerMessage = ServerFrame<KalamCellValue>;
+
+/// WebSocket messages sent from server to client.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub enum ServerMessage {
+pub enum ServerFrame<Cell> {
     /// Authentication successful response (browser clients only).
     AuthSuccess {
         user: UserId,
@@ -227,13 +236,15 @@ pub enum ServerMessage {
     SubscriptionAck {
         subscription_id: String,
         total_rows: u32,
+        #[serde(flatten)]
+        sync: Option<SyncAck>,
         batch_control: BatchControl,
         schema: Vec<SchemaField>,
     },
     /// Initial data batch sent after subscription or on client request.
     InitialDataBatch {
         subscription_id: String,
-        rows: Vec<HashMap<String, KalamCellValue>>,
+        rows: Vec<HashMap<String, Cell>>,
         batch_control: BatchControl,
     },
     /// Change notification for INSERT/UPDATE/DELETE operations.
@@ -241,9 +252,9 @@ pub enum ServerMessage {
         subscription_id: String,
         change_type: ChangeTypeRaw,
         #[serde(skip_serializing_if = "Option::is_none")]
-        rows: Option<Vec<HashMap<String, KalamCellValue>>>,
+        rows: Option<Vec<HashMap<String, Cell>>>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        old_values: Option<Vec<HashMap<String, KalamCellValue>>>,
+        old_values: Option<Vec<HashMap<String, Cell>>>,
     },
     /// Error notification.
     Error {
@@ -251,6 +262,26 @@ pub enum ServerMessage {
         code: String,
         message: String,
     },
+}
+
+impl<Cell> ServerFrame<Cell> {
+    pub fn subscription_id(&self) -> Option<&str> {
+        match self {
+            Self::SubscriptionAck {
+                subscription_id, ..
+            }
+            | Self::InitialDataBatch {
+                subscription_id, ..
+            }
+            | Self::Change {
+                subscription_id, ..
+            }
+            | Self::Error {
+                subscription_id, ..
+            } => Some(subscription_id),
+            Self::AuthSuccess { .. } | Self::AuthError { .. } => None,
+        }
+    }
 }
 
 /// Client-to-server live query request messages.
@@ -266,6 +297,12 @@ pub enum ClientMessage {
     },
     /// Subscribe to live query updates.
     Subscribe { subscription: SubscriptionRequest },
+    /// Reconcile an authorized result before following live updates.
+    Sync {
+        subscription: SubscriptionRequest,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sync_token: Option<String>,
+    },
     /// Request next batch of initial data.
     NextBatch {
         subscription_id: String,

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use super::{KalamLinkClient, KalamLinkClientBuilder};
+use super::{KalamLinkClient, KalamLinkClientBuilder, NetworkNotifier};
 #[cfg(feature = "consumer")]
 use crate::consumer::ConsumerBuilder;
 use crate::{
@@ -35,7 +35,7 @@ impl KalamLinkClient {
     pub fn with_isolated_websocket(&self, connection_options: ConnectionOptions) -> Self {
         Self {
             base_url: self.base_url.clone(),
-            http_client: self.http_client.clone(),
+            network: self.network.clone(),
             resolved_auth: self.resolved_auth.clone(),
             auth: self.auth.clone(),
             query_executor: self.query_executor.clone(),
@@ -235,7 +235,9 @@ impl KalamLinkClient {
             .await
     }
 
-    async fn ensure_connection(&self) -> Result<Arc<crate::connection::SharedConnection>> {
+    pub(super) async fn ensure_connection(
+        &self,
+    ) -> Result<Arc<crate::connection::SharedConnection>> {
         let _gate = self.connection_gate.lock().await;
         if let Some(conn) = self.connection.lock().await.as_ref().filter(|conn| conn.is_active()) {
             return Ok(Arc::clone(conn));
@@ -244,7 +246,7 @@ impl KalamLinkClient {
         let conn = Arc::new(
             crate::connection::SharedConnection::connect(
                 self.base_url.clone(),
-                self.http_client.clone(),
+                self.network.clone(),
                 self.shared_resolved_auth.clone(),
                 self.timeouts.clone(),
                 self.connection_options.clone(),
@@ -255,6 +257,23 @@ impl KalamLinkClient {
         );
         *self.connection.lock().await = Some(Arc::clone(&conn));
         Ok(conn)
+    }
+
+    /// Get a handle for callbacks that must run independently of the host's
+    /// client lock, including while the first subscription is still opening.
+    pub fn network_notifier(&self) -> NetworkNotifier {
+        self.network.clone()
+    }
+
+    /// Forward the platform's active interface names. Use an empty list for
+    /// offline and None if observation becomes unavailable. A first online
+    /// report sets the baseline. Duplicates and ordering are ignored.
+    ///
+    /// Clones and isolated socket slots share the route and HTTP pool. This
+    /// signals active sockets without waking disconnected or lazy clients.
+    /// Returns whether the network transition was published.
+    pub fn notify_network_change(&self, interfaces: Option<Vec<String>>) -> Result<bool> {
+        self.network.update(interfaces)
     }
 
     /// Disconnect the shared WebSocket connection.
@@ -363,15 +382,19 @@ impl KalamLinkClient {
     }
 
     pub(crate) fn http_client(&self) -> reqwest::Client {
-        self.http_client.clone()
+        self.network.http()
     }
 
     pub(crate) async fn jwt_for_http_request(&self) -> Result<AuthProvider> {
         match self.fresh_auth().await? {
             AuthProvider::BasicAuth(user, password) => {
-                let login =
-                    exchange_login_credentials(&self.http_client, &self.base_url, &user, &password)
-                        .await?;
+                let login = exchange_login_credentials(
+                    &self.http_client(),
+                    &self.base_url,
+                    &user,
+                    &password,
+                )
+                .await?;
                 Ok(AuthProvider::jwt_token(login.access_token))
             },
             auth @ (AuthProvider::JwtToken(_) | AuthProvider::None) => Ok(auth),

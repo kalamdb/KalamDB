@@ -15,7 +15,7 @@ use log::info;
 
 use crate::{
     http_server::effective_max_blocking_threads,
-    jwt_secret::{report_jwt_secret, resolve_jwt_secret},
+    jwt_secret::{report_jwt_key_source, resolve_jwt_secret},
     lifecycle::{bootstrap, run},
     logging,
     startup::configure_auth_runtime,
@@ -252,8 +252,8 @@ async fn start_server(
     max_blocking_threads: usize,
 ) -> Result<()> {
     let main_start = std::time::Instant::now();
-    let jwt_secret = resolve_jwt_secret(&mut config)?;
-    report_jwt_secret(&jwt_secret);
+    let jwt_key_source = resolve_jwt_secret(&mut config)?;
+    report_jwt_key_source(&jwt_key_source);
     configure_auth_runtime(&config)?;
 
     let log_extension = if config.logging.format.eq_ignore_ascii_case("json") {

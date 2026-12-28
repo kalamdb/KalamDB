@@ -276,6 +276,8 @@ pub enum DartChangeEvent {
         subscription_id: String,
         total_rows: i32,
         schema: Vec<DartSchemaField>,
+        version_domain: Option<String>,
+        last_seq_id: Option<i64>,
         batch_num: i32,
         has_more: bool,
         status: String,
@@ -285,6 +287,8 @@ pub enum DartChangeEvent {
         subscription_id: String,
         /// Each entry is a JSON-encoded row object (`{"col": value, ...}`).
         rows_json: Vec<String>,
+        version_domain: Option<String>,
+        last_seq_id: Option<i64>,
         batch_num: i32,
         has_more: bool,
         status: String,
@@ -381,6 +385,11 @@ impl From<ChangeEvent> for DartChangeEvent {
                 subscription_id,
                 total_rows: total_rows as i32,
                 schema: schema.into_iter().map(DartSchemaField::from).collect(),
+                version_domain: batch_control
+                    .version_domain
+                    .as_ref()
+                    .map(|d| serde_json::to_string(d).expect("serializable version domain")),
+                last_seq_id: batch_control.last_seq_id.map(|v| v.as_i64()),
                 batch_num: batch_control.batch_num as i32,
                 has_more: batch_control.has_more,
                 status: batch_status_str(&batch_control.status),
@@ -395,6 +404,11 @@ impl From<ChangeEvent> for DartChangeEvent {
                     .into_iter()
                     .map(|row| serde_json::to_string(&row).unwrap_or_default())
                     .collect(),
+                version_domain: batch_control
+                    .version_domain
+                    .as_ref()
+                    .map(|d| serde_json::to_string(d).expect("serializable version domain")),
+                last_seq_id: batch_control.last_seq_id.map(|v| v.as_i64()),
                 batch_num: batch_control.batch_num as i32,
                 has_more: batch_control.has_more,
                 status: batch_status_str(&batch_control.status),
@@ -475,21 +489,29 @@ pub struct DartSubscriptionConfig {
     /// Resume from a specific sequence ID.
     /// When set, the server only sends changes after this seq_id.
     pub from: Option<i64>,
+    /// Opaque server history identity paired with from.
+    pub version_domain: Option<String>,
     /// Require explicit consumer acknowledgement before reconnect progress advances.
     pub explicit_ack: bool,
 }
 
 impl DartSubscriptionConfig {
-    pub(crate) fn into_native(self) -> kalam_client::SubscriptionConfig {
-        kalam_client::SubscriptionConfig {
+    pub(crate) fn into_native(self) -> anyhow::Result<kalam_client::SubscriptionConfig> {
+        Ok(kalam_client::SubscriptionConfig {
             id: self.id.unwrap_or_else(uuid_v4),
             sql: self.sql,
             options: Some(kalam_client::SubscriptionOptions {
-                version_domain: None,
+                version_domain: self
+                    .version_domain
+                    .as_deref()
+                    .map(serde_json::from_str)
+                    .transpose()?,
                 batch_size: self.batch_size.map(|v| v as usize),
                 last_rows: self.last_rows.map(|v| v as u32),
                 from: self.from.and_then(|value| kalam_client::VersionId::try_from_i64(value).ok()),
                 auto_fetch_batches: None,
+                // Request bounded replay. The shared connection omits domain
+                // slot 6 unless the server advertises replay_pages support.
                 replay_pages: self.explicit_ack.then_some(true),
             }),
             ws_url: None,
@@ -498,7 +520,7 @@ impl DartSubscriptionConfig {
             } else {
                 kalam_client::SubscriptionAckMode::Automatic
             },
-        }
+        })
     }
 }
 

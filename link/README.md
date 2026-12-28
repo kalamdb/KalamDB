@@ -47,6 +47,25 @@ Older constructor-based examples, manual `connect()` walkthroughs, and raw WASM 
 - The SDK exposes low-level events via `liveEvents(...)` and materialized row helpers via `live(...)` / `liveTable(...)`
 - Topic worker APIs are intentionally not part of the Dart SDK yet
 
+## Current SQL results over WebSocket
+
+Include the primary key in the SELECT list. Each client multiplexes `sync` and `subscribe` on one authenticated WebSocket. Both use `subscription_ack`, `initial_data_batch`, `next_batch` and live `change` frames. Cancelling a query affects only its subscription ID.
+
+A sync returns the current authorized result. Updates arrive as full upserts (`change_type: "insert"`) because a write can replace a row while its initial page is still pending. Use `subscribe` for individual mutations and update deltas. After a gap, reopen a sync with the last committed receipt. Dart Sync handles this automatically in the foreground.
+
+The upgrade response advertises binary sync with `KalamDB-Sync: domain`. Native clients use the negotiated domain codec for the entire stream when advertised. With a server that supports text sync on a domain connection, a missing header selects JSON text for registration and acknowledgement. Pages and changes keep their negotiated encoding.
+
+| SDK | Open a result stream | Get the completed receipt |
+| --- | --- | --- |
+| Rust | `client.sync("orders", sql, 500, saved).await?` | Use `stream.next_frame().await?` for typed cells or `stream.next().await?` for JSON. Clone `stream.checkpoint()` once ready. Close with `stream.close().await?`. |
+| Python | `await client.sync(sql, subscription_id="orders", batch_size=500, checkpoint=saved)` | Use `async for`, save the ready frame's `event["checkpoint"]` and close with `await stream.close()` in `finally`. |
+| TypeScript | `client.sync(sql, { subscriptionId: "orders", batchSize: 500, checkpoint: saved, signal })` | Use `for await` and save `event.checkpoint` on the ready batch. Abort the signal to stop a pending read. |
+| Dart Link | `client.sync(sql, subscriptionId: 'orders', batchSize: 500, checkpoint: saved)` | Use `await for`. Each initial page has a mode. Persist `page.checkpoint?.toJson()` only on ready. Restore it with `SyncCheckpoint.fromJson`. |
+
+Stage from empty for `replace` and from the saved result for `merge`. Upsert by primary key and compare decimal `_version` values as integers. On ready, commit the result and checkpoint together, even when the result is empty. Retain the completed receipt during live changes. After disconnect or a gap, discard incomplete pages and reopen with the last committed receipt. Hide stale results while reconfirming permissions. Never reuse a local result across accounts or queries.
+
+Dart Sync uses this automatically for `kalam.table(spec).consumer()` with the built-in transport, including `Kalam.catchUp`. For application-owned Drift tables supply a scoped `clearLocal` callback to avoid reading the collection during replacement. Custom projectors opt in with `onReplace` and an idempotent `apply` in the same database. `KalamEventConsumer.consume` keeps event replay. When the background row budget is too small, `hasMore` is true and the incomplete result is discarded. Increase the budget or use a foreground subscription.
+
 ## Repository Layout
 
 ```text

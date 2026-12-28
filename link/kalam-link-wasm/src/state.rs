@@ -1,6 +1,6 @@
 use link_common::{
     models::{ChangeEvent, ServerMessage, SubscriptionOptions, SubscriptionRequest},
-    realtime::delivered_version,
+    realtime::{delivered_version, SyncCursor},
     seq_tracking,
     subscription::{LiveRowsConfig, LiveRowsMaterializer},
     VersionId,
@@ -9,6 +9,7 @@ use link_common::{
 #[derive(Clone)]
 pub(crate) enum SubscriptionCallbackMode {
     RawEvents,
+    Sync(SyncCursor),
     LiveRows { materializer: LiveRowsMaterializer },
 }
 
@@ -109,6 +110,7 @@ pub(crate) fn callback_payload(
     event: &ChangeEvent,
 ) -> Option<String> {
     match mode {
+        SubscriptionCallbackMode::Sync(_) => None,
         SubscriptionCallbackMode::RawEvents => {
             serde_json::to_string(&event.to_server_message()).ok()
         },

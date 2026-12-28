@@ -9,6 +9,7 @@ use std::sync::Arc;
 use arrow::{datatypes::Schema as ArrowSchema, record_batch::RecordBatch};
 use async_trait::async_trait;
 use kalamdb_commons::{
+    ids::VersionId,
     models::{rows::Row, ReadContext, TableId, UserId},
     schemas::TableDefinition,
     Role, TableType,
@@ -36,16 +37,31 @@ pub trait LiveApplyBarrier: Send + Sync {
 ///
 /// Provides access to table definitions and Arrow schemas without
 /// depending on kalamdb-core's SchemaRegistry struct directly.
+#[async_trait]
 pub trait LiveSchemaLookup: Send + Sync {
     /// Get table definition if it exists.
     fn get_table_definition(&self, table_id: &TableId) -> Option<Arc<TableDefinition>>;
 
     /// Get memoized Arrow schema for a table.
     fn get_arrow_schema(&self, table_id: &TableId) -> Result<Arc<ArrowSchema>, LiveError>;
+
+    /// Internal storage fence or the end of a key window. Never expose
+    /// either value as an authorized row cursor.
+    async fn sync_version_bound(
+        &self,
+        _table_id: &TableId,
+        _user: &UserId,
+        _window: Option<(Option<VersionId>, usize)>,
+    ) -> Result<Option<VersionId>, LiveError> {
+        Err(LiveError::InvalidOperation("Storage sync unavailable".into()))
+    }
 }
 
 /// Synchronous subscription-bound evaluator used in the fan-out hot path.
 pub trait LiveAuthorization: std::fmt::Debug + Send + Sync {
+    fn is_current(&self) -> bool {
+        true
+    }
     fn authorizes(&self, row: &Row) -> bool;
 }
 

@@ -122,6 +122,7 @@ impl ChangeEvent {
                 total_rows,
                 batch_control,
                 schema,
+                ..
             } => Some(Self::Ack {
                 subscription_id,
                 total_rows,
@@ -178,6 +179,7 @@ impl ChangeEvent {
                 batch_control,
                 schema,
             } => ServerMessage::SubscriptionAck {
+                sync: None,
                 subscription_id: subscription_id.clone(),
                 total_rows: *total_rows,
                 batch_control: batch_control.clone(),

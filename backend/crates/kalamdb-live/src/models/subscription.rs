@@ -9,6 +9,8 @@ use crate::helpers::initial_data::InitialDataResult;
 #[derive(Debug)]
 pub struct SubscriptionResult {
     pub version_domain: Option<VersionDomain>,
+    /// A storage sync replaces the previous result unless continuity was proven.
+    pub replace: bool,
     /// The generated LiveId for the subscription
     pub live_id: LiveQueryId,
 

@@ -920,7 +920,7 @@ impl CompactionWriteAccumulator {
     }
 }
 
-fn merge_column_stats(
+pub(crate) fn merge_column_stats(
     target: &mut HashMap<u64, ColumnStats>,
     batch_stats: HashMap<u64, ColumnStats>,
 ) {

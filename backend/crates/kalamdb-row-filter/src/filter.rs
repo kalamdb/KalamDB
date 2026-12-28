@@ -24,6 +24,12 @@ impl RowFilter {
         self.predicate.evaluate(row_data)
     }
 
+    /// Whether a row with this exact routing key could satisfy the filter.
+    /// This is a candidate optimization only. Always evaluate the full row before delivery.
+    pub fn permits_key(&self, column: &str, value: &datafusion_common::ScalarValue) -> bool {
+        self.predicate.permits_key(column, value)
+    }
+
     pub fn complexity(&self) -> usize {
         self.predicate.complexity()
     }

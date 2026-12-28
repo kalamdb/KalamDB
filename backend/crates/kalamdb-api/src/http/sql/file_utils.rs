@@ -492,13 +492,6 @@ pub async fn stage_and_finalize_files(
     Ok(file_refs)
 }
 
-/// Parse table name from INSERT/UPDATE SQL to determine target table
-/// Returns TableId or None if cannot parse
-#[cfg(test)]
-pub fn extract_table_from_sql(sql: &str, default_namespace: &SchemaId) -> Option<TableId> {
-    kalamdb_sql::extract_dml_table_id(sql, default_namespace)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -603,25 +596,5 @@ mod tests {
         let result = substitute_file_placeholders(sql, &refs);
         assert!(result.contains("'{")); // Contains JSON string
         assert!(!result.contains("FILE"));
-    }
-
-    #[test]
-    fn test_extract_table_from_insert() {
-        let sql = "INSERT INTO myapp.users (name) VALUES ('Alice')";
-        let table_id = extract_table_from_sql(sql, &SchemaId::default_ns());
-        assert!(table_id.is_some());
-        let tid = table_id.unwrap();
-        assert_eq!(tid.namespace_id().as_str(), "myapp");
-        assert_eq!(tid.table_name().as_str(), "users");
-    }
-
-    #[test]
-    fn test_extract_table_from_insert_no_namespace() {
-        let sql = "INSERT INTO users (name) VALUES ('Alice')";
-        let table_id = extract_table_from_sql(sql, &SchemaId::default_ns());
-        assert!(table_id.is_some());
-        let tid = table_id.unwrap();
-        assert_eq!(tid.namespace_id().as_str(), "default");
-        assert_eq!(tid.table_name().as_str(), "users");
     }
 }

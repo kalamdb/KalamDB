@@ -7,6 +7,14 @@ use crate::{
     ChangeEvent, ConnectionOptions, KalamLinkTimeouts, SubscriptionOptions, VersionId,
 };
 
+mod sync_checkpoint;
+mod sync_cursor;
+mod sync_frame;
+
+pub use sync_checkpoint::SyncCheckpoint;
+pub use sync_cursor::SyncCursor;
+pub use sync_frame::SyncFrame;
+
 /// Retry budget for one outage. Reset only after the subscription set recovers.
 #[derive(Default)]
 pub struct RetryBackoff {
@@ -25,9 +33,14 @@ impl RetryBackoff {
             return None;
         }
 
-        let delay = options
-            .reconnect_delay_ms
-            .saturating_mul(2_u64.saturating_pow(self.attempts))
+        // Doubling a zero initial delay would otherwise spin throughout an outage.
+        let (base, exponent) = match (options.reconnect_delay_ms, self.attempts) {
+            (0, 0) => (0, 0),
+            (0, n) => (200, n - 1),
+            (ms, n) => (ms, n),
+        };
+        let delay = base
+            .saturating_mul(2_u64.saturating_pow(exponent))
             .min(options.max_reconnect_delay_ms);
         self.attempts = self.attempts.saturating_add(1);
         Some(Duration::from_millis(delay))
@@ -105,6 +118,22 @@ impl SubscriptionRecovery {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn immediate_retry_still_backs_off_and_respects_the_budget() {
+        let options = ConnectionOptions::default()
+            .with_reconnect_delay_ms(0)
+            .with_max_reconnect_delay_ms(2_000)
+            .with_max_reconnect_attempts(Some(7));
+        let mut retry = RetryBackoff::default();
+        for ms in [0, 200, 400, 800, 1_600, 2_000, 2_000] {
+            assert_eq!(retry.next_delay(&options), Some(Duration::from_millis(ms)));
+        }
+        assert_eq!(retry.next_delay(&options), None);
+        retry.reset();
+        assert_eq!(retry.next_delay(&options), Some(Duration::ZERO));
+        assert_eq!(retry.next_delay(&options.with_auto_reconnect(false)), None);
+    }
 
     #[test]
     fn retry_budget_caps_delays_and_resets_after_recovery() {

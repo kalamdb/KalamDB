@@ -24,3 +24,8 @@ abstract interface class KalamSyncTransport {
 
   Future<void> dispose();
 }
+
+/// Optional OS hint sink. Native Link owns route comparison and recovery.
+abstract interface class KalamNetworkAwareTransport {
+  Future<void> notifyNetworkChange(List<String>? interfaces);
+}

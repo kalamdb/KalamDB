@@ -13,6 +13,7 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
     sync::{oneshot, Notify},
     time::{sleep, timeout},
@@ -108,6 +109,136 @@ async fn next_event(subscription: &mut crate::subscription::SubscriptionManager)
         .expect("event deadline")
         .expect("stream open")
         .expect("event ok")
+}
+
+#[tokio::test]
+async fn network_handoff_preserves_subscribe_during_stalled_capability_discovery() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = build_client(format!("http://{}", listener.local_addr().unwrap())).await;
+    client.notify_network_change(Some(vec!["wifi".into()])).unwrap();
+    let host = client.network_notifier();
+    let (finish, finished) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut first = accept_async(socket).await.unwrap();
+        first.send(Message::Text(auth_message().to_string().into())).await.unwrap();
+        // Leave the first HTTP request unanswered on the old interface.
+        let (mut stale, _) = listener.accept().await.unwrap();
+        let mut buf = [0; 2048];
+        assert!(stale.read(&mut buf).await.unwrap() > 0);
+        host.update(Some(vec!["mobile".into()])).unwrap();
+        let (mut fresh, _) = listener.accept().await.unwrap();
+        assert!(fresh.read(&mut buf).await.unwrap() > 0);
+        fresh
+            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut second = accept_async(socket).await.unwrap();
+        second.send(Message::Text(auth_message().to_string().into())).await.unwrap();
+        let request = second.next().await.unwrap().unwrap().into_text().unwrap();
+        assert_eq!(subscribe_from(&request).as_deref(), Some("42"));
+        second
+            .send(Message::Text(subscription_ack("messages", true, false).to_string().into()))
+            .await
+            .unwrap();
+        let _ = finished.await;
+    });
+    let mut config =
+        SubscriptionConfig::new("messages", "SELECT * FROM messages").with_explicit_ack();
+    let options = config.options.as_mut().unwrap();
+    options.from = Some(VersionId::from(42));
+    options.replay_pages = Some(true);
+    let mut sub = timeout(DEADLINE, client.live_events_with_config(config))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(next_event(&mut sub).await, ChangeEvent::Ack { .. }));
+    client.disconnect().await;
+    let _ = finish.send(());
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn network_handoff_resumes_only_committed_progress_without_heartbeat() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = KalamLinkClient::builder()
+        .base_url(format!("http://{}", listener.local_addr().unwrap()))
+        .jwt_token("fixture")
+        .timeouts(KalamLinkTimeouts {
+            keepalive_interval: Duration::ZERO,
+            ..Default::default()
+        })
+        .connection_options(ConnectionOptions::default().with_reconnect_delay_ms(30_000))
+        .build()
+        .unwrap();
+    let host = client.clone();
+    assert!(!host.notify_network_change(Some(vec!["wifi".into(), "vpn".into()])).unwrap());
+    let (finish, finished) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        let mut sockets = Vec::new();
+        for expected in ["1", "10", "10"] {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = accept_async(socket).await.unwrap();
+            socket.send(Message::Text(auth_message().to_string().into())).await.unwrap();
+            let request = socket.next().await.unwrap().unwrap().into_text().unwrap();
+            assert_eq!(subscribe_from(&request).as_deref(), Some(expected));
+            socket
+                .send(Message::Text(subscription_ack("messages", true, false).to_string().into()))
+                .await
+                .unwrap();
+            let first = if expected == "1" { 10 } else { 11 };
+            for version in [first, first + 1] {
+                let row = change_rows("messages", &[(version, "row")]);
+                socket.send(Message::Text(row.to_string().into())).await.unwrap();
+            }
+            sockets.push(socket); // No close frame, ping timeout or EOF.
+        }
+        let _ = finished.await;
+    });
+
+    let mut sub = open_explicit(&client, "messages", Some(VersionId::from(1))).await;
+    assert!(matches!(next_event(&mut sub).await, ChangeEvent::Ack { .. }));
+    assert!(matches!(next_event(&mut sub).await, ChangeEvent::Insert { .. }));
+    sub.acknowledge(VersionId::from(10)).await.unwrap();
+    assert!(matches!(next_event(&mut sub).await, ChangeEvent::Insert { .. }));
+    assert!(!host
+        .notify_network_change(Some(vec!["vpn".into(), "wifi".into(), "wifi".into()]))
+        .unwrap());
+    assert!(host.notify_network_change(Some(vec!["mobile".into()])).unwrap());
+    assert!(matches!(next_event(&mut sub).await, ChangeEvent::Ack { .. }));
+    assert!(matches!(next_event(&mut sub).await, ChangeEvent::Insert { .. }));
+    assert!(matches!(next_event(&mut sub).await, ChangeEvent::Insert { .. }));
+    assert!(host.notify_network_change(Some(vec![])).unwrap());
+    assert!(timeout(Duration::from_millis(100), sub.next()).await.is_err());
+    assert!(!client.is_connected().await);
+    assert!(host.notify_network_change(None).unwrap());
+    assert!(matches!(next_event(&mut sub).await, ChangeEvent::Ack { .. }));
+    client.disconnect().await;
+    let _ = finish.send(());
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn offline_start_waits_for_route_and_does_not_dial_after_shutdown() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = build_client(format!("http://{}", listener.local_addr().unwrap())).await;
+    let slot = client.with_isolated_websocket(ConnectionOptions::default());
+    assert!(client.notify_network_change(Some(vec![])).unwrap());
+    let task = tokio::spawn(async move {
+        slot.connect().await.unwrap();
+        slot
+    });
+    let silence = Duration::from_millis(150);
+    assert!(timeout(silence, listener.accept()).await.is_err());
+    client.notify_network_change(Some(vec!["wifi".into()])).unwrap();
+    let (socket, _) = timeout(DEADLINE, listener.accept()).await.unwrap().unwrap();
+    let mut socket = accept_async(socket).await.unwrap();
+    socket.send(Message::Text(auth_message().to_string().into())).await.unwrap();
+    let slot = timeout(DEADLINE, task).await.unwrap().unwrap();
+    slot.disconnect().await;
+    client.notify_network_change(Some(vec!["mobile".into()])).unwrap();
+    assert!(timeout(silence, listener.accept()).await.is_err());
 }
 
 #[tokio::test]

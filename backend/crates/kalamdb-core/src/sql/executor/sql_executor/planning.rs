@@ -371,22 +371,6 @@ impl SqlExecutor {
             .map_err(Self::datafusion_to_execution_error)
     }
 
-    /// Plan `sql` in the caller's session so search_path matches the wire connection.
-    pub async fn logical_plan_for_session(
-        &self,
-        sql: &str,
-        exec_ctx: &ExecutionContext,
-    ) -> Result<LogicalPlan, KalamDbError> {
-        let session = self.create_session_with_transaction_context(exec_ctx)?;
-        let mut statement = Self::parse_statement_for_datafusion_exec(sql)?;
-        hide_storage_columns_from_star(&session, &mut statement).await;
-        session
-            .state()
-            .statement_to_plan(DfStatement::Statement(Box::new(statement)))
-            .await
-            .map_err(Self::datafusion_to_execution_error)
-    }
-
     /// True when the plan already encodes an explicit row bound.
     ///
     /// DataFusion often rewrites `ORDER BY ... LIMIT N` to `Sort { fetch: Some(N) }`

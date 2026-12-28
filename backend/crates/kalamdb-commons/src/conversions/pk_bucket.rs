@@ -4,7 +4,7 @@
 //! stringify every PK (`ScalarValue::to_string()`, `format!("_seq:{}")`) should
 //! go through these helpers so hot and cold paths keep the same encoding.
 
-use std::fmt;
+use std::fmt::{self, Write};
 
 use arrow::array::{
     Array, Int16Array, Int32Array, Int64Array, Int8Array, LargeStringArray, StringArray,
@@ -14,7 +14,43 @@ use arrow_schema::DataType;
 use datafusion_common::ScalarValue;
 
 use super::scalar::string::parse_string_as_scalar;
-use crate::{ids::VersionId, models::rows::Row};
+use crate::{
+    constants::SystemColumnNames, ids::VersionId, models::rows::Row, schemas::TableDefinition,
+};
+
+impl TableDefinition {
+    /// Called after type coercion, before staging or applying inserts. Each
+    /// component has a fixed catalog type. Lengths count UTF-8 bytes, so even
+    /// empty values and embedded delimiters have unambiguous boundaries.
+    pub fn materialize_composite_keys(&self, rows: &mut [Row]) -> Result<(), String> {
+        if !self.has_composite_key() {
+            return Ok(());
+        }
+        let names = self.get_primary_key_columns();
+        for row in rows {
+            let mut key = String::new();
+            for &name in &names {
+                let value = row
+                    .get(name)
+                    .filter(|value| !value.is_null())
+                    .ok_or_else(|| format!("PRIMARY KEY column '{name}' cannot be NULL"))?;
+                match value {
+                    ScalarValue::Utf8(Some(text))
+                    | ScalarValue::LargeUtf8(Some(text))
+                    | ScalarValue::Utf8View(Some(text)) => append_component(&mut key, text),
+                    other => append_component(&mut key, &try_pk_bucket_key(other)?.to_string()),
+                }
+            }
+            row.values
+                .insert(SystemColumnNames::ROW_ID.to_owned(), ScalarValue::Utf8(Some(key)));
+        }
+        Ok(())
+    }
+}
+
+fn append_component(key: &mut String, text: &str) {
+    write!(key, "{}:{text}", text.len()).expect("writing to a String cannot fail");
+}
 
 /// Hash-map key for PK-keyed winner selection.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]

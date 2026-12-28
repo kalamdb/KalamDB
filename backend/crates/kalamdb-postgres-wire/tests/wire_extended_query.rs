@@ -258,7 +258,71 @@ fn auth() -> BackendAuth {
     BackendAuth::new(UserId::new("wire_user"), Role::User, "password", i64::MAX)
 }
 
+#[tokio::test]
+#[ntest::timeout(20000)]
+async fn server_write_only_uses_authenticated_role_for_scoped_pgwire_writes() {
+    let mut config = ServerConfig::default();
+    config
+        .security
+        .server_write_only
+        .insert("protected".into(), vec!["items".into()]);
+    let (url, listener, _app_ctx, _test_db) = spawn_wire_test_server_with_config(
+        config,
+        &[
+            ("partition_owner", Role::User),
+            ("server_writer", Role::Service),
+        ],
+    )
+    .await;
+
+    let admin = connect_settings_client(&url).await;
+    admin
+        .batch_execute(
+            "CREATE SCHEMA protected;
+             CREATE TABLE protected.items (id BIGINT PRIMARY KEY) WITH (TYPE = 'USER')",
+        )
+        .await
+        .expect("create protected USER table");
+
+    let owner = connect_settings_client(&url.replace("user=admin", "user=partition_owner")).await;
+    let error = owner
+        .execute("INSERT INTO protected.items (id) VALUES ($1)", &[&1_i64])
+        .await
+        .expect_err("ordinary user cannot write to the protected table");
+    assert_eq!(error.code().map(|code| code.code()), Some("42501"), "{error}");
+
+    let mut writer =
+        connect_settings_client(&url.replace("user=admin", "user=server_writer")).await;
+    let transaction = writer.transaction().await.expect("start service transaction");
+    transaction
+        .batch_execute("SET LOCAL kalam.user_id = 'partition_owner'")
+        .await
+        .expect("select owner's partition");
+    let inserted = transaction
+        .execute("INSERT INTO protected.items (id) VALUES ($1)", &[&2_i64])
+        .await
+        .expect("authenticated service can write to the protected table");
+    assert_eq!(inserted, 1);
+    transaction.commit().await.expect("commit service write");
+
+    let row = owner
+        .query_one("SELECT id FROM protected.items", &[])
+        .await
+        .expect("read own row");
+    assert_eq!(row.get::<_, i64>(0), 2);
+
+    drop((owner, writer, admin));
+    listener.shutdown().await.expect("stop wire listener");
+}
+
 async fn spawn_wire_test_server() -> (String, PostgresWireListener, Arc<AppContext>, TestDb) {
+    spawn_wire_test_server_with_config(ServerConfig::default(), &[]).await
+}
+
+async fn spawn_wire_test_server_with_config(
+    mut config: ServerConfig,
+    additional_users: &[(&str, Role)],
+) -> (String, PostgresWireListener, Arc<AppContext>, TestDb) {
     let probe = TcpListener::bind(("127.0.0.1", 0)).await.expect("probe free port");
     let wire_port = probe.local_addr().expect("local addr").port();
     drop(probe);
@@ -272,7 +336,6 @@ async fn spawn_wire_test_server() -> (String, PostgresWireListener, Arc<AppConte
     let rpc_port = RPC_BASE + slot;
     let api_port = API_BASE + slot;
 
-    let mut config = ServerConfig::default();
     config.postgres_wire.enabled = true;
     config.postgres_wire.host = "127.0.0.1".to_string();
     config.postgres_wire.port = wire_port;
@@ -334,11 +397,13 @@ async fn spawn_wire_test_server() -> (String, PostgresWireListener, Arc<AppConte
 
     let user_repo = Arc::new(InMemoryUserRepo::default());
     let password_hash = hash_password("secret", Some(4)).await.expect("hash password");
-    user_repo
-        .create_user(User {
-            user_id: UserId::new("admin"),
+    for (username, role) in
+        [("admin", Role::Dba)].into_iter().chain(additional_users.iter().copied())
+    {
+        let user = User {
+            user_id: UserId::new(username),
             password_hash: password_hash.clone(),
-            role: Role::Dba,
+            role,
             name: None,
             email: None,
             auth_type: AuthType::Password,
@@ -354,9 +419,14 @@ async fn spawn_wire_test_server() -> (String, PostgresWireListener, Arc<AppConte
             deleted_at: None,
             invite_expires_at: None,
             invited_by: None,
-        })
-        .await
-        .expect("create admin user");
+        };
+        app_ctx
+            .system_tables()
+            .users()
+            .create_user(user.clone())
+            .expect("seed system user");
+        user_repo.create_user(user).await.expect("seed wire login");
+    }
 
     let listener = PostgresWireListener::start(
         &config,

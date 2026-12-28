@@ -6,9 +6,11 @@
 
 pub mod connection;
 mod live_route;
+mod storage_sync;
 pub mod subscription;
+mod sync_receipt;
 
-pub(crate) use connection::epoch_millis;
+pub(crate) use connection::{epoch_millis, LoadCursor};
 // Re-export commonly used types
 pub use connection::{
     Accept, BufferedNotification, ConnectionEvent, ConnectionRegistration, ConnectionState,
@@ -19,4 +21,6 @@ pub use connection::{
     NOTIFICATION_CHANNEL_CAPACITY,
 };
 pub use live_route::LiveRoute;
+pub(crate) use storage_sync::StorageSync;
 pub use subscription::{ChangeNotification, ChangeType, SubscriptionResult};
+pub(crate) use sync_receipt::SyncReceipt;

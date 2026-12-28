@@ -15,8 +15,8 @@ use datafusion::{
     scalar::ScalarValue,
 };
 use kalamdb_commons::{
-    constants::SystemColumnNames, ids::VersionId, models::rows::Row, try_pk_bucket_key, StorageKey,
-    UserId,
+    constants::SystemColumnNames, ids::VersionId, models::rows::Row, schemas::TableDefinition,
+    try_pk_bucket_key, StorageKey, UserId,
 };
 use kalamdb_datafusion_sources::exec::{
     finalize_deferred_batches, flatten_deferred_output, prefers_version, DeferredBatchOutput,
@@ -92,6 +92,55 @@ where
         _filter: Option<&Expr>,
     ) -> Result<bool, KalamDbError> {
         Ok(true)
+    }
+
+    async fn authorized_pk_candidates(
+        &self,
+        _ctx: &Self::ScanContext,
+    ) -> Result<Option<Vec<ScalarValue>>, KalamDbError> {
+        Ok(None)
+    }
+
+    /// Fetch bounded membership keys directly from hot storage. If any winner
+    /// needs a cold read or an older snapshot, use the normal MVCC plan for all keys.
+    async fn try_membership_rows(
+        &self,
+        ctx: &Self::ScanContext,
+        filter: Option<&Expr>,
+    ) -> Result<Option<Vec<(K, V)>>, KalamDbError> {
+        // Snapshot SQL includes _deleted = false. Checking only for the column
+        // disabled the bounded lookup on every ordinary live subscription.
+        // Keep incremental scans on the MVCC path and leave the full physical
+        // predicate intact for current rows.
+        if !self.requires_row_authorization(ctx)
+            || filter.is_some_and(|e| extract_seq_bounds_from_filter(e).0.is_some())
+        {
+            return Ok(None);
+        }
+        let Some(keys) = self.authorized_pk_candidates(ctx).await? else {
+            return Ok(None);
+        };
+        let snapshot = self.scan_snapshot_commit_seq(ctx);
+        let mut rows = Vec::with_capacity(keys.len());
+        for key in keys {
+            let Some((id, row)) = self.scan_latest_hot_pk_entry(ctx, &key, None).await? else {
+                return Ok(None);
+            };
+            if snapshot.is_some_and(|bound| {
+                VersionId::try_from_i64(row.version_value()).map_or(true, |v| v > bound)
+            }) {
+                return Ok(None);
+            }
+            if row.deleted_flag() {
+                // Explicit tombstone reads must retain the normal MVCC semantics.
+                if filter.is_some_and(filter_uses_deleted_column) {
+                    return Ok(None);
+                }
+                continue;
+            }
+            rows.push((id, row));
+        }
+        self.authorize_resolved_rows(ctx, rows).await.map(Some)
     }
 
     /// When false, resolved MVCC winners are returned without per-row RLS work.
@@ -212,7 +261,9 @@ where
 
         let mut unanswered_pk = None;
         if self.can_try_pk_fast_path(scan_context) {
-            if let Some(pk_scalar) = typed_pk_literal_from_filter(&schema, filter, pk_name) {
+            if let Some(pk_scalar) =
+                storage_key_literal(self.core().table_def(), &schema, filter, pk_name)
+            {
                 let storage_ordinals =
                     storage_ordinals_for_scan(self, scan_context, projection, filter);
                 if let Some(resolved) = resolve_pk_point_lookup(
@@ -247,7 +298,17 @@ where
             return Ok(DeferredBatchOutput::new(build_count_only_batch(count)?));
         }
 
-        let (since_seq, _until_seq) = if let Some(expr) = filter {
+        if unanswered_pk.is_none()
+            && !include_diagnostics
+            && self.can_try_pk_fast_path(scan_context)
+        {
+            if let Some(rows) = self.try_membership_rows(scan_context, filter).await? {
+                let batch = rows_to_arrow_batch(&schema, rows, projection, |_, _| {})?;
+                return Ok(DeferredBatchOutput::new(batch));
+            }
+        }
+
+        let (since_seq, until_seq) = if let Some(expr) = filter {
             extract_seq_bounds_from_filter(expr)
         } else {
             (None, None)
@@ -257,6 +318,7 @@ where
             since_seq.is_some() || filter.map(filter_uses_deleted_column).unwrap_or(false);
         if unanswered_pk.is_none()
             && since_seq.is_none()
+            && until_seq.is_none()
             && !self.requires_row_authorization(scan_context)
         {
             if let Some((mut batches, hot_rows_scanned)) = self
@@ -364,7 +426,9 @@ where
 
         let mut unanswered_pk = None;
         if self.can_try_pk_fast_path(scan_context) {
-            if let Some(pk_scalar) = typed_pk_literal_from_filter(&schema, filter, pk_name) {
+            if let Some(pk_scalar) =
+                storage_key_literal(self.core().table_def(), &schema, filter, pk_name)
+            {
                 let storage_ordinals =
                     storage_ordinals_for_scan(self, scan_context, projection, filter);
                 if let Some(resolved) = resolve_pk_point_lookup(
@@ -403,6 +467,15 @@ where
             && is_count_only_projection(projection, filter)
         {
             return Ok(None);
+        }
+
+        if unanswered_pk.is_none()
+            && !include_diagnostics
+            && self.can_try_pk_fast_path(scan_context)
+        {
+            if let Some(rows) = self.try_membership_rows(scan_context, filter).await? {
+                return materialize_scan_rows(&schema, rows, projection, |_, _| {}).map(Some);
+            }
         }
 
         let (since_seq, _until_seq) = if let Some(expr) = filter {
@@ -669,34 +742,33 @@ fn align_rows_to_output_schema(
     output_projection: Option<&[usize]>,
     rows: &mut [Row],
 ) {
-    let source_indices: Vec<usize> = if let Some(projection) = output_projection {
-        projection.to_vec()
-    } else if materialized_schema.fields().len() == output_schema.fields().len() {
-        (0..output_schema.fields().len()).collect()
-    } else {
-        output_schema
-            .fields()
-            .iter()
-            .map(|output_field| {
-                materialized_schema.index_of(output_field.name()).unwrap_or(usize::MAX)
-            })
-            .collect()
-    };
-
+    let fields = output_schema.fields();
+    let positional = materialized_schema.fields().len() == fields.len();
     for row in rows {
+        // A projected point read usually has exactly the requested keys.
+        // Check the stored keys too, so duplicate output names cannot leak
+        // unrequested columns. Bound the linear field searches on wide rows.
+        if fields.len() <= 8
+            && row.values.len() == fields.len()
+            && row.values.keys().all(|name| fields.iter().any(|field| field.name() == name))
+        {
+            continue;
+        }
         let mut aligned = Row::new(BTreeMap::new());
-        for (output_index, output_field) in output_schema.fields().iter().enumerate() {
-            let value = row.values.remove(output_field.name()).or_else(|| {
-                source_indices.get(output_index).and_then(|&source_index| {
-                    materialized_schema
-                        .fields()
-                        .get(source_index)
-                        .and_then(|source| row.values.remove(source.name()))
-                })
-            });
-            aligned
-                .values
-                .insert(output_field.name().clone(), value.unwrap_or(ScalarValue::Null));
+        for (index, field) in fields.iter().enumerate() {
+            if let Some((name, value)) = row.values.remove_entry(field.name()) {
+                aligned.values.insert(name, value);
+                continue;
+            }
+            let source = match output_projection {
+                Some(indices) => indices.get(index).copied(),
+                None => positional.then_some(index),
+            };
+            let value = source
+                .and_then(|i| materialized_schema.fields().get(i))
+                .and_then(|source| row.values.remove(source.name()))
+                .unwrap_or(ScalarValue::Null);
+            aligned.values.insert(field.name().clone(), value);
         }
         *row = aligned;
     }
@@ -749,6 +821,34 @@ pub fn extract_pk_equality_literal(filter: &Expr, pk_name: &str) -> Option<Scala
         },
         _ => None,
     }
+}
+
+/// Restrict a lookup only when every component is bound to a typed literal
+/// in a conjunction. DataFusion still evaluates the original predicates.
+fn storage_key_literal(
+    table: &TableDefinition,
+    schema: &SchemaRef,
+    filter: Option<&Expr>,
+    pk_name: &str,
+) -> Option<ScalarValue> {
+    let expr = filter?;
+    if let Some(key) = typed_pk_literal_from_filter(schema, filter, pk_name) {
+        return Some(key);
+    }
+    if pk_name != SystemColumnNames::ROW_ID || !table.has_composite_key() {
+        return None;
+    }
+    let mut row = Row::new(BTreeMap::new());
+    for field in table.columns.iter().filter(|column| column.is_primary_key) {
+        let name = &field.column_name;
+        let value = extract_pk_equality_literal(expr, name)?;
+        if value.is_null() || &value.data_type() != schema.field_with_name(name).ok()?.data_type() {
+            return None;
+        }
+        row.values.insert(name.clone(), value);
+    }
+    table.materialize_composite_keys(std::slice::from_mut(&mut row)).ok()?;
+    row.values.remove(pk_name)
 }
 
 pub fn typed_pk_literal_from_filter(

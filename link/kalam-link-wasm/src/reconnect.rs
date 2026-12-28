@@ -23,7 +23,7 @@ use crate::{
         create_promise, decode_ws_binary_payload, decode_ws_message, jwt_uses_upgrade_auth,
         open_websocket, ws_url_from_http_opts,
     },
-    state::SubscriptionState,
+    state::{SubscriptionCallbackMode, SubscriptionState},
     wasm_auth::{perform_basic_login, resolve_auth_provider, WasmAuthProvider},
     wasm_client::{
         auth_user_from_wasm_auth, build_runtime_connection_error,
@@ -487,6 +487,20 @@ impl BrowserConnection {
     }
 
     fn close_socket(&self, reason: &JsValue) {
+        // Resume only live queries automatically. A sync reader has to
+        // restart from a checkpoint its caller actually committed.
+        let interrupted: Vec<_> = self
+            .subscriptions
+            .borrow_mut()
+            .extract_if(|_, state| matches!(state.callback_mode, SubscriptionCallbackMode::Sync(_)))
+            .collect();
+        for (_, state) in interrupted {
+            if let Some(reject) = state.pending_subscribe_reject {
+                let _ = reject.call1(&JsValue::NULL, reason);
+            } else {
+                let _ = state.callback.call1(&JsValue::NULL, &JsValue::NULL);
+            }
+        }
         let session = self.session.borrow_mut().take();
         if let Some(session) = session {
             session.reject(reason);

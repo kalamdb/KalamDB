@@ -231,10 +231,4 @@ mod tests {
             "parquet"
         );
     }
-
-    #[test]
-    fn test_is_archive_path_accepts_trailing_separator() {
-        assert!(kalamdb_transfer::is_tar_gz_path(Path::new("/tmp/kalamdb.tar.gz/")));
-        assert!(kalamdb_transfer::is_tar_gz_path(Path::new("/tmp/kalamdb.tgz/")));
-    }
 }

@@ -20,14 +20,13 @@ pub(crate) use field_rows::{
     warn_vector_delete, warn_vector_upsert, warn_vector_upsert_batch,
 };
 pub(crate) use hot_pk::{
-    append_insert_batch_ops, append_replaced_row_ops, authoritative_baseline, batch_primary_keys,
-    classify_hot_pk, hot_insert_predecessor, hot_row_or_else, insert_notification_when_watched,
-    insert_pk_parts, latest_hot_by_prefix, live_indexed_row, mutation_applied,
-    mutation_target_from_hot, optional_live_row, patch_stored_row, pk_column_scalar,
-    pk_text_to_scalar, require_live_row, required_pk_scalar, take_delete_baseline,
-    take_update_baseline, tombstones_replacing_insert_keys, update_notification,
-    update_notification_when_watched, write_replaced_row, HotPkLookup, InsertPredecessor,
-    LoadedBaseline, MutationTarget,
+    append_insert_batch_ops, append_replaced_row_ops, authoritative_baseline, classify_hot_pk,
+    hot_insert_predecessor, hot_row_or_else, insert_notification_when_watched, insert_pk_parts,
+    latest_hot_by_prefix, live_indexed_row, mutation_applied, mutation_target_from_hot,
+    optional_live_row, patch_stored_row, pk_column_scalar, pk_text_to_scalar, require_live_row,
+    required_pk_scalar, take_delete_baseline, take_update_baseline, update_notification,
+    update_notification_when_watched, validate_insert_keys, write_replaced_row, HotPkLookup,
+    InsertPredecessor, LoadedBaseline, MutationTarget,
 };
 pub use hot_pk::{DeferredMutation, PlannedScopeFinish};
 pub use target::{

@@ -13,7 +13,10 @@ pub(super) use super::pending_next_batch::PendingNextBatch;
 use crate::{
     connection::FAR_FUTURE,
     error::Result,
-    models::{SubscriptionAckMode, SubscriptionInfo, SubscriptionOptions},
+    models::{
+        ServerMessage, SubscriptionAckMode, SubscriptionInfo, SubscriptionOptions,
+        SubscriptionRequest,
+    },
     realtime::resume_timeout,
     seq_tracking,
     subscription::{final_resume_seq, SubscriptionDelivery},
@@ -389,39 +392,18 @@ pub(super) fn next_startup_deadline(subs: &HashMap<String, SubEntry>) -> TokioIn
         .unwrap_or_else(|| TokioInstant::now() + FAR_FUTURE)
 }
 
-pub(super) enum SubscriptionKeyMatch {
-    Direct,
-    Fallback(String),
-}
-
-impl SubscriptionKeyMatch {
-    #[inline]
-    pub(super) fn as_str<'a>(&'a self, incoming_sub_id: &'a str) -> &'a str {
-        match self {
-            Self::Direct => incoming_sub_id,
-            Self::Fallback(key) => key.as_str(),
-        }
-    }
-}
-
-pub(super) fn resolve_subscription_key(
-    sub_id: &str,
-    subs: &HashMap<String, SubEntry>,
-) -> Option<SubscriptionKeyMatch> {
-    if subs.contains_key(sub_id) {
-        Some(SubscriptionKeyMatch::Direct)
-    } else {
-        let mut suffix_matches =
-            subs.keys().filter(|client_id| sub_id.ends_with(client_id.as_str()));
-        let first_match = suffix_matches.next()?.clone();
-        if suffix_matches.next().is_some() {
-            return None;
-        }
-        Some(SubscriptionKeyMatch::Fallback(first_match))
-    }
-}
-
 pub(super) enum ConnCmd {
+    StartSync {
+        subscription: SubscriptionRequest,
+        sync_token: Option<String>,
+        events: mpsc::Sender<ServerMessage>,
+        started: oneshot::Sender<Result<u64>>,
+    },
+    NextSyncPage {
+        id: String,
+        generation: u64,
+        cursor: crate::VersionId,
+    },
     Subscribe {
         id: String,
         sql: String,

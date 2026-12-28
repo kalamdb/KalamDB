@@ -16,6 +16,7 @@ final class KalamEventConsumer {
     required this.id,
     required this.sql,
     this.apply,
+    this.onReplace,
     this.onEvent,
     this.batchSize,
     this.params,
@@ -45,14 +46,15 @@ final class KalamEventConsumer {
   final String id;
   final String sql;
   final KalamChangeApplier? apply;
+
+  /// Opt into current-result sync. Clear only this projection in the same
+  /// database transaction, including when the replacement has zero rows.
+  final FutureOr<void> Function()? onReplace;
   final KalamChangeConsumer? onEvent;
   final int? batchSize;
   final List<Object?>? params;
 
-  FutureOr<void> handle(
-    KalamRemoteChange change,
-    KalamConsumeContext context,
-  ) {
+  FutureOr<void> handle(KalamRemoteChange change, KalamConsumeContext context) {
     final consume = onEvent;
     if (consume != null) return consume(change, context);
     return apply!(change);

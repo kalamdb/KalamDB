@@ -20,6 +20,7 @@ use serde::Serialize;
 
 use crate::{
     auth::AuthProvider,
+    client::network::Network,
     error::{KalamLinkError, Result},
     models::{QueryResponse, UploadProgress},
 };
@@ -117,7 +118,7 @@ pub(crate) type OwnedQueryUploadFile = (String, String, Vec<u8>, Option<String>)
 #[derive(Clone)]
 pub struct QueryExecutor {
     sql_url: String,
-    http_client: reqwest::Client,
+    network: Network,
     auth: Arc<Mutex<AuthProvider>>,
     max_retries: u32,
     auth_refresher: Option<AuthRefreshCallback>,
@@ -126,13 +127,13 @@ pub struct QueryExecutor {
 impl QueryExecutor {
     pub(crate) fn new(
         base_url: String,
-        http_client: reqwest::Client,
+        network: Network,
         auth: AuthProvider,
         max_retries: u32,
     ) -> Self {
         Self {
             sql_url: format!("{}/v1/api/sql", base_url),
-            http_client,
+            network,
             auth: Arc::new(Mutex::new(auth)),
             max_retries,
             auth_refresher: None,
@@ -366,7 +367,7 @@ impl QueryExecutor {
 
         loop {
             let auth_snapshot = self.ensure_request_auth().await?;
-            let mut req_builder = self.http_client.post(&self.sql_url).json(&request);
+            let mut req_builder = self.network.http().post(&self.sql_url).json(&request);
             req_builder = auth_snapshot.apply_to_request(req_builder)?;
 
             let attempt_start = Instant::now();
@@ -399,7 +400,7 @@ impl QueryExecutor {
                                         *self.auth.lock().unwrap() = new_auth.clone();
                                         // Retry exactly once with fresh credentials.
                                         let mut retry_builder =
-                                            self.http_client.post(&self.sql_url).json(&request);
+                                            self.network.http().post(&self.sql_url).json(&request);
                                         retry_builder = new_auth.apply_to_request(retry_builder)?;
                                         match retry_builder.send().await {
                                             Ok(retry_resp) => {
@@ -567,7 +568,7 @@ impl QueryExecutor {
             form = form.part(field_name, part);
         }
 
-        let mut req_builder = self.http_client.post(sql_url).multipart(form);
+        let mut req_builder = self.network.http().post(sql_url).multipart(form);
         req_builder = auth_snapshot.apply_to_request(req_builder)?;
 
         let attempt_start = Instant::now();

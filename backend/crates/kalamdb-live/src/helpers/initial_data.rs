@@ -23,6 +23,7 @@ use once_cell::sync::OnceCell;
 
 use crate::{
     error::{LiveError, LiveResultExt},
+    models::StorageSync,
     traits::{LiveSchemaLookup, LiveSqlExecutor},
 };
 
@@ -36,12 +37,6 @@ pub struct InitialDataOptions {
     /// Fetch changes up to this sequence ID (inclusive)
     /// Used to define the snapshot boundary
     pub until_seq: Option<VersionId>,
-
-    /// Fetch changes after this deterministic commit sequence (exclusive).
-    pub since_commit_seq: Option<u64>,
-
-    /// Fetch changes up to this deterministic commit sequence (inclusive).
-    pub until_commit_seq: Option<u64>,
 
     /// Maximum number of rows to return (batch size)
     /// Default: 100
@@ -61,8 +56,6 @@ impl Default for InitialDataOptions {
         Self {
             since_seq: None,
             until_seq: None,
-            since_commit_seq: None,
-            until_commit_seq: None,
             limit: 100,
             include_deleted: false,
             fetch_last: false,
@@ -76,8 +69,6 @@ impl InitialDataOptions {
         Self {
             since_seq: Some(seq),
             until_seq: None,
-            since_commit_seq: None,
-            until_commit_seq: None,
             limit: 100,
             include_deleted: true,
             fetch_last: false,
@@ -90,8 +81,6 @@ impl InitialDataOptions {
         Self {
             since_seq: None,
             until_seq: None,
-            since_commit_seq: None,
-            until_commit_seq: None,
             limit,
             include_deleted: false,
             fetch_last: true,
@@ -107,8 +96,6 @@ impl InitialDataOptions {
         Self {
             since_seq,
             until_seq,
-            since_commit_seq: None,
-            until_commit_seq: None,
             limit: batch_size,
             include_deleted: since_seq.is_some(),
             fetch_last: false,
@@ -126,17 +113,6 @@ impl InitialDataOptions {
         self.include_deleted = true;
         self
     }
-
-    /// Set deterministic commit-sequence resume bounds.
-    pub fn with_commit_range(
-        mut self,
-        since_commit_seq: Option<u64>,
-        until_commit_seq: Option<u64>,
-    ) -> Self {
-        self.since_commit_seq = since_commit_seq;
-        self.until_commit_seq = until_commit_seq;
-        self
-    }
 }
 
 /// Result of an initial data fetch
@@ -152,17 +128,11 @@ pub struct InitialDataResult {
     /// Used for pagination (passed as since_seq in next request)
     pub last_seq: Option<VersionId>,
 
-    /// Deterministic commit sequence of the last row in the result.
-    pub last_commit_seq: Option<u64>,
-
     /// Whether there are more rows available in the snapshot range
     pub has_more: bool,
 
     /// The snapshot boundary used for this fetch
     pub snapshot_end_seq: Option<VersionId>,
-
-    /// Deterministic snapshot boundary used for this fetch.
-    pub snapshot_end_commit_seq: Option<u64>,
 }
 
 /// Service for fetching initial data when subscribing to live queries
@@ -238,10 +208,8 @@ impl InitialDataFetcher {
                 replay_notifications: None,
                 rows: Vec::new(),
                 last_seq: None,
-                last_commit_seq: None,
                 has_more: false,
                 snapshot_end_seq: None,
-                snapshot_end_commit_seq: None,
             });
         }
 
@@ -293,8 +261,8 @@ impl InitialDataFetcher {
             .execute_for_batches(&sql, user_id, role, ReadContext::Internal)
             .await?;
 
-        let mut rows_with_seq = materialize_initial_rows(batches, false, limit + 1).await?;
-        sort_initial_rows(&mut rows_with_seq, false, &options);
+        let mut rows_with_seq = materialize_initial_rows(batches, limit + 1).await?;
+        sort_initial_rows(&mut rows_with_seq, &options);
 
         // Determine has_more and slice to limit
         let total_fetched = rows_with_seq.len();
@@ -312,22 +280,94 @@ impl InitialDataFetcher {
         }
 
         // Determine snapshot boundary
-        let last_seq = rows_with_seq.last().map(|(seq, _, _)| *seq);
-        let last_commit_seq = rows_with_seq.last().and_then(|(_, commit_seq, _)| *commit_seq);
+        let last_seq = rows_with_seq.last().map(|(seq, _)| *seq);
         let snapshot_end_seq = options.until_seq.or(last_seq);
-        let snapshot_end_commit_seq = options.until_commit_seq.or(last_commit_seq);
 
-        let rows: Vec<Row> = rows_with_seq.into_iter().map(|(_, _, row)| row).collect();
+        let rows: Vec<Row> = rows_with_seq.into_iter().map(|(_, row)| row).collect();
 
         Ok(InitialDataResult {
             replay_notifications: None,
             rows,
             last_seq,
-            last_commit_seq,
             has_more,
             snapshot_end_seq,
-            snapshot_end_commit_seq,
         })
+    }
+
+    /// Page visible rows by version. The caller selects the last trusted
+    /// cursor or starts a replacement snapshot from the beginning.
+    pub(crate) async fn fetch_sync_page(
+        &self,
+        live_id: &kalamdb_commons::models::LiveQueryId,
+        role: Role,
+        table_id: &TableId,
+        sync: &StorageSync,
+        batch_size: usize,
+        projections: Option<&[String]>,
+    ) -> Result<InitialDataResult, LiveError> {
+        let mut page = InitialDataResult {
+            replay_notifications: None,
+            rows: Vec::new(),
+            last_seq: sync.next_after,
+            has_more: false,
+            snapshot_end_seq: sync.through,
+        };
+        let Some(through) = sync.through else {
+            return Ok(page);
+        };
+        let mut after = sync.next_after;
+        // A window can contain no authorized rows. Advance only the
+        // internal scan until we see one visible row beyond the page.
+        while after < Some(through) {
+            let remaining = batch_size - page.rows.len();
+            let window_size = remaining.saturating_add(1).clamp(128, 4096);
+            let end = self
+                .schema_lookup
+                .sync_version_bound(table_id, live_id.user_id(), Some((after, window_size)))
+                .await?
+                .unwrap_or(through)
+                .min(through);
+            if Some(end) <= after {
+                return Err(LiveError::InvalidOperation("Non-advancing sync window".into()));
+            }
+            let mut options = InitialDataOptions::batch(after, Some(end), remaining.max(1));
+            options.include_deleted = false;
+            let mut chunk = self
+                .fetch_initial_data(
+                    live_id,
+                    role,
+                    table_id,
+                    sync.table.table_type,
+                    options.clone(),
+                    sync.predicate.as_deref(),
+                    projections,
+                )
+                .await?;
+            validate_sync_versions(&mut chunk, &options)?;
+            if !chunk.rows.is_empty() {
+                if remaining == 0 {
+                    page.has_more = true;
+                    break;
+                }
+                page.last_seq = chunk.last_seq;
+                if page.rows.is_empty() {
+                    page.rows = chunk.rows;
+                } else {
+                    page.rows.append(&mut chunk.rows);
+                }
+                if chunk.has_more {
+                    page.has_more = true;
+                    break;
+                }
+                // SQL result limits can trim the lookahead (e.g. 1,001
+                // requested, 1,000 returned). Never skip the unobserved
+                // suffix, even when this is the very last storage window.
+                after = page.last_seq;
+            } else {
+                after = Some(end);
+            }
+        }
+        Ok(page)
     }
 
     /// Compute snapshot end sequence for a subscription.
@@ -439,7 +479,7 @@ impl InitialDataFetcher {
         }
 
         if let Some(where_sql) = where_clause {
-            where_clauses.push(where_sql.to_string());
+            where_clauses.push(format!("({where_sql})"));
         }
 
         where_clauses
@@ -453,28 +493,50 @@ impl InitialDataFetcher {
     }
 }
 
+/// Check strict progress before exposing a cursor. The JSON writer already
+/// serializes Int64 as a decimal string, so keep the scalar until delivery.
+fn validate_sync_versions(
+    page: &mut InitialDataResult,
+    options: &InitialDataOptions,
+) -> Result<(), LiveError> {
+    let invalid = || LiveError::InvalidOperation("Invalid storage sync version range".into());
+    let mut last = None;
+    for row in &page.rows {
+        let cell = row.values.get(SystemColumnNames::VERSION).ok_or_else(invalid)?;
+        let ScalarValue::Int64(Some(raw)) = cell else {
+            return Err(invalid());
+        };
+        let version = VersionId::try_from_i64(*raw).map_err(|_| invalid())?;
+        if Some(version) <= last.or(options.since_seq) || Some(version) > options.until_seq {
+            return Err(invalid());
+        }
+        last = Some(version);
+    }
+    page.last_seq = last.or(options.since_seq);
+    Ok(())
+}
+
 async fn materialize_initial_rows(
     batches: Vec<RecordBatch>,
-    has_commit_seq: bool,
     capacity_hint: usize,
-) -> Result<Vec<(VersionId, Option<u64>, Row)>, LiveError> {
+) -> Result<Vec<(VersionId, Row)>, LiveError> {
     let row_count = batches.iter().map(|batch| batch.num_rows()).sum::<usize>();
+    let capacity_hint = capacity_hint.min(row_count);
     if row_count <= BLOCKING_MATERIALIZATION_ROW_THRESHOLD {
-        return materialize_initial_rows_sync(batches, has_commit_seq, capacity_hint);
+        return materialize_initial_rows_sync(batches, capacity_hint);
     }
 
-    tokio::task::spawn_blocking(move || {
-        materialize_initial_rows_sync(batches, has_commit_seq, capacity_hint)
-    })
-    .await
-    .map_err(|err| LiveError::Other(format!("initial data materialization task failed: {err}")))?
+    tokio::task::spawn_blocking(move || materialize_initial_rows_sync(batches, capacity_hint))
+        .await
+        .map_err(|err| {
+            LiveError::Other(format!("initial data materialization task failed: {err}"))
+        })?
 }
 
 fn materialize_initial_rows_sync(
     batches: Vec<RecordBatch>,
-    has_commit_seq: bool,
     capacity_hint: usize,
-) -> Result<Vec<(VersionId, Option<u64>, Row)>, LiveError> {
+) -> Result<Vec<(VersionId, Row)>, LiveError> {
     let mut rows_with_seq = Vec::with_capacity(capacity_hint);
 
     for batch in batches {
@@ -487,15 +549,6 @@ fn materialize_initial_rows_sync(
         let seq_array = seq_col.as_any().downcast_ref::<Int64Array>().ok_or_else(|| {
             LiveError::Other(format!("{} column is not Int64", SystemColumnNames::VERSION))
         })?;
-        let commit_seq_array = if has_commit_seq {
-            let commit_idx = schema.index_of(SystemColumnNames::COMMIT_SEQ).map_err(|_| {
-                LiveError::Other(format!("Result missing {} column", SystemColumnNames::COMMIT_SEQ))
-            })?;
-            Some(batch.column(commit_idx))
-        } else {
-            None
-        };
-
         let num_rows = batch.num_rows();
         let num_cols = batch.num_columns();
 
@@ -514,39 +567,15 @@ fn materialize_initial_rows_sync(
 
             let seq_id = VersionId::try_from_i64(seq_array.value(row_idx))
                 .map_err(|error| LiveError::Other(format!("invalid row version: {error}")))?;
-            let commit_seq = commit_seq_array
-                .as_ref()
-                .and_then(|array| ScalarValue::try_from_array(array, row_idx).ok())
-                .and_then(|value| match value {
-                    ScalarValue::UInt64(Some(commit_seq)) => Some(commit_seq),
-                    ScalarValue::Int64(Some(commit_seq)) if commit_seq >= 0 => {
-                        Some(commit_seq as u64)
-                    },
-                    _ => None,
-                });
-            rows_with_seq.push((seq_id, commit_seq, Row::new(row_map)));
+            rows_with_seq.push((seq_id, Row::new(row_map)));
         }
     }
 
     Ok(rows_with_seq)
 }
 
-fn sort_initial_rows(
-    rows_with_seq: &mut [(VersionId, Option<u64>, Row)],
-    has_commit_seq: bool,
-    options: &InitialDataOptions,
-) {
-    if has_commit_seq && options.since_commit_seq.is_some() {
-        if options.fetch_last {
-            rows_with_seq.sort_unstable_by(|left, right| {
-                right.1.cmp(&left.1).then_with(|| right.0.cmp(&left.0))
-            });
-        } else {
-            rows_with_seq.sort_unstable_by(|left, right| {
-                left.1.cmp(&right.1).then_with(|| left.0.cmp(&right.0))
-            });
-        }
-    } else if options.fetch_last {
+fn sort_initial_rows(rows_with_seq: &mut [(VersionId, Row)], options: &InitialDataOptions) {
+    if options.fetch_last {
         rows_with_seq.sort_unstable_by_key(|row| std::cmp::Reverse(row.0));
     } else {
         rows_with_seq.sort_unstable_by_key(|row| row.0);
@@ -744,18 +773,18 @@ mod tests {
             3,
         );
         let mut rows = vec![
-            (VersionId::try_from_i64(10).unwrap(), None, test_row("seed-10")),
-            (VersionId::try_from_i64(11).unwrap(), None, test_row("seed-11")),
-            (VersionId::try_from_i64(12).unwrap(), None, test_row("seed-12")),
-            (VersionId::try_from_i64(9).unwrap(), None, test_row("seed-9")),
+            (VersionId::try_from_i64(10).unwrap(), test_row("seed-10")),
+            (VersionId::try_from_i64(11).unwrap(), test_row("seed-11")),
+            (VersionId::try_from_i64(12).unwrap(), test_row("seed-12")),
+            (VersionId::try_from_i64(9).unwrap(), test_row("seed-9")),
         ];
 
-        sort_initial_rows(&mut rows, false, &options);
+        sort_initial_rows(&mut rows, &options);
         rows.truncate(options.limit);
 
         let ids: Vec<_> = rows
             .iter()
-            .map(|(_, _, row)| match row.values.get("id") {
+            .map(|(_, row)| match row.values.get("id") {
                 Some(ScalarValue::Utf8(Some(id))) => id.as_str(),
                 _ => "",
             })
@@ -765,32 +794,39 @@ mod tests {
     }
 
     #[test]
-    fn sort_initial_rows_orders_commit_seq_window() {
+    fn storage_sync_checks_progress_and_preserves_empty_checkpoints() {
         let options = InitialDataOptions::batch(
-            Some(VersionId::try_from_i64(8).unwrap()),
-            Some(VersionId::try_from_i64(30).unwrap()),
+            Some(VersionId::try_from_i64(9).unwrap()),
+            Some(VersionId::try_from_i64(50).unwrap()),
             3,
-        )
-        .with_commit_range(Some(4), Some(9));
-        let mut rows = vec![
-            (VersionId::try_from_i64(12).unwrap(), Some(6), test_row("c6-s12")),
-            (VersionId::try_from_i64(10).unwrap(), Some(5), test_row("c5-s10")),
-            (VersionId::try_from_i64(11).unwrap(), Some(5), test_row("c5-s11")),
-            (VersionId::try_from_i64(9).unwrap(), Some(5), test_row("c5-s9")),
-        ];
-
-        sort_initial_rows(&mut rows, true, &options);
-        rows.truncate(options.limit);
-
-        let ids: Vec<_> = rows
-            .iter()
-            .map(|(_, _, row)| match row.values.get("id") {
-                Some(ScalarValue::Utf8(Some(id))) => id.as_str(),
-                _ => "",
-            })
-            .collect();
-
-        assert_eq!(ids, vec!["c5-s9", "c5-s10", "c5-s11"]);
+        );
+        let page = |versions: &[i64]| InitialDataResult {
+            replay_notifications: None,
+            rows: versions
+                .iter()
+                .map(|v| {
+                    Row::new(BTreeMap::from([(
+                        SystemColumnNames::VERSION.to_string(),
+                        ScalarValue::Int64(Some(*v)),
+                    )]))
+                })
+                .collect(),
+            last_seq: None,
+            has_more: false,
+            snapshot_end_seq: options.until_seq,
+        };
+        let mut mixed = page(&[11, 15, 34]);
+        validate_sync_versions(&mut mixed, &options).unwrap();
+        assert_eq!(mixed.rows.len(), 3);
+        assert_eq!(mixed.last_seq, Some(VersionId::try_from_i64(34).unwrap()));
+        assert!(!mixed.has_more);
+        assert_eq!(mixed.rows[1].values[SystemColumnNames::VERSION], ScalarValue::Int64(Some(15)));
+        for bad in [&[9, 10], &[13, 13], &[16, 14], &[44, 51]] {
+            assert!(validate_sync_versions(&mut page(bad), &options).is_err());
+        }
+        let mut empty = page(&[]);
+        validate_sync_versions(&mut empty, &options).unwrap();
+        assert_eq!(empty.last_seq, options.since_seq);
     }
 
     #[tokio::test]
@@ -829,7 +865,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn snapshot_seq_boundary_skips_sql_when_commit_seq_is_available() {
+    async fn snapshot_boundary_reads_version_even_with_a_legacy_commit_column() {
         let fetcher = InitialDataFetcher::new(Arc::new(CommitSeqSchemaLookup));
         let executor = Arc::new(CountingExecutor {
             calls: AtomicUsize::new(0),
@@ -945,7 +981,7 @@ mod tests {
             executor.seen_sql.lock().as_slice(),
             [
                 "SELECT \"id\", \"_version\" FROM \"app\".\"items\" WHERE \"_version\" > 10 AND \
-                 \"_version\" <= 40 AND id > 0 ORDER BY \"_version\" ASC LIMIT 3"
+                 \"_version\" <= 40 AND (id > 0) ORDER BY \"_version\" ASC LIMIT 3"
             ],
         );
     }
@@ -997,7 +1033,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fetch_initial_data_builds_commit_seq_resume_sql() {
+    async fn fetch_initial_data_uses_version_with_a_legacy_commit_column() {
         let schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int64, false),
             Field::new(SystemColumnNames::VERSION, DataType::Int64, false),
@@ -1026,8 +1062,7 @@ mod tests {
                 Role::User,
                 &table_id,
                 TableType::User,
-                InitialDataOptions::batch(Some(VersionId::try_from_i64(10).unwrap()), None, 2)
-                    .with_commit_range(Some(7), Some(9)),
+                InitialDataOptions::batch(Some(VersionId::try_from_i64(10).unwrap()), None, 2),
                 None,
                 Some(&["id".to_string()]),
             )
@@ -1061,15 +1096,13 @@ mod tests {
         )
         .expect("record batch");
 
-        let rows = materialize_initial_rows(vec![batch], true, 3).await.expect("materialized rows");
+        let rows = materialize_initial_rows(vec![batch], 3).await.expect("materialized rows");
 
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].0, VersionId::try_from_i64(100).unwrap());
-        assert_eq!(rows[0].1, Some(7));
         assert_eq!(rows[1].0, VersionId::try_from_i64(200).unwrap());
-        assert_eq!(rows[1].1, Some(8));
-        assert!(rows[0].2.values.contains_key("id"));
-        assert!(!rows[0].2.values.contains_key(SystemColumnNames::COMMIT_SEQ));
+        assert!(rows[0].1.values.contains_key("id"));
+        assert!(!rows[0].1.values.contains_key(SystemColumnNames::COMMIT_SEQ));
     }
 
     #[tokio::test]

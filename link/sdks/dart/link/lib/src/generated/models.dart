@@ -36,6 +36,8 @@ sealed class DartChangeEvent with _$DartChangeEvent {
     required String subscriptionId,
     required int totalRows,
     required List<DartSchemaField> schema,
+    String? versionDomain,
+    PlatformInt64? lastSeqId,
     required int batchNum,
     required bool hasMore,
     required String status,
@@ -47,6 +49,8 @@ sealed class DartChangeEvent with _$DartChangeEvent {
 
     /// Each entry is a JSON-encoded row object (`{"col": value, ...}`).
     required List<String> rowsJson,
+    String? versionDomain,
+    PlatformInt64? lastSeqId,
     required int batchNum,
     required bool hasMore,
     required String status,
@@ -526,6 +530,9 @@ class DartSubscriptionConfig {
   /// When set, the server only sends changes after this seq_id.
   final PlatformInt64? from;
 
+  /// Opaque server history identity paired with from.
+  final String? versionDomain;
+
   /// Require explicit consumer acknowledgement before reconnect progress advances.
   final bool explicitAck;
 
@@ -535,6 +542,7 @@ class DartSubscriptionConfig {
     this.batchSize,
     this.lastRows,
     this.from,
+    this.versionDomain,
     required this.explicitAck,
   });
 
@@ -545,6 +553,7 @@ class DartSubscriptionConfig {
       batchSize.hashCode ^
       lastRows.hashCode ^
       from.hashCode ^
+      versionDomain.hashCode ^
       explicitAck.hashCode;
 
   @override
@@ -557,6 +566,7 @@ class DartSubscriptionConfig {
           batchSize == other.batchSize &&
           lastRows == other.lastRows &&
           from == other.from &&
+          versionDomain == other.versionDomain &&
           explicitAck == other.explicitAck;
 }
 
