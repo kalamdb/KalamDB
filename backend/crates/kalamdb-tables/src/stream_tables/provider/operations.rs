@@ -269,6 +269,7 @@ impl StreamTableEngine {
         if versions.is_empty() {
             return Ok(0);
         }
+        let publication = Arc::clone(self.store.publication_lock(user_id)).write_owned().await;
         let ttl_ms = self.ttl_seconds.map(|seconds| seconds * 1000);
         let now_ms = Self::now_millis()?;
         let engine = self.clone();
@@ -276,6 +277,7 @@ impl StreamTableEngine {
         // Publishing stays in the same task as the removal. A cancelled request then
         // cannot remove events without telling their subscribers.
         tokio::task::spawn_blocking(move || {
+            let _publication = publication;
             let mut removed = Vec::new();
             let outcome =
                 engine.store.remove_events(&user_id, &versions, ttl_ms, now_ms, &mut removed);
@@ -394,6 +396,7 @@ impl BaseTableProvider<StreamTableRowId, StreamTableRow> for StreamTableEngine {
         };
         let row_key = StreamTableRowId::new(user_id.clone(), version);
 
+        let _publication = self.store.publication_lock(&user_id).read().await;
         self.store.put(&row_key, &entity).map_err(|e| {
             KalamDbError::InvalidOperation(format!("Failed to insert stream event: {}", e))
         })?;
@@ -463,6 +466,7 @@ impl BaseTableProvider<StreamTableRowId, StreamTableRow> for StreamTableEngine {
             .await
             .map_err(|e| KalamDbError::InvalidOperation(format!("spawn_blocking error: {}", e)))?;
 
+            let _publication = self.store.publication_lock(user_id).read().await;
             self.store.put_batch(&entries).map_err(|e| {
                 KalamDbError::InvalidOperation(format!(
                     "Failed to batch insert stream events: {}",

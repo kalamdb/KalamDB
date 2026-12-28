@@ -3,7 +3,7 @@ use std::{
     fmt,
     fs::{self, File, OpenOptions},
     hash::{Hash, Hasher},
-    io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write},
+    io::{BufReader, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, RwLock},
     time::Instant,
@@ -187,8 +187,8 @@ impl FileStreamLogStore {
     /// Events that are missing, already deleted, or older than `not_before` are
     /// left out of `removed` and get no tombstone.
     ///
-    /// When a later window fails, `removed` still holds the events whose
-    /// tombstones were written, so the caller can report them and retry the rest.
+    /// Even on a partial write, `removed` holds every event with a complete
+    /// tombstone, so the caller can publish those deletes and retry the rest.
     pub fn remove_events(
         &self,
         table_id: &TableId,
@@ -210,7 +210,7 @@ impl FileStreamLogStore {
             HashMap::new();
         let mut gone: HashSet<VersionId> = HashSet::new();
         for (window, entry) in entries.iter().enumerate() {
-            self.flush_segment(&entry.path);
+            self.flush_segment(&entry.path)?;
             let visited = self.visit_frames(&entry.path, |payload| {
                 if !Self::frame_version(payload)?.is_some_and(|version| versions.contains(&version))
                 {
@@ -249,8 +249,13 @@ impl FileStreamLogStore {
             for (row_id, row) in &events {
                 Self::append_delete_frame(&mut encoded, row_id, row._timestamp)?;
             }
-            if self.append_tombstones(&entries[window].path, &encoded, events.len() as u32)? {
-                removed.append(&mut events);
+            match self.append_tombstones(&entries[window].path, &encoded, events.len() as u32) {
+                Ok(true) => removed.append(&mut events),
+                Ok(false) => {}, // TTL cleanup removed the window first.
+                Err((complete, error)) => {
+                    removed.extend(events.into_iter().take(complete));
+                    return Err(error);
+                },
             }
         }
         Ok(())
@@ -399,13 +404,14 @@ impl FileStreamLogStore {
     }
 
     fn close_segment(&self, path: &Path) -> bool {
-        if let Some((_, writer)) = self.segments.remove(path) {
-            if let Ok(mut g) = writer.lock() {
-                let _ = g.writer.flush();
-            }
-            return true;
-        }
-        false
+        // Keep the cache entry pinned while a writer is in use. Opening a
+        // second writer during a short append would make tail repair unsafe.
+        self.segments
+            .remove_if(path, |_, writer| {
+                Arc::strong_count(writer) == 1
+                    && writer.lock().is_ok_and(|mut g| g.writer.flush().is_ok())
+            })
+            .is_some()
     }
 
     fn close_segments_under(&self, dir: &Path) -> usize {
@@ -699,33 +705,6 @@ impl FileStreamLogStore {
             .window_lifecycle
             .read()
             .map_err(|err| StreamLogError::Io(format!("stream append lock: {err}")))?;
-        self.write_segment(path, encoded, record_count, false)
-    }
-
-    /// Append tombstones to a window that still exists.
-    ///
-    /// Returns `false` when TTL cleanup removed the window first. Recreating it
-    /// would leave a file that holds only tombstones.
-    fn append_tombstones(&self, path: &Path, encoded: &[u8], record_count: u32) -> Result<bool> {
-        let _lifecycle = self
-            .window_lifecycle
-            .read()
-            .map_err(|err| StreamLogError::Io(format!("stream append lock: {err}")))?;
-        if !path.is_file() {
-            return Ok(false);
-        }
-        self.write_segment(path, encoded, record_count, true)?;
-        Ok(true)
-    }
-
-    /// Write frames to a segment. The caller holds `window_lifecycle`.
-    fn write_segment(
-        &self,
-        path: &Path,
-        encoded: &[u8],
-        record_count: u32,
-        flush: bool,
-    ) -> Result<()> {
         let seg = self.get_or_create_writer(path)?;
         let mut guard = seg
             .lock()
@@ -733,20 +712,93 @@ impl FileStreamLogStore {
         guard.writer.write_all(encoded).map_err(|e| StreamLogError::Io(e.to_string()))?;
         guard.record_count += record_count;
         guard.last_write = Instant::now();
-        if flush {
-            guard.writer.flush().map_err(|e| StreamLogError::Io(e.to_string()))?;
-        }
         Ok(())
+    }
+
+    /// Append tombstones to a window that still exists.
+    ///
+    /// Flush previous puts first, then write directly to the file. A buffered
+    /// suffix must never be flushed later without its delete notifications.
+    /// On failure, report how many complete frames made it to the file.
+    fn append_tombstones(
+        &self,
+        path: &Path,
+        encoded: &[u8],
+        record_count: u32,
+    ) -> std::result::Result<bool, (usize, StreamLogError)> {
+        let _lifecycle = self
+            .window_lifecycle
+            .read()
+            .map_err(|err| (0, StreamLogError::Io(format!("stream append lock: {err}"))))?;
+        if !path.try_exists().map_err(|e| (0, StreamLogError::Io(e.to_string())))? {
+            return Ok(false);
+        }
+        let seg = self.get_or_create_writer(path).map_err(|e| (0, e))?;
+        let mut guard = seg
+            .lock()
+            .map_err(|e| (0, StreamLogError::Io(format!("segment lock poisoned: {e}"))))?;
+        guard.writer.flush().map_err(|e| (0, StreamLogError::Io(e.to_string())))?;
+        guard.last_write = Instant::now();
+        let mut written = 0;
+        while written < encoded.len() {
+            let error = match guard.writer.get_mut().write(&encoded[written..]) {
+                Ok(0) => ErrorKind::WriteZero.into(),
+                Ok(n) => {
+                    written += n;
+                    continue;
+                },
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => e,
+            };
+
+            let (complete, partial_bytes) = Self::tombstone_prefix(&encoded[..written]);
+            guard.record_count += complete as u32;
+            if partial_bytes > 0 {
+                let file = guard.writer.get_ref();
+                let repair = file.metadata().and_then(|meta| {
+                    let end = meta
+                        .len()
+                        .checked_sub(partial_bytes as u64)
+                        .ok_or(ErrorKind::InvalidData)?;
+                    file.set_len(end)
+                });
+                if let Err(repair) = repair {
+                    let message = format!(
+                        "stream delete failed: {error}; could not truncate partial frame: {repair}"
+                    );
+                    return Err((complete, StreamLogError::Io(message)));
+                }
+            }
+            return Err((complete, StreamLogError::Io(error.to_string())));
+        }
+        guard.record_count += record_count;
+        Ok(true)
+    }
+
+    /// Count complete length-prefixed frames and the trailing bytes to discard.
+    /// Called only on write failure, avoiding a per-record offset array.
+    fn tombstone_prefix(mut bytes: &[u8]) -> (usize, usize) {
+        let mut complete = 0;
+        while let Some(header) = bytes.first_chunk::<4>() {
+            let size = 4 + u32::from_le_bytes(*header) as usize;
+            let Some(rest) = bytes.get(size..) else { break };
+            bytes = rest;
+            complete += 1;
+        }
+        (complete, bytes.len())
     }
 
     /// Flush the writer for a specific segment path (if cached) so that
     /// subsequent disk reads see all buffered data.
-    fn flush_segment(&self, path: &Path) {
+    fn flush_segment(&self, path: &Path) -> Result<()> {
         if let Some(entry) = self.segments.get(path) {
-            if let Ok(mut g) = entry.value().lock() {
-                let _ = g.writer.flush();
-            }
+            let mut guard = entry
+                .value()
+                .lock()
+                .map_err(|e| StreamLogError::Io(format!("segment lock poisoned: {}", e)))?;
+            guard.writer.flush().map_err(|e| StreamLogError::Io(e.to_string()))?;
         }
+        Ok(())
     }
 
     fn visit_records<F>(&self, path: &Path, mut visitor: F) -> Result<bool>
@@ -900,7 +952,7 @@ impl FileStreamLogStore {
         let mut live: HashMap<i64, (StreamTableRowId, StreamTableRow)> = HashMap::new();
 
         for entry in entries {
-            self.flush_segment(&entry.path);
+            self.flush_segment(&entry.path)?;
             self.visit_records(&entry.path, |record| {
                 match record {
                     StreamLogRecord::Put { row_id, row } => {
@@ -951,7 +1003,7 @@ impl FileStreamLogStore {
         let entries = self.list_log_files_for_user_in_range(user_id, start_time, end_time)?;
         let mut deleted: HashSet<i64> = HashSet::new();
         for entry in &entries {
-            self.flush_segment(&entry.path);
+            self.flush_segment(&entry.path)?;
             self.visit_records(&entry.path, |record| {
                 if let StreamLogRecord::Delete { row_id, .. } = record {
                     deleted.insert(row_id.version().as_i64());
@@ -966,7 +1018,7 @@ impl FileStreamLogStore {
             if failed.is_some() {
                 break;
             }
-            self.flush_segment(&entry.path);
+            self.flush_segment(&entry.path)?;
             let should_continue = self.visit_records(&entry.path, |record| {
                 match record {
                     StreamLogRecord::Put { row_id, row } => {
@@ -1049,7 +1101,7 @@ impl FileStreamLogStore {
         let mut deleted: HashSet<i64> = HashSet::new();
 
         for entry in &entries {
-            self.flush_segment(&entry.path);
+            self.flush_segment(&entry.path)?;
             // Scan frame headers without reading payloads. A LIMIT 1 query
             // decodes only the tail frame(s), rather than allocating the
             // entire history file with fs::read.

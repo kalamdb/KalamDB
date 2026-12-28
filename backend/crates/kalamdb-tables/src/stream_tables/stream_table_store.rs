@@ -9,7 +9,8 @@
 //! - Ordering: (user_id, _seq) for deterministic scans
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{hash_map::DefaultHasher, HashMap, HashSet},
+    hash::{Hash, Hasher},
     path::PathBuf,
     sync::Arc,
 };
@@ -26,6 +27,7 @@ use kalamdb_store::storage_trait::{Result, StorageError};
 use kalamdb_streams::{
     bucket_for_ttl, FileStreamLogStore, MemoryStreamLogStore, StreamLogConfig, WalkOrderedParams,
 };
+use tokio::sync::RwLock;
 
 use crate::common::partition_name;
 
@@ -180,12 +182,16 @@ fn first_visible_ms(ttl_ms: Option<u64>, now_ms: u64) -> u64 {
     ttl_ms.map(|ttl| now_ms.saturating_sub(ttl).saturating_add(1)).unwrap_or(0)
 }
 
+// Bound the number of locks independently of the number of stream owners.
+const PUBLICATION_STRIPES: usize = 64;
+
 /// Store for stream tables.
 #[derive(Clone)]
 pub struct StreamTableStore {
     table_id: TableId,
     partition: Partition,
     log_store: StreamLogStoreBackend,
+    publication: Arc<[Arc<RwLock<()>>; PUBLICATION_STRIPES]>,
 }
 
 impl StreamTableStore {
@@ -220,7 +226,16 @@ impl StreamTableStore {
             table_id,
             partition: partition.into(),
             log_store,
+            publication: Arc::new(std::array::from_fn(|_| Arc::new(RwLock::new(())))),
         }
+    }
+
+    /// Inserts share a guard from append through live publication. A delete takes
+    /// the exclusive guard so it cannot overtake an insert it observed in storage.
+    pub(super) fn publication_lock(&self, user_id: &UserId) -> &Arc<RwLock<()>> {
+        let mut hash = DefaultHasher::new();
+        user_id.hash(&mut hash);
+        &self.publication[hash.finish() as usize % PUBLICATION_STRIPES]
     }
 
     /// Returns the partition name.
