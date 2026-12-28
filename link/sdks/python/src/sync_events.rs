@@ -56,4 +56,29 @@ impl SyncEvents {
             Ok(())
         })
     }
+
+    fn __aenter__<'py>(slf: PyRef<'py, Self>, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let slf_obj: Py<PyAny> = slf.into_pyobject(py)?.unbind().into();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move { Ok(slf_obj) })
+    }
+
+    #[pyo3(signature = (_exc_type, _exc_value, _traceback))]
+    fn __aexit__<'py>(
+        &self,
+        py: Python<'py>,
+        _exc_type: Bound<'py, PyAny>,
+        _exc_value: Bound<'py, PyAny>,
+        _traceback: Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        self.close(py)
+    }
+
+    fn __repr__(&self) -> String {
+        let state = match self.inner.try_lock() {
+            Ok(guard) if guard.is_some() => "open",
+            Ok(_) => "closed",
+            Err(_) => "busy",
+        };
+        format!("SyncEvents({state})")
+    }
 }

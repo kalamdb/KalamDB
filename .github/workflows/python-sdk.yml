@@ -97,7 +97,7 @@ jobs:
         shell: bash
         run: |
           if [ -f .venv/bin/activate ]; then source .venv/bin/activate; else source .venv/Scripts/activate; fi
-          pytest tests/test_auth.py tests/test_exceptions.py tests/test_agent.py -v
+          pytest tests/test_auth.py tests/test_exceptions.py tests/test_agent.py tests/test_schema.py tests/test_codecs.py tests/test_unit_runtime.py -v
 
   test-macos:
     # One macOS job only: matrix cells still hit GitHub's ~15m "not acquired by
@@ -144,7 +144,7 @@ jobs:
             python -m pip install --upgrade pip
             pip install maturin pytest pytest-asyncio
             maturin develop --release
-            pytest tests/test_auth.py tests/test_exceptions.py tests/test_agent.py -v
+            pytest tests/test_auth.py tests/test_exceptions.py tests/test_agent.py tests/test_schema.py tests/test_codecs.py tests/test_unit_runtime.py -v
             deactivate
             echo "::endgroup::"
           done
