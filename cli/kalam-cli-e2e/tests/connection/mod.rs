@@ -5,9 +5,6 @@
 //! ## Unit Tests (no server required)
 //!
 //! - `connection_options_tests.rs`: ConnectionOptions defaults, builder pattern, presets, JSON serialization
-//! - `subscription_options_tests.rs`: SubscriptionOptions defaults, batch_size, last_rows, from_seq_id
-//! - `reconnection_tests.rs`: Reconnection workflow, attempt counting, seq_id tracking
-//! - `resume_seqid_tests.rs`: SeqId resumption scenarios, tracking, edge cases
 //! - `timeout_tests.rs`: Connection timeout to unreachable servers, connection refused
 //!
 //! ## Integration Tests (requires running KalamDB server)
@@ -36,12 +33,6 @@
 //! Live tests only:
 //! ```bash
 //! cargo test --test connection live_connection -- --test-threads=1
-//! ```
-//!
-//! Filter by module name:
-//! ```bash
-//! cargo test --test connection reconnection
-//! cargo test --test connection resume_seqid
 //! ```
 //!
 //! ## Note

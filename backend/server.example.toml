@@ -490,8 +490,11 @@ jwt_trusted_issuers = ""
 # Optional pre-shared token required by pg_kalam gRPC connections.
 # pg_auth_token = "change-me"
 
-# Local HTTP development only. Keep true in production behind HTTPS.
-cookie_secure = false
+# Auth cookies always set the Secure flag, including when this value is false.
+# Localhost, 127.0.0.1, and ::1 are secure browser contexts, so local HTTP
+# admin UI session restore and logout still work. Non-localhost HTTP origins
+# cannot store or clear Secure cookies; use HTTPS for those deployments.
+cookie_secure = true
 
 # Local username/password login (default: true).
 [auth.local]

@@ -131,6 +131,25 @@ void main() {
     );
   });
 
+  test('a resumed subscription presents each version once', () {
+    final seen = <int>{};
+    KalamRemoteChange change(int seq) => KalamRemoteChange(
+      kind: KalamChangeKind.insert,
+      seq: VersionId(seq),
+      row: {'id': '$seq'},
+    );
+
+    final original = [change(1), change(2)];
+    final first = KalamLinkTransport.omitRepeatedSeqs(original, seen);
+    final replay = KalamLinkTransport.omitRepeatedSeqs([
+      change(2),
+      change(3),
+    ], seen);
+
+    expect(identical(first, original), isTrue);
+    expect(replay.map((row) => row.seq.value), [3]);
+  });
+
   test('rejects synchronized rows without a sequence', () {
     expect(
       () => KalamLinkTransport.decodeEvent(

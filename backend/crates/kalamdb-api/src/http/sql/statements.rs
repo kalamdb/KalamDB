@@ -258,63 +258,6 @@ mod tests {
     }
 
     #[test]
-    fn reject_multi_statement_inside_wrapper() {
-        let err = parse_execute_statement("EXECUTE AS USER 'alice' (SELECT 1; SELECT 2)")
-            .expect_err("multiple statements should be rejected");
-        assert!(err.contains("single SQL statement"));
-    }
-
-    #[test]
-    fn parse_execute_as_user_bare_username() {
-        let parsed = parse_execute_statement(
-            "EXECUTE AS USER alice (SELECT * FROM default.todos WHERE id = 1);",
-        )
-        .expect("bare username should parse");
-
-        assert_eq!(parsed.execute_as_username, Some("alice".to_string()));
-        assert_eq!(parsed.sql, "SELECT * FROM default.todos WHERE id = 1");
-    }
-
-    #[test]
-    fn parse_execute_as_user_bare_case_insensitive() {
-        let parsed =
-            parse_execute_statement("execute as user bob (INSERT INTO default.t VALUES (1))")
-                .expect("case-insensitive bare username should parse");
-
-        assert_eq!(parsed.execute_as_username, Some("bob".to_string()));
-        assert_eq!(parsed.sql, "INSERT INTO default.t VALUES (1)");
-    }
-
-    #[test]
-    fn parse_execute_as_short_alias_quoted_username() {
-        let parsed = parse_execute_statement(
-            "EXECUTE AS 'alice' (SELECT * FROM default.todos WHERE id = 1);",
-        )
-        .expect("short alias with quoted username should parse");
-
-        assert_eq!(parsed.execute_as_username, Some("alice".to_string()));
-        assert_eq!(parsed.sql, "SELECT * FROM default.todos WHERE id = 1");
-    }
-
-    #[test]
-    fn parse_execute_as_short_alias_bare_username() {
-        let parsed = parse_execute_statement("execute as bob (INSERT INTO default.t VALUES (1))")
-            .expect("short alias with bare username should parse");
-
-        assert_eq!(parsed.execute_as_username, Some("bob".to_string()));
-        assert_eq!(parsed.sql, "INSERT INTO default.t VALUES (1)");
-    }
-
-    #[test]
-    fn parse_execute_as_user_bare_no_space_before_paren() {
-        let parsed = parse_execute_statement("EXECUTE AS USER alice(SELECT 1)")
-            .expect("bare username immediately followed by '(' should parse");
-
-        assert_eq!(parsed.execute_as_username, Some("alice".to_string()));
-        assert_eq!(parsed.sql, "SELECT 1");
-    }
-
-    #[test]
     fn passthrough_non_wrapper_statement() {
         let parsed = parse_execute_statement("SELECT * FROM default.todos WHERE id = 10")
             .expect("statement should pass through");

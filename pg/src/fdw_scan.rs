@@ -450,10 +450,18 @@ unsafe fn extract_node_value(
                 return None;
             }
             let param_id = (*param).paramid;
-            if param_id < 1 || param_id > (*params).numParams {
+            if param_id < 1 {
                 return None;
             }
-            let prm = &*(*params).params.as_ptr().add((param_id - 1) as usize);
+            let index = usize::try_from(param_id - 1).ok()?;
+            let count = usize::try_from((*params).numParams).ok()?;
+            if index >= count {
+                return None;
+            }
+            // SAFETY: PostgreSQL guarantees a non-null ParamListInfo with
+            // `numParams` contiguous ParamExternData values at `params`.
+            let param_values = std::slice::from_raw_parts((*params).params.as_ptr(), count);
+            let prm = param_values.get(index)?;
             if prm.isnull {
                 return None;
             }

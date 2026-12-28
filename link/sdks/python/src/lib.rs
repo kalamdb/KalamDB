@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
 use kalam_client::{
-    query::models::query_param::from_json_value, AuthProvider, AutoOffsetReset, FileDownload,
-    FileRef, FileUpload, KalamLinkClient, KalamLinkError, LiveRowsConfig, LiveRowsEvent,
-    LiveRowsSubscription, QueryParam, SubscriptionConfig, SubscriptionManager, SubscriptionOptions,
-    TopicConsumer, VersionId,
+    client::NetworkNotifier, query::models::query_param::from_json_value, AuthProvider,
+    AutoOffsetReset, FileDownload, FileRef, FileUpload, KalamLinkClient, KalamLinkError,
+    LiveRowsConfig, LiveRowsEvent, LiveRowsSubscription, QueryParam, SubscriptionConfig,
+    SubscriptionManager, SubscriptionOptions, TopicConsumer, VersionId,
 };
 use pyo3::{
     create_exception,
@@ -13,6 +13,9 @@ use pyo3::{
     types::PyAny,
 };
 use tokio::sync::Mutex;
+
+mod sync_events;
+use sync_events::SyncEvents;
 
 create_exception!(kalamdb, KalamError, PyException, "Base class for all KalamDB SDK errors.");
 create_exception!(
@@ -501,6 +504,7 @@ struct ClientState {
 ///     await client.disconnect()
 #[pyclass]
 struct KalamClient {
+    network: NetworkNotifier,
     state: Arc<Mutex<ClientState>>,
     url: String,
 }
@@ -590,6 +594,7 @@ impl KalamClient {
         };
 
         Ok(Self {
+            network: client.network_notifier(),
             state: Arc::new(Mutex::new(ClientState {
                 client,
                 original_auth: provider,
@@ -901,6 +906,13 @@ impl KalamClient {
         })
     }
 
+    /// Feed an OS route event to Rust even when a pending live query holds
+    /// the async client lock. Use [] for offline or None for observer loss.
+    #[pyo3(signature = (interfaces))]
+    fn notify_network_change(&self, interfaces: Option<Vec<String>>) -> PyResult<bool> {
+        self.network.update(interfaces).map_err(to_py_err)
+    }
+
     /// Disconnect the client.
     ///
     /// Example:
@@ -1013,6 +1025,36 @@ impl KalamClient {
             Err(_) => "busy",
         };
         format!("KalamClient(url='{}', {})", self.url, status)
+    }
+
+    /// Open a current-result sync. Resume with the last committed ready checkpoint.
+    #[pyo3(signature = (sql, *, subscription_id=None, batch_size=1000, checkpoint=None))]
+    fn sync<'py>(
+        &self,
+        py: Python<'py>,
+        sql: String,
+        subscription_id: Option<String>,
+        batch_size: usize,
+        checkpoint: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let state = self.state.clone();
+        let checkpoint = checkpoint
+            .as_ref()
+            .map(py_to_json_value)
+            .transpose()?
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|e| KalamConfigError::new_err(e.to_string()))?;
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let client = {
+                let mut guard = state.lock().await;
+                ensure_authenticated_locked(&mut guard).await?;
+                guard.client.clone()
+            };
+            let id = subscription_id.unwrap_or_else(|| new_subscription_id("sync"));
+            let stream = client.sync(&id, &sql, batch_size, checkpoint).await.map_err(to_py_err)?;
+            Ok(SyncEvents::new(stream))
+        })
     }
 
     /// Open a low-level live event stream for a SQL query.
@@ -1616,6 +1658,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("FileUpload", py.get_type::<PyFileUpload>())?;
     m.add_class::<PyFileDownload>()?;
     m.add("FileDownload", py.get_type::<PyFileDownload>())?;
+    m.add_class::<SyncEvents>()?;
     m.add_class::<LiveEvents>()?;
     m.add_class::<LiveRows>()?;
     m.add_class::<Consumer>()?;

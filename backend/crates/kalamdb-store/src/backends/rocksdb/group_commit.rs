@@ -34,37 +34,34 @@ impl WalGroupCommit {
     }
 
     pub(super) fn wait_durable(&self, db: &DB) -> Result<()> {
-        let ticket = {
-            let mut state = lock_state(&self.state)?;
-            state.next_ticket = state.next_ticket.saturating_add(1);
-            state.next_ticket
-        };
-
+        let mut state = lock_state(&self.state)?;
+        state.next_ticket = state
+            .next_ticket
+            .checked_add(1)
+            .ok_or_else(|| StorageError::Other("WAL ticket counter exhausted".into()))?;
+        let ticket = state.next_ticket;
         loop {
-            let mut state = lock_state(&self.state)?;
             if state.durable_ticket >= ticket {
                 return Ok(());
             }
             if state.flushing_through.is_some() {
-                drop(wait_group(&self.cv, state)?);
+                state = wait_group(&self.cv, state)?;
                 continue;
             }
 
+            // Only tickets assigned before the sync starts are covered.
             let through = state.next_ticket;
             state.flushing_through = Some(through);
             drop(state);
-
-            let flush_result =
-                db.flush_wal(true).map_err(|err| StorageError::IoError(err.to_string()));
-
+            let result = db.flush_wal(true).map_err(|err| StorageError::IoError(err.to_string()));
             let mut state = lock_state(&self.state)?;
             state.flushing_through = None;
-            if flush_result.is_ok() {
-                state.durable_ticket = state.durable_ticket.max(through);
+            if result.is_ok() {
+                state.durable_ticket = through;
             }
-            self.cv.notify_all();
             drop(state);
-            flush_result?;
+            self.cv.notify_all();
+            return result;
         }
     }
 }

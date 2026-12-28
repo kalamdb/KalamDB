@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex,
@@ -33,11 +33,21 @@ pub struct AuthorizationCacheMetrics {
     pub misses: u64,
 }
 
+// Eviction only drops the cache reference. Active subscriptions keep their
+// immutable sets. Do not retain every account that has ever connected.
+const MAX_CACHED_SCOPES: usize = 4096;
+
+#[derive(Debug, Default)]
+struct CacheIndex {
+    latest: HashMap<AuthorizationCacheScope, AuthorizationCacheKey>,
+    order: VecDeque<AuthorizationCacheScope>,
+}
+
 /// Principal- and generation-scoped cache of immutable authorization sets.
 #[derive(Debug, Default)]
 pub struct AuthorizationCache {
     sets: DashMap<AuthorizationCacheKey, Arc<AuthorizationSet>>,
-    latest_keys: Mutex<HashMap<AuthorizationCacheScope, AuthorizationCacheKey>>,
+    latest_keys: Mutex<CacheIndex>,
     hits: AtomicU64,
     misses: AtomicU64,
 }
@@ -61,9 +71,18 @@ impl AuthorizationCache {
         let scope = AuthorizationCacheScope::from(&key);
         let mut latest_keys =
             self.latest_keys.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(stale_key) = latest_keys.insert(scope, key.clone()) {
+        if let Some(stale_key) = latest_keys.latest.insert(scope.clone(), key.clone()) {
             if stale_key != key {
                 self.sets.remove(&stale_key);
+            }
+        } else {
+            latest_keys.order.push_back(scope);
+            if latest_keys.order.len() > MAX_CACHED_SCOPES {
+                if let Some(expired) = latest_keys.order.pop_front() {
+                    if let Some(key) = latest_keys.latest.remove(&expired) {
+                        self.sets.remove(&key);
+                    }
+                }
             }
         }
         self.sets.insert(key, set);
@@ -115,6 +134,22 @@ mod tests {
             },
             vec![vec![ScalarValue::Utf8(Some("group-a".to_string()))]],
         ))
+    }
+
+    #[test]
+    fn principal_churn_is_bounded_and_does_not_destroy_live_sets() {
+        let cache = AuthorizationCache::default();
+        let first = cache_key(0);
+        cache.insert(first.clone(), authorization_set());
+        let live = cache.get(&first).unwrap();
+        for i in 0..MAX_CACHED_SCOPES {
+            let mut key = cache_key(0);
+            key.principal_id = UserId::new(format!("other-{i}"));
+            cache.insert(key, Arc::clone(&live));
+        }
+        assert!(cache.peek(&first).is_none());
+        assert_eq!(cache.sets.len(), MAX_CACHED_SCOPES);
+        assert_eq!(cache.latest_keys.lock().unwrap().order.len(), MAX_CACHED_SCOPES);
     }
 
     #[test]

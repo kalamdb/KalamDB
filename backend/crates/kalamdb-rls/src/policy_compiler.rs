@@ -200,9 +200,9 @@ where
             return Err("authorization relation must read one table".to_string());
         };
         let relation_table_id = object_name_to_table_id(name, &protected_table.namespace_id)?;
-        if relation_table_id == table_id(protected_table) {
-            return Err("RLS policy cannot reference its protected table".to_string());
-        }
+        // The relation may be the protected table. Membership loading reads that
+        // table as the system role, so a roster policy can see the caller's own
+        // rows without applying this policy again.
         let qualifier = alias
             .as_ref()
             .map(|alias| alias.name.value.clone())

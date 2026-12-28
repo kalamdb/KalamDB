@@ -44,14 +44,25 @@ pub fn validate_primary_key_conflict_target(
     on_conflict: &OnConflict,
     primary_key_column: &str,
 ) -> DmlParseResult<()> {
+    validate_key_columns_conflict_target(on_conflict, &[primary_key_column])
+}
+
+pub fn validate_key_columns_conflict_target(
+    on_conflict: &OnConflict,
+    names: &[&str],
+) -> DmlParseResult<()> {
     match on_conflict.conflict_target.as_ref() {
         Some(ConflictTarget::Columns(columns))
-            if conflict_target_is_primary_key(columns, primary_key_column) =>
+            if columns.len() == names.len()
+                && names.iter().all(|name| {
+                    columns.iter().any(|column| column.value.eq_ignore_ascii_case(name))
+                }) =>
         {
             Ok(())
         },
         Some(ConflictTarget::Columns(_)) => Err(format!(
-            "ON CONFLICT only supports the primary key conflict target ({primary_key_column})"
+            "ON CONFLICT only supports the primary key conflict target ({})",
+            names.join(", ")
         )),
         Some(ConflictTarget::OnConstraint(_)) => {
             Err("ON CONFLICT ON CONSTRAINT is not supported".to_string())

@@ -184,11 +184,21 @@ impl FlushExecutor {
     where
         F: FnOnce() -> kalamdb_flush::Result<FlushJobResult> + Send + 'static,
     {
-        tokio::task::spawn_blocking(task)
+        // Limit simultaneous row spools and Arrow encoders across tables.
+        // Move the permit into the worker so cancelling the waiter cannot release it early.
+        static WORKERS: Semaphore = Semaphore::const_new(4);
+        let permit = WORKERS
+            .acquire()
             .await
-            .map_err(|err| KalamDbError::InvalidOperation(format!("Flush task panicked: {}", err)))?
-            .map_err(KalamDbError::from)
-            .into_kalamdb_error(error_context)
+            .map_err(|err| KalamDbError::InvalidOperation(err.to_string()))?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            task()
+        })
+        .await
+        .map_err(|err| KalamDbError::InvalidOperation(format!("Flush task panicked: {}", err)))?
+        .map_err(KalamDbError::from)
+        .into_kalamdb_error(error_context)
     }
 
     async fn execute_target_flush(
@@ -481,9 +491,12 @@ impl FlushExecutor {
             result.parquet_files.len()
         );
 
-        // Fire-and-forget: check if the shared table scope is empty and clean
-        // up cold segments if so.  Also non-blocking to avoid stalling.
-        if matches!(table_type, TableType::Shared) {
+        // A successful live-row publication doesn't need an archive-wide
+        // existence probe. A subsequent delete-only flush can reclaim it.
+        if table_type == TableType::Shared
+            && result.rows_flushed == 0
+            && !app_ctx.config().flush.retain_latest_hot
+        {
             let cleanup_app_ctx = app_ctx.clone();
             let cleanup_table_id = table_id.clone();
             let cleanup_job_id = ctx.job_id.clone();

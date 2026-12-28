@@ -99,7 +99,6 @@ pub(crate) fn named_column_attnums(table: &TableDefinition, names: &[String]) ->
 }
 
 pub(crate) fn primary_key_attnums(table: &TableDefinition) -> Vec<i64> {
-    let mut columns: Vec<_> = table.columns.iter().filter(|column| column.is_primary_key).collect();
-    columns.sort_by_key(|column| column.ordinal_position);
+    let columns = table.primary_key_fields();
     columns.into_iter().map(|column| column.ordinal_position as i64).collect()
 }

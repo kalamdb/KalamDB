@@ -75,6 +75,15 @@ where
         return Ok(None);
     }
     let table_def = core.table_def();
+    // Key moves need the full old row and the normal insert/delete path.
+    if table_def.has_composite_key()
+        && table_def.columns.iter().any(|c| {
+            c.is_primary_key
+                && assignments.iter().any(|(name, _)| name.eq_ignore_ascii_case(&c.column_name))
+        })
+    {
+        return Ok(None);
+    }
     if table_def.foreign_keys.iter().any(|foreign_key| {
         foreign_key.columns.iter().any(|column| {
             assignments

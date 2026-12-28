@@ -172,10 +172,7 @@ pub async fn execute_sql_v1(
     // 1. Rate limiting
     if let Some(ref limiter) = rate_limiter {
         if !limiter.check_query_rate(session.user_id()) {
-            log::warn!(
-                "Rate limit exceeded for user: {} (queries per second)",
-                session.user_id().as_str()
-            );
+            log::warn!("Rate limit exceeded (queries per second)");
             return HttpResponse::TooManyRequests().json(SqlResponse::error(
                 ErrorCode::RateLimitExceeded,
                 "Too many queries per second. Please slow down.",
@@ -229,10 +226,7 @@ pub async fn execute_sql_v1(
             debug_assert!(raw_statements.len() <= MAX_SQL_BATCH_STATEMENTS);
             let additional_query_cost = u32::try_from(raw_statements.len() - 1).unwrap_or(u32::MAX);
             if !limiter.check_query_rate_cost(exec_ctx.user_id(), additional_query_cost) {
-                log::warn!(
-                    "Rate limit exceeded for user: {} (batch statement cost)",
-                    exec_ctx.user_id().as_str()
-                );
+                log::warn!("Rate limit exceeded (batch statement cost)");
                 return HttpResponse::TooManyRequests().json(SqlResponse::error(
                     ErrorCode::RateLimitExceeded,
                     "Too many queries per second. Please slow down.",

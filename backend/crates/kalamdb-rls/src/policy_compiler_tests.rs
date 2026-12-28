@@ -131,6 +131,44 @@ fn correlated_exists_normalizes_to_same_authorization_relation() {
 }
 
 #[test]
+fn same_table_membership_compiles_to_authorization_relation() {
+    let roster = shared_table(
+        "roster",
+        &[
+            ("user_id", true),
+            ("conversation_id", false),
+            ("role", false),
+        ],
+    );
+    let mut resolver = TestResolver::default();
+    resolver.tables.insert(table_id(&roster), roster.clone());
+    let compiler = PolicyCompiler::new(resolver);
+
+    let program = compiler
+        .compile(
+            &roster,
+            "conversation_id IN (SELECT conversation_id FROM chat.roster WHERE user_id = \
+             CURRENT_USER)",
+        )
+        .expect("roster policy should compile against its own table");
+
+    assert_eq!(
+        program,
+        PolicyProgram::AuthorizationRelation(AuthorizationRelation {
+            protected_table: table_id(&roster),
+            protected_keys: vec![2],
+            relation_table: table_id(&roster),
+            relation_keys: vec![2],
+            principal_column: 1,
+            principal: PrincipalExpr::CurrentUser,
+            static_predicates: Vec::new(),
+            dependencies: vec![table_id(&roster)],
+            invalidation: InvalidationStrategy::TargetedPrincipal,
+        })
+    );
+}
+
+#[test]
 fn rejects_unsafe_or_unsupported_policy_shapes() {
     let (messages, compiler) = compiler();
 

@@ -1359,7 +1359,7 @@ fn test_partial_ack_trims_pending_claim_start() {
 fn test_expired_claim_redelivery_skips_still_pending_ranges() {
     let backend = Arc::new(InMemoryBackend::new());
     let service =
-        TopicPublisherService::with_visibility_timeout(backend, StdDuration::from_millis(80));
+        TopicPublisherService::with_visibility_timeout(backend, StdDuration::from_secs(60));
 
     let ns = SchemaId::new("test_ns");
     let table_id = TableId::new(ns.clone(), TableName::from("events"));
@@ -1378,12 +1378,16 @@ fn test_expired_claim_redelivery_skips_still_pending_ranges() {
     let first = service.fetch_messages_for_group(&topic_id, &group_id, 0, 0, 10).unwrap();
     assert_eq!(first.first().map(|message| message.offset), Some(0));
 
-    thread::sleep(StdDuration::from_millis(50));
-
     let second = service.fetch_messages_for_group(&topic_id, &group_id, 0, 0, 10).unwrap();
     assert_eq!(second.first().map(|message| message.offset), Some(10));
 
-    thread::sleep(StdDuration::from_millis(50));
+    service.age_claims_starting_before_for_test(
+        &topic_id,
+        &group_id,
+        0,
+        10,
+        StdDuration::from_secs(61),
+    );
 
     let redelivered = service.fetch_messages_for_group(&topic_id, &group_id, 0, 0, 10).unwrap();
     assert_eq!(redelivered.first().map(|message| message.offset), Some(0));
@@ -1400,7 +1404,7 @@ fn test_expired_claim_redelivery_skips_still_pending_ranges() {
 fn test_expired_claim_redelivery_uses_group_cursor_not_client_position() {
     let backend = Arc::new(InMemoryBackend::new());
     let service =
-        TopicPublisherService::with_visibility_timeout(backend, StdDuration::from_millis(120));
+        TopicPublisherService::with_visibility_timeout(backend, StdDuration::from_secs(60));
 
     let ns = SchemaId::new("test_ns");
     let table_id = TableId::new(ns.clone(), TableName::from("events"));
@@ -1420,14 +1424,18 @@ fn test_expired_claim_redelivery_uses_group_cursor_not_client_position() {
     assert_eq!(crashed_claim.first().map(|message| message.offset), Some(0));
     assert_eq!(crashed_claim.last().map(|message| message.offset), Some(159));
 
-    thread::sleep(StdDuration::from_millis(80));
-
     let active_tail_claim =
         service.fetch_messages_for_group(&topic_id, &group_id, 0, 0, 120).unwrap();
     assert_eq!(active_tail_claim.first().map(|message| message.offset), Some(160));
     assert_eq!(active_tail_claim.last().map(|message| message.offset), Some(279));
 
-    thread::sleep(StdDuration::from_millis(60));
+    service.age_claims_starting_before_for_test(
+        &topic_id,
+        &group_id,
+        0,
+        160,
+        StdDuration::from_secs(61),
+    );
 
     let recovered_prefix =
         service.fetch_messages_for_group(&topic_id, &group_id, 0, 280, 120).unwrap();

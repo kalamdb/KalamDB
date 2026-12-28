@@ -10,7 +10,7 @@ use kalamdb_commons::{
     conversions::arrow_json_conversion::arrow_value_to_scalar,
     models::{TableId, TransactionId},
     schemas::TableType,
-    SystemTable,
+    Role, SystemTable,
 };
 use sqlparser::ast::Statement;
 use uuid::Uuid;
@@ -67,6 +67,24 @@ impl SqlExecutor {
         table_id: Option<&TableId>,
         exec_ctx: &ExecutionContext,
     ) -> Result<(), KalamDbError> {
+        let restricted = &self.app_context.config().security.server_write_only;
+        if !restricted.is_empty()
+            && !matches!(exec_ctx.authenticated_role(), Role::Service | Role::System | Role::Dba)
+        {
+            let id = table_id.ok_or_else(|| {
+                KalamDbError::PermissionDenied(
+                    "Cannot determine write target under server-only table policy".into(),
+                )
+            })?;
+            if restricted
+                .get(id.namespace_id().as_str())
+                .is_some_and(|names| names.iter().any(|name| name == id.table_name().as_str()))
+            {
+                return Err(KalamDbError::PermissionDenied(format!(
+                    "Permission denied: {id} requires a server writer"
+                )));
+            }
+        }
         if exec_ctx.missing_partition_user()
             && table_id.and_then(|id| self.app_context.schema_registry().get(id)).is_some_and(
                 |table| {

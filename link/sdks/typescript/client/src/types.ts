@@ -26,7 +26,7 @@ type WireVersionId = TypedVersionId | number | string;
 type WireRowData = Record<string, JsonValue>;
 
 type CompressionType = 'none' | 'gzip';
-type SerializationType = 'json' | 'msgpack';
+type SerializationType = 'json' | 'domain';
 
 interface ProtocolOptions {
   serialization: SerializationType;

@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 use crate::{
     connection::SharedSubscriptionControl,
     error::{KalamLinkError, Result},
-    models::ChangeEvent,
+    models::{BatchStatus, ChangeEvent},
     seq_tracking,
     subscription::{buffer_event, event_progress, SubscriptionAckMode, SubscriptionDelivery},
     timeouts::KalamLinkTimeouts,
@@ -121,6 +121,27 @@ impl SubscriptionManager {
     }
 
     fn record_delivery(&mut self, event: &ChangeEvent) {
+        // A filtered replay can finish beyond the last matching row. The server
+        // sends this empty barrier after all changes in socket order. Permit
+        // explicit ACK only once it has actually reached the consumer. Keep
+        // intermediate scan cursors out of automatic and durable progress.
+        if self.ack_mode == SubscriptionAckMode::Explicit {
+            if let ChangeEvent::InitialDataBatch {
+                rows,
+                batch_control,
+                ..
+            } = event
+            {
+                if batch_control.status == BatchStatus::ReplayReady
+                    && !batch_control.has_more
+                    && rows.is_empty()
+                {
+                    if let Some(seq) = batch_control.last_seq_id {
+                        seq_tracking::advance_seq(&mut self.delivered_seq_id, seq);
+                    }
+                }
+            }
+        }
         if let Some(progress) = event_progress(event) {
             seq_tracking::advance_seq(&mut self.delivered_seq_id, progress.seq_id);
         }
@@ -457,6 +478,39 @@ mod tests {
         assert!(sub.buffered_changes.is_empty());
         assert!(sub.event_queue.is_empty());
         assert_eq!(sub.resume_from, None, "overflow never acknowledges unseen changes");
+    }
+
+    #[tokio::test]
+    async fn explicit_ack_accepts_only_the_delivered_final_replay_barrier() {
+        let mut sub = make_test_sub();
+        sub.ack_mode = SubscriptionAckMode::Explicit;
+        let cursor = VersionId::from(42);
+        for (status, has_more) in [
+            (BatchStatus::ReplayLoading, true),
+            (BatchStatus::ReplayReady, true),
+            (BatchStatus::ReplayReady, false),
+        ] {
+            sub.event_queue.push_back(ChangeEvent::InitialDataBatch {
+                subscription_id: "unit-test-id".to_owned(),
+                rows: Vec::new(),
+                batch_control: crate::models::BatchControl {
+                    version_domain: None,
+                    batch_num: 1,
+                    has_more,
+                    status,
+                    last_seq_id: Some(cursor),
+                },
+            });
+            assert!(sub.acknowledge(cursor).await.is_err());
+            sub.next().await.unwrap().unwrap();
+            assert_eq!(sub.resume_from, None);
+            if has_more {
+                assert!(sub.acknowledge(cursor).await.is_err());
+            }
+        }
+        assert!(sub.acknowledge(VersionId::from(43)).await.is_err());
+        sub.acknowledge(cursor).await.unwrap();
+        assert_eq!(sub.resume_from, Some(cursor));
     }
 
     #[tokio::test]

@@ -700,8 +700,17 @@ fn table_constraint_keys_are_preserved_and_unsupported_keys_fail_early() {
     let table = snapshot.tables.values().next().unwrap();
     assert!(!table.fields[0].primary_key);
     assert!(table.fields[1].primary_key && table.fields[1].not_null);
+
+    let pairs =
+        compile_contract_sql("CREATE TABLE pairs (a TEXT, b TEXT, PRIMARY KEY (a, b));", "public")
+            .unwrap();
+    let table = pairs.tables.values().next().unwrap();
+    assert!(table.fields[0].primary_key && table.fields[0].not_null);
+    assert_eq!(table.fields[0].primary_key_ordinal, Some(1));
+    assert!(table.fields[1].primary_key && table.fields[1].not_null);
+    assert_eq!(table.fields[1].primary_key_ordinal, Some(2));
+
     for sql in [
-        "CREATE TABLE pairs (a TEXT, b TEXT, PRIMARY KEY (a, b));",
         "CREATE TABLE bad (a TEXT, PRIMARY KEY (missing));",
         "CREATE TABLE bad (a TEXT PRIMARY KEY, b TEXT, PRIMARY KEY (b));",
         "CREATE TABLE bad (a TEXT PRIMARY KEY, b TEXT PRIMARY KEY);",

@@ -15,7 +15,10 @@ use std::collections::HashMap;
 
 use kalamdb_commons::{
     ids::SeqId,
-    models::{rows::StoredScalarValue, TableId},
+    models::{
+        rows::{stored_scalar_cmp, StoredScalarValue},
+        TableId,
+    },
     UserId,
 };
 use serde::{Deserialize, Serialize};
@@ -117,11 +120,15 @@ pub struct ManifestCacheEntry {
 impl ManifestCacheEntry {
     /// Create a new cache entry
     pub fn new(
-        manifest: Manifest,
+        mut manifest: Manifest,
         etag: Option<String>,
         last_refreshed: i64,
         sync_state: SyncState,
     ) -> Self {
+        // Older RocksDB entries and manifest.json files only have per-segment stats.
+        if manifest.column_stats.is_empty() && !manifest.segments.is_empty() {
+            manifest.rebuild_column_stats();
+        }
         Self {
             manifest,
             etag,
@@ -196,6 +203,32 @@ pub struct ColumnStats {
 }
 
 impl ColumnStats {
+    fn has_ordered_bounds(&self) -> bool {
+        match (&self.min, &self.max) {
+            (Some(min), Some(max)) => {
+                stored_scalar_cmp(min, max).is_some_and(|order| order.is_le())
+            },
+            _ => false,
+        }
+    }
+
+    /// A missing bound or a change of type invalidates the entire column summary.
+    fn include_segment(&mut self, next: &Self) -> Option<()> {
+        if !next.has_ordered_bounds() {
+            return None;
+        }
+        let min = next.min.as_ref()?;
+        let max = next.max.as_ref()?;
+        if stored_scalar_cmp(min, self.min.as_ref()?)?.is_lt() {
+            self.min = Some(min.clone());
+        }
+        if stored_scalar_cmp(max, self.max.as_ref()?)?.is_gt() {
+            self.max = Some(max.clone());
+        }
+        self.null_count = self.null_count.zip(next.null_count).and_then(|(a, b)| a.checked_add(b));
+        Some(())
+    }
+
     /// Create new column stats
     pub fn new(
         min: Option<StoredScalarValue>,
@@ -515,6 +548,11 @@ pub struct Manifest {
     /// List of data segments
     pub segments: Vec<SegmentMetadata>,
 
+    /// Bounds covering every readable cold segment, keyed by stable column ID.
+    /// Absence means unknown. Hot rows are never covered by these statistics.
+    #[serde(default)]
+    pub column_stats: HashMap<u64, ColumnStats>,
+
     /// Last batch/segment index (used to generate next batch filename: batch-{N}.parquet)
     /// This is automatically updated when add_segment() is called.
     pub last_sequence_number: u64,
@@ -540,13 +578,48 @@ impl Manifest {
             created_at: now,
             updated_at: now,
             segments: Vec::new(),
+            column_stats: HashMap::new(),
             last_sequence_number: 0,
             files: None,
             vector_indexes: HashMap::new(),
         }
     }
 
-    // ...existing code...
+    fn extend_column_stats(
+        stats: &mut HashMap<u64, ColumnStats>,
+        segment: &SegmentMetadata,
+        first: bool,
+    ) {
+        if first {
+            stats.clone_from(&segment.column_stats);
+            stats.retain(|_, bounds| bounds.has_ordered_bounds());
+        } else {
+            // Only the intersection is safe, including when an index was added later.
+            stats.retain(|id, bounds| {
+                segment
+                    .column_stats
+                    .get(id)
+                    .and_then(|next| bounds.include_segment(next))
+                    .is_some()
+            });
+        }
+    }
+
+    fn rebuild_column_stats(&mut self) {
+        self.column_stats.clear();
+        for (i, segment) in self.segments.iter().filter(|s| s.is_readable()).enumerate() {
+            Self::extend_column_stats(&mut self.column_stats, segment, i == 0);
+            if self.column_stats.is_empty() {
+                break;
+            }
+        }
+    }
+
+    /// Compaction and cleanup can remove the segment owning an extremum.
+    pub fn truncate_segments(&mut self, len: usize) {
+        self.segments.truncate(len);
+        self.rebuild_column_stats();
+    }
 
     pub fn add_segment(&mut self, segment: SegmentMetadata) {
         // Extract batch number from segment path and update last_sequence_number
@@ -556,10 +629,25 @@ impl Manifest {
             }
         }
 
-        // Remove any existing segment with the same ID to prevent duplicates
-        self.segments.retain(|s| s.id != segment.id);
-
+        // Reservations are unreadable. Committing one extends the current bounds
+        // once, without folding all the previous segments again.
+        let mut replaced_readable = false;
+        let mut has_readable = false;
+        self.segments.retain(|s| {
+            if s.id == segment.id {
+                replaced_readable |= s.is_readable();
+                return false;
+            }
+            has_readable |= s.is_readable();
+            true
+        });
+        if !replaced_readable && segment.is_readable() {
+            Self::extend_column_stats(&mut self.column_stats, &segment, !has_readable);
+        }
         self.segments.push(segment);
+        if replaced_readable {
+            self.rebuild_column_stats();
+        }
         self.updated_at = chrono::Utc::now().timestamp_millis();
         self.version += 1;
     }

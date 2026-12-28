@@ -16,6 +16,7 @@ mod point_get;
 mod postgres_meta;
 mod prepare;
 mod returning;
+mod shared_upsert;
 mod system_migrations;
 mod table_dml;
 mod transactions;

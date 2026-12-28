@@ -175,3 +175,4 @@ export type { KalamClient as WasmKalamClient } from '../wasm/kalam_client.js';
 
 // Default export
 export { KalamDBClient as default } from './client.js';
+export type { SyncEvent, SyncOptions, SyncCheckpoint } from './sync.js';

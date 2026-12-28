@@ -92,6 +92,8 @@ pub(crate) struct PostCommitEffectPlan {
 
 /// Validated table writes for one commit domain, plus the effects that follow them.
 pub(crate) struct PreparedCommitBatch {
+    pub membership_fences:
+        std::collections::HashMap<TableId, kalamdb_rls::AuthorizationMutationGuard>,
     pub log_index: u64,
     pub storage_operations: Vec<Operation>,
     pub rows_affected: usize,

@@ -29,7 +29,12 @@ mod builder;
 pub(crate) use builder::shared_rustls_client_config;
 mod endpoints;
 mod files;
+pub(crate) mod network;
+pub use network::Network as NetworkNotifier;
 mod runtime;
+mod sync_subscription;
+pub use crate::realtime::SyncCheckpoint;
+pub use sync_subscription::SyncSubscription;
 
 #[cfg(test)]
 mod tests;
@@ -57,7 +62,7 @@ mod tests;
 #[derive(Clone)]
 pub struct KalamLinkClient {
     base_url: String,
-    http_client: reqwest::Client,
+    network: network::Network,
     /// Dynamic or static authentication source.
     resolved_auth: ResolvedAuth,
     /// Last successfully resolved static credentials (cached for subscriptions/queries).

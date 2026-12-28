@@ -1,0 +1,99 @@
+{
+  "previous_dart_client_replacement": {
+    "relay_handoff_us": [
+      11663,
+      7472,
+      7652,
+      7797,
+      7431,
+      6774
+    ],
+    "relay_unannounced_stall_us": [
+      14998345
+    ],
+    "relay_502_handoff_us": [
+      13472,
+      10087,
+      10854,
+      10203,
+      11983,
+      11499
+    ],
+    "android": {
+      "route": [
+        "mobile",
+        "wifi",
+        "mobile",
+        "wifi",
+        "mobile after offline",
+        "wifi"
+      ],
+      "command_to_commit_ms": [
+        509,
+        4411,
+        391,
+        4296,
+        160,
+        4323
+      ],
+      "event_to_commit_ms": [
+        60,
+        66,
+        70,
+        28,
+        21,
+        77
+      ],
+      "new_connections_during_5s_offline": 0
+    }
+  },
+  "shared_rust_link": {
+    "clients_per_run": 1,
+    "relay_502_handoff_us": [
+      12582,
+      12737,
+      12990,
+      12327,
+      10833,
+      11171
+    ],
+    "relay_502_unannounced_stall_us": [
+      14511533
+    ],
+    "android": {
+      "route": [
+        "mobile",
+        "wifi",
+        "mobile",
+        "wifi",
+        "mobile after offline",
+        "wifi"
+      ],
+      "command_to_commit_ms": [
+        448,
+        4239,
+        262,
+        4280,
+        154,
+        4354
+      ],
+      "event_to_commit_ms": [
+        21,
+        23,
+        33,
+        68,
+        25,
+        31
+      ],
+      "new_connections_during_5s_offline": 0
+    },
+    "relay_502_handoff_repeat_us": [
+      11372,
+      11451,
+      10728,
+      10402,
+      10886,
+      11618
+    ]
+  }
+}

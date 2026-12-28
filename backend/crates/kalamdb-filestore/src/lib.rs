@@ -24,6 +24,7 @@ pub mod manifest;
 pub mod parquet;
 pub mod paths;
 pub mod registry;
+pub mod spool;
 
 #[cfg(test)]
 mod tests;

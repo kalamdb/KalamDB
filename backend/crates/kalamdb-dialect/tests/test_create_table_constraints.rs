@@ -156,18 +156,42 @@ fn test_validation_multiple_primary_keys_rejected() {
 }
 
 #[test]
-fn test_validation_composite_primary_key_not_supported() {
+fn test_validation_composite_primary_key_on_user_and_shared() {
     let sql = r#"
-        CREATE TABLE test.invalid (
+        CREATE TABLE test.members (
             id1 BIGINT,
             id2 BIGINT,
             PRIMARY KEY (id1, id2)
         )
     "#;
-    let result = CreateTableStatement::parse(sql, &default_ns());
+    let stmt = CreateTableStatement::parse(sql, &default_ns()).unwrap();
+    assert!(stmt.primary_key_column.is_none());
+    assert_eq!(stmt.primary_key_columns(), ["id1", "id2"]);
+    assert!(!stmt.schema.field_with_name("id1").unwrap().is_nullable());
+    assert!(!stmt.schema.field_with_name("id2").unwrap().is_nullable());
 
-    assert!(result.is_err());
-    assert!(result.unwrap_err().contains("Composite PRIMARY KEY"));
+    let user = r#"
+        CREATE TABLE test.members (
+            id1 BIGINT,
+            id2 BIGINT,
+            PRIMARY KEY (id2, id1)
+        ) WITH (TYPE = 'USER')
+    "#;
+    let stmt = CreateTableStatement::parse(user, &default_ns()).unwrap();
+    assert_eq!(stmt.table_type, kalamdb_commons::schemas::TableType::User);
+    assert_eq!(stmt.primary_key_columns(), ["id2", "id1"]);
+
+    let stream = r#"
+        CREATE STREAM TABLE test.events (
+            id1 BIGINT,
+            id2 BIGINT,
+            PRIMARY KEY (id1, id2)
+        ) WITH (
+            TTL_SECONDS = 3600
+        )
+    "#;
+    let err = CreateTableStatement::parse(stream, &default_ns()).unwrap_err();
+    assert!(err.contains("Composite PRIMARY KEY requires a USER or SHARED table"), "{err}");
 }
 
 #[test]

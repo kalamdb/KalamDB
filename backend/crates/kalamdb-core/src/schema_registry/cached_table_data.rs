@@ -237,7 +237,11 @@ impl CachedTableData {
         let mut indexed_columns = Vec::new();
         let mut seen_column_ids = HashSet::new();
 
-        for col in table_def.columns.iter().filter(|c| c.is_primary_key) {
+        for col in table_def
+            .columns
+            .iter()
+            .filter(|c| c.is_primary_key || c.column_name == SystemColumnNames::ROW_ID)
+        {
             Self::push_indexed_column(
                 col.column_id,
                 &col.column_name,

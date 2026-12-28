@@ -14,8 +14,10 @@ use once_cell::sync::OnceCell;
 /// and query-specific state (namespace, caching).
 #[derive(Clone)]
 pub struct ExecutionContext {
-    /// Authenticated session with user identity and metadata
+    /// Session with the effective identity and request metadata.
     auth_session: AuthSession,
+    /// Role of the caller before applying an effective identity.
+    authenticated_role: Role,
     /// Optional namespace for this query execution
     namespace_id: Option<SchemaId>,
     /// Optional existing transaction supplied by a connection-scoped caller.
@@ -83,6 +85,7 @@ impl ExecutionContext {
         base_session_context: Arc<SessionContext>,
     ) -> Self {
         Self {
+            authenticated_role: auth_session.role(),
             auth_session,
             namespace_id,
             transaction_id: None,
@@ -121,6 +124,10 @@ impl ExecutionContext {
     #[inline]
     pub fn user_role(&self) -> Role {
         self.auth_session.role()
+    }
+    #[inline]
+    pub(crate) fn authenticated_role(&self) -> Role {
+        self.authenticated_role
     }
     #[inline]
     pub(crate) fn read_context(&self) -> ReadContext {
@@ -221,20 +228,10 @@ impl ExecutionContext {
     /// Cross-user callers must be authorized by SqlImpersonationService before
     /// reaching this method.
     pub fn with_effective_identity(&self, user_id: UserId, role: Role) -> Self {
-        let mut auth_session = self.auth_session.clone();
-        auth_session.user_context.user_id = user_id;
-        auth_session.user_context.role = role;
-
-        let mut ctx = Self::bare(
-            auth_session,
-            self.namespace_id.clone(),
-            Arc::clone(&self.base_session_context),
-        );
-        ctx.transaction_id = self.transaction_id.clone();
-        ctx.allow_stream_autocommit = self.allow_stream_autocommit;
-        ctx.hide_storage_star = self.hide_storage_star;
-        ctx.missing_partition_user = self.missing_partition_user;
-        ctx.session_config.clone_from(&self.session_config);
+        let mut ctx = self.clone();
+        ctx.auth_session.user_context.user_id = user_id;
+        ctx.auth_session.user_context.role = role;
+        ctx.session_context_cache = Arc::new(OnceCell::new());
         ctx
     }
 

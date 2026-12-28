@@ -14,6 +14,7 @@ use datafusion::{
     scalar::ScalarValue,
 };
 use kalamdb_commons::{
+    constants::SystemColumnNames,
     ids::VersionId,
     models::{rows::Row, OperationKind, Role, UserId},
     schemas::TableType,
@@ -313,7 +314,11 @@ where
         self.ensure_sql_write_route(state).await?;
         let (user_id, role) = extract_user_context(state)
             .map_err(|error| DataFusionError::Execution(error.to_string()))?;
-        let rows = kalamdb_datafusion_sources::dml::collect_input_rows(state, input).await?;
+        let mut rows = kalamdb_datafusion_sources::dml::collect_input_rows(state, input).await?;
+        self.core
+            .table_def()
+            .materialize_composite_keys(&mut rows)
+            .map_err(DataFusionError::Execution)?;
         crate::utils::datafusion_dml::reject_missing_foreign_keys(
             self.schema_registry().as_ref(),
             state,
@@ -402,8 +407,23 @@ where
             .map_err(|error| DataFusionError::Execution(error.to_string()))?;
         let pk_column = self.primary_key_field_name().to_string();
         crate::utils::datafusion_dml::validate_update_assignments(&assignments)?;
-        let relocates_pk =
-            assignments.iter().any(|(column, _)| column.eq_ignore_ascii_case(&pk_column));
+        let table = self.core.table_def();
+        let composite = table.has_composite_key();
+        if composite
+            && assignments
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case(SystemColumnNames::ROW_ID))
+        {
+            return Err(DataFusionError::Plan("Cannot assign the generated row identity".into()));
+        }
+        let relocates_pk = assignments.iter().any(|(name, _)| {
+            name.eq_ignore_ascii_case(&pk_column)
+                || (composite
+                    && table
+                        .columns
+                        .iter()
+                        .any(|c| c.is_primary_key && c.column_name.eq_ignore_ascii_case(name)))
+        });
         let transaction_query_context = extract_transaction_query_context(state);
         let snapshot_commit_seq = transaction_query_context.and_then(|context| {
             crate::utils::base::transaction_snapshot_bound(context.snapshot_commit_seq())
@@ -505,14 +525,39 @@ where
                             )));
                         }
                     }
-                    let change = crate::utils::datafusion_dml::classify_update(
-                        &schema,
-                        &pk_column,
-                        &pk_value,
-                        self.core.is_auto_increment_pk(),
-                        &row,
-                        evaluated_updates,
-                    )?;
+                    let change = if relocates_pk && composite {
+                        let mut inserted = crate::utils::datafusion_dml::prepared_primary_key_move(
+                            false,
+                            &pk_column,
+                            &row,
+                            &evaluated_updates,
+                            &schema,
+                        )?;
+                        table
+                            .materialize_composite_keys(std::slice::from_mut(&mut inserted))
+                            .map_err(DataFusionError::Execution)?;
+                        if inserted.get(&pk_column) != row.get(&pk_column) {
+                            UpdateChange::PrimaryKeyMove(inserted)
+                        } else {
+                            crate::utils::datafusion_dml::classify_update(
+                                &schema,
+                                &pk_column,
+                                &pk_value,
+                                false,
+                                &row,
+                                evaluated_updates,
+                            )?
+                        }
+                    } else {
+                        crate::utils::datafusion_dml::classify_update(
+                            &schema,
+                            &pk_column,
+                            &pk_value,
+                            self.core.is_auto_increment_pk(),
+                            &row,
+                            evaluated_updates,
+                        )?
+                    };
                     if let Some(staged_mutations) = staged_mutations.as_mut() {
                         let context = transaction_query_context
                             .expect("transaction_query_context must exist when staging UPDATE");

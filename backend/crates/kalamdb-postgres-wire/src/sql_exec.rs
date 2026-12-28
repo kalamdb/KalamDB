@@ -197,7 +197,7 @@ impl WireSqlExecutor {
                 PgWireError::UserError(Box::new(error_info("ERROR", "42601", error.user_message())))
             })?;
         if target.is_some() {
-            require_user_statement(app_context, &metadata, &context)?;
+            require_scoped_statement(app_context, &metadata, &context, false)?;
         }
         if target.is_none() {
             if let Some((transaction, user)) = state.session_config().authorized_local_user() {
@@ -294,7 +294,7 @@ impl WireSqlExecutor {
                 Ok(metadata) => metadata,
                 Err(error) => {
                     return self
-                        .statement_error(state, local_user_error("42501", error.user_message()))
+                        .statement_error(state, local_user_error("42501", error.user_message()));
                 },
             };
             // Re-check DML against the table resolved under the current search_path.
@@ -307,7 +307,7 @@ impl WireSqlExecutor {
                 )
             ) {
                 if let Err(error) =
-                    require_user_statement(&self.app_context, &scoped_metadata, &exec_ctx)
+                    require_scoped_statement(&self.app_context, &scoped_metadata, &exec_ctx, true)
                 {
                     return match error {
                         PgWireError::UserError(error) => {
@@ -340,11 +340,11 @@ impl WireSqlExecutor {
                 Ok(metadata) => metadata,
                 Err(error) => {
                     return self
-                        .statement_error(state, local_user_error("42501", error.user_message()))
+                        .statement_error(state, local_user_error("42501", error.user_message()));
                 },
             };
             if let Err(error) =
-                require_user_statement(&self.app_context, &scoped_metadata, &exec_ctx)
+                require_scoped_statement(&self.app_context, &scoped_metadata, &exec_ctx, false)
             {
                 return match error {
                     PgWireError::UserError(error) => {
@@ -579,10 +579,11 @@ async fn resolve_delegate(
         .map_err(|error| PgWireError::UserError(Box::new(sql_error_info(&error))))
 }
 
-fn require_user_statement(
+fn require_scoped_statement(
     app_context: &AppContext,
     metadata: &PreparedExecutionStatement,
     context: &ExecutionContext,
+    allow_shared: bool,
 ) -> PgWireResult<()> {
     let table_id = match metadata.classified_statement.as_ref().map(|statement| statement.kind()) {
         Some(SqlStatementKind::Select) => metadata
@@ -600,20 +601,24 @@ fn require_user_statement(
         ) => metadata.table_id.clone(),
         _ => None,
     };
-    if table_id
+    let table_type = table_id
         .as_ref()
         .and_then(|id| app_context.schema_registry().get(id))
-        .is_some_and(|table| {
-            matches!(table.table_entry().table_type, TableType::User | TableType::Stream)
-        })
-    {
+        .map(|table| table.table_entry().table_type);
+    let allowed = match table_type {
+        Some(TableType::User | TableType::Stream) => true,
+        Some(TableType::Shared) => allow_shared,
+        _ => false,
+    };
+    if allowed {
         return Ok(());
     }
-    Err(PgWireError::UserError(Box::new(error_info(
-        "ERROR",
-        "0A000",
-        "PGWire EXECUTE AS and SET LOCAL kalam.user_id support a single-table SELECT or INSERT, UPDATE, or DELETE on a USER or STREAM table",
-    ))))
+    let message = if allow_shared {
+        "PGWire SET LOCAL kalam.user_id supports a single-table SELECT or INSERT, UPDATE, or DELETE on a USER, STREAM, or SHARED table"
+    } else {
+        "PGWire EXECUTE AS supports a single-table SELECT or INSERT, UPDATE, or DELETE on a USER or STREAM table"
+    };
+    Err(PgWireError::UserError(Box::new(error_info("ERROR", "0A000", message))))
 }
 
 fn is_single_table_select(statement: &Statement) -> bool {

@@ -346,7 +346,13 @@ impl TablePoliciesTableProvider {
             .filter(|policy| policy.policy_id != candidate.policy_id)
             .chain(std::iter::once(candidate.clone()))
             .collect::<Vec<_>>();
-        let mut pending = policy_dependencies(candidate);
+        // A roster policy may name its own table. That lookup reads membership
+        // rows without re-entering the policy, so it is not a cycle. A path
+        // through another table that returns here still is.
+        let mut pending = policy_dependencies(candidate)
+            .into_iter()
+            .filter(|table_id| table_id != &candidate.table_id)
+            .collect::<Vec<_>>();
         let mut visited = HashSet::new();
 
         while let Some(table_id) = pending.pop() {

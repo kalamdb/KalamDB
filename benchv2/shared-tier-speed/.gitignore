@@ -1,0 +1,5 @@
+target/
+results/
+logs/
+setups/kalamdb/data/
+setups/kalamdb/logs/

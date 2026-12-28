@@ -37,7 +37,7 @@ use super::{
 use crate::{
     auth::AuthProvider,
     error::{KalamLinkError, Result},
-    models::{ChangeEvent, ClientMessage, ServerMessage, WsAuthCredentials},
+    models::{ClientMessage, ServerMessage, WsAuthCredentials},
 };
 
 /// The concrete WebSocket stream type used throughout the shared SDK transport layer.
@@ -549,11 +549,11 @@ async fn await_auth_response(
 
 // ── Message Parsing ─────────────────────────────────────────────────────────
 
-/// Parse a text WebSocket message into a `ChangeEvent`.
+/// Decode a JSON subscription frame, preserving sync acknowledgements.
 ///
 /// Returns `Ok(None)` for messages that should be silently skipped
 /// (e.g. AuthSuccess/AuthError which are handled during the handshake).
-pub(crate) fn parse_message(text: &str) -> Result<Option<ChangeEvent>> {
+pub(crate) fn parse_message(text: &str) -> Result<Option<ServerMessage>> {
     let msg: ServerMessage = serde_json::from_str(text).map_err(|e| {
         KalamLinkError::SerializationError(format!(
             "Failed to parse message as ServerMessage: {}",
@@ -561,13 +561,13 @@ pub(crate) fn parse_message(text: &str) -> Result<Option<ChangeEvent>> {
         ))
     })?;
 
-    Ok(ChangeEvent::from_server_message(msg))
+    Ok(msg.subscription_id().is_some().then_some(msg))
 }
 
-/// Parse a binary domain frame into a `ChangeEvent`.
-pub(crate) fn parse_message_domain(data: &[u8]) -> Result<Option<ChangeEvent>> {
+/// Decode a domain subscription frame.
+pub(crate) fn parse_message_domain(data: &[u8]) -> Result<Option<ServerMessage>> {
     let msg = crate::ws_domain::decode_server_message(data)?;
-    Ok(ChangeEvent::from_server_message(msg))
+    Ok(msg.subscription_id().is_some().then_some(msg))
 }
 
 // ── Keepalive Jitter ────────────────────────────────────────────────────────

@@ -677,12 +677,7 @@ fn validate_existing_table_rows_for_domain(
 
         let table_id = TableId::new(table_def.namespace_id.clone(), table_def.table_name.clone());
         let arrow_schema = type_registry.arrow_schema_for_table(stores, &table_def)?;
-        let Some(pk_col) = table_def
-            .columns
-            .iter()
-            .find(|c| c.is_primary_key)
-            .map(|c| c.column_name.as_str())
-        else {
+        let Some(pk_col) = table_def.storage_key_column().map(|c| c.column_name.as_str()) else {
             continue;
         };
         let storage_schema =

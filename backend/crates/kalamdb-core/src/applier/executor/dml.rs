@@ -1145,6 +1145,7 @@ impl DmlExecutor {
 
         let first = &mutations[0];
         let mut prepared = PreparedCommitBatch {
+            membership_fences: Default::default(),
             log_index,
             storage_operations: Vec::new(),
             rows_affected: 0,
@@ -1199,6 +1200,9 @@ impl DmlExecutor {
             "Shared table provider"
         };
         let provider_arc = self.load_provider(&first.table_id, provider_label).await?;
+        if let Some(fence) = provider_arc.shared_commit_fence() {
+            prepared.membership_fences.insert(first.table_id.clone(), fence);
+        }
         let rows: Vec<Row> = mutations.iter().map(|mutation| mutation.payload.clone()).collect();
         if table_type == TableType::User {
             let user_id = first.user_id.clone().ok_or_else(|| {
@@ -1439,6 +1443,11 @@ impl DmlExecutor {
                 Arc::clone(&cached_provider.as_ref().expect("cached provider").1)
             } else {
                 let provider_arc = self.load_provider(&mutation.table_id, provider_label).await?;
+                if !prepared.membership_fences.contains_key(&mutation.table_id) {
+                    if let Some(fence) = provider_arc.shared_commit_fence() {
+                        prepared.membership_fences.insert(mutation.table_id.clone(), fence);
+                    }
+                }
                 cached_provider = Some((mutation.table_id.clone(), Arc::clone(&provider_arc)));
                 provider_arc
             };
@@ -1872,6 +1881,7 @@ impl DmlExecutor {
             })?;
         }
 
+        prepared.membership_fences.clear();
         let _post_commit = kalamdb_observability::dml_stage::stage_guard(
             kalamdb_observability::dml_stage::DmlStage::PostCommit,
         );

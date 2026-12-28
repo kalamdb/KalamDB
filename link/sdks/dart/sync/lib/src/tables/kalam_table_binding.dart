@@ -28,7 +28,16 @@ final class KalamTableBinding<T> {
     KalamRowWatch<T>? watchLocal,
     KalamRowUpsert<T>? upsertLocal,
     KalamRowDelete? deleteLocal,
-  }) : _watchLocal =
+    Future<void> Function()? clearLocal,
+  }) : _clearLocal =
+           clearLocal ??
+           (upsertLocal == null
+               ? () => store.deleteCachedRows(
+                   accountKey: accountKey,
+                   tableId: spec.tableId,
+                 )
+               : null),
+       _watchLocal =
            watchLocal ??
            (() => store
                .watchCachedRows(accountKey: accountKey, tableId: spec.tableId)
@@ -68,7 +77,23 @@ final class KalamTableBinding<T> {
   final KalamRowUpsert<T> _upsertLocal;
   final KalamRowDelete _deleteLocal;
   final KalamReplicaOverlay<T> _overlay;
-  var _applyingSnapshot = false;
+  final Future<void> Function()? _clearLocal;
+
+  Future<void> _replace() async {
+    if (_clearLocal != null) {
+      await _clearLocal();
+    } else {
+      // Compatibility for application-owned tables. Supply clearLocal to
+      // use one scoped DELETE instead of materializing the local collection.
+      for (final row in await _watchLocal().first) {
+        await _deleteLocal(spec.keyOf(row));
+      }
+    }
+    await store.clearSyncedStates(
+      accountKey: accountKey,
+      tableId: spec.tableId,
+    );
+  }
 
   Stream<List<T>> watch() =>
       watchWithSyncState().map((rows) => rows.map((row) => row.value).toList());
@@ -91,6 +116,7 @@ final class KalamTableBinding<T> {
       id: spec.subscriptionId,
       sql: sql ?? spec.liveSql,
       apply: applyRemoteChange,
+      onReplace: _replace,
       batchSize: batchSize,
       params: params,
     );
@@ -169,17 +195,6 @@ final class KalamTableBinding<T> {
 
   /// Applies one decoded transport row inside the coordinator's transaction.
   Future<void> applyRemoteChange(KalamRemoteChange remote) async {
-    if (remote.initial) {
-      if (!_applyingSnapshot) {
-        _applyingSnapshot = true;
-        await store.deleteCachedRows(
-          accountKey: accountKey,
-          tableId: spec.tableId,
-        );
-      }
-    } else {
-      _applyingSnapshot = false;
-    }
     if (remote.kind == KalamChangeKind.delete) {
       final key = remote.row[spec.keyColumn];
       if (key == null) {
