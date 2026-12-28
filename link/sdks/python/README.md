@@ -1,23 +1,100 @@
-# KalamDB Python SDK
+# KalamDB Python Client
 
-Official Python SDK for [KalamDB](https://github.com/kalamdb/KalamDB) — a SQL-first realtime database for AI agents, chat products, and multi-tenant SaaS.
+[Website](https://kalamdb.org) · [Python docs](https://kalamdb.org/docs/python-sdk) · [Live queries](https://kalamdb.org/docs/python-sdk/subscriptions) · [Python example](https://github.com/kalamdb/KalamDB/tree/main/examples/simple-python)
 
-Built on top of the Rust `kalam-client` core via PyO3, so the networking, reconnection, and protocol logic is shared with the TypeScript and Dart SDKs.
+KalamDB is a SQL database with realtime subscriptions.
+The official Python SDK lets an `asyncio` application query data and receive
+changes over a live connection. For example, a chat service can load the last
+20 messages and keep the conversation up to date as people post or edit messages.
+
+The client is in **beta**. It connects to a running KalamDB server.
+
+- **Starting from scratch?** [Create a live task list](#start-a-python-project) with the Kalam CLI.
+- **Already running KalamDB?** [Install the client](#install) and [check your connection](#connect-to-an-existing-database).
+- **Building an application?** Explore [typed models](#schema-first-tables), [parameterized queries](#queries), [file uploads](#file-uploads), [live subscriptions](#live-subscriptions) and [topic consumers](#topic-consumers-pubsub).
+
+## Install
+
+In a virtual environment with CPython 3.9 or newer, run
+
+```sh
+python -m pip install kalamdb
+```
+
+PyPI provides prebuilt wheels for macOS on Apple Silicon, Windows x86-64
+and Linux x86-64 with glibc 2.28 or newer. If pip selects the source
+distribution, building the native extension requires Rust 1.99.1 or newer.
+
+## Connect to an existing database
+
+Set `KALAM_USER` and `KALAM_PASSWORD` to your application account credentials.
+Set `KALAM_URL` if your server uses a different address. Save this as
+`hello.py` and run `python hello.py`. It prints `1` without creating any tables.
+
+```python
+import asyncio
+import os
+
+from kalamdb import Auth, KalamClient
+
+
+async def main():
+    url = os.getenv("KALAM_URL", "http://localhost:2900")
+    auth = Auth.basic(os.environ["KALAM_USER"], os.environ["KALAM_PASSWORD"])
+    async with KalamClient(url, auth) as client:
+        rows = await client.query_rows("SELECT 1 AS answer")
+        print(rows[0]["answer"])
+
+
+asyncio.run(main())
+```
+
+The `async with` block closes the connection when the query finishes.
+
+## Start a Python project
+
+Check that `kalam init --list-templates` includes a Python row for `simple-live`.
+Use CPython 3.9 or newer. From a macOS or Linux shell, run
+
+```sh
+mkdir my-tasks && cd my-tasks
+kalam init --yes --languages python
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install -r requirements.txt
+kalam dev
+```
+
+On Windows, create the environment with `py -m venv .venv` and activate it in
+PowerShell with `.venv\Scripts\Activate.ps1`. The generated
+`requirements.txt` pins the [Python SDK on PyPI](https://pypi.org/project/kalamdb/).
+
+When prompted, review the new table and choose **Apply changes**.
+The CLI applies `schema.sql`, generates `generated/kalam.py` and starts
+`main.py`. Look for `Read back: Try KalamDB, done=True`. The live query
+shows a new task, its completion and its removal. The app keeps watching
+until Ctrl+C. Reactivate the environment before running `kalam dev` in a
+new terminal.
+
+To test SDK changes from an unpublished checkout, install with
+`python -m pip install /path/to/KalamDB/link/sdks/python` in the same environment
+in place of the requirements command. See the generated README for live SQL
+examples and the [standalone notes example](../../../examples/simple-python)
+for enums and server defaults.
 
 ## Schema-first tables
 
-`schema.sql` is the single source of truth for your tables. `kalam schema gen
---languages python` reads it and writes the typed bindings; this SDK ships the
-hand-written runtime they call into. Nothing in the SDK creates tables — DDL and
-table options (TTL, compression, eviction) live in `schema.sql` and are enforced
-by the server.
+Define your tables in `schema.sql`. The CLI reads the schema and generates
+Python bindings that use the SDK at runtime. The server enforces table options
+such as TTL, compression and eviction.
 
-Enable the target in `kalam.toml`, then generate:
+The starter already configures generation. In an existing project, set the
+schema path in `kalam.toml` to match your SQL file.
 
 ```toml
 [schema]
 mode = "sql"
-path = "kalam/schema.sql"
+path = "schema.sql"
 languages = ["python"]
 
 [schema.targets.python]
@@ -107,40 +184,39 @@ Reading these columns works normally: `TEXT[]` decodes to
 on the server, write such a column with a literal in your own SQL, or leave it
 out of the write.
 
-## Installation
+## Watch a task list
 
-```bash
-pip install kalamdb
-```
+Leave the [starter](#start-a-python-project) running in `my-tasks`. In a
+second terminal, activate the same virtual environment and set `KALAM_URL`,
+`KALAM_USER` and `KALAM_PASSWORD` for the same server and account. Each user
+has a separate task list. Keep the local credentials in `.env` private.
 
-## Quick Start
+Save this as `watch.py` beside `main.py` and run `python watch.py`.
+The generated `tasks` binding decodes each row into a Python object.
 
 ```python
 import asyncio
-from kalamdb import KalamClient, Auth
+import os
+
+from kalamdb import Auth, KalamClient
+from generated.kalam import tasks
+
 
 async def main():
-    async with KalamClient("http://localhost:2900", Auth.basic("admin", "password")) as client:
-        # Run a SQL query
-        rows = await client.query_rows("SELECT * FROM app.users LIMIT 10")
-        for row in rows:
-            print(row)
+    url = os.getenv("KALAM_URL", "http://localhost:2900")
+    auth = Auth.basic(os.environ["KALAM_USER"], os.environ["KALAM_PASSWORD"])
+    async with KalamClient(url, auth) as client:
+        async with await client.live_table(tasks.table_id, last_rows=20, limit=20) as live:
+            async for rows in live:
+                print([tasks.decode(row).title for row in rows])
 
-        # Insert a row
-        await client.insert("app.messages", {
-            "role": "user",
-            "content": "hello from python"
-        })
-
-        # Open raw live change events
-        async with await client.live_events("SELECT * FROM app.messages") as events:
-            async for event in events:
-                print("change:", event)
-                if event.get("change_type") == "insert":
-                    break
 
 asyncio.run(main())
 ```
+
+The first list may be empty. Follow the SQL exercise in the generated
+README to add and remove a task from another terminal. Each update prints
+the current list of titles. Press Ctrl+C to stop watching.
 
 ## Authentication
 
@@ -340,7 +416,7 @@ indicates a published transition. Recovery completes asynchronously.
 ## Building from source
 
 Requirements:
-- Rust 1.92+
+- Rust 1.99.1+ for this checkout
 - Python 3.9+
 - [maturin](https://github.com/PyO3/maturin)
 
@@ -391,7 +467,7 @@ KALAMDB_TEST_PASSWORD=yourpass \
 
 ## Architecture
 
-The SDK wraps the existing `kalam-client` Rust crate via [PyO3](https://pyo3.rs) (Python's standard FFI bridge to Rust). The compiled Rust core ships as a platform-specific wheel (`.whl`) on PyPI — no Rust toolchain needed at install time.
+The SDK wraps the existing `kalam-client` Rust crate via [PyO3](https://pyo3.rs) (Python's standard FFI bridge to Rust). The [prebuilt wheels](https://pypi.org/project/kalamdb/#files) include the compiled Rust core.
 
 ```
 Python code  →  kalamdb (PyO3)  →  kalam-client (Rust)  →  network
@@ -401,4 +477,4 @@ This mirrors the architecture of the Dart SDK (also FFI) and differs from the Ty
 
 ## License
 
-Licensed under the Apache License, Version 2.0 (`Apache-2.0`). See [LICENSE.txt](LICENSE.txt) and [NOTICE](NOTICE).
+Licensed under the Apache License, Version 2.0 (`Apache-2.0`). See [LICENSE](LICENSE) and [NOTICE](NOTICE).
