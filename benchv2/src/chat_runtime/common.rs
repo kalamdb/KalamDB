@@ -11,7 +11,7 @@ use kalam_client::{
     ChangeEvent, KalamCellValue, KalamLinkClient, SubscriptionConfig, SubscriptionManager,
 };
 use serde_json::Value as JsonValue;
-use sysinfo::{MemoryRefreshKind, Pid, ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System};
+use crate::managed_server_memory::ManagedServerMemoryTracker;
 use tokio::{
     sync::{watch, Mutex as AsyncMutex, Semaphore},
     task::JoinHandle,
@@ -1261,41 +1261,6 @@ fn average_ai_reply_gap(windows: &[&ChatStabilityWindow]) -> f64 {
         0.0
     } else {
         windows.iter().map(|window| window.ai_reply_gap as f64).sum::<f64>() / windows.len() as f64
-    }
-}
-
-struct ManagedServerMemoryTracker {
-    pid:    Pid,
-    system: System,
-}
-
-impl ManagedServerMemoryTracker {
-    fn from_env() -> Option<Self> {
-        if std::env::var("KALAMDB_BENCH_MANAGED_SERVER").ok().as_deref() != Some("1") {
-            return None;
-        }
-
-        let pid = std::env::var("KALAMDB_BENCH_SERVER_PID")
-            .ok()
-            .and_then(|value| value.parse::<u32>().ok())?;
-
-        Some(Self {
-            pid:    Pid::from_u32(pid),
-            system: System::new_with_specifics(
-                RefreshKind::nothing().with_memory(MemoryRefreshKind::everything()),
-            )
-            .ok()?,
-        })
-    }
-
-    fn sample_rss_bytes(&mut self) -> Option<u64> {
-        let process_refresh = ProcessRefreshKind::nothing().with_memory();
-        self.system.refresh_processes_specifics(
-            ProcessesToUpdate::Some(&[self.pid]),
-            false,
-            process_refresh,
-        );
-        self.system.process(self.pid).map(|process| process.memory())
     }
 }
 

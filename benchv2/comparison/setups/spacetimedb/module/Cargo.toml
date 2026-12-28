@@ -11,4 +11,4 @@ crate-type = ["cdylib"]
 
 [dependencies]
 log = "0.4"
-spacetimedb = "=2.16.1"
+spacetimedb = "=2.19.0"

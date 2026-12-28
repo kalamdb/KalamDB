@@ -22,11 +22,11 @@ The first pass uses previously unread IDs from the timed inserts. Fresh writes c
 |---|---|---|
 | KalamDB SQL | Parameterized HTTP SQL | RocksDB synchronous WAL |
 | KalamDB Functions | HTTP functions with JSON by default | Same KalamDB configuration |
-| TrailBase v0.34.4 | HTTP Record API | SQLite WAL with `synchronous=FULL` in the pinned source build |
-| PocketBase v0.40.5 | HTTP Collection API | SQLite WAL with `synchronous=FULL` in the pinned source build |
-| SurrealDB v3.3.0 | HTTP record API, `POST` and `GET /key/message/{id}` | RocksDB `sync=every` |
-| SpacetimeDB v2.16.1 | Rust SDK, one request per persistent WebSocket, insert reducer and primary-key read procedure | On-disk commit log with confirmed reads explicitly enabled |
-| Convex precompiled-2026-11-19-9fde7cb source | HTTP mutation and `db.get` query, default query-result caching | SQLite rollback journal with `synchronous=EXTRA` in the pinned source build |
+| TrailBase v0.38.0 | HTTP Record API | SQLite WAL with `synchronous=FULL` in the pinned source build |
+| PocketBase v0.40.6 | HTTP Collection API | SQLite WAL with `synchronous=FULL` in the pinned source build |
+| SurrealDB v4.0.2 | HTTP record API, `POST` and `GET /key/message/{id}` | RocksDB `sync=every` |
+| SpacetimeDB v2.19.0 | Rust SDK, one request per persistent WebSocket, insert reducer and primary-key read procedure | On-disk commit log with confirmed reads explicitly enabled |
+| Convex precompiled-2026-12-27-afddf6d source | HTTP mutation and `db.get` query, default query-result caching | SQLite rollback journal with `synchronous=EXTRA` in the pinned source build |
 
 The durability target is a local disk sync before a successful write response. The engines can group syncs internally. KalamDB uses its hot RocksDB path with an explicit 32 MiB block cache, `memory_mode = "compact"`, and Parquet flushing disabled. SpacetimeDB's table uses the version's default in-memory residency policy with disk-backed durability.
 
@@ -53,7 +53,7 @@ KalamDB's two operation APIs share one subscription path, so the realtime suite 
 
 Use an isolated local machine. The runners bind to loopback and reset their benchmark data directories. Keep the benchmark ports free (2900, 4000, 8090, 8000, 3000, 3210). Use the same host and versions for every track.
 
-- The SQLite source build helper pins the upstream commits, applies the durability changes, and writes binary and source stamps under `bin/`. It needs Git, Python 3, and each upstream build toolchain. TrailBase uses Rust 1.98.1, Node 22, pnpm 12, Protobuf and a C/C++ toolchain. PocketBase uses Go 1.27.2. Convex uses its pinned nightly Rust toolchain, WebAssembly target, Node 24.22.3, npm 11.11.0, and Just. [TrailBase release build](https://github.com/trailbaseio/trailbase/blob/v0.34.4/.github/workflows/release.yml) · [PocketBase Go module](https://github.com/pocketbase/pocketbase/blob/v0.40.5/go.mod) · [Convex build instructions](https://github.com/convex/convex-backend/blob/9fde7cb10083b101c27cd99a83553ce59d7b2034/BUILD.md)
+- The SQLite source build helper pins the upstream commits, applies the durability changes, and writes binary and source stamps under `bin/`. It needs Git, Python 3, and each upstream build toolchain. TrailBase uses Rust 1.98.1, Node 22, pnpm 12, Protobuf and a C/C++ toolchain. PocketBase uses Go 1.27.2. Convex uses its pinned nightly Rust toolchain, WebAssembly target, Node 24.22.3, npm 11.11.0, and Just. [TrailBase release build](https://github.com/trailbaseio/trailbase/blob/v0.38.0/.github/workflows/release.yml) · [PocketBase Go module](https://github.com/pocketbase/pocketbase/blob/v0.40.6/go.mod) · [Convex build instructions](https://github.com/convex/convex-backend/blob/afddf6dcacc4417949e89b9611e6e92bc6ee3f07/BUILD.md)
 - Realtime clients other than SpacetimeDB use Node.js 22.15 or newer. SpacetimeDB uses the pinned Rust SDK and generates bindings during setup. Install the Rust WebAssembly target required by the SpacetimeDB CLI. For KalamDB, use a release build from this checkout or set `KALAMDB_SERVER_BIN` to a compatible build.
 - `KALAMDB_FUNCTION_CODEC=kalam-packed` exercises the native binary codec. `KALAMDB_HTTP2=1` exercises HTTP/2 for KalamDB. Record either override with the results.
 

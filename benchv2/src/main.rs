@@ -7,6 +7,7 @@ mod chat_runtime;
 mod client;
 mod comparison;
 mod config;
+mod managed_server_memory;
 mod metrics;
 mod preflight;
 mod reporter;

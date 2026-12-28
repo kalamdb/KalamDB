@@ -46,7 +46,7 @@ done
 HEALTH="$(curl -sf "http://127.0.0.1:${PORT}/health")"
 startup_finish
 startup_only_exit kalamdb-functions
-KALAM_VERSION="$(printf '%s' "$HEALTH" | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])')"
+KALAM_VERSION="$(printf '%s' "$HEALTH" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("version", "unknown"))')"
 
 cd "$ROOT"
 cargo build --release -p comparison_kalamdb_functions

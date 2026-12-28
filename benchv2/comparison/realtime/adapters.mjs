@@ -188,7 +188,7 @@ async function trailbase(base, { history, total, signal }) {
   const headers = bearer(auth_token);
   const checkKey = generatedKeys();
   const normalizeRow = (row) => {
-    const normalized = normalize(row, total, ownerId, roomId, "_owner");
+    const normalized = normalize(row, total, ownerId, roomId, "owner");
     checkKey(normalized.sequence, row.id);
     return normalized;
   };
@@ -197,7 +197,7 @@ async function trailbase(base, { history, total, signal }) {
       const { ids } = await request(base, path, {
         signal,
         headers,
-        body: { _owner: ownerId, room: roomId, data: message(sequence).data },
+        body: { owner: ownerId, room: roomId, data: message(sequence).data },
       });
       checkKey(sequence, one(ids));
     },
