@@ -71,8 +71,10 @@ async def run_agent(
         multiplier: Backoff multiplier per retry (default 2.0, must be >= 1.0).
         poll_idle_sleep_ms: Sleep when no records are available (default 500).
         ack_on_failed: If True, commit offset even on permanent failure.
-            If False, the loop keeps retrying that record and does not move
-            past it, so later commits cannot skip it.
+            If False, the failed record is never committed. Commits are
+            cumulative, so the loop holds it and the rest of its batch, and
+            retries them before polling for newer records. `on_failed` runs
+            each time the record exhausts `max_attempts`.
         stop_signal: Optional asyncio.Event — loop exits promptly when set.
 
     Example:
@@ -160,8 +162,8 @@ async def run_agent(
                     await consumer.mark_processed(record)
                     any_marked = True
                 else:
-                    # The server hands out later offsets on the next poll, so
-                    # hold this record and the rest of the batch for a retry.
+                    # Committing any later offset would also ack this record,
+                    # so hold it and everything after it.
                     pending = records[index:]
                     break
 
@@ -171,7 +173,7 @@ async def run_agent(
                 except Exception as e:
                     _log.error("commit failed: %s", e)
 
-            if pending and await _sleep_or_stop(retry_delay_cap_ms / 1000.0, stop_signal):
+            if pending and await _sleep_or_stop(max_backoff_ms / 1000.0, stop_signal):
                 _log.info("run_agent stopping (signal)")
                 return
 
