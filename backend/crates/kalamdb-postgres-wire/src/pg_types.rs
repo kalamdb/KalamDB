@@ -2,7 +2,7 @@
 
 use arrow::datatypes::{DataType, Field};
 use kalamdb_commons::{
-    constants::PG_CATALOG_WIRE_TYPE,
+    constants::{PG_CATALOG_WIRE_TYPE, PG_CATALOG_WIRE_TYPE_CHAR, PG_CATALOG_WIRE_TYPE_OID},
     conversions::{
         read_kalam_data_type_metadata, read_kalam_type_id_metadata, read_logical_type_modifier,
     },
@@ -186,8 +186,11 @@ pub(crate) fn pg_type_with_catalog_metadata(
         field.data_type(),
         field.metadata().get(PG_CATALOG_WIRE_TYPE).map(String::as_str),
     ) {
-        (DataType::Int64, Some("oid")) => Ok(Type::OID),
-        (DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8, Some("char")) => Ok(Type::CHAR),
+        (DataType::Int64, Some(PG_CATALOG_WIRE_TYPE_OID)) => Ok(Type::OID),
+        (
+            DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8,
+            Some(PG_CATALOG_WIRE_TYPE_CHAR),
+        ) => Ok(Type::CHAR),
         _ => pg_type_for_logical_type(logical),
     }
 }
@@ -196,7 +199,10 @@ pub(crate) fn pg_type_with_catalog_metadata(
 /// Catalog lookups bind OIDs as four-byte unsigned integers, not BIGINT.
 pub(crate) fn pg_parameter_type(field: &Field) -> PgWireResult<Type> {
     if field.data_type() == &DataType::Int64
-        && field.metadata().get(PG_CATALOG_WIRE_TYPE).is_some_and(|kind| kind == "oid")
+        && field
+            .metadata()
+            .get(PG_CATALOG_WIRE_TYPE)
+            .is_some_and(|kind| kind == PG_CATALOG_WIRE_TYPE_OID)
     {
         return Ok(Type::OID);
     }

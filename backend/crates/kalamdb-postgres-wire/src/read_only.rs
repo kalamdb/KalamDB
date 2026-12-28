@@ -2,7 +2,7 @@
 use std::ops::ControlFlow;
 
 use datafusion::sql::sqlparser::ast::{
-    Expr, Query, Select, Statement, TransactionAccessMode, TransactionMode, Visit, Visitor,
+    Expr, Query, Select, SetExpr, Statement, TransactionAccessMode, TransactionMode, Visit, Visitor,
 };
 use kalamdb_core::sql::executor::PreparedExecutionStatement;
 use kalamdb_sql::{classifier::SqlStatementKind, parser::KalamParser};
@@ -54,6 +54,16 @@ impl Visitor for ReadOnlyQuery {
         if !query.locks.is_empty() {
             return ControlFlow::Break(());
         }
+        if !matches!(
+            query.body.as_ref(),
+            SetExpr::Select(_)
+                | SetExpr::Query(_)
+                | SetExpr::SetOperation { .. }
+                | SetExpr::Values(_)
+                | SetExpr::Table(_)
+        ) {
+            return ControlFlow::Break(());
+        }
         ControlFlow::Continue(())
     }
 
@@ -68,15 +78,11 @@ impl Visitor for ReadOnlyQuery {
         if let Expr::Function(call) = expr {
             if let Some(name) = call.name.0.last().and_then(|part| part.as_ident()) {
                 // These volatile functions can persist changes even in a SELECT.
-                if [
-                    "setval",
-                    "pg_catalog.setval",
-                    "nextval",
-                    "file_put",
-                    "file_delete",
-                ]
-                .iter()
-                .any(|function| name.value.eq_ignore_ascii_case(function))
+                // Checking the trailing identifier matches both unqualified and
+                // schema-qualified calls (e.g. `setval` and `pg_catalog.setval`).
+                if ["setval", "nextval", "file_put", "file_delete"]
+                    .iter()
+                    .any(|function| name.value.eq_ignore_ascii_case(function))
                 {
                     return ControlFlow::Break(());
                 }

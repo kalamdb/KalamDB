@@ -12,8 +12,11 @@ use datafusion::{
     logical_expr::{Expr, TableProviderFilterPushDown},
     physical_plan::ExecutionPlan,
 };
-use kalamdb_commons::constants::PG_CATALOG_WIRE_TYPE;
-use kalamdb_commons::{constants::LOGICAL_DATABASE_NAME, Role, SystemTable};
+use kalamdb_commons::constants::{
+    LOGICAL_DATABASE_NAME, PG_CATALOG_WIRE_TYPE, PG_CATALOG_WIRE_TYPE_CHAR,
+    PG_CATALOG_WIRE_TYPE_OID,
+};
+use kalamdb_commons::{Role, SystemTable};
 use kalamdb_session_datafusion::SessionConfigValues;
 use kalamdb_system::SystemTablesRegistry;
 
@@ -31,9 +34,9 @@ fn catalog_schema(schema: SchemaRef, oids: &[&str], chars: &[&str]) -> SchemaRef
         .iter()
         .map(|field| {
             let kind = if oids.contains(&field.name().as_str()) {
-                "oid"
+                PG_CATALOG_WIRE_TYPE_OID
             } else if chars.contains(&field.name().as_str()) {
-                "char"
+                PG_CATALOG_WIRE_TYPE_CHAR
             } else {
                 return Arc::clone(field);
             };

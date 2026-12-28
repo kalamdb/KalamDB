@@ -10,7 +10,7 @@ use kalamdb_commons::models::StorageType;
 use kalamdb_commons::StorageId;
 use serde::{Deserialize, Serialize};
 
-use crate::parser::utils::{normalize_sql, sql_tokens::SqlTokens};
+use crate::parser::utils::sql_tokens::SqlTokens;
 
 /// CREATE STORAGE command
 ///
@@ -188,7 +188,7 @@ impl AlterStorageStatement {
         let set_value = |clause: &str| tokens.string_clause(clause, clauses);
 
         Ok(AlterStorageStatement {
-            storage_id: StorageId::from(storage_id),
+            storage_id: StorageId::try_new(storage_id).map_err(|e| e.to_string())?,
             storage_name: set_value("SET NAME")?,
             description: set_value("SET DESCRIPTION")?,
             shared_tables_template: set_value("SET SHARED_TABLES_TEMPLATE")?,
@@ -222,38 +222,29 @@ pub struct DropStorageStatement {
 impl DropStorageStatement {
     /// Parse DROP STORAGE from SQL
     pub fn parse(sql: &str) -> Result<Self, String> {
-        let normalized = normalize_sql(sql);
-        let sql_upper = normalized.to_ascii_uppercase();
+        let tokens = SqlTokens::tokenize(sql)?;
+        let after_prefix = tokens
+            .strip_prefix("DROP STORAGE")
+            .ok_or_else(|| "SQL must start with DROP STORAGE".to_string())?;
 
-        if !sql_upper.starts_with("DROP STORAGE") {
-            return Err("SQL must start with DROP STORAGE".to_string());
-        }
-
-        let tokens: Vec<&str> = normalized.split_whitespace().collect();
-        if tokens.len() < 3 {
-            return Err("Expected storage identifier after DROP STORAGE".to_string());
-        }
-
-        let mut if_exists = false;
-        let mut storage_index = 2;
-
-        if tokens.get(2).map(|token| token.eq_ignore_ascii_case("IF")).unwrap_or(false) {
-            if tokens.get(3).map(|token| token.eq_ignore_ascii_case("EXISTS")).unwrap_or(false) {
-                if_exists = true;
-                storage_index = 4;
-            } else {
+        let (if_exists, id_at) =
+            if let Some(after_if) = tokens.match_phrase("IF EXISTS", after_prefix) {
+                (true, after_if)
+            } else if tokens.match_phrase("IF", after_prefix).is_some() {
                 return Err("Expected EXISTS after IF in DROP STORAGE".to_string());
-            }
-        }
+            } else {
+                (false, after_prefix)
+            };
 
-        let storage_id = tokens
-            .get(storage_index)
-            .ok_or_else(|| "Expected storage identifier after DROP STORAGE".to_string())?
-            .trim_end_matches(';')
-            .to_string();
+        let (storage_id, end) = tokens
+            .word(id_at)
+            .ok_or_else(|| "Expected storage identifier after DROP STORAGE".to_string())?;
+        if end != tokens.len() {
+            return Err(format!("Unexpected tokens after DROP STORAGE: {}", tokens.text_from(end)));
+        }
 
         Ok(DropStorageStatement {
-            storage_id: StorageId::from(storage_id.as_str()),
+            storage_id: StorageId::try_new(storage_id).map_err(|e| e.to_string())?,
             if_exists,
         })
     }
@@ -271,9 +262,11 @@ pub struct ShowStoragesStatement;
 impl ShowStoragesStatement {
     /// Parse SHOW STORAGES from SQL
     pub fn parse(sql: &str) -> Result<Self, String> {
-        let sql_upper = sql.trim().to_ascii_uppercase();
-
-        if sql_upper != "SHOW STORAGES" && sql_upper != "SHOW STORAGES;" {
+        let tokens = SqlTokens::tokenize(sql)?;
+        let after_prefix = tokens
+            .strip_prefix("SHOW STORAGES")
+            .ok_or_else(|| "SQL must be 'SHOW STORAGES'".to_string())?;
+        if after_prefix != tokens.len() {
             return Err("SQL must be 'SHOW STORAGES'".to_string());
         }
 
@@ -306,29 +299,34 @@ pub struct CheckStorageStatement {
 impl CheckStorageStatement {
     /// Parse STORAGE CHECK from SQL
     pub fn parse(sql: &str) -> Result<Self, String> {
-        let normalized = normalize_sql(sql);
-        let sql_upper = normalized.to_ascii_uppercase();
+        let tokens = SqlTokens::tokenize(sql)?;
+        let id_at = tokens
+            .strip_prefix("STORAGE CHECK")
+            .ok_or_else(|| "SQL must start with STORAGE CHECK".to_string())?;
 
-        if !sql_upper.starts_with("STORAGE CHECK") {
-            return Err("SQL must start with STORAGE CHECK".to_string());
-        }
+        let (storage_id, after_id) = tokens
+            .word(id_at)
+            .ok_or_else(|| "Expected storage identifier after STORAGE CHECK".to_string())?;
 
-        let tokens: Vec<&str> = normalized.split_whitespace().collect();
-        if tokens.len() < 3 {
-            return Err("Expected storage identifier after STORAGE CHECK".to_string());
-        }
-
-        // Extract storage_id (third token, after STORAGE CHECK)
-        let storage_id = tokens[2].trim_end_matches(';').to_string();
-
-        // Check for EXTENDED flag
-        let extended = tokens
-            .get(3)
-            .map(|t| t.trim_end_matches(';').eq_ignore_ascii_case("EXTENDED"))
-            .unwrap_or(false);
+        let extended = if after_id == tokens.len() {
+            false
+        } else if let Some(after_ext) = tokens.match_phrase("EXTENDED", after_id) {
+            if after_ext != tokens.len() {
+                return Err(format!(
+                    "Unexpected tokens after STORAGE CHECK: {}",
+                    tokens.text_from(after_ext)
+                ));
+            }
+            true
+        } else {
+            return Err(format!(
+                "Unexpected tokens after STORAGE CHECK: {}",
+                tokens.text_from(after_id)
+            ));
+        };
 
         Ok(CheckStorageStatement {
-            storage_id: StorageId::from(storage_id.as_str()),
+            storage_id: StorageId::try_new(storage_id).map_err(|e| e.to_string())?,
             extended,
         })
     }

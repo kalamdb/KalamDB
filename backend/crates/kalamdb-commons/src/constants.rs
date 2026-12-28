@@ -77,6 +77,12 @@ pub const PG_CATALOG_NAMESPACE: &str = "pg_catalog";
 /// Arrow field metadata preserving PostgreSQL catalog types over physical SQL types.
 pub const PG_CATALOG_WIRE_TYPE: &str = "kalam.pg_catalog.wire_type";
 
+/// `PG_CATALOG_WIRE_TYPE` metadata value for PostgreSQL `oid` columns.
+pub const PG_CATALOG_WIRE_TYPE_OID: &str = "oid";
+
+/// `PG_CATALOG_WIRE_TYPE` metadata value for PostgreSQL internal `"char"` columns.
+pub const PG_CATALOG_WIRE_TYPE_CHAR: &str = "char";
+
 /// SQL standard metadata schema.
 pub const INFORMATION_SCHEMA_NAMESPACE: &str = "information_schema";
 

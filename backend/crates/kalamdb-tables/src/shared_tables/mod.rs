@@ -6,6 +6,7 @@ pub mod pk_index {
     pub use crate::versioned::pk_index::new_shared_pk_index;
 }
 mod live_memberships;
+mod scope_impact;
 pub(crate) mod shared_table_authorization;
 pub mod shared_table_store;
 

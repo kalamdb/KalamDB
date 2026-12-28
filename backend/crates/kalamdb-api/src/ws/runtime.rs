@@ -385,6 +385,14 @@ pub(super) async fn run_websocket(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use kalamdb_configs::RateLimitSettings;
+    use kalamdb_live::ConnectionId;
+    use tokio::sync::mpsc;
+
+    use crate::limiter::RateLimiter;
+
     /// Ready work for the WebSocket event loop when both inbound and outbound
     /// channels are simultaneously ready.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -408,11 +416,6 @@ mod tests {
             (false, false) => None,
         }
     }
-    use crate::limiter::RateLimiter;
-    use kalamdb_configs::RateLimitSettings;
-    use kalamdb_live::ConnectionId;
-    use std::sync::Arc;
-    use tokio::sync::mpsc;
 
     #[test]
     fn outbound_notifications_win_when_inbound_also_ready() {

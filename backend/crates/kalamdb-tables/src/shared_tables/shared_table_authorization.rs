@@ -29,7 +29,10 @@ use kalamdb_rls::{
 };
 use tokio::sync::OnceCell;
 
-use super::live_memberships::LiveMemberships;
+use super::{
+    live_memberships::LiveMemberships,
+    scope_impact::{scope_mutation_impact, ScopeMutationImpact},
+};
 use crate::{
     error::KalamDbError,
     rls::TablePoliciesEpoch,
@@ -186,47 +189,24 @@ impl TableAuthorization {
         let images: Vec<(&'a T, Option<&'a T>)> = images.into_iter().collect();
         let mut targets = Vec::with_capacity(scopes.len());
         for (scope_key, table) in scopes.iter() {
-            if images.is_empty() {
-                targets.push(EpochTarget::ScopeGlobal(Arc::clone(table)));
-                continue;
-            }
-            let mut bump_global = false;
-            let mut stripes = Vec::new();
-            for &(row, other) in &images {
-                if other.is_some_and(|other| {
-                    std::iter::once(&scope_key.principal_column).chain(&scope_key.inputs).all(
-                        |col_name| {
-                            matches!(
-                                (value(row, col_name), value(other, col_name)),
-                                (Some(a), Some(b)) if a == b
-                            )
-                        },
-                    )
-                }) {
-                    continue;
-                }
-                match value(row, &scope_key.principal_column) {
-                    Some(
-                        ScalarValue::Utf8(Some(id))
-                        | ScalarValue::LargeUtf8(Some(id))
-                        | ScalarValue::Utf8View(Some(id)),
-                    ) => {
-                        stripes.push(StripedEpochTable::stripe_index(id.as_str()));
-                    },
-                    _ => {
-                        bump_global = true;
-                        break;
-                    },
-                }
-            }
-            if bump_global {
-                targets.push(EpochTarget::ScopeGlobal(Arc::clone(table)));
-            } else {
-                stripes.sort_unstable();
-                stripes.dedup();
-                for stripe in stripes {
-                    targets.push(EpochTarget::ScopeStripe(Arc::clone(table), stripe));
-                }
+            match scope_mutation_impact(
+                &scope_key.principal_column,
+                &scope_key.inputs,
+                &images,
+                &value,
+            ) {
+                ScopeMutationImpact::Global => {
+                    targets.push(EpochTarget::ScopeGlobal(Arc::clone(table)));
+                },
+                ScopeMutationImpact::Principals(principals) => {
+                    let mut stripes: Vec<usize> =
+                        principals.into_iter().map(StripedEpochTable::stripe_index).collect();
+                    stripes.sort_unstable();
+                    stripes.dedup();
+                    for stripe in stripes {
+                        targets.push(EpochTarget::ScopeStripe(Arc::clone(table), stripe));
+                    }
+                },
             }
         }
         // Increment counters while holding `scopes.read()` so one-time scope

@@ -9,6 +9,8 @@ use datafusion::scalar::ScalarValue;
 use kalamdb_commons::{models::rows::Row, UserId};
 use kalamdb_rls::MembershipEpoch;
 
+use super::scope_impact::{scope_mutation_impact, ScopeMutationImpact};
+
 // Separate policies may bind the same principal with different keys, bounds or predicates.
 type Dependency = (String, Vec<String>);
 type Principals = Arc<DashMap<String, Weak<Lease>>>;
@@ -122,37 +124,20 @@ impl LiveMemberships {
         if deps.is_empty() {
             return;
         }
+        let images: Vec<(&'a T, Option<&'a T>)> = images.into_iter().collect();
         let mut retired = Vec::new();
-        let mut known = false;
-        for (row, other) in images {
-            known = true;
-            for ((column, inputs), users) in &deps {
-                if other.is_some_and(|other| {
-                    std::iter::once(column).chain(inputs).all(|key| {
-                        matches!((value(row, key), value(other, key)), (Some(a), Some(b)) if a == b)
-                    })
-                }) {
-                    continue;
-                }
-                match value(row, column) {
-                    Some(
-                        ScalarValue::Utf8(Some(id))
-                        | ScalarValue::LargeUtf8(Some(id))
-                        | ScalarValue::Utf8View(Some(id)),
-                    ) => {
-                        if let Some((_, weak)) = users.remove(id.as_str()) {
+        for ((column, inputs), users) in &deps {
+            match scope_mutation_impact(column, inputs, &images, &value) {
+                ScopeMutationImpact::Global => drain_users(users, &mut retired),
+                ScopeMutationImpact::Principals(principals) => {
+                    for id in principals {
+                        if let Some((_, weak)) = users.remove(id) {
                             if let Some(lease) = weak.upgrade() {
                                 retired.push(lease);
                             }
                         }
-                    },
-                    _ => drain_users(users, &mut retired),
-                }
-            }
-        }
-        if !known {
-            for (_, users) in &deps {
-                drain_users(users, &mut retired);
+                    }
+                },
             }
         }
         for lease in &retired {

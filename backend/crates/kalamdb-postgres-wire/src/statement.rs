@@ -282,7 +282,9 @@ mod catalog_regression {
         record_batch::RecordBatch,
     };
     use datafusion::{prelude::SessionContext, sql::parser::Statement};
-    use kalamdb_commons::constants::PG_CATALOG_WIRE_TYPE;
+    use kalamdb_commons::constants::{
+        PG_CATALOG_WIRE_TYPE, PG_CATALOG_WIRE_TYPE_CHAR, PG_CATALOG_WIRE_TYPE_OID,
+    };
     use pgwire::api::Type;
 
     use super::{pg_parameter_type, pg_type_for_field};
@@ -290,9 +292,9 @@ mod catalog_regression {
     #[tokio::test]
     async fn driver_oid_lookup_preserves_parameter_and_result_types() {
         let mut oid = Field::new("oid", DataType::Int64, false);
-        oid.metadata_mut().insert(PG_CATALOG_WIRE_TYPE, "oid");
+        oid.metadata_mut().insert(PG_CATALOG_WIRE_TYPE, PG_CATALOG_WIRE_TYPE_OID);
         let mut kind = Field::new("typtype", DataType::Utf8, false);
-        kind.metadata_mut().insert(PG_CATALOG_WIRE_TYPE, "char");
+        kind.metadata_mut().insert(PG_CATALOG_WIRE_TYPE, PG_CATALOG_WIRE_TYPE_CHAR);
         let schema = Schema::new(vec![oid, kind, Field::new("ordinary", DataType::Int64, false)]);
         let ctx = SessionContext::new();
         ctx.register_batch("types", RecordBatch::new_empty(Arc::new(schema))).unwrap();
