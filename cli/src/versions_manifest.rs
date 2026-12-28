@@ -23,6 +23,7 @@ struct ManifestPackages {
     typescript: HashMap<String, PackageRecord>,
     #[serde(default)]
     dart: HashMap<String, PackageRecord>,
+    python: HashMap<String, PackageRecord>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -76,6 +77,14 @@ pub fn scaffold_typescript_package_version(package_name: &str) -> &'static str {
         .get(package_name)
         .map(scaffold_package_version)
         .unwrap_or(CLI_VERSION)
+}
+
+/// The Python SDK has its own release cadence. Pin the version available on PyPI.
+pub fn scaffold_python_sdk_version() -> &'static str {
+    manifest().packages.python["kalamdb"]
+        .published
+        .as_deref()
+        .expect("versions.json must record the published kalamdb Python SDK")
 }
 
 pub fn scaffold_dart_package_version(package_name: &str) -> &'static str {

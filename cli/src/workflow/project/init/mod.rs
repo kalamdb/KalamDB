@@ -62,7 +62,7 @@ pub struct InitTemplateInfo {
 
 pub fn list_init_templates() -> Vec<InitTemplateInfo> {
     let mut templates = Vec::new();
-    for language in ["typescript", "dart", "mixed"] {
+    for language in ["typescript", "dart", "python", "mixed"] {
         for template in templates::templates_for_language(language) {
             templates.push(InitTemplateInfo {
                 id: template.id.to_string(),
@@ -141,7 +141,16 @@ where
         ]
         .iter()
         .any(|path| options.cwd.join(path).exists());
-    let starter = if saved_messages {
+    let python_only = languages == ["python"];
+    let starter = if python_only {
+        let id = options.template.as_deref().map(str::trim).unwrap_or("simple-live");
+        let template = templates::find_template("python", id).ok_or_else(|| {
+            CLIError::ConfigurationError(format!(
+                "unknown Python template '{id}'. Use --template simple-live"
+            ))
+        })?;
+        Some(ProjectStarter::Embedded(template))
+    } else if saved_messages {
         let template = templates::find_template("mixed", "saved-messages").ok_or_else(|| {
             CLIError::ConfigurationError("missing Saved Messages template".into())
         })?;
@@ -165,6 +174,12 @@ where
     });
     let package_manager = resolve_package_manager(&languages, preferred, options.yes, output)?;
     if let Some(ProjectStarter::Repository(example)) = starter {
+        if languages.iter().any(|language| language == "python") {
+            return Err(CLIError::ConfigurationError(
+                "repository examples do not include Python bindings. Use --template simple-live"
+                    .into(),
+            ));
+        }
         let download = {
             let _spinner =
                 output.status_spinner(format!("downloading KalamDB example '{}'", example.id));
@@ -173,11 +188,11 @@ where
         download.map_err(|error| map_init_stage_error("downloading repository example", error))?;
         install_dependencies(&options.cwd, package_manager, output, &mut installer)
             .map_err(|error| map_init_stage_error("installing JavaScript dependencies", error))?;
-        finish_init(output, example.id, &options.cwd, options.yes)?;
+        finish_init(output, example.id, &options.cwd, options.yes, "kalam dev --agent")?;
         return Ok(());
     }
 
-    let typescript_template = match starter {
+    let primary_template = match starter {
         Some(ProjectStarter::Embedded(template)) => Some(template),
         Some(ProjectStarter::Repository(_)) => unreachable!("repository examples return earlier"),
         None => None,
@@ -206,7 +221,7 @@ where
         schema_mode,
         server_mode,
         &server_url,
-        typescript_template,
+        primary_template,
         dart_template,
         output,
     )
@@ -231,23 +246,51 @@ where
             "Use the development password from .env. Guide: https://kalamdb.org/docs/dart-sdk/sync",
         );
     }
-    finish_init(output, &name, &options.cwd, options.yes && !saved_messages)?;
-    Ok(())
+    let next = if python_only {
+        if !output.json {
+            output.status(
+                "Use Python 3.9+ and pip. See README.md for setup and Windows instructions.",
+            );
+            if server_mode == ServerMode::Remote {
+                output.status("Set KALAM_USER and KALAM_PASSWORD in .env before starting the app.");
+            }
+        }
+        if cfg!(windows) {
+            r"py -m venv .venv && .venv\Scripts\activate.bat && python -m pip install -r requirements.txt && kalam dev"
+        } else {
+            "python3 -m venv .venv && . .venv/bin/activate && python -m pip install -r requirements.txt && kalam dev"
+        }
+    } else {
+        "kalam dev --agent"
+    };
+    finish_init(
+        output,
+        &name,
+        &options.cwd,
+        python_only || (options.yes && !saved_messages),
+        next,
+    )
 }
 
-fn finish_init(output: &WorkflowOutput, name: &str, root: &Path, yes: bool) -> Result<()> {
+fn finish_init(
+    output: &WorkflowOutput,
+    name: &str,
+    root: &Path,
+    show_next: bool,
+    next: &str,
+) -> Result<()> {
     output.status(format!("initialized KalamDB project '{name}'"));
     if output.json {
         output.emit_json(&serde_json::json!({
             "ok": true,
             "project": name,
             "created": created_init_files(root),
-            "next": "kalam dev --agent",
+            "next": next,
         }));
         return Ok(());
     }
-    if yes {
-        output.status("next: kalam dev --agent");
+    if show_next {
+        output.status(format!("next: {next}"));
     }
     Ok(())
 }
@@ -262,6 +305,10 @@ fn created_init_files(root: &Path) -> Vec<String> {
         "package.json",
         "lib/main.dart",
         "pubspec.yaml",
+        "main.py",
+        "requirements.txt",
+        "README.md",
+        "generated/kalam.py",
     ];
     CANDIDATES
         .iter()
@@ -306,6 +353,7 @@ fn build_config(
         let output = match language.as_str() {
             "typescript" => SCHEMA_TARGET_OUTPUT,
             "dart" => DART_SCHEMA_TARGET_OUTPUT,
+            "python" => "generated/kalam.py",
             _ => continue,
         };
         targets.insert(
@@ -350,6 +398,8 @@ fn build_config(
                 HashMap::from([("app".into(), manager.dev_run_command().into())])
             } else if languages.iter().any(|language| language == "dart") {
                 HashMap::from([("app".into(), DART_DEV_COMMAND.into())])
+            } else if languages == ["python"] {
+                HashMap::from([("app".into(), "python -u main.py".into())])
             } else {
                 HashMap::new()
             },
@@ -466,6 +516,101 @@ mod tests {
                 && template.description.contains("SHARED")
         }));
         assert!(templates.iter().any(|template| template.id == "react-ai-chat"));
+    }
+
+    #[test]
+    fn python_init_generates_a_runnable_project_without_node() {
+        assert!(list_init_templates()
+            .iter()
+            .any(|template| { template.id == "simple-live" && template.language == "python" }));
+        for (languages, template, mode) in [
+            (vec!["python".into()], None, ServerMode::Local),
+            (
+                vec!["Py".into(), "python".into()],
+                Some("simple-live".into()),
+                ServerMode::Remote,
+            ),
+        ] {
+            let temp = TempDir::new().unwrap();
+            let root = temp.path();
+            let output = WorkflowOutput::new(false, WorkflowLoggingPolicy::disabled());
+            block_on_init(run_init_with_installer(
+                InitOptions {
+                    name: Some("my-tasks".into()),
+                    schema_mode: None,
+                    languages: Some(languages),
+                    template,
+                    package_manager: None,
+                    server_mode: Some(mode),
+                    server_url: None,
+                    yes: true,
+                    cwd: root.to_path_buf(),
+                },
+                &output,
+                |_, _| panic!("Python init must not install JavaScript packages"),
+            ))
+            .unwrap();
+
+            let config = KalamProjectConfig::load_from_path(&root.join(KALAM_TOML)).unwrap();
+            assert_eq!(config.schema.languages, ["python"]);
+            assert_eq!(config.schema.targets["python"].output, "generated/kalam.py");
+            assert_eq!(config.dev.processes["app"], "python -u main.py");
+            assert_eq!(config.dev.auto_start_db, mode == ServerMode::Local);
+            assert!(config.project.package_manager.is_none());
+            assert!(!root.join("package.json").exists());
+            assert!(!root.join("pubspec.yaml").exists());
+            let created = created_init_files(root);
+            for file in [
+                "main.py",
+                "generated/kalam.py",
+                "requirements.txt",
+                "README.md",
+            ] {
+                assert!(created.iter().any(|path| path == file), "missing {file}");
+            }
+            let bindings = fs::read_to_string(root.join("generated/kalam.py")).unwrap();
+            assert!(bindings.contains("my_tasks.tasks"), "{bindings}");
+            assert!(bindings.contains("tasks: Table["));
+            let requirements = fs::read_to_string(root.join("requirements.txt")).unwrap();
+            assert_eq!(
+                requirements.trim(),
+                format!("kalamdb=={}", crate::versions_manifest::scaffold_python_sdk_version())
+            );
+            let ignored = fs::read_to_string(root.join(".gitignore")).unwrap();
+            assert!(ignored.contains(".venv/") && ignored.contains("__pycache__/"));
+            assert!(fs::read_to_string(root.join(".env.example"))
+                .unwrap()
+                .contains("KALAM_PASSWORD=\n"));
+        }
+    }
+
+    #[test]
+    fn python_as_an_additional_target_keeps_the_existing_app() {
+        env_lock::with_var(SKIP_PACKAGE_INSTALL_ENV, "1", || {
+            let temp = TempDir::new().unwrap();
+            let root = temp.path();
+            let output = WorkflowOutput::new(false, WorkflowLoggingPolicy::disabled());
+            block_on_init(run_init(
+                InitOptions {
+                    name: Some("mixed-app".into()),
+                    schema_mode: None,
+                    languages: Some(vec!["dart".into(), "py".into()]),
+                    template: None,
+                    package_manager: None,
+                    server_mode: Some(ServerMode::Local),
+                    server_url: None,
+                    yes: true,
+                    cwd: root.to_path_buf(),
+                },
+                &output,
+            ))
+            .unwrap();
+            let config = KalamProjectConfig::load_from_path(&root.join(KALAM_TOML)).unwrap();
+            assert_eq!(config.dev.processes["app"], "flutter run");
+            assert!(root.join("lib/generated/kalam.dart").is_file());
+            assert!(root.join("generated/kalam.py").is_file());
+            assert!(!root.join("main.py").exists());
+        });
     }
 
     #[test]

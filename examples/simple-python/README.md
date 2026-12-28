@@ -13,14 +13,13 @@ main.py                you write this         uses the generated bindings
 
 ## Run it
 
-Use a fresh local database, Python 3.12, Rust and the Kalam CLI. From the root of the KalamDB checkout, build the beta Python SDK in a virtual environment. The commands below use a macOS or Linux shell.
+Use a fresh local database, Python 3.12 and the Kalam CLI. From the repository root, install the [Python SDK from PyPI](https://pypi.org/project/kalamdb/) in a virtual environment. These commands use a macOS or Linux shell.
 
 ```bash
-python3.12 -m venv examples/simple-python/.venv
-source examples/simple-python/.venv/bin/activate
-python -m pip install maturin
-maturin develop --manifest-path link/sdks/python/Cargo.toml
 cd examples/simple-python
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip install kalamdb
 kalam dev --agent
 ```
 

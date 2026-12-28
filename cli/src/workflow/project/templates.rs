@@ -241,6 +241,7 @@ pub fn render_kalam_toml_scaffold(input: &KalamTomlScaffoldInput<'_>) -> Result<
             "schema_path": input.schema_path,
             "languages_array": format_languages_array(&language_names),
             "typescript": input.languages.iter().any(|language| language == "typescript"),
+            "python": input.languages.iter().any(|language| language == "python"),
             "dart": input.languages.iter().any(|language| language == "dart"),
             "auto_start_db": input.auto_start_db,
             "package_manager": input.package_manager.unwrap_or(""),

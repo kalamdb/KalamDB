@@ -40,7 +40,7 @@ fn list_init_templates(json: bool) -> Result<()> {
         "ok": true,
         "cli_version": CLI_VERSION,
         "default_template": "simple-live",
-        "next": "kalam init --yes --template <id> --languages typescript --package-manager npm && kalam dev --agent",
+        "next": "kalam init --yes --template <id> --languages <language>",
         "templates": templates,
     });
     if json {
@@ -61,6 +61,6 @@ fn list_init_templates(json: bool) -> Result<()> {
     }
     println!();
     println!("Next: kalam init --yes --template <id> --languages typescript --package-manager npm");
-    println!("Then: kalam dev --agent");
+    println!("Python: kalam init --yes --languages python");
     Ok(())
 }

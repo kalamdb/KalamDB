@@ -150,6 +150,13 @@ fn test_project_workflow_schema_command_help_surface() {
 fn scaffold_sql_project(
     temp: &TempDir,
 ) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+    scaffold_sql_project_for_languages(temp, "typescript,dart")
+}
+
+fn scaffold_sql_project_for_languages(
+    temp: &TempDir,
+    languages: &str,
+) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
     let project_dir = temp.path().join("schema-app");
     let isolated_home = temp.path().join("home");
     fs::create_dir_all(&project_dir).expect("create project dir");
@@ -168,7 +175,7 @@ fn scaffold_sql_project(
         "--schema-mode",
         "sql",
         "--languages",
-        "typescript,dart",
+        languages,
     ]);
     let output = cmd.output().expect("init project");
     assert!(
@@ -230,28 +237,8 @@ fn test_project_workflow_schema_gen_from_sql() {
 #[test]
 fn test_project_workflow_schema_gen_python_target() {
     let temp = TempDir::new().expect("temp dir");
-    let (project_dir, isolated_home, credentials_path) = scaffold_sql_project(&temp);
-
-    // `kalam init` only offers typescript and dart, so python is enabled the
-    // same way rust is: by hand in kalam.toml.
-    let config_path = project_dir.join("kalam.toml");
-    let config = fs::read_to_string(&config_path).expect("read kalam.toml");
-    let config: String = config
-        .lines()
-        .map(|line| {
-            if line.trim_start().starts_with("languages = ") {
-                "languages = [\"typescript\", \"dart\", \"python\"]".to_string()
-            } else {
-                line.to_string()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    fs::write(
-        &config_path,
-        format!("{config}\n[schema.targets.python]\noutput = \"generated/kalam.py\"\n"),
-    )
-    .expect("write kalam.toml");
+    let (project_dir, isolated_home, credentials_path) =
+        scaffold_sql_project_for_languages(&temp, "typescript,dart,python");
 
     let mut cmd = create_isolated_workflow_command(&isolated_home, &credentials_path);
     cmd.current_dir(&project_dir).args(["schema", "gen", "--languages", "python"]);

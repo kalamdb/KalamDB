@@ -27,6 +27,7 @@ const SDK_BUILD_TIMEOUT: Duration = Duration::from_secs(900);
 const EXPECTED_BOOT_CASES: &[(&str, &str)] = &[
     ("simple-live", "typescript"),
     ("simple-live", "dart"),
+    ("simple-live", "python"),
     ("saved-messages", "dart,typescript"),
     ("live-okf-context-sync", "typescript"),
     ("realtime-ops-feed", "typescript"),
@@ -94,6 +95,11 @@ template_boot_test!(
     test_project_workflow_init_template_simple_live_typescript,
     "simple-live",
     "typescript"
+);
+template_boot_test!(
+    test_project_workflow_init_template_simple_live_python,
+    "simple-live",
+    "python"
 );
 template_boot_test!(test_project_workflow_init_template_simple_live_dart, "simple-live", "dart");
 template_boot_test!(
@@ -222,6 +228,9 @@ fn verify_template(template: &ListedTemplate, server_bin: &Path, workspace: &Pat
     if template.language == "typescript" {
         assert_typescript_package_uses_local_or_installed_sdk(&project_dir);
         typecheck_typescript_project(&project_dir);
+    } else if template.language == "python" {
+        assert!(project_dir.join("generated/kalam.py").is_file());
+        install_python_sdk(&project_dir);
     } else {
         assert!(
             project_dir.join("lib/generated/kalam.dart").is_file(),
@@ -294,6 +303,25 @@ fn verify_template(template: &ListedTemplate, server_bin: &Path, workspace: &Pat
                 template.id,
                 template.language
             );
+        }
+    }
+
+    if template.language == "python" {
+        // KALAM_READY alone does not prove that the app authenticated or received changes.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let log = read_dev_log(&project_dir);
+            if log.contains("Read back: Try KalamDB, done=True")
+                && log.contains("[ ] Try KalamDB")
+                && log.contains("[x] Try KalamDB")
+                && log
+                    .split_once("[x] Try KalamDB")
+                    .is_some_and(|(_, after)| after.contains("Live tasks: 0"))
+            {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "Python live query failed: {log}");
+            std::thread::sleep(Duration::from_millis(200));
         }
     }
 
@@ -523,8 +551,31 @@ fn run_npm(dir: &Path, args: &[&str], timeout: Duration) {
     );
 }
 
+fn install_python_sdk(project: &Path) {
+    let python = if cfg!(windows) { "python" } else { "python3" };
+    let venv = Command::new(python)
+        .current_dir(project)
+        .args(["-m", "venv", ".venv"])
+        .status()
+        .expect("create Python virtual environment");
+    assert!(venv.success());
+    let child = Command::new(project.join(if cfg!(windows) {
+        ".venv/Scripts/python.exe"
+    } else {
+        ".venv/bin/python"
+    }))
+    .current_dir(project)
+    .args(["-m", "pip", "install", "-r", "requirements.txt"])
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .expect("install Python SDK");
+    let output = wait_command_output(child, SDK_BUILD_TIMEOUT, "pip install -r requirements.txt");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
 fn starts_app_processes(template: &ListedTemplate) -> bool {
-    template.id == "simple-live" && template.language == "typescript"
+    template.id == "simple-live" && matches!(template.language.as_str(), "typescript" | "python")
 }
 
 fn unique_server_url() -> (String, u16) {
@@ -562,6 +613,16 @@ fn run_kalam(
         .env_remove("KALAM_TEST_SKIP_PACKAGE_INSTALL")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    let bin = project_dir.join(if cfg!(windows) {
+        ".venv/Scripts"
+    } else {
+        ".venv/bin"
+    });
+    if bin.is_dir() {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let paths = std::iter::once(bin).chain(std::env::split_paths(&path));
+        cmd.env("PATH", std::env::join_paths(paths).expect("activate project venv"));
+    }
     clear_workflow_url_env_overrides(&mut cmd);
     cmd.env_remove("HTTP_PROXY")
         .env_remove("http_proxy")

@@ -181,6 +181,7 @@ pub async fn apply_scaffold(
     let namespace_ident = namespace_object_ident(namespace);
     let replacements = [
         ("project_name", project_name),
+        ("kalam_python_version", crate::versions_manifest::scaffold_python_sdk_version()),
         ("server_url", server_url),
         ("namespace", namespace),
         ("namespace_ident", namespace_ident.as_str()),
@@ -219,8 +220,7 @@ pub async fn apply_scaffold(
         )?;
         output.detail(format!("created {}", display_project_path(root, &destination_path)));
     }
-    // Dart handles workspace overrides without rewriting an app's pubspec.
-    if template.language != "dart" {
+    if matches!(template.language, "typescript" | "mixed") {
         repository_examples::pin_sdk_dependencies(root).await?;
     }
     Ok(())

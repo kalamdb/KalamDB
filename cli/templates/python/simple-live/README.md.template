@@ -1,0 +1,53 @@
+# {{project_name}}
+
+This asyncio app watches `{{namespace}}.tasks` in KalamDB. It creates a task, marks
+it done, reads it back, and removes only its own task. The live query stays open.
+
+## First run
+
+Use CPython 3.9 or newer. The generated `requirements.txt` pins
+[`kalamdb` {{kalam_python_version}}](https://pypi.org/project/kalamdb/{{kalam_python_version}}/) from PyPI.
+
+From this folder on macOS or Linux, run
+
+```sh
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install -r requirements.txt
+kalam dev
+```
+
+On Windows use `py -m venv .venv` and `.venv\Scripts\Activate.ps1` in PowerShell
+before running the last two commands. In a new terminal activate the environment
+again before running `kalam dev`.
+
+At **Apply schema draft?**, review the new table and choose **Apply changes**.
+The CLI applies `schema.sql`, generates `generated/kalam.py`, and runs `main.py`.
+Look for `Read back: Try KalamDB, done=True` and live task lists showing
+`[ ] Try KalamDB`, `[x] Try KalamDB`, then the removal. Press Ctrl+C to stop.
+
+## Make a live change
+
+With the local app running, open a second terminal in this folder and run
+
+```sh
+kalam -c "INSERT INTO {{namespace}}.tasks (id, title, done) VALUES ('first', 'Learn SQL', false)"
+kalam -c "UPDATE {{namespace}}.tasks SET done = true WHERE id = 'first'"
+kalam -c "DELETE FROM {{namespace}}.tasks WHERE id = 'first'"
+```
+
+Use a different id if `first` is already in use. To extend the model, add
+`details TEXT` to the table in `schema.sql`, run `kalam schema gen --languages python`,
+and use `task.details` in `main.py`. Restart `kalam dev` to reload Python changes.
+
+## Troubleshooting
+
+- If pip starts compiling the SDK, upgrade pip with `python -m pip install --upgrade pip`
+  and retry. Prebuilt wheels cover Apple Silicon, 64-bit x86 Windows and
+  x86-64 Linux with glibc 2.28+. Source builds require a Rust toolchain.
+- If Python cannot import `kalamdb`, activate the same virtual environment
+  where you installed the SDK and run `kalam dev` again.
+- Local projects get generated development credentials in `.env`. Keep that
+  file private. For a remote development server, authenticate the CLI with
+  `kalam login` and set `KALAM_USER` and `KALAM_PASSWORD` in `.env` to an
+  application account with access to this table.

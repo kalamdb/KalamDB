@@ -174,7 +174,7 @@ When run in a TTY without `--yes`, `kalam init` asks:
 1. Project name
 2. Schema mode
 3. Language targets
-4. Project template (TypeScript and/or Dart/Flutter `simple-live`)
+4. Project template (Python alone uses `simple-live` automatically)
 5. Package manager when TypeScript is selected and more than one manager is available
 6. Server mode
 7. Server URL when server mode is `remote`
@@ -195,12 +195,14 @@ Language targets are a multi-select menu:
 
 - `TypeScript`
 - `Dart / Flutter`
+- `Python` (select alone for the asyncio app, or with other languages for additional bindings)
 
 The project template menu includes two starter sources:
 
-- embedded templates compiled into the CLI from `cli/templates/` (`typescript` and `dart` starters, `scaffold` project files, and `schema-gen` generate artifacts)
+- embedded templates compiled into the CLI from `cli/templates/` (`typescript`, `dart`, and `python` starters, `scaffold` project files, and `schema-gen` generate artifacts)
 - repository examples downloaded from `examples/*` in the KalamDB GitHub repository
 
+- `simple-live` (Python) - asyncio task list with live changes, typed writes, and a [setup guide](README.md#start-a-python-project)
 - `simple-live` (TypeScript) - live subscription starter with sample inserts
 - `simple-live` (Dart / Flutter) - `kalam_sync` starter with `lib/main.dart` and generated table specs
 - `live-okf-context-sync` - OKF folder sync with live FILE columns
@@ -234,7 +236,7 @@ Server mode is a single-choice menu:
 
 - `--name <NAME>`: project name
 - `--schema-mode sql`: schema source mode (SQL files)
-- `--languages <LIST>`: comma-separated language list (`typescript`, `dart`; `ts` and `flutter` are aliases)
+- `--languages <LIST>`: comma-separated language list (`typescript`, `dart`, `python` with aliases `ts`, `flutter`, `py`)
 - `--template <ID>`: embedded template or repository example id
 - `--list-templates`: print embedded templates and repository examples, then exit
 - `--server-mode <local|remote>`: local server management mode for `kalam dev`

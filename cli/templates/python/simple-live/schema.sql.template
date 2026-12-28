@@ -1,0 +1,5 @@
+CREATE TABLE tasks (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  done BOOLEAN NOT NULL
+) WITH (TYPE = 'USER');

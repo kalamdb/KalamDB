@@ -18,3 +18,10 @@ dist/
 pubspec_overrides.yaml
 build/
 {{/if}}
+{{#if python}}
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+{{/if}}

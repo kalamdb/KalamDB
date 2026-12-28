@@ -1,0 +1,3 @@
+description = "Async Python task list with typed writes and a live query"
+version = "1.0.0"
+author = "KalamDB"

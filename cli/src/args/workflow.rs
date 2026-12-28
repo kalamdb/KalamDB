@@ -13,7 +13,7 @@ pub struct InitArgs {
     #[arg(long = "schema-mode", value_enum)]
     pub schema_mode: Option<SchemaModeArg>,
 
-    /// Comma-separated generated language targets (typescript, dart/flutter)
+    /// Comma-separated generated language targets (typescript, dart/flutter, python/py)
     #[arg(long = "languages", value_delimiter = ',')]
     pub languages: Option<Vec<String>>,
 
