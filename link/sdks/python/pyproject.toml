@@ -6,19 +6,25 @@ build-backend = "maturin"
 name = "kalamdb"
 version = "0.9.1"
 description = "Python SDK for KalamDB — SQL-first realtime database"
-license = { text = "Apache-2.0" }
+readme = "PYPI.md"
+license = "Apache-2.0"
 requires-python = ">=3.9"
 keywords = ["kalamdb", "database", "sql", "realtime", "websocket"]
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: Apache Software License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Rust",
 ]
 
+[project.urls]
+Homepage = "https://kalamdb.org"
+Documentation = "https://kalamdb.org/docs/python-sdk"
+Repository = "https://github.com/kalamdb/KalamDB"
+Issues = "https://github.com/kalamdb/KalamDB/issues"
+
 [tool.maturin]
-features = ["pyo3/extension-module"]
+features = ["pyo3/extension-module", "pyo3/abi3-py39"]
 module-name = "kalamdb._native"
 # Ship the PEP 561 marker so type checkers see the SDK's annotations.
 include = ["kalamdb/py.typed"]
