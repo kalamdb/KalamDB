@@ -12,7 +12,7 @@ import 'live_event_delivery.dart';
 import 'models.dart';
 import 'version_id.dart';
 import 'invoke_routine_io.dart'
-    if (dart.library.html) 'invoke_routine_stub.dart';
+    if (dart.library.js_interop) 'invoke_routine_stub.dart';
 import 'generated/api.dart' as bridge;
 import 'generated/models.dart' as gen;
 import 'generated/frb_generated.dart';

@@ -1283,7 +1283,8 @@ impl ManagedServerMemoryTracker {
             pid:    Pid::from_u32(pid),
             system: System::new_with_specifics(
                 RefreshKind::nothing().with_memory(MemoryRefreshKind::everything()),
-            ),
+            )
+            .ok()?,
         })
     }
 

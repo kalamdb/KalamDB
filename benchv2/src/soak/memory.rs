@@ -52,7 +52,9 @@ impl MemorySampler {
         let track_slot = Arc::clone(&track);
         let handle = thread::spawn(move || {
             let started = Instant::now();
-            let mut system = System::new();
+            let Ok(mut system) = System::new() else {
+                return;
+            };
             loop {
                 if stop_flag.lock().map(|flag| *flag).unwrap_or(true) {
                     break;

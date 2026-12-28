@@ -14,7 +14,7 @@ ARG RUST_BASE_IMAGE=public.ecr.aws/docker/library/rust:1.99.1-bookworm
 ARG POSTGRES_BASE_IMAGE=public.ecr.aws/docker/library/postgres:16-bookworm
 ARG PG_MAJOR=16
 ARG PG_EXTENSION_FLAVOR=pg16
-ARG PGRX_VERSION=0.18.0
+ARG PGRX_VERSION=0.20.1
 ARG OCI_IMAGE_DESCRIPTION="PostgreSQL with the pg_kalam extension preinstalled so you can connect PostgreSQL Kalam-backed tables to a remote KalamDB server."
 
 # ---------------------------------------------------------------------------
@@ -44,7 +44,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && apt-get update && apt-get install -y --no-install-recommends \
         postgresql-${PG_MAJOR} \
         postgresql-server-dev-${PG_MAJOR} \
-        libclang-dev clang pkg-config libssl-dev cmake make git \
+        libclang-dev clang llvm pkg-config libssl-dev cmake make git \
     && rm -rf /var/lib/apt/lists/*
 
 # cargo-pgrx must match the workspace pgrx crate version

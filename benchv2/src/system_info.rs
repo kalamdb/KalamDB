@@ -3,7 +3,38 @@ use std::process::Command;
 use crate::metrics::SystemInfo;
 
 pub fn collect_system_info() -> SystemInfo {
-    let mut system = sysinfo::System::new_all();
+    let hostname = hostname::get()
+        .ok()
+        .and_then(|h| h.into_string().ok())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "unknown".to_string());
+    let os_name = sysinfo::System::name().unwrap_or_else(|_| "unknown".to_string());
+    let os_version = sysinfo::System::long_os_version()
+        .or_else(|_| sysinfo::System::os_version())
+        .unwrap_or_else(|_| "unknown".to_string());
+    let kernel_version =
+        sysinfo::System::kernel_version().unwrap_or_else(|_| "unknown".to_string());
+
+    let mut system = match sysinfo::System::new_all() {
+        Ok(system) => system,
+        Err(_) => {
+            return SystemInfo {
+                hostname,
+                machine_model: detect_machine_model(),
+                os_name,
+                os_version,
+                kernel_version,
+                architecture: std::env::consts::ARCH.to_string(),
+                cpu_model: "unknown".to_string(),
+                cpu_logical_cores: num_cpus::get(),
+                cpu_physical_cores: num_cpus::get_physical(),
+                total_memory_bytes: 0,
+                available_memory_bytes: 0,
+                used_memory_bytes: 0,
+                used_memory_percent: 0.0,
+            };
+        },
+    };
     system.refresh_cpu_all();
     system.refresh_memory();
 
@@ -28,20 +59,12 @@ pub fn collect_system_info() -> SystemInfo {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "unknown".to_string());
 
-    let hostname = hostname::get()
-        .ok()
-        .and_then(|h| h.into_string().ok())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "unknown".to_string());
-
     SystemInfo {
         hostname,
         machine_model: detect_machine_model(),
-        os_name: sysinfo::System::name().unwrap_or_else(|| "unknown".to_string()),
-        os_version: sysinfo::System::long_os_version()
-            .or_else(sysinfo::System::os_version)
-            .unwrap_or_else(|| "unknown".to_string()),
-        kernel_version: sysinfo::System::kernel_version().unwrap_or_else(|| "unknown".to_string()),
+        os_name,
+        os_version,
+        kernel_version,
         architecture: std::env::consts::ARCH.to_string(),
         cpu_model,
         cpu_logical_cores: num_cpus::get(),

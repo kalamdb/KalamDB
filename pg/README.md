@@ -2,7 +2,7 @@
 
 This directory contains the `pg_kalam` PostgreSQL extension.
 
-The extension is built with `pgrx` and supports PostgreSQL `pg13` through `pg18`. The default build target is `pg16`.
+The extension is built with `pgrx` and supports PostgreSQL `pg15` through `pg19`. The default build target is `pg16`.
 
 ## What this gives you
 
@@ -23,7 +23,7 @@ The extension is built with `pgrx` and supports PostgreSQL `pg13` through `pg18`
 ### Native source build
 
 - Rust toolchain compatible with this workspace
-- `cargo-pgrx` version `0.18.0`
+- `cargo-pgrx` version `0.20.1`
 - PostgreSQL server and development headers for the major version you want to target
 - A working `pg_config` for the PostgreSQL instance you want to install into
 
@@ -60,7 +60,7 @@ PG_MAJOR=16
 PG_FEATURE="pg${PG_MAJOR}"
 PG_CONFIG="$(command -v pg_config)"
 
-cargo install cargo-pgrx --version "=0.18.0" --locked
+cargo install cargo-pgrx --version "=0.20.1" --locked
 cargo pgrx init "--pg${PG_MAJOR}=${PG_CONFIG}"
 
 cargo pgrx install \
@@ -90,7 +90,7 @@ After changing extension code, rerun the same `cargo pgrx install` command.
 
 ## Benchmark the extension with `cargo pgrx bench`
 
-`pgrx 0.18.0` adds in-process benchmarking via `#[pg_bench]`. This extension now
+`pgrx` provides in-process benchmarking via `#[pg_bench]`. This extension now
 ships a feature-gated bench module, so you can measure both pure extension code
 and SPI-backed paths without leaving the Postgres backend.
 
@@ -287,7 +287,7 @@ Equivalent raw Docker command:
 docker build \
   --build-arg PG_MAJOR=17 \
   --build-arg PG_EXTENSION_FLAVOR=pg17 \
-  --build-arg PGRX_VERSION=0.18.0 \
+  --build-arg PGRX_VERSION=0.20.1 \
   --build-arg RUST_BASE_IMAGE=public.ecr.aws/docker/library/rust:1.99.1-bookworm \
   --build-arg POSTGRES_BASE_IMAGE=public.ecr.aws/docker/library/postgres:17-bookworm \
   -f pg/docker/Dockerfile \

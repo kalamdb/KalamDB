@@ -38,7 +38,7 @@
     "fast-deep-equal": "^3.1.5",
     "lucide-react": "^1.96.0",
     "motion": "^15.0.3",
-    "radix-ui": "^1.10.0",
+    "radix-ui": "^1.10.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "react-hook-form": "^7.94.0",

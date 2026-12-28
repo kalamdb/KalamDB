@@ -54,9 +54,9 @@
   "devDependencies": {
     "@kalamdb/client": "file:../client",
     "@kalamdb/consumer": "file:../consumer",
-    "@types/node": "^26.6.5",
+    "@types/node": "^26.6.12",
     "drizzle-orm": "^0.45.4",
-    "typescript": "^6.0.3"
+    "typescript": "^7.1.2"
   },
   "keywords": [
     "kalamdb",

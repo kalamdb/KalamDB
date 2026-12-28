@@ -158,17 +158,26 @@ unsafe fn parse_text_via_type_input(
 }
 
 /// Allocate a PostgreSQL `bytea` from a byte slice.
+///
+/// # Safety
+/// Must be called within a valid PostgreSQL memory context. `data` must stay
+/// live for the duration of the copy into the newly allocated varlena.
 unsafe fn pg_bytea_from_slice(data: &[u8]) -> *mut pg_sys::varlena {
-    let total_size = data.len() + pg_sys::VARHDRSZ;
-    let result = pg_sys::palloc(total_size) as *mut pg_sys::varlena;
-    set_varsize(result, total_size);
-    let dest = (result as *mut u8).add(pg_sys::VARHDRSZ);
-    std::ptr::copy_nonoverlapping(data.as_ptr(), dest, data.len());
+    let total_size = data.len() + pg_sys::VARHDRSZ as usize;
+    // SAFETY: palloc returns a live allocation in CurrentMemoryContext, or
+    // raises ERROR. The caller guarantees that context is valid.
+    let result = unsafe { pg_sys::palloc(total_size) as *mut pg_sys::varlena };
+    // SAFETY: `result` is the fresh palloc allocation; SET_VARSIZE writes the
+    // 4-byte varlena header for `total_size` bytes.
+    unsafe { pg_sys::SET_VARSIZE!(result, total_size as i32).get() };
+    // SAFETY: VARDATA points at the payload of the varlena just allocated, and
+    // `data` is a distinct live slice of `data.len()` bytes.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            data.as_ptr(),
+            pg_sys::VARDATA!(result).get().cast::<u8>(),
+            data.len(),
+        );
+    }
     result
-}
-
-/// Manual SET_VARSIZE implementation (the C macro is not exposed by pgrx).
-unsafe fn set_varsize(ptr: *mut pg_sys::varlena, len: usize) {
-    let header_ptr = ptr as *mut u32;
-    *header_ptr = (len as u32) << 2;
 }
