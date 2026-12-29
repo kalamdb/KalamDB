@@ -398,14 +398,14 @@ pub(crate) fn apply_ws_auth_headers(
 /// the upgrade and proactively sends `AuthSuccess` as the first frame — no
 /// `Authenticate` message is sent, saving a full round-trip.
 ///
-/// Returns the negotiated `SerializationType` from the server's `AuthSuccess`.
+/// Return the effective server identity with the negotiated serialization.
 pub(crate) async fn authenticate_ws(
     ws_stream: &mut WebSocketStream,
     auth: &AuthProvider,
     auth_timeout: Duration,
     protocol: crate::models::ProtocolOptions,
     send_credentials: bool,
-) -> Result<crate::models::SerializationType> {
+) -> Result<(crate::models::SerializationType, String, String)> {
     if send_credentials {
         send_authenticate_message(ws_stream, auth, protocol).await?;
     }
@@ -458,7 +458,7 @@ async fn send_authenticate_message(
 async fn await_auth_response(
     ws_stream: &mut WebSocketStream,
     auth_timeout: Duration,
-) -> Result<crate::models::SerializationType> {
+) -> Result<(crate::models::SerializationType, String, String)> {
     let deadline = TokioInstant::now() + auth_timeout;
     loop {
         let remaining = deadline.saturating_duration_since(TokioInstant::now());
@@ -473,10 +473,15 @@ async fn await_auth_response(
             Ok(Some(Ok(Message::Text(text)))) => {
                 match serde_json::from_str::<ServerMessage>(&text) {
                     Ok(ServerMessage::AuthSuccess {
+                        user,
+                        role,
                         protocol: negotiated,
-                        ..
                     }) => {
-                        return Ok(negotiated.serialization);
+                        return Ok((
+                            negotiated.serialization,
+                            user.as_str().to_owned(),
+                            role.as_str().to_owned(),
+                        ));
                     },
                     Ok(ServerMessage::AuthError { message }) => {
                         return Err(KalamLinkError::AuthenticationError(format!(
@@ -499,10 +504,15 @@ async fn await_auth_response(
             Ok(Some(Ok(Message::Binary(bytes)))) => {
                 match crate::ws_domain::decode_server_message(&bytes) {
                     Ok(ServerMessage::AuthSuccess {
+                        user,
+                        role,
                         protocol: negotiated,
-                        ..
                     }) => {
-                        return Ok(negotiated.serialization);
+                        return Ok((
+                            negotiated.serialization,
+                            user.as_str().to_owned(),
+                            role.as_str().to_owned(),
+                        ));
                     },
                     Ok(ServerMessage::AuthError { message }) => {
                         return Err(KalamLinkError::AuthenticationError(format!(

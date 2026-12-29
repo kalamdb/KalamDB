@@ -13,6 +13,8 @@ final class KalamLinkTransport
     implements KalamSyncTransport, KalamNetworkAwareTransport {
   KalamLinkTransport._({
     required String url,
+    this.verifySocket,
+    this.onSocketRejected,
     required AuthProvider authProvider,
     required Duration? keepaliveInterval,
     KalamClient? client,
@@ -26,6 +28,8 @@ final class KalamLinkTransport
        _connection = connection;
 
   final String _url;
+  final KalamSocketVerifier? verifySocket;
+  final KalamSocketRejection? onSocketRejected;
   final AuthProvider _authProvider;
   final Duration? _keepaliveInterval;
   KalamClient? _client;
@@ -39,11 +43,15 @@ final class KalamLinkTransport
   factory KalamLinkTransport.deferred({
     required String url,
     AuthProvider authProvider = _anonymousAuth,
+    KalamSocketVerifier? verifySocket,
+    KalamSocketRejection? onSocketRejected,
     Duration? keepaliveInterval,
   }) {
     return KalamLinkTransport._(
       url: url,
       authProvider: authProvider,
+      verifySocket: verifySocket,
+      onSocketRejected: onSocketRejected,
       keepaliveInterval: keepaliveInterval,
       connections: StreamController<KalamTransportConnection>.broadcast(),
       connection: KalamTransportConnection.disconnected,
@@ -53,11 +61,15 @@ final class KalamLinkTransport
   static Future<KalamLinkTransport> connect({
     required String url,
     AuthProvider authProvider = _anonymousAuth,
+    KalamSocketVerifier? verifySocket,
+    KalamSocketRejection? onSocketRejected,
     Duration? keepaliveInterval,
   }) async {
     final transport = KalamLinkTransport.deferred(
       url: url,
       authProvider: authProvider,
+      verifySocket: verifySocket,
+      onSocketRejected: onSocketRejected,
       keepaliveInterval: keepaliveInterval,
     );
     await transport.ensureClient();
@@ -98,6 +110,9 @@ final class KalamLinkTransport
     final client = await KalamClient.connect(
       url: _url,
       authProvider: _authProvider,
+      verifySocket: verifySocket,
+      onSocketRejected: onSocketRejected,
+      authProviderMaxAttempts: verifySocket == null ? 3 : 1,
       wsLazyConnect: true,
       keepaliveInterval: _keepaliveInterval,
       connectionHandlers: ConnectionHandlers(
@@ -191,6 +206,7 @@ final class KalamLinkTransport
   Stream<KalamRemoteBatch> sync(
     KalamResultStage stage, {
     int? batchSize,
+    bool bounded = false,
   }) async* {
     final client = await ensureClient();
     final consumer = stage.consumer;
@@ -198,7 +214,10 @@ final class KalamLinkTransport
     yield* client
         .sync(
           consumer.sql,
-          subscriptionId: consumer.id,
+          // A bounded pull can close and reopen before late frames from
+          // its old route arrive. Link allocates a fresh per-client wire ID.
+          // The durable SQL receipt is still stored under consumer.id.
+          subscriptionId: bounded ? null : consumer.id,
           checkpoint: stage.saved?.result,
           batchSize: batchSize ?? 1000,
           params: consumer.params,

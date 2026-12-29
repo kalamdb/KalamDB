@@ -174,6 +174,49 @@ async fn establish_ws(
 ) -> Result<(WebSocketStream, SerializationType, SerializationType)> {
     log::debug!("[kalam-sdk] Establishing WebSocket connection to {}", base_url);
     let resolved = resolved_auth.read().unwrap().clone();
+    for attempt in 0..=1 {
+        let mut rejection = None;
+        let result = dial_ws(
+            base_url,
+            http_client,
+            &resolved,
+            timeouts,
+            connection_options,
+            event_handlers,
+            &mut rejection,
+        )
+        .await;
+        if let (Some(status), ResolvedAuth::Dynamic(provider)) = (rejection, &resolved) {
+            if provider.request_binding() {
+                let allowed = status == 401 && attempt == 0;
+                let notify = provider.socket_rejected(status, allowed);
+                let retry = if KalamLinkTimeouts::is_no_timeout(timeouts.auth_timeout) {
+                    notify.await
+                } else {
+                    tokio::time::timeout(timeouts.auth_timeout, notify).await.unwrap_or(false)
+                };
+                if allowed && retry {
+                    continue;
+                }
+                return Err(KalamLinkError::AuthenticationError(format!(
+                    "Socket access denied ({status})"
+                )));
+            }
+        }
+        return result;
+    }
+    unreachable!("only the first handshake can request a renewal")
+}
+
+async fn dial_ws(
+    base_url: &str,
+    http_client: &reqwest::Client,
+    resolved: &ResolvedAuth,
+    timeouts: &KalamLinkTimeouts,
+    connection_options: &ConnectionOptions,
+    event_handlers: &EventHandlers,
+    rejection: &mut Option<u16>,
+) -> Result<(WebSocketStream, SerializationType, SerializationType)> {
     let auth = async {
         match resolved.resolve().await? {
             AuthProvider::BasicAuth(user, password) => {
@@ -217,6 +260,9 @@ async fn establish_ws(
     })?;
 
     apply_ws_auth_headers(&mut request, &auth)?;
+    if matches!(resolved, ResolvedAuth::Dynamic(p) if p.request_binding()) {
+        request.headers_mut().insert("x-kalam-binding", "1".parse().unwrap());
+    }
 
     let connect_result = if !KalamLinkTimeouts::is_no_timeout(timeouts.connection_timeout) {
         tokio::time::timeout(
@@ -241,6 +287,9 @@ async fn establish_ws(
         Ok(Ok(connection)) => connection,
         Ok(Err(tokio_tungstenite::tungstenite::error::Error::Http(response))) => {
             let status = response.status();
+            if matches!(status.as_u16(), 401 | 403) {
+                *rejection = Some(status.as_u16());
+            }
             let body_text = response
                 .into_body()
                 .as_ref()
@@ -296,14 +345,38 @@ async fn establish_ws(
         },
     };
 
-    let serialization = authenticate_ws(
+    let (serialization, principal, role) = authenticate_ws(
         &mut ws_stream,
         &auth,
         timeouts.auth_timeout,
         connection_options.protocol,
         !uses_header_auth,
     )
-    .await?;
+    .await
+    .inspect_err(|err| {
+        if matches!(err, KalamLinkError::AuthenticationError(_)) {
+            *rejection = Some(401);
+        }
+    })?;
+    if let ResolvedAuth::Dynamic(provider) = resolved {
+        let generation = response
+            .headers()
+            .get("x-kalam-partition-generation")
+            .map(|value| value.to_str().map(str::to_owned))
+            .transpose()
+            .map_err(|_| KalamLinkError::AuthenticationError("Invalid partition proof".into()))?;
+        let verify = provider.verify_socket(principal, role, generation);
+        let accepted = if KalamLinkTimeouts::is_no_timeout(timeouts.auth_timeout) {
+            verify.await
+        } else {
+            tokio::time::timeout(timeouts.auth_timeout, verify)
+                .await
+                .map_err(|_| KalamLinkError::TimeoutError("Socket verification timed out".into()))?
+        };
+        if !accepted {
+            return Err(KalamLinkError::AuthenticationError("Socket identity rejected".into()));
+        }
+    }
     log::info!(
         "[kalam-sdk] WebSocket authenticated successfully (header_auth={})",
         uses_header_auth
@@ -1395,6 +1468,12 @@ pub(super) async fn connection_task(
                     ping_deadline = TokioInstant::now() + keepalive_duration;
                     awaiting_pong = false;
                     pong_deadline = TokioInstant::now() + FAR_FUTURE;
+                },
+                Err(KalamLinkError::AuthenticationError(_)) if matches!(&*resolved_auth.read().unwrap(), ResolvedAuth::Dynamic(p) if p.request_binding()) =>
+                {
+                    event_handlers
+                        .emit_error(ConnectionError::new("Socket admission failed", false));
+                    return;
                 },
                 Err(error) => {
                     log::warn!("Reconnection attempt {} failed: {}", attempt, error);

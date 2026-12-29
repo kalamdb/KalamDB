@@ -41,7 +41,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 1182232046;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -1193396996;
 
 // Section: executor
 
@@ -1713,6 +1713,70 @@ fn wire__crate__api__dart_refresh_token_impl(
         },
     )
 }
+fn wire__crate__api__dart_set_socket_verifier_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "dart_set_socket_verifier",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_client = <RustOpaqueMoi<
+                flutter_rust_bridge::for_generated::RustAutoOpaqueInner<DartKalamClient>,
+            >>::sse_decode(&mut deserializer);
+            let api_verify =
+                decode_DartFn_Inputs_String_String_opt_String_Output_bool_AnyhowException(
+                    <flutter_rust_bridge::DartOpaque>::sse_decode(&mut deserializer),
+                );
+            let api_reject = decode_DartFn_Inputs_u_16_bool_Output_bool_AnyhowException(
+                <flutter_rust_bridge::DartOpaque>::sse_decode(&mut deserializer),
+            );
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
+                    (move || {
+                        let mut api_client_guard = None;
+                        let decode_indices_ =
+                            flutter_rust_bridge::for_generated::lockable_compute_decode_order(
+                                vec![flutter_rust_bridge::for_generated::LockableOrderInfo::new(
+                                    &api_client,
+                                    0,
+                                    false,
+                                )],
+                            );
+                        for i in decode_indices_ {
+                            match i {
+                                0 => api_client_guard = Some(api_client.lockable_decode_sync_ref()),
+                                _ => unreachable!(),
+                            }
+                        }
+                        let api_client_guard = api_client_guard.unwrap();
+                        let output_ok = crate::api::dart_set_socket_verifier(
+                            &*api_client_guard,
+                            api_verify,
+                            api_reject,
+                        )?;
+                        std::result::Result::Ok(output_ok)
+                    })(),
+                )
+            }
+        },
+    )
+}
 fn wire__crate__api__dart_set_websocket_auth_provider_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -2097,6 +2161,47 @@ fn wire__crate__api__dart_update_auth_impl(
 
 // Section: related_funcs
 
+fn decode_DartFn_Inputs_String_String_opt_String_Output_bool_AnyhowException(
+    dart_opaque: flutter_rust_bridge::DartOpaque,
+) -> impl Fn(String, String, Option<String>) -> flutter_rust_bridge::DartFnFuture<bool> {
+    use flutter_rust_bridge::IntoDart;
+
+    async fn body(
+        dart_opaque: flutter_rust_bridge::DartOpaque,
+        arg0: String,
+        arg1: String,
+        arg2: Option<String>,
+    ) -> bool {
+        let args = vec![
+            arg0.into_into_dart().into_dart(),
+            arg1.into_into_dart().into_dart(),
+            arg2.into_into_dart().into_dart(),
+        ];
+        let message = FLUTTER_RUST_BRIDGE_HANDLER.dart_fn_invoke(dart_opaque, args).await;
+
+        let mut deserializer = flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+        let action = deserializer.cursor.read_u8().unwrap();
+        let ans = match action {
+            0 => std::result::Result::Ok(<bool>::sse_decode(&mut deserializer)),
+            1 => std::result::Result::Err(
+                <flutter_rust_bridge::for_generated::anyhow::Error>::sse_decode(&mut deserializer),
+            ),
+            _ => unreachable!(),
+        };
+        deserializer.end();
+        let ans = ans.expect("Dart throws exception but Rust side assume it is not failable");
+        ans
+    }
+
+    move |arg0: String, arg1: String, arg2: Option<String>| {
+        flutter_rust_bridge::for_generated::convert_into_dart_fn_future(body(
+            dart_opaque.clone(),
+            arg0,
+            arg1,
+            arg2,
+        ))
+    }
+}
 fn decode_DartFn_Inputs__Output_opt_box_autoadd_dart_auth_provider_AnyhowException(
     dart_opaque: flutter_rust_bridge::DartOpaque,
 ) -> impl Fn() -> flutter_rust_bridge::DartFnFuture<Option<crate::models::DartAuthProvider>> {
@@ -2126,6 +2231,40 @@ fn decode_DartFn_Inputs__Output_opt_box_autoadd_dart_auth_provider_AnyhowExcepti
 
     move || {
         flutter_rust_bridge::for_generated::convert_into_dart_fn_future(body(dart_opaque.clone()))
+    }
+}
+fn decode_DartFn_Inputs_u_16_bool_Output_bool_AnyhowException(
+    dart_opaque: flutter_rust_bridge::DartOpaque,
+) -> impl Fn(u16, bool) -> flutter_rust_bridge::DartFnFuture<bool> {
+    use flutter_rust_bridge::IntoDart;
+
+    async fn body(dart_opaque: flutter_rust_bridge::DartOpaque, arg0: u16, arg1: bool) -> bool {
+        let args = vec![
+            arg0.into_into_dart().into_dart(),
+            arg1.into_into_dart().into_dart(),
+        ];
+        let message = FLUTTER_RUST_BRIDGE_HANDLER.dart_fn_invoke(dart_opaque, args).await;
+
+        let mut deserializer = flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+        let action = deserializer.cursor.read_u8().unwrap();
+        let ans = match action {
+            0 => std::result::Result::Ok(<bool>::sse_decode(&mut deserializer)),
+            1 => std::result::Result::Err(
+                <flutter_rust_bridge::for_generated::anyhow::Error>::sse_decode(&mut deserializer),
+            ),
+            _ => unreachable!(),
+        };
+        deserializer.end();
+        let ans = ans.expect("Dart throws exception but Rust side assume it is not failable");
+        ans
+    }
+
+    move |arg0: u16, arg1: bool| {
+        flutter_rust_bridge::for_generated::convert_into_dart_fn_future(body(
+            dart_opaque.clone(),
+            arg0,
+            arg1,
+        ))
     }
 }
 flutter_rust_bridge::frb_generated_moi_arc_impl_value!(
@@ -2952,6 +3091,13 @@ impl SseDecode for Option<Vec<String>> {
     }
 }
 
+impl SseDecode for u16 {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        deserializer.cursor.read_u16::<NativeEndian>().unwrap()
+    }
+}
+
 impl SseDecode for u32 {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -3017,16 +3163,17 @@ fn pde_ffi_dispatcher_primary_impl(
         28 => wire__crate__api__dart_next_connection_event_impl(port, ptr, rust_vec_len, data_len),
         29 => wire__crate__api__dart_notify_network_change_impl(port, ptr, rust_vec_len, data_len),
         31 => wire__crate__api__dart_refresh_token_impl(port, ptr, rust_vec_len, data_len),
-        32 => wire__crate__api__dart_set_websocket_auth_provider_impl(
+        32 => wire__crate__api__dart_set_socket_verifier_impl(port, ptr, rust_vec_len, data_len),
+        33 => wire__crate__api__dart_set_websocket_auth_provider_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        34 => wire__crate__api__dart_sync_close_impl(port, ptr, rust_vec_len, data_len),
-        35 => wire__crate__api__dart_sync_next_impl(port, ptr, rust_vec_len, data_len),
-        36 => wire__crate__api__dart_sync_subscribe_impl(port, ptr, rust_vec_len, data_len),
-        38 => wire__crate__api__dart_update_auth_impl(port, ptr, rust_vec_len, data_len),
+        35 => wire__crate__api__dart_sync_close_impl(port, ptr, rust_vec_len, data_len),
+        36 => wire__crate__api__dart_sync_next_impl(port, ptr, rust_vec_len, data_len),
+        37 => wire__crate__api__dart_sync_subscribe_impl(port, ptr, rust_vec_len, data_len),
+        39 => wire__crate__api__dart_update_auth_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -3049,8 +3196,8 @@ fn pde_ffi_dispatcher_sync_impl(
         21 => wire__crate__api__dart_live_events_id_impl(ptr, rust_vec_len, data_len),
         24 => wire__crate__api__dart_live_id_impl(ptr, rust_vec_len, data_len),
         30 => wire__crate__api__dart_parse_file_ref_impl(ptr, rust_vec_len, data_len),
-        33 => wire__crate__api__dart_signal_dispose_impl(ptr, rust_vec_len, data_len),
-        37 => wire__crate__api__dart_try_parse_file_ref_impl(ptr, rust_vec_len, data_len),
+        34 => wire__crate__api__dart_signal_dispose_impl(ptr, rust_vec_len, data_len),
+        38 => wire__crate__api__dart_try_parse_file_ref_impl(ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -4363,6 +4510,13 @@ impl SseEncode for Option<Vec<String>> {
         if let Some(value) = self {
             <Vec<String>>::sse_encode(value, serializer);
         }
+    }
+}
+
+impl SseEncode for u16 {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        serializer.cursor.write_u16::<NativeEndian>(self).unwrap();
     }
 }
 

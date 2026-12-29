@@ -133,6 +133,10 @@ impl VisitorMut for DataFusionAstRewriter {
                         match operator.as_str() {
                             "=" => *op = BinaryOperator::Eq,
                             ">" => *op = BinaryOperator::Gt,
+                            "~~" => *op = BinaryOperator::PGLikeMatch,
+                            "~" => *op = BinaryOperator::PGRegexMatch,
+                            "!~" => *op = BinaryOperator::PGRegexNotMatch,
+                            "||" => *op = BinaryOperator::StringConcat,
                             _ => {},
                         }
                     }

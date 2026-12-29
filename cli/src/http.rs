@@ -1,6 +1,6 @@
 //! Shared HTTP client construction for the CLI.
 //!
-//! Workspace reqwest uses `rustls-tls-native-roots-no-provider`, so every
+//! Workspace reqwest uses `rustls-no-provider`, so every
 //! `Client::build()` needs a process CryptoProvider. Binary `main` installs
 //! one, but unit tests and library call sites do not enter `main`.
 

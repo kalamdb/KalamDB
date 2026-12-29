@@ -131,7 +131,7 @@ pub(super) fn build_http_client(settings: &PoolSettings) -> Result<reqwest::Clie
         .connect_timeout(settings.connect_timeout)
         .pool_max_idle_per_host(settings.max_idle)
         .pool_idle_timeout(Duration::from_secs(90))
-        .use_preconfigured_tls(shared_rustls_client_config());
+        .tls_backend_preconfigured(shared_rustls_client_config());
 
     client_builder = match settings.version {
         HttpVersion::Http1 => {

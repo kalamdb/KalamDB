@@ -181,6 +181,8 @@ class KalamClient {
   static Future<KalamClient> connect({
     required String url,
     AuthProvider authProvider = _noAuth,
+    KalamSocketVerifier? verifySocket,
+    KalamSocketRejection? onSocketRejected,
     bool disableCompression = false,
     bool wsLazyConnect = true,
     Duration timeout = const Duration(seconds: 30),
@@ -235,7 +237,7 @@ class KalamClient {
       initialAuth: effectiveAuth,
       authProvider: authProvider,
     );
-    if (authProvider != _noAuth) {
+    if (authProvider != _noAuth || verifySocket != null) {
       await bridge.dartSetWebsocketAuthProvider(
         client: handle,
         initialAuth: _toBridgeAuth(effectiveAuth),
@@ -248,6 +250,34 @@ class KalamClient {
           }
         },
       );
+    }
+    if (verifySocket != null) {
+      try {
+        await bridge.dartSetSocketVerifier(
+          client: handle,
+          reject: (status, allowed) async {
+            try {
+              return await onSocketRejected?.call(status, allowed) ?? false;
+            } catch (_) {
+              return false;
+            }
+          },
+          verify: (principal, role, generation) async {
+            try {
+              return await verifySocket((
+                principal: principal,
+                role: role,
+                generation: generation,
+              ));
+            } catch (_) {
+              return false;
+            }
+          },
+        );
+      } catch (_) {
+        await client.dispose();
+        rethrow;
+      }
     }
     client._startConnectionEventPumpIfNeeded();
 

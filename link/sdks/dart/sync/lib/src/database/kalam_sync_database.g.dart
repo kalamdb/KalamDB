@@ -3261,7 +3261,16 @@ class $$KalamActionsTableTableManager
                 rowid: rowid,
               ),
           withReferenceMapper: (p0) => p0
-              .map((e) => (e.readTable(table), BaseReferences(db, table, e)))
+              .map(
+                (e) => (
+                  e.readTable<$KalamActionsTable, StoredAction>(table),
+                  BaseReferences<
+                    _$KalamSyncDatabase,
+                    $KalamActionsTable,
+                    StoredAction
+                  >(db, table, e),
+                ),
+              )
               .toList(),
           prefetchHooksCallback: null,
         ),
@@ -3471,7 +3480,16 @@ class $$KalamCachedRowsTableTableManager
                 rowid: rowid,
               ),
           withReferenceMapper: (p0) => p0
-              .map((e) => (e.readTable(table), BaseReferences(db, table, e)))
+              .map(
+                (e) => (
+                  e.readTable<$KalamCachedRowsTable, StoredCachedRow>(table),
+                  BaseReferences<
+                    _$KalamSyncDatabase,
+                    $KalamCachedRowsTable,
+                    StoredCachedRow
+                  >(db, table, e),
+                ),
+              )
               .toList(),
           prefetchHooksCallback: null,
         ),
@@ -3702,7 +3720,16 @@ class $$KalamActionStepsTableTableManager
                 rowid: rowid,
               ),
           withReferenceMapper: (p0) => p0
-              .map((e) => (e.readTable(table), BaseReferences(db, table, e)))
+              .map(
+                (e) => (
+                  e.readTable<$KalamActionStepsTable, StoredActionStep>(table),
+                  BaseReferences<
+                    _$KalamSyncDatabase,
+                    $KalamActionStepsTable,
+                    StoredActionStep
+                  >(db, table, e),
+                ),
+              )
               .toList(),
           prefetchHooksCallback: null,
         ),
@@ -3897,7 +3924,16 @@ class $$KalamCheckpointsTableTableManager
                 rowid: rowid,
               ),
           withReferenceMapper: (p0) => p0
-              .map((e) => (e.readTable(table), BaseReferences(db, table, e)))
+              .map(
+                (e) => (
+                  e.readTable<$KalamCheckpointsTable, StoredCheckpoint>(table),
+                  BaseReferences<
+                    _$KalamSyncDatabase,
+                    $KalamCheckpointsTable,
+                    StoredCheckpoint
+                  >(db, table, e),
+                ),
+              )
               .toList(),
           prefetchHooksCallback: null,
         ),
@@ -4271,7 +4307,16 @@ class $$KalamRowStatesTableTableManager
                 rowid: rowid,
               ),
           withReferenceMapper: (p0) => p0
-              .map((e) => (e.readTable(table), BaseReferences(db, table, e)))
+              .map(
+                (e) => (
+                  e.readTable<$KalamRowStatesTable, StoredRowState>(table),
+                  BaseReferences<
+                    _$KalamSyncDatabase,
+                    $KalamRowStatesTable,
+                    StoredRowState
+                  >(db, table, e),
+                ),
+              )
               .toList(),
           prefetchHooksCallback: null,
         ),

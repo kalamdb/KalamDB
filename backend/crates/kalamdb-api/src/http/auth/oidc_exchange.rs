@@ -4,9 +4,9 @@ use actix_web::{web, HttpRequest, HttpResponse};
 use kalamdb_auth::{extract_client_ip_secure, UserRepository};
 use kalamdb_configs::{AuthOidcSettings, AuthSettings};
 use kalamdb_core::app_context::AppContext;
+use oauth2_reqwest::ReqwestClient as OidcHttpClient;
 use openidconnect::{
     core::{CoreClient, CoreProviderMetadata},
-    reqwest::Client as OidcHttpClient,
     AuthType, AuthorizationCode, ClientId, ClientSecret, IssuerUrl, PkceCodeVerifier, RedirectUrl,
     TokenResponse as OidcTokenResponse,
 };
@@ -79,12 +79,13 @@ async fn exchange_authorization_code(
         .client_id_str()
         .ok_or_else(|| "auth.oidc.client_id is required".to_string())?;
     let issuer = IssuerUrl::new(issuer.to_string()).map_err(|error| error.to_string())?;
-    // Workspace reqwest is rustls-tls-*-no-provider; process provider comes from
+    // Workspace reqwest uses rustls-no-provider; process provider comes from
     // server/cli main (or install_default here for library/test call sites).
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let http_client = OidcHttpClient::builder()
-        .redirect(openidconnect::reqwest::redirect::Policy::none())
+    let http_client = reqwest::ClientBuilder::new()
+        .redirect(reqwest::redirect::Policy::none())
         .build()
+        .map(OidcHttpClient::from)
         .map_err(|error| error.to_string())?;
     let metadata = CoreProviderMetadata::discover_async(issuer, &http_client)
         .await

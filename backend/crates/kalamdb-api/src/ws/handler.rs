@@ -99,6 +99,14 @@ pub async fn websocket_handler(
         )
     });
 
+    // Only deployments with a private lease authority opt into this extension.
+    // The response header and AuthSuccess must refer to the very same JWT check.
+    #[cfg(unix)]
+    let (pending_auth, generation) = match super::binding::resolve(&req, pending_auth).await {
+        Ok(pair) => pair,
+        Err(denial) => return Ok(denial),
+    };
+
     let registration =
         match connection_registry.register_connection(connection_id.clone(), client_ip.clone()) {
             Some(reg) => reg,
@@ -126,6 +134,13 @@ pub async fn websocket_handler(
             return Err(error);
         },
     };
+
+    #[cfg(unix)]
+    if let Some(proof) = generation {
+        response
+            .headers_mut()
+            .insert(HeaderName::from_static("x-kalam-partition-generation"), proof);
+    }
 
     let handler_context = WsHandlerContext::new(
         Arc::clone(app_context.get_ref()),

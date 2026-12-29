@@ -16,12 +16,13 @@ Stream<KalamRemoteBatch> openConsumerStream({
   required KalamCheckpoint? checkpoint,
   required int? batchSize,
   bool snapshot = false,
+  bool bounded = false,
 }) {
   if (consumer.onReplace != null && transport is KalamLinkTransport) {
     final stage = KalamResultStage(store, accountKey, consumer, checkpoint);
     Stream<KalamRemoteBatch> result() async* {
       try {
-        yield* transport.sync(stage, batchSize: batchSize);
+        yield* transport.sync(stage, batchSize: batchSize, bounded: bounded);
       } finally {
         await stage.discard();
       }

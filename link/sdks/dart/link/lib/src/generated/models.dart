@@ -4,6 +4,7 @@
 // ignore_for_file: invalid_use_of_internal_member, unused_import, unnecessary_import
 
 import 'frb_generated.dart';
+
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'package:freezed_annotation/freezed_annotation.dart' hide protected;
 part 'models.freezed.dart';
@@ -19,9 +20,8 @@ sealed class DartAuthProvider with _$DartAuthProvider {
   }) = DartAuthProvider_BasicAuth;
 
   /// JWT bearer token.
-  const factory DartAuthProvider.jwtToken({
-    required String token,
-  }) = DartAuthProvider_JwtToken;
+  const factory DartAuthProvider.jwtToken({required String token}) =
+      DartAuthProvider_JwtToken;
 
   /// No authentication (localhost bypass).
   const factory DartAuthProvider.none() = DartAuthProvider_None;
@@ -98,10 +98,7 @@ class DartConnectionError {
   /// Whether this error is recoverable (auto-reconnect may succeed).
   final bool recoverable;
 
-  const DartConnectionError({
-    required this.message,
-    required this.recoverable,
-  });
+  const DartConnectionError({required this.message, required this.recoverable});
 
   @override
   int get hashCode => message.hashCode ^ recoverable.hashCode;
@@ -133,14 +130,12 @@ sealed class DartConnectionEvent with _$DartConnectionEvent {
   }) = DartConnectionEvent_Error;
 
   /// Raw message received from the server (debug).
-  const factory DartConnectionEvent.receive({
-    required String message,
-  }) = DartConnectionEvent_Receive;
+  const factory DartConnectionEvent.receive({required String message}) =
+      DartConnectionEvent_Receive;
 
   /// Raw message sent to the server (debug).
-  const factory DartConnectionEvent.send({
-    required String message,
-  }) = DartConnectionEvent_Send;
+  const factory DartConnectionEvent.send({required String message}) =
+      DartConnectionEvent_Send;
 }
 
 /// Reason why a WebSocket connection was closed.
@@ -153,10 +148,7 @@ class DartDisconnectReason {
   /// WebSocket close code, if available (e.g. 1000 = normal, 1006 = abnormal).
   final int? code;
 
-  const DartDisconnectReason({
-    required this.message,
-    this.code,
-  });
+  const DartDisconnectReason({required this.message, this.code});
 
   @override
   int get hashCode => message.hashCode ^ code.hashCode;
@@ -298,10 +290,7 @@ class DartLiveRowsConfig {
   final int? limit;
   final List<String>? keyColumns;
 
-  const DartLiveRowsConfig({
-    this.limit,
-    this.keyColumns,
-  });
+  const DartLiveRowsConfig({this.limit, this.keyColumns});
 
   @override
   int get hashCode => limit.hashCode ^ keyColumns.hashCode;
@@ -477,14 +466,7 @@ class DartQueryResult {
           message == other.message;
 }
 
-enum DartRole {
-  anonymous,
-  user,
-  service,
-  dba,
-  system,
-  ;
-}
+enum DartRole { anonymous, user, service, dba, system }
 
 class DartSchemaField {
   final String name;

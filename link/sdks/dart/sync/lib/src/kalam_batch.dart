@@ -11,6 +11,18 @@ abstract interface class KalamBatch {
   KalamActionRunner get actions;
   Future<KalamClient> get client;
 
+  /// Pipeline independent reads on this batch's transport, in bounded waves.
+  /// Event feeds stop at [rowLimit]. Atomic result projections use it as
+  /// a page size, staging pages in SQLite until the final receipt or deadline.
+  /// Await one wave of dependent projections before starting the next one.
+  Future<KalamCatchUpResult> syncOnce({
+    required Iterable<KalamEventConsumer> consumers,
+    int rowLimit = 100,
+    Duration timeout = const Duration(seconds: 30),
+    KalamCatchUpMode mode = KalamCatchUpMode.automatic,
+    int concurrency = 8,
+  });
+
   Future<KalamCatchUpResult> pull({
     required Iterable<KalamEventConsumer> consumers,
     int rowLimit = 100,

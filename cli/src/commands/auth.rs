@@ -589,12 +589,13 @@ fn save_external_session(
     })
 }
 
-fn oidc_http_client(timeout_secs: u64) -> Result<openidconnect::reqwest::Client> {
+fn oidc_http_client(timeout_secs: u64) -> Result<oauth2_reqwest::ReqwestClient> {
     kalam_cli::http::ensure_rustls_crypto_provider();
-    openidconnect::reqwest::ClientBuilder::new()
-        .redirect(openidconnect::reqwest::redirect::Policy::none())
+    reqwest::ClientBuilder::new()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(timeout_secs))
         .build()
+        .map(oauth2_reqwest::ReqwestClient::from)
         .map_err(|error| {
             CLIError::ConfigurationError(format!("Failed to create OIDC HTTP client: {error}"))
         })

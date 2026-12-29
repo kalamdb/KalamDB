@@ -30,14 +30,14 @@ dependencies:
 dev_dependencies:
   kalam_sync_generator:
     path: "$sdk/generator"
-  build_runner: ^2.16.2+1
+  build_runner: ^2.17.2
   drift_dev: ^2.35.0
   flutter_test:
     sdk: flutter
 dependency_overrides:
   kalam_sync:
     path: "$sdk/sync"
-  analyzer: 14.5.0
+  analyzer: 14.8.0
 EOF
 flutter pub get "$@"
 mkdir -p lib/db/tables

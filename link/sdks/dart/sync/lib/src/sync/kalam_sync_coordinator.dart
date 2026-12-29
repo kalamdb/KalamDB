@@ -142,6 +142,26 @@ final class KalamSyncCoordinator {
     );
   }
 
+  /// Borrow this session for one-shot reads of inactive consumers. A tap
+  /// or pause can cancel this work through the same [cancelPull] barrier.
+  Future<KalamCatchUpResult> syncOnce({
+    required Iterable<KalamEventConsumer> consumers,
+    int rowLimit = 100,
+    Duration timeout = const Duration(seconds: 30),
+    KalamCatchUpMode mode = KalamCatchUpMode.automatic,
+    int concurrency = 8,
+  }) async {
+    _ensureOpen();
+    if (_paused) throw StateError('Session paused.');
+    return _batch.syncOnce(
+      consumers: consumers,
+      rowLimit: rowLimit,
+      timeout: timeout,
+      mode: mode,
+      concurrency: concurrency,
+    );
+  }
+
   /// Stop waiting for network input while draining any started projection.
   Future<void> cancelPull() => _batch.cancel();
 

@@ -4,9 +4,9 @@ use std::{
     time::Duration,
 };
 
+use oauth2_reqwest::ReqwestClient as OidcHttpClient;
 use openidconnect::{
     core::{CoreAuthenticationFlow, CoreClient, CoreProviderMetadata},
-    reqwest::Client as OidcHttpClient,
     AuthType, ClientId, CsrfToken, EndpointMaybeSet, EndpointNotSet, EndpointSet, EndpointState,
     IssuerUrl, Nonce, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, Scope,
 };

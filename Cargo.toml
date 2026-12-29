@@ -93,16 +93,13 @@ tokio = { version = "1.55.1", features = ["rt-multi-thread", "macros", "sync", "
 tokio-netem = "0.1.1"
 tokio-stream = { version = "0.1.19", features = ["net"] }
 
-# HTTP client (with HTTP/2 support). Stay on 0.12: openidconnect 4 and oauth2 5
-# expose reqwest 0.12 in their public client. object_store 0.14 and testcontainers
-# 0.27 already require reqwest 0.13, so the lock contains both. Moving this pin
-# to 0.13 does not drop the 0.12 copy.
-# rustls-tls-native-roots-no-provider uses the process rustls CryptoProvider (aws-lc-rs)
-# instead of compiling ring as the default provider.
+# HTTP client (with HTTP/2 support).
+# rustls-no-provider uses rustls-platform-verifier with the process rustls
+# CryptoProvider (aws-lc-rs) instead of bundling a separate provider feature.
 # Note: native-tls requires OpenSSL which is difficult to cross-compile for aarch64
-reqwest = { version = "0.12.28", default-features = false, features = ["json", "rustls-tls-native-roots-no-provider", "http2", "multipart", "stream"] }
+reqwest = { version = "0.13.6", default-features = false, features = ["json", "form", "rustls-no-provider", "http2", "multipart", "stream"] }
 hyper = { version = "1.13.1", default-features = false, features = ["client", "http1"] }
-hyper-util = { version = "0.1.22", default-features = false, features = ["client", "client-legacy", "http1", "tokio"] }
+hyper-util = { version = "0.1.23", default-features = false, features = ["client", "client-legacy", "http1", "tokio"] }
 url = "2.5.9"
 
 # WebSocket
@@ -174,8 +171,9 @@ ulid = "3.0.0"
 
 # JWT authentication
 jsonwebtoken = { version = "12.0.0", default-features = false, features = ["aws_lc_rs"] }
-# rustls-tls would enable reqwest/rustls-tls (webpki-roots). TLS comes from workspace reqwest.
-openidconnect = { version = "4.1.0", default-features = false, features = ["reqwest"] }
+# Built-in reqwest feature stays off (it pulls reqwest 0.12); HTTP uses oauth2-reqwest + workspace reqwest 0.13.
+openidconnect = { version = "4.1.1", default-features = false }
+oauth2-reqwest = "0.1.0"
 
 # Configuration. Cargo ignores `+spec-…` build metadata in version requirements.
 toml = "1.2.3"

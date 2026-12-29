@@ -26,6 +26,65 @@ final class KalamSyncStore {
   final KalamSyncTables _tables;
   final KalamClock _clock;
 
+  /// Bind the durable queue to an independently verified server partition.
+  /// Call under exclusive ownership, before starting the action runner.
+  /// The marker survives logout alongside the actions. It never authorizes
+  /// a connection. A changed generation quarantines old receipts and work.
+  Future<bool> bindVerifiedPartition({
+    required String accountKey,
+    required String generation,
+    String? previousGeneration,
+  }) {
+    if (generation.trim().isEmpty) throw ArgumentError('Empty generation');
+    const tableId = '@kalam/partition';
+    const key = 'generation';
+    return database.transaction(() async {
+      final rows = _tables.kalamCachedRows;
+      final saved =
+          await (database.selectOnly(rows)
+                ..addColumns([rows.valuesJson])
+                ..where(
+                  rows.accountKey.equals(accountKey) &
+                      rows.tableId.equals(tableId) &
+                      rows.rowKey.equals(key),
+                ))
+              .map((row) => row.read(rows.valuesJson)!)
+              .getSingleOrNull();
+      final value = jsonEncode(generation);
+      final changed =
+          (saved != null && saved != value) ||
+          (previousGeneration != null && previousGeneration != generation);
+      if (changed) {
+        final retired = jsonEncode([
+          '@kalam/retired',
+          accountKey,
+          saved ?? previousGeneration,
+        ]);
+        await (database.update(_tables.kalamActions)
+              ..where((action) => action.accountKey.equals(accountKey)))
+            .write(KalamActionsCompanion(accountKey: Value(retired)));
+        await (database.delete(
+          _tables.kalamRowStates,
+        )..where((state) => state.accountKey.equals(accountKey))).go();
+        await (database.delete(
+          rows,
+        )..where((row) => row.accountKey.equals(accountKey))).go();
+        await (database.delete(
+          _tables.kalamCheckpoints,
+        )..where((row) => row.accountKey.equals(accountKey))).go();
+      }
+      if (changed || saved == null) {
+        await upsertCachedRow(
+          accountKey: accountKey,
+          tableId: tableId,
+          rowKey: key,
+          valuesJson: value,
+        );
+      }
+      return changed;
+    });
+  }
+
   // A temporary queued step is proof of never having been claimed. Attempts
   // alone are insufficient because manual retry resets the attempt budget.
   static const _mergeStep = '@kalam/pending-merge';

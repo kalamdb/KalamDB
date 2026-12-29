@@ -44,7 +44,7 @@ final class KalamBatchRunner implements KalamBatch {
   final _ids = <String>{};
   bool _closed = false;
   bool _cancelled = false;
-  void Function()? _interrupt;
+  final _interrupts = <void Function()>{};
 
   bool contains(String id) => _ids.contains(id);
   bool get busy => _active != null;
@@ -63,7 +63,32 @@ final class KalamBatchRunner implements KalamBatch {
     int rowLimit = 100,
     Duration timeout = const Duration(seconds: 30),
     KalamCatchUpMode mode = KalamCatchUpMode.replay,
-  }) async {
+  }) => _run(consumers, rowLimit, timeout, mode, 1, false);
+
+  @override
+  Future<KalamCatchUpResult> syncOnce({
+    required Iterable<KalamEventConsumer> consumers,
+    int rowLimit = 100,
+    Duration timeout = const Duration(seconds: 30),
+    KalamCatchUpMode mode = KalamCatchUpMode.automatic,
+    int concurrency = 8,
+  }) => _run(
+    consumers,
+    rowLimit,
+    timeout,
+    mode,
+    RangeError.checkValueInInterval(concurrency, 1, 16, 'concurrency'),
+    true,
+  );
+
+  Future<KalamCatchUpResult> _run(
+    Iterable<KalamEventConsumer> consumers,
+    int rowLimit,
+    Duration timeout,
+    KalamCatchUpMode mode,
+    int concurrency,
+    bool finishResults,
+  ) async {
     if (_closed || busy) throw StateError('Batch unavailable.');
     final pending = validateCatchUp(consumers, rowLimit, timeout);
     for (final consumer in pending) {
@@ -84,6 +109,8 @@ final class KalamBatchRunner implements KalamBatch {
         budget: Stopwatch()..start(),
         mode: mode,
         runner: this,
+        concurrency: concurrency,
+        finishResults: finishResults,
       );
     } finally {
       _ids.clear();
@@ -94,8 +121,14 @@ final class KalamBatchRunner implements KalamBatch {
 
   Future<void> cancel() {
     _cancelled = true;
-    _interrupt?.call();
+    _interruptAll();
     return _active?.future ?? Future.value();
+  }
+
+  void _interruptAll() {
+    for (final interrupt in _interrupts.toList()) {
+      interrupt();
+    }
   }
 
   Future<void> close() {
@@ -115,6 +148,8 @@ Future<KalamCatchUpResult> runKalamCatchUp({
   required Stopwatch budget,
   required KalamCatchUpMode mode,
   bool flushOutbox = false,
+  int concurrency = 1,
+  bool finishResults = false,
   KalamBatchRunner? runner,
 }) async {
   var appliedCount = 0;
@@ -124,8 +159,7 @@ Future<KalamCatchUpResult> runKalamCatchUp({
   final remainingConsumers = <String>[];
   final context = KalamConsumeContext(actions: actions);
 
-  for (var index = 0; index < pendingConsumers.length; index++) {
-    final consumer = pendingConsumers[index];
+  for (var index = 0; index < pendingConsumers.length; index += concurrency) {
     final elapsed = budget.elapsed;
     final remaining = timeout - elapsed;
     if (remaining <= Duration.zero || runner?._cancelled == true) {
@@ -136,33 +170,70 @@ Future<KalamCatchUpResult> runKalamCatchUp({
       );
       break;
     }
-    // Until every server supports an explicit replay-end barrier, an
-    // otherwise healthy idle replay may last until its deadline. Reserve
-    // a fair share for each remaining consumer without opening a socket
-    // or buffering a stream per consumer.
-    final slots = pendingConsumers.length - index;
+    // Limit both open routes and outstanding page buffers. A legacy replay
+    // without an end marker cannot consume the budget for later waves.
+    final slots =
+        (pendingConsumers.length - index + concurrency - 1) ~/ concurrency;
     final deadline =
         elapsed +
         Duration(microseconds: max(1, remaining.inMicroseconds ~/ slots));
-    final result = await _catchUpConsumer(
-      accountKey: actions.accountKey,
-      store: actions.store,
-      transport: transport,
-      consumer: consumer,
-      context: context,
-      rowLimit: rowLimit,
-      budget: budget,
-      timeout: deadline,
-      runner: runner,
-      mode: mode,
+    final wave = pendingConsumers.sublist(
+      index,
+      min(index + concurrency, pendingConsumers.length),
     );
-    appliedByConsumer[consumer.id] = result.applied;
-    appliedCount += result.applied;
-    if (result.hasMore) {
-      hasMore = true;
-      remainingConsumers.add(consumer.id);
+    // Start all network reads immediately. Project in declaration order so
+    // a fast child page cannot commit before the parent snapshot clears it.
+    Future<void>? previous;
+    final results = await Future.wait(
+      wave.map((consumer) async {
+        final beforeApply = previous;
+        final complete = Completer<void>();
+        previous = complete.future;
+        try {
+          final result = await _catchUpConsumer(
+            accountKey: actions.accountKey,
+            store: actions.store,
+            transport: transport,
+            consumer: consumer,
+            context: context,
+            rowLimit: rowLimit,
+            budget: budget,
+            timeout: deadline,
+            runner: runner,
+            mode: mode,
+            finishResults: finishResults,
+            beforeApply: beforeApply,
+          );
+          if (finishResults && result.hasMore && runner != null) {
+            // A missing final barrier cannot release later projections.
+            runner._cancelled = true;
+            runner._interruptAll();
+          }
+          return result;
+        } catch (_) {
+          // Wake idle peers now, but wait for every started commit and stream
+          // cancellation before the owner can dispose the shared transport.
+          if (runner != null) {
+            runner._cancelled = true;
+            runner._interruptAll();
+          }
+          rethrow;
+        } finally {
+          complete.complete();
+        }
+      }),
+    );
+    for (var i = 0; i < results.length; i++) {
+      final result = results[i];
+      final id = wave[i].id;
+      appliedByConsumer[id] = result.applied;
+      appliedCount += result.applied;
+      if (result.hasMore) {
+        hasMore = true;
+        remainingConsumers.add(id);
+      }
+      if (result.timedOut) timedOut = true;
     }
-    if (result.timedOut) timedOut = true;
   }
 
   if (flushOutbox && !timedOut) {
@@ -197,6 +268,8 @@ Future<({int applied, bool hasMore, bool timedOut})> _catchUpConsumer({
   required Duration timeout,
   required KalamCatchUpMode mode,
   required KalamBatchRunner? runner,
+  required bool finishResults,
+  required Future<void>? beforeApply,
 }) async {
   final checkpoint = await store.readCheckpoint(
     accountKey: accountKey,
@@ -243,6 +316,7 @@ Future<({int applied, bool hasMore, bool timedOut})> _catchUpConsumer({
         checkpoint: checkpoint,
         batchSize: batchSize,
         snapshot: snapshot,
+        bounded: true,
       ).listen(
         (batch) async {
           if (stopped) return;
@@ -250,8 +324,19 @@ Future<({int applied, bool hasMore, bool timedOut})> _catchUpConsumer({
           final work = Completer<void>();
           inFlight = work;
           try {
+            if (beforeApply != null) await beforeApply;
+            if (stopped ||
+                runner?._cancelled == true ||
+                budget.elapsed >= timeout) {
+              hasMore = true;
+              timedOut = budget.elapsed >= timeout;
+              await stop();
+              return;
+            }
             final result = batch.result;
-            if (result != null &&
+            final pagedResult = finishResults && result != null;
+            if (!pagedResult &&
+                result != null &&
                 result.stage.received + result.page.rows.length > rowLimit) {
               hasMore = true;
               await stop();
@@ -268,14 +353,15 @@ Future<({int applied, bool hasMore, bool timedOut})> _catchUpConsumer({
               shouldAcknowledge: (count) =>
                   !stopped &&
                   budget.elapsed < timeout &&
-                  applied + count < rowLimit &&
+                  (pagedResult || applied + count < rowLimit) &&
                   !isComplete(batch),
             );
             if (isComplete(batch)) {
               await stop();
               return;
             }
-            if ((result?.stage.received ?? applied) >= rowLimit) {
+            if (!pagedResult &&
+                (result?.stage.received ?? applied) >= rowLimit) {
               hasMore = true;
               await stop();
               return;
@@ -305,19 +391,21 @@ Future<({int applied, bool hasMore, bool timedOut})> _catchUpConsumer({
 
   // Wake an idle listen immediately on pause. The finally block still
   // waits for cancellation and any already-running projector.
-  runner?._interrupt = () {
+  void interrupt() {
     if (done.isCompleted) return;
     stopped = true;
     hasMore = true;
     if (inFlight == null) done.complete();
-  };
+  }
+
+  runner?._interrupts.add(interrupt);
   try {
     await done.future.timeout(remaining);
   } on TimeoutException {
     timedOut = true;
     hasMore = true;
   } finally {
-    runner?._interrupt = null;
+    runner?._interrupts.remove(interrupt);
     try {
       await cancel();
     } finally {

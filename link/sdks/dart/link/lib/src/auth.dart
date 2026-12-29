@@ -1,3 +1,20 @@
+/// Valid only for the current handshake. A missing generation means the
+/// server cannot prove binding continuity without application admission.
+typedef KalamSocketIdentity = ({
+  String principal,
+  String role,
+  String? generation,
+});
+typedef KalamSocketVerifier = Future<bool> Function(
+  KalamSocketIdentity identity,
+);
+
+/// Return true to retry with the next provider credential when allowed.
+typedef KalamSocketRejection = Future<bool> Function(
+  int status,
+  bool retryAllowed,
+);
+
 /// Authentication methods for connecting to KalamDB.
 ///
 /// ```dart

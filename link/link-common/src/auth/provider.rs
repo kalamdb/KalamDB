@@ -128,6 +128,32 @@ impl AuthProvider {
 pub trait DynamicAuthProvider: Send + Sync + 'static {
     /// Return the current (or freshly refreshed) credentials.
     fn get_auth(&self) -> Pin<Box<dyn Future<Output = Result<AuthProvider>> + Send + '_>>;
+
+    /// Request an optional, server-issued partition generation on upgrade.
+    fn request_binding(&self) -> bool {
+        false
+    }
+
+    /// A verified client may request one fresh credential after a 401.
+    /// A 403 is always terminal. The hook also runs on automatic reconnect.
+    fn socket_rejected(
+        &self,
+        _status: u16,
+        _retry_allowed: bool,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        Box::pin(std::future::ready(false))
+    }
+
+    /// Runs on every socket before readiness or automatic restore. The user
+    /// and role are from AuthSuccess. Never substitute the local subject.
+    fn verify_socket(
+        &self,
+        _user: String,
+        _role: String,
+        _generation: Option<String>,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        Box::pin(std::future::ready(true))
+    }
 }
 
 /// A boxed, reference-counted [`DynamicAuthProvider`].
