@@ -1,3 +1,7 @@
+## 0.9.3
+
+- Align the package with the 0.9.3 server and SDK cohort. This release includes the 0.9.4 through 0.9.9 generator work. Require kalam_sync 0.9.3 or later in the 0.9 series.
+
 ## 0.9.9
 
 - Generate startup and scoped feed bindings and Drift projections with typed converters from the same schema.

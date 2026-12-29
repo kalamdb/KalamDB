@@ -4,7 +4,7 @@
 
 See [editable table policies](../generator/README.md#editable-table-policies) for typed joins, device-only fields, offline row actions, recent subscriptions, older pages and explicit change replay.
 
-Version 0.9.9 pairs with [kalam_sync_generator](../generator/README.md#drift-repositories-in-099) to generate local, replica and synced repositories. A single Drift database stores the projection and the SDK outbox. Use the generated repository group once per admitted session, or register individual consumers when the app decides which feeds are authorized.
+Version 0.9.3 pairs with [kalam_sync_generator](../generator/README.md#drift-repositories-in-093) to generate local, replica and synced repositories. A single Drift database stores the projection and the SDK outbox. Use the generated repository group once per admitted session, or register individual consumers when the app decides which feeds are authorized.
 
 For mixed row shapes, see [projected tables and selective subscriptions](../generator/README.md#projected-tables-and-selective-subscriptions). Use `session.sync.keepSynced` for personal feeds. Keep the handle returned by `session.subscribe` for view-scoped feeds and cancel it on exit. Validate authorization before attaching each scope and fence stale callbacks during an account or view change.
 
@@ -498,7 +498,7 @@ Run `dart run build_runner build` with a part directive in the source library. U
 
 ## Indexed local tables and action phases
 
-Use the matching 0.9.9 generator's `kalam_drift` command for schema-backed Drift tables with indexed local fields and editable load hooks. See the [generator guide](../generator/README.md#generate-indexed-drift-tables). For a device-only draft without an indexed query, use `@KalamLocalTable`.
+Use the matching 0.9.3 generator's `kalam_drift` command for schema-backed Drift tables with indexed local fields and editable load hooks. See the [generator guide](../generator/README.md#generate-indexed-drift-tables). For a device-only draft without an indexed query, use `@KalamLocalTable`.
 
 `KalamActionMode.localOnly` runs the handler in a Drift transaction. `localThenRemote` saves its local step with a durable receipt. `remoteOnly` executes immediately. The default `queued` mode retains the outbox behavior. Use the same Drift connection for all local effects.
 

@@ -852,7 +852,7 @@ dependencies = [
 
 [[package]]
 name = "kalam-client"
-version = "0.9.1"
+version = "0.9.3"
 dependencies = [
  "link-common",
 ]
@@ -876,7 +876,7 @@ dependencies = [
 
 [[package]]
 name = "kalamdb-commons"
-version = "0.9.3-beta.1"
+version = "0.9.3"
 dependencies = [
  "hex",
  "once_cell",
@@ -888,7 +888,7 @@ dependencies = [
 
 [[package]]
 name = "kalamdb-serialization"
-version = "0.9.3-beta.1"
+version = "0.9.3"
 dependencies = [
  "base64",
  "flexbuffers",
@@ -908,7 +908,7 @@ checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "link-common"
-version = "0.9.3-beta.1"
+version = "0.9.3"
 dependencies = [
  "base64",
  "bytes",

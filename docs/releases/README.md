@@ -6,11 +6,11 @@ When cutting a release, paste the version file into the Release workflow's `rele
 
 ## Unreleased
 
-[0.9.3-beta.1](0.9.3-beta.1.md) is the draft for the current pre-release. It records the 29 December 2026 SQL OLTP totals against v0.9.2.
+[0.9.3](0.9.3.md) is the draft for the current release. It records every user-facing change since v0.9.2 and the 29 December 2026 SQL OLTP totals against that release.
 
 ## Versions
 
-- [0.9.3-beta.1](0.9.3-beta.1.md) — draft pre-release; 29 December 2026 SQL comparison totals versus 0.9.2
+- [0.9.3](0.9.3.md) — draft release; changes since 0.9.2 and 29 December 2026 SQL comparison totals
 - [0.9.0](0.9.0.md) — one table provider, single-group atomic commits, OpenRaft 0.10.1
 - [0.8.0](0.8.0.md) — PostgreSQL grammar and wire clients, one binary frame, index seeks
 - [0.7.1](0.7.1.md) — Raft-derived row versions and one persisted owner per shared table

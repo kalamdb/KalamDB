@@ -1558,7 +1558,7 @@ dependencies = [
 
 [[package]]
 name = "kalamdb-commons"
-version = "0.9.3-beta.1"
+version = "0.9.3"
 dependencies = [
  "hex",
  "once_cell",
@@ -1570,7 +1570,7 @@ dependencies = [
 
 [[package]]
 name = "kalamdb-serialization"
-version = "0.9.3-beta.1"
+version = "0.9.3"
 dependencies = [
  "base64 0.23.1",
  "flexbuffers",
