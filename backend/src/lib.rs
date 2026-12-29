@@ -1,4 +1,5 @@
 //! KalamDB Server Library
+#![recursion_limit = "256"]
 //!
 //! This library exposes server modules for integration testing.
 

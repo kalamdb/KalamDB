@@ -1,5 +1,6 @@
 //! Shared OIDC broker session issuance for device flow and code/token exchange.
 
+#![expect(clippy::result_large_err)] // actix HttpResponse as Err
 use std::sync::Arc;
 
 use actix_web::{cookie::Cookie, HttpResponse};
