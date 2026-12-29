@@ -16,6 +16,7 @@ kalamdb-commons = { workspace = true, default-features = false, features = ["ser
 kalamdb-serialization = { workspace = true, default-features = false }
 tokio = { workspace = true, optional = true }
 reqwest = { workspace = true, default-features = false, features = ["json", "rustls-no-provider"], optional = true }
+tokio-rustls = { workspace = true, optional = true }
 tokio-tungstenite = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -44,7 +45,7 @@ client-core = [
 	"dep:log",
 	"dep:miniz_oxide",
 ]
-tokio-runtime = ["client-core", "tokio", "reqwest", "tokio-tungstenite", "bytes", "dep:rustls", "dep:rustls-native-certs"]
+tokio-runtime = ["client-core", "tokio", "reqwest", "tokio-tungstenite", "dep:tokio-rustls", "bytes", "dep:rustls", "dep:rustls-native-certs"]
 auth-flows = []
 setup = []
 healthcheck = []

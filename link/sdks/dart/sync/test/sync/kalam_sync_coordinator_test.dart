@@ -636,6 +636,44 @@ void main() {
     timeout: const Timeout(Duration(seconds: 5)),
   );
 
+  test(
+    'resume batches current account cursors and registers each route once',
+    () async {
+      await coordinator.pause();
+      // Include a missing cursor and cross the SQLite chunk boundary.
+      for (var i = 0; i < 258; i++) {
+        await coordinator.subscribe(
+          KalamEventConsumer(
+            id: 'route-$i',
+            sql: 'SELECT * FROM app.events',
+            apply: (_) {},
+          ),
+        );
+      }
+      expect(transport.calls, isEmpty);
+      for (final i in [0, 255, 256]) {
+        await store.seedCheckpointIfAbsent(
+          accountKey: 'server/user-a',
+          subscriptionId: 'route-$i',
+          seq: VersionId(i + 1),
+        );
+      }
+      await store.seedCheckpointIfAbsent(
+        accountKey: 'server/user-b',
+        subscriptionId: 'route-257',
+        seq: const VersionId(99),
+      );
+      await coordinator.resume();
+      final from = {for (final call in transport.calls) call.id: call.from};
+      expect(from.length, 258);
+      expect(transport.calls.length, 258);
+      expect(from['route-0'], const VersionId(1));
+      expect(from['route-255'], const VersionId(256));
+      expect(from['route-256'], const VersionId(257));
+      expect(from['route-257'], isNull);
+    },
+  );
+
   test('connection and lifecycle changes are exposed as sync state', () async {
     transport.connections.add(KalamTransportConnection.connected);
     await coordinator.states.firstWhere(

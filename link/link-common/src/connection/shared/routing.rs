@@ -104,20 +104,29 @@ pub(super) async fn send_subscribe(
     serialization: SerializationType,
     replay_pages_supported: bool,
 ) -> Result<()> {
+    let message = subscribe_message(id, sql, options, replay_pages_supported);
+    send_client_message(ws, &message, serialization).await
+}
+
+pub(super) fn subscribe_message(
+    id: &str,
+    sql: &str,
+    options: Option<SubscriptionOptions>,
+    replay_pages_supported: bool,
+) -> ClientMessage {
     let options = options.map(|mut options| {
         if !replay_pages_supported {
             options.replay_pages = None;
         }
         options
     });
-    let message = ClientMessage::Subscribe {
+    ClientMessage::Subscribe {
         subscription: SubscriptionRequest {
             id: id.to_string(),
             sql: sql.to_string(),
             options,
         },
-    };
-    send_client_message(ws, &message, serialization).await
+    }
 }
 
 pub(super) async fn send_unsubscribe(

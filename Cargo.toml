@@ -103,6 +103,7 @@ hyper-util = { version = "0.1.23", default-features = false, features = ["client
 url = "2.5.9"
 
 # WebSocket
+tokio-rustls = { version = "0.26", default-features = false }
 tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-native-roots"] }
 
 # Security floor pins for vulnerable transitive TLS/QUIC crates.

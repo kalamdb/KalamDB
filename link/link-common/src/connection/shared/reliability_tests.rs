@@ -8,7 +8,16 @@
 //! wire `progress` frame. These fixtures therefore coordinate durability with
 //! oneshots / delays, then assert the `from` cursor on the next subscribe.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    future::Future,
+    pin::Pin,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -18,12 +27,18 @@ use tokio::{
     sync::{oneshot, Notify},
     time::{sleep, timeout},
 };
-use tokio_tungstenite::{accept_async, tungstenite::Message};
+use tokio_tungstenite::{
+    accept_async, accept_hdr_async,
+    tungstenite::{
+        handshake::server::{Request, Response},
+        Message,
+    },
+};
 
 use crate::{
     models::{ChangeEvent, ConnectionOptions, SubscriptionConfig},
     timeouts::KalamLinkTimeouts,
-    KalamLinkClient, VersionId,
+    AuthProvider, DynamicAuthProvider, KalamLinkClient, VersionId,
 };
 
 const DEADLINE: Duration = Duration::from_secs(5);
@@ -109,6 +124,109 @@ async fn next_event(subscription: &mut crate::subscription::SubscriptionManager)
         .expect("event deadline")
         .expect("stream open")
         .expect("event ok")
+}
+
+#[derive(Default)]
+struct ReturningLogin {
+    calls: AtomicUsize,
+    release: Notify,
+    checks: AtomicUsize,
+}
+
+impl DynamicAuthProvider for ReturningLogin {
+    fn get_auth(&self) -> Pin<Box<dyn Future<Output = crate::Result<AuthProvider>> + Send + '_>> {
+        Box::pin(async move {
+            if self.calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                self.release.notified().await;
+            }
+            Ok(AuthProvider::jwt_token("fixture".into()))
+        })
+    }
+
+    fn request_binding(&self) -> bool {
+        true
+    }
+
+    fn verify_socket(
+        &self,
+        user: String,
+        role: String,
+        generation: Option<String>,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        self.checks.fetch_add(1, Ordering::Relaxed);
+        Box::pin(std::future::ready(
+            user == "fixture" && role == "user" && generation.as_deref() == Some("generation-a"),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn verified_reopen_overlaps_dial_but_never_reuses_authorization() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = build_client(format!("http://{}", listener.local_addr().unwrap())).await;
+    let login = Arc::new(ReturningLogin::default());
+    client.set_websocket_auth_provider(login.clone());
+    let auth = Arc::clone(&login);
+    let server = tokio::spawn(async move {
+        for round in 0..2 {
+            let (tcp, _) = listener.accept().await.unwrap();
+            if round == 0 {
+                // TCP must open while the credential is still unavailable.
+                assert!(tcp.try_read(&mut [0u8; 1]).is_err());
+                auth.release.notify_one();
+            }
+            let mut socket = accept_hdr_async(tcp, |request: &Request, mut response: Response| {
+                assert_eq!(request.headers()["authorization"], "Bearer fixture");
+                response
+                    .headers_mut()
+                    .insert("x-kalam-partition-generation", "generation-a".parse().unwrap());
+                Ok(response)
+            })
+            .await
+            .unwrap();
+            socket.send(Message::Text(auth_message().to_string().into())).await.unwrap();
+            if round == 0 {
+                let (mut probe, _) = listener.accept().await.unwrap();
+                let mut data = [0; 2048];
+                assert!(probe.read(&mut data).await.unwrap() > 0);
+                let body = r#"{"features":["replay_pages"]}"#;
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                probe.write_all(reply.as_bytes()).await.unwrap();
+            }
+            let text = socket.next().await.unwrap().unwrap().into_text().unwrap();
+            let request: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(request["subscription"]["options"]["replay_pages"], true);
+            assert_eq!(auth.checks.load(Ordering::Relaxed), round + 1);
+            socket
+                .send(Message::Text(subscription_ack("events", true, false).to_string().into()))
+                .await
+                .unwrap();
+            while let Some(Ok(message)) = socket.next().await {
+                if message.is_close() {
+                    break;
+                }
+            }
+        }
+    });
+    for _ in 0..2 {
+        let mut config =
+            SubscriptionConfig::new("events", "SELECT * FROM events").with_explicit_ack();
+        let options = config.options.as_mut().unwrap();
+        options.from = Some(VersionId::from(7));
+        options.replay_pages = Some(true);
+        let mut sub = timeout(DEADLINE, client.live_events_with_config(config))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(next_event(&mut sub).await, ChangeEvent::Ack { .. }));
+        sub.close().await.unwrap();
+        client.disconnect().await;
+    }
+    timeout(DEADLINE, server).await.unwrap().unwrap();
+    assert_eq!(login.calls.load(Ordering::Relaxed), 3);
 }
 
 #[tokio::test]

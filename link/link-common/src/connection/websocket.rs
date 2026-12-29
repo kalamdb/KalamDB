@@ -9,25 +9,25 @@ use std::{
     hash::{Hash, Hasher},
     io::{Error as IoError, ErrorKind},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 
 use futures_util::{SinkExt, StreamExt};
 use reqwest::Url;
+use rustls::pki_types::ServerName;
 use tokio::{
     net::{lookup_host, TcpSocket, TcpStream},
     time::Instant as TokioInstant,
 };
+use tokio_rustls::TlsConnector;
 use tokio_tungstenite::{
-    client_async_tls_with_config,
     tungstenite::{
         error::{Error as WsError, UrlError},
-        handshake::client::Response as WsResponse,
         http::header::{HeaderValue, AUTHORIZATION},
         protocol::Message,
     },
-    Connector,
+    MaybeTlsStream,
 };
 
 use super::{
@@ -41,8 +41,7 @@ use crate::{
 };
 
 /// The concrete WebSocket stream type used throughout the shared SDK transport layer.
-pub(crate) type WebSocketStream =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
+pub(crate) type WebSocketStream = tokio_tungstenite::WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 // ── URL Resolution ──────────────────────────────────────────────────────────
 
@@ -54,7 +53,7 @@ pub(crate) fn resolve_ws_url(
     base_url: &str,
     override_url: Option<&str>,
     disable_compression: bool,
-) -> Result<String> {
+) -> Result<Url> {
     let base = Url::parse(base_url.trim()).map_err(|e| {
         KalamLinkError::ConfigurationError(format!("Invalid base_url '{}': {}", base_url, e))
     })?;
@@ -62,7 +61,7 @@ pub(crate) fn resolve_ws_url(
     validate_ws_url(&base, false, "base_url")?;
 
     if let Some(url) = override_url {
-        let override_parsed = Url::parse(url.trim()).map_err(|e| {
+        let mut override_parsed = Url::parse(url.trim()).map_err(|e| {
             KalamLinkError::ConfigurationError(format!(
                 "Invalid WebSocket override URL '{}': {}",
                 url, e
@@ -77,14 +76,12 @@ pub(crate) fn resolve_ws_url(
             ));
         }
 
-        let mut result = override_parsed.to_string();
         if disable_compression {
-            result.push_str("?compress=false");
+            override_parsed.set_query(Some("compress=false"));
         }
-        return Ok(result);
+        return Ok(override_parsed);
     }
 
-    let mut ws_url = base.clone();
     let ws_scheme = match base.scheme() {
         "http" | "ws" => "ws",
         "https" | "wss" => "wss",
@@ -96,58 +93,63 @@ pub(crate) fn resolve_ws_url(
         },
     };
 
+    let mut ws_url = base;
     ws_url.set_scheme(ws_scheme).map_err(|_| {
         KalamLinkError::ConfigurationError("Failed to set WebSocket URL scheme".to_string())
     })?;
-    ws_url.set_fragment(None);
     ws_url.set_path("/v1/ws");
     if disable_compression {
         ws_url.set_query(Some("compress=false"));
-    } else {
-        ws_url.set_query(None);
     }
 
-    Ok(ws_url.to_string())
+    Ok(ws_url)
 }
 
-async fn connect_happy_eyeballs(
-    request: tokio_tungstenite::tungstenite::http::Request<()>,
-) -> std::result::Result<(WebSocketStream, WsResponse), WsError> {
-    let host = request.uri().host().ok_or(WsError::Url(UrlError::NoHostName))?.to_owned();
-    let port = request
-        .uri()
-        .port_u16()
-        .or_else(|| match request.uri().scheme_str() {
-            Some("wss") => Some(443),
-            Some("ws") => Some(80),
-            _ => None,
-        })
+/// Prepare only the transport. The upgrade carrying credentials is sent
+/// after the auth provider completes. Never send subscriptions as TLS early data.
+pub(crate) async fn prepare_ws_stream(
+    url: &Url,
+    local_bind_addresses: &[String],
+    subscription_id: &str,
+) -> std::result::Result<MaybeTlsStream<TcpStream>, WsError> {
+    let host = url.host_str().ok_or(WsError::Url(UrlError::NoHostName))?;
+    let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+    let secure = url.scheme() == "wss";
+    let port = url
+        .port_or_known_default()
         .ok_or(WsError::Url(UrlError::UnsupportedUrlScheme))?;
-
-    let remote_addrs = resolve_remote_addrs(&host, port).await?;
-
-    log::debug!(
-        "[kalam-sdk] Happy Eyeballs connecting to {}:{} ({} addresses)",
-        host,
-        port,
-        remote_addrs.len()
-    );
-
-    let started = TokioInstant::now();
-    let stream = connect_tcp_happy_eyeballs(&remote_addrs).await.map_err(WsError::Io)?;
-    if let Ok(peer) = stream.peer_addr() {
-        log::debug!(
-            "[kalam-sdk] Happy Eyeballs TCP connected to {} in {:?}",
-            peer,
-            started.elapsed()
-        );
+    let remote_addrs = resolve_remote_addrs(host, port).await?;
+    let stream = if local_bind_addresses.is_empty() {
+        let started = TokioInstant::now();
+        let stream = connect_tcp_happy_eyeballs(&remote_addrs).await.map_err(WsError::Io)?;
+        log::debug!("[kalam-sdk] Happy Eyeballs TCP connected in {:?}", started.elapsed());
+        stream
+    } else {
+        connect_bound(&remote_addrs, local_bind_addresses, subscription_id).await?
+    };
+    if !secure {
+        return Ok(MaybeTlsStream::Plain(stream));
     }
-
-    client_async_tls_with_config(request, stream, None, Some(rustls_connector())).await
+    let name = ServerName::try_from(host)
+        .map_err(|_| WsError::Url(UrlError::NoHostName))?
+        .to_owned();
+    ws_connector()
+        .connect(name, stream)
+        .await
+        .map(MaybeTlsStream::Rustls)
+        .map_err(WsError::Io)
 }
 
-fn rustls_connector() -> Connector {
-    Connector::Rustls(Arc::new(crate::client::shared_rustls_client_config()))
+fn ws_connector() -> &'static TlsConnector {
+    // Keep tickets across disconnects without retaining a socket. The HTTP
+    // pool may negotiate h2, but WebSocket upgrades require HTTP/1.1.
+    static CONNECTOR: OnceLock<TlsConnector> = OnceLock::new();
+    CONNECTOR.get_or_init(|| {
+        let mut config = crate::client::shared_rustls_client_config();
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        config.resumption = rustls::client::Resumption::in_memory_sessions(256);
+        TlsConnector::from(Arc::new(config))
+    })
 }
 
 fn validate_ws_url(url: &Url, require_ws_scheme: bool, context: &str) -> Result<()> {
@@ -186,34 +188,12 @@ fn validate_ws_url(url: &Url, require_ws_scheme: bool, context: &str) -> Result<
 
 // ── Connection with optional local bind ─────────────────────────────────────
 
-/// Connect to a WebSocket endpoint, optionally binding to specific local addresses.
-///
-/// When `local_bind_addresses` is empty, uses Happy Eyeballs so a broken IPv6
-/// route does not stall the first IPv4 attempt for a full TCP timeout.
-/// Otherwise iterates through the configured addresses (starting at a deterministic
-/// offset derived from `subscription_id`) to spread connections across interfaces.
-pub(crate) async fn connect_with_optional_local_bind(
-    request: tokio_tungstenite::tungstenite::http::Request<()>,
+/// Start at a deterministic offset to spread connections across interfaces.
+async fn connect_bound(
+    remote_addrs: &[SocketAddr],
     local_bind_addresses: &[String],
     subscription_id: &str,
-) -> std::result::Result<(WebSocketStream, WsResponse), WsError> {
-    if local_bind_addresses.is_empty() {
-        return connect_happy_eyeballs(request).await;
-    }
-
-    let host = request.uri().host().ok_or(WsError::Url(UrlError::NoHostName))?;
-    let port = request
-        .uri()
-        .port_u16()
-        .or_else(|| match request.uri().scheme_str() {
-            Some("wss") => Some(443),
-            Some("ws") => Some(80),
-            _ => None,
-        })
-        .ok_or(WsError::Url(UrlError::UnsupportedUrlScheme))?;
-
-    let remote_addrs = resolve_remote_addrs(host, port).await?;
-
+) -> std::result::Result<TcpStream, WsError> {
     let bind_ips = parse_local_bind_addresses(local_bind_addresses)?;
     if bind_ips.is_empty() {
         return Err(WsError::Io(IoError::new(
@@ -252,13 +232,7 @@ pub(crate) async fn connect_with_optional_local_bind(
             match socket.connect(remote_addr).await {
                 Ok(stream) => {
                     let _ = stream.set_nodelay(true);
-                    return client_async_tls_with_config(
-                        request,
-                        stream,
-                        None,
-                        Some(rustls_connector()),
-                    )
-                    .await;
+                    return Ok(stream);
                 },
                 Err(connect_err) => {
                     last_error = Some(connect_err);
@@ -651,22 +625,28 @@ pub(crate) async fn send_client_message(
     msg: &ClientMessage,
     serialization: crate::models::SerializationType,
 ) -> Result<()> {
+    ws_stream
+        .send(encode_frame(msg, serialization)?)
+        .await
+        .map_err(|e| KalamLinkError::WebSocketError(format!("Failed to send message: {e}")))
+}
+
+pub(crate) fn encode_frame(
+    msg: &ClientMessage,
+    serialization: crate::models::SerializationType,
+) -> Result<Message> {
     match serialization {
-        crate::models::SerializationType::Json => {
-            let payload = serde_json::to_string(msg).map_err(|e| {
-                KalamLinkError::WebSocketError(format!("Failed to serialize message: {}", e))
-            })?;
-            ws_stream.send(Message::Text(payload.into())).await.map_err(|e| {
-                KalamLinkError::WebSocketError(format!("Failed to send message: {}", e))
-            })
-        },
+        crate::models::SerializationType::Json => serde_json::to_string(msg)
+            .map(|payload| Message::Text(payload.into()))
+            .map_err(|e| {
+                KalamLinkError::WebSocketError(format!("Failed to serialize message: {e}"))
+            }),
         crate::models::SerializationType::Domain => {
-            let payload = kalamdb_serialization::encode_client_message(msg).map_err(|e| {
-                KalamLinkError::WebSocketError(format!("Failed to serialize domain frame: {e}"))
-            })?;
-            ws_stream.send(Message::Binary(payload.into())).await.map_err(|e| {
-                KalamLinkError::WebSocketError(format!("Failed to send binary message: {}", e))
-            })
+            kalamdb_serialization::encode_client_message(msg)
+                .map(|payload| Message::Binary(payload.into()))
+                .map_err(|e| {
+                    KalamLinkError::WebSocketError(format!("Failed to serialize domain frame: {e}"))
+                })
         },
     }
 }
@@ -683,15 +663,17 @@ mod tests {
     #[test]
     fn test_ws_url_conversion() {
         assert_eq!(
-            resolve_ws_url("http://localhost:3000", None, false).unwrap(),
+            resolve_ws_url("http://localhost:3000", None, false).unwrap().as_str(),
             "ws://localhost:3000/v1/ws"
         );
         assert_eq!(
-            resolve_ws_url("https://api.example.com", None, false).unwrap(),
+            resolve_ws_url("https://api.example.com", None, false).unwrap().as_str(),
             "wss://api.example.com/v1/ws"
         );
         assert_eq!(
-            resolve_ws_url("http://localhost:3000", Some("ws://override/ws"), false).unwrap(),
+            resolve_ws_url("http://localhost:3000", Some("ws://override/ws"), false)
+                .unwrap()
+                .as_str(),
             "ws://override/ws"
         );
     }
@@ -699,7 +681,7 @@ mod tests {
     #[test]
     fn test_ws_url_trailing_slash_stripped() {
         assert_eq!(
-            resolve_ws_url("http://localhost:3000/", None, false).unwrap(),
+            resolve_ws_url("http://localhost:3000/", None, false).unwrap().as_str(),
             "ws://localhost:3000/v1/ws"
         );
     }
