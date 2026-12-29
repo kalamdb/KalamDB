@@ -139,8 +139,10 @@ impl SqlExecutor {
             .await?;
 
         if matches!(dml_kind, DmlKind::Update | DmlKind::Delete) {
-            if let Some(result) = self
-                .try_execute_update_or_delete_returning(sql, metadata, &params, dml_ctx, dml_kind)
+            if let Some(result) =
+                Box::pin(self.try_execute_update_or_delete_returning(
+                    sql, metadata, &params, dml_ctx, dml_kind,
+                ))
                 .await?
             {
                 return Ok(result);
@@ -149,7 +151,8 @@ impl SqlExecutor {
 
         if matches!(dml_kind, DmlKind::Update) {
             if let Some(result) =
-                self.try_execute_literal_equality_update(metadata, &params, dml_ctx).await?
+                Box::pin(self.try_execute_literal_equality_update(metadata, &params, dml_ctx))
+                    .await?
             {
                 return Ok(result);
             }
@@ -162,12 +165,16 @@ impl SqlExecutor {
             ) {
                 Ok(Some(result)) => Ok(result),
                 Ok(None) => {
-                    self.execute_dml_via_datafusion(sql, metadata, params, dml_ctx, dml_kind).await
+                    Box::pin(
+                        self.execute_dml_via_datafusion(sql, metadata, params, dml_ctx, dml_kind),
+                    )
+                    .await
                 },
                 Err(error) => Err(error),
             }
         } else {
-            self.execute_dml_via_datafusion(sql, metadata, params, dml_ctx, dml_kind).await
+            Box::pin(self.execute_dml_via_datafusion(sql, metadata, params, dml_ctx, dml_kind))
+                .await
         }
     }
 

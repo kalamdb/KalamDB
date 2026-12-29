@@ -68,7 +68,7 @@ impl SqlExecutor {
         // ON CONFLICT must be handled before the active-transaction bail-out below.
         if let Statement::Insert(insert) = parsed_statement {
             if kalamdb_sql::insert_has_on_conflict(insert) {
-                if let Some(on_conflict_rows) =
+                if let Some(on_conflict_rows) = Box::pin(
                     crate::sql::executor::transaction_batch_insert::try_build_literal_on_conflict_update_rows(
                         parsed_statement,
                         Arc::clone(&self.app_context),
@@ -76,13 +76,17 @@ impl SqlExecutor {
                         exec_ctx,
                         table_id,
                         params,
-                    )
-                    .await?
+                    ),
+                )
+                .await?
                 {
-                    return self
-                        .execute_literal_on_conflict_update(table_id, exec_ctx, on_conflict_rows)
-                        .await
-                        .map(Some);
+                    return Box::pin(self.execute_literal_on_conflict_update(
+                        table_id,
+                        exec_ctx,
+                        on_conflict_rows,
+                    ))
+                    .await
+                    .map(Some);
                 }
             }
         }
@@ -170,18 +174,21 @@ impl SqlExecutor {
                 .unwrap_or_default()
         };
         if !foreign_keys.is_empty() {
-            let session = self.create_session_with_transaction_context(exec_ctx)?;
-            let state = session.state();
-            let registry = self.app_context.schema_registry();
-            kalamdb_tables::utils::datafusion_dml::reject_missing_foreign_keys(
-                registry.as_ref(),
-                &state,
-                table_id,
-                &foreign_keys,
-                &insert_rows.rows,
-            )
-            .await
-            .map_err(Self::datafusion_to_execution_error)?;
+            Box::pin(async {
+                let session = self.create_session_with_transaction_context(exec_ctx)?;
+                let state = session.state();
+                let registry = self.app_context.schema_registry();
+                kalamdb_tables::utils::datafusion_dml::reject_missing_foreign_keys(
+                    registry.as_ref(),
+                    &state,
+                    table_id,
+                    &foreign_keys,
+                    &insert_rows.rows,
+                )
+                .await
+                .map_err(Self::datafusion_to_execution_error)
+            })
+            .await?;
         }
 
         if let Some(transaction_id) = active_tx {
@@ -211,10 +218,13 @@ impl SqlExecutor {
                 .transaction_coordinator()
                 .stage_batch(&transaction_id, mutations)?;
             if let (Some(returning), Some(returning_rows)) = (returning.as_ref(), returning_rows) {
-                return self
-                    .build_on_conflict_returning_result(table_id, returning, returning_rows)
-                    .await
-                    .map(Some);
+                return Box::pin(self.build_on_conflict_returning_result(
+                    table_id,
+                    returning,
+                    returning_rows,
+                ))
+                .await
+                .map(Some);
             }
             return Ok(Some(ExecutionResult::Inserted { rows_affected }));
         }
@@ -233,7 +243,7 @@ impl SqlExecutor {
                 return Ok(None);
             };
 
-            self.build_on_conflict_returning_result(table_id, returning, returning_rows)
+            Box::pin(self.build_on_conflict_returning_result(table_id, returning, returning_rows))
                 .await
                 .map(Some)
         } else {

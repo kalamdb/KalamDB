@@ -9,7 +9,11 @@ use std::{
 
 use async_trait::async_trait;
 use datafusion::{
-    arrow::{array::BooleanArray, datatypes::DataType, record_batch::RecordBatch},
+    arrow::{
+        array::BooleanArray,
+        datatypes::{DataType, SchemaRef},
+        record_batch::RecordBatch,
+    },
     catalog::Session,
     logical_expr::{create_udf, ColumnarValue, Expr, Volatility},
     scalar::ScalarValue,
@@ -18,9 +22,9 @@ use kalamdb_commons::{
     ids::{UserTableRowId, VersionId},
     models::{
         rows::{Row, RowMetadata},
-        UserId,
+        ReadContext, UserId,
     },
-    scalar_to_pk_string, KSerializable, Role, StorageKey, TableType,
+    scalar_to_pk_string, KSerializable, PolicyCommand, Role, StorageKey, TableType,
 };
 use kalamdb_datafusion_sources::{
     exec::{
@@ -33,7 +37,7 @@ use kalamdb_datafusion_sources::{
     },
 };
 use kalamdb_rls::BoundTablePolicies;
-use kalamdb_session::can_read_all_users;
+use kalamdb_session::{can_access_user_table, can_read_all_users};
 use kalamdb_store::{EntityStore, EntityStoreAsync};
 use kalamdb_transactions::extract_transaction_query_context;
 
@@ -1436,5 +1440,136 @@ where
             storage_ordinals: storage_ordinals.map(|ordinals| ordinals.to_vec()),
         })
         .await
+    }
+}
+
+impl<S> VersionedTable<S>
+where
+    S: TableScope,
+    S::Row: ScanRow + Send + Sync + 'static,
+    Self: BaseTableProvider<S::RowId, S::Row> + MutationGuard,
+{
+    /// Fast direct PK point lookup for non-transaction, RLS-bypassing reads.
+    ///
+    /// Preserves table access checks, cluster leader routing, RLS bypass
+    /// checks, PK type coercion, projection ordinals, tombstones, and hot-only
+    /// manifest short-circuiting while skipping DataFusion `SessionState`,
+    /// `Expr` construction, `provider.scan`, and `DeferredBatchExec`.
+    ///
+    /// Returns `Ok(None)` whenever the caller must fall back to the full
+    /// `provider.scan` path (e.g., anonymous/denied access, DBA cross-user
+    /// scan on a user table, active RLS policies, composite PK, or cold
+    /// segment fallback on a hot miss).
+    pub(crate) async fn try_direct_point_get(
+        &self,
+        user_id: &UserId,
+        role: Role,
+        read_context: ReadContext,
+        missing_partition_user: bool,
+        pk_value: &ScalarValue,
+        projection: Option<&[usize]>,
+    ) -> Result<Option<(SchemaRef, Vec<Row>)>, KalamDbError> {
+        if self.core.table_def().has_composite_key() {
+            return Ok(None);
+        }
+
+        match S::TABLE_TYPE {
+            TableType::User => {
+                if missing_partition_user
+                    || !can_access_user_table(role)
+                    || can_read_all_users(role)
+                {
+                    return Ok(None);
+                }
+            },
+            TableType::Shared => {
+                if matches!(role, Role::Anonymous) {
+                    return Ok(None);
+                }
+            },
+            _ => return Ok(None),
+        }
+
+        self.ensure_leader_read_for_context(user_id, read_context).await?;
+
+        let policies = self.authorization.bind_policies(
+            &self.core,
+            user_id,
+            role,
+            PolicyCommand::Select,
+            false,
+        )?;
+        if !policies.bypasses_rls() {
+            return Ok(None);
+        }
+
+        let schema = self.core.schema_ref();
+        let pk_name = self.primary_key_field_name();
+        let Some(pk_scalar) = base::coerce_pk_scalar(&schema, pk_name, pk_value) else {
+            return Ok(None);
+        };
+        let storage_ordinals =
+            base::storage_ordinals_for_point_get(&self.core, &schema, pk_name, projection);
+        let actor = matches!(S::TABLE_TYPE, TableType::User).then_some(user_id);
+
+        let latest_hot = {
+            let _hot_get = kalamdb_observability::stage_trace::stage_guard(
+                kalamdb_observability::stage_trace::SqlStage::HotGet,
+            );
+            kalamdb_observability::kdb_await_in_info_span!(
+                self.latest_hot_pk_entry_maybe_selected(
+                    actor,
+                    pk_scalar.as_ref(),
+                    storage_ordinals.as_deref(),
+                ),
+                "table.pk_hot_get"
+            )?
+        };
+
+        if let Some((key, row)) = latest_hot {
+            let _materialize = kalamdb_observability::stage_trace::stage_guard(
+                kalamdb_observability::stage_trace::SqlStage::Materialize,
+            );
+            let _materialize_span =
+                kalamdb_observability::kdb_info_span_entered!("table.materialize");
+            let resolved = if row.deleted_flag() {
+                Vec::new()
+            } else {
+                vec![(key, row)]
+            };
+            return base::materialize_scan_rows(&schema, resolved, projection, |_, _| {}).map(Some);
+        }
+
+        let skip_cold = kalamdb_observability::kdb_await_in_info_span!(
+            async {
+                match self
+                    .core
+                    .services
+                    .manifest_service
+                    .get_or_load_async(self.table_id(), actor)
+                    .await
+                {
+                    Ok(entry) => base::cached_manifest_is_hot_only(entry.as_deref()),
+                    Err(_) => false,
+                }
+            },
+            "table.manifest_hot_only"
+        );
+        if skip_cold {
+            let _materialize = kalamdb_observability::stage_trace::stage_guard(
+                kalamdb_observability::stage_trace::SqlStage::Materialize,
+            );
+            let _materialize_span =
+                kalamdb_observability::kdb_info_span_entered!("table.materialize");
+            return base::materialize_scan_rows(
+                &schema,
+                Vec::<(S::RowId, S::Row)>::new(),
+                projection,
+                |_, _| {},
+            )
+            .map(Some);
+        }
+
+        Ok(None)
     }
 }

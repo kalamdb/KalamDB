@@ -53,6 +53,11 @@ impl Drop for Lease {
 }
 
 impl LiveMemberships {
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub(super) fn watch(
         self: &Arc<Self>,
         column: &str,

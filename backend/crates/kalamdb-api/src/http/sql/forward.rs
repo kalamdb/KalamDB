@@ -358,14 +358,14 @@ pub async fn forward_sql_if_follower(
             namespace_id: namespace_id.clone(),
         };
 
-        return forward_sql_grpc(
+        return Box::pin(forward_sql_grpc(
             ForwardTarget::GroupLeader(target_group),
             http_req,
             &req,
             app_context.as_ref(),
             request_id,
             start_time,
-        )
+        ))
         .await;
     }
 

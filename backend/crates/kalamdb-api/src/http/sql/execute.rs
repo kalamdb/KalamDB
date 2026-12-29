@@ -364,7 +364,7 @@ pub async fn execute_sql_v1(
     };
     if file_upload_request {
         let schema_registry = app_context.schema_registry();
-        let upload = execute_file_upload_path(
+        let upload = Box::pin(execute_file_upload_path(
             is_multipart,
             files,
             &required_files,
@@ -377,7 +377,7 @@ pub async fn execute_sql_v1(
             params,
             &schema_registry,
             start_time,
-        );
+        ));
         return match await_unless_client_gone(cancel, upload).await {
             Ok(response) | Err(response) => response,
         };

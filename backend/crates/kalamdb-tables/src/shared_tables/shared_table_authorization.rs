@@ -3,7 +3,7 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, RwLock,
     },
 };
@@ -95,10 +95,13 @@ impl ScopeRegistry {
         Some(Arc::clone(&self.entries[index].1))
     }
 
-    fn register(&mut self, key: &RelationScopeKey) {
+    fn register(&mut self, key: &RelationScopeKey, fast_active: &Arc<AtomicU64>) {
         self.draining.retain(|(_, counter)| counter.load(Ordering::Acquire) != 0);
         if self.entries.iter().any(|(existing, _)| existing == key) {
             return;
+        }
+        if self.entries.is_empty() && fast_active.load(Ordering::SeqCst) != 0 {
+            self.draining.push((0, Arc::clone(fast_active)));
         }
         if self.active.load(Ordering::Acquire) != 0 {
             self.draining.push((self.entries.len(), std::mem::take(&mut self.active)));
@@ -128,6 +131,8 @@ pub(crate) struct TableAuthorization {
     in_flight_loads: Arc<DashMap<SharedKeysCacheKey, InFlightLoadCell>>,
     live: Arc<LiveMemberships>,
     table_global: Arc<EpochCounter>,
+    has_scopes: Arc<AtomicBool>,
+    fast_active: Arc<AtomicU64>,
     scopes: Arc<RwLock<ScopeRegistry>>,
 }
 
@@ -139,6 +144,8 @@ impl TableAuthorization {
             in_flight_loads: Arc::new(DashMap::new()),
             live: Arc::default(),
             table_global: Arc::new(EpochCounter::new()),
+            has_scopes: Arc::new(AtomicBool::new(false)),
+            fast_active: Arc::new(AtomicU64::new(0)),
             scopes: Arc::default(),
         }
     }
@@ -158,10 +165,12 @@ impl TableAuthorization {
         if let Some(table) = self.peek_scope(&key) {
             return Ok(table);
         }
-        self.scopes
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .register(&key);
+        {
+            let mut registry =
+                self.scopes.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.has_scopes.store(true, Ordering::SeqCst);
+            registry.register(&key, &self.fast_active);
+        }
         wait_until_idle(|| self.peek_scope(&key).is_none()).await?;
         // The registry only grows. New writers cannot enter a retired counter.
         self.peek_scope(&key).ok_or_else(|| {
@@ -173,11 +182,37 @@ impl TableAuthorization {
         self.scopes.read().unwrap_or_else(std::sync::PoisonError::into_inner).ready(key)
     }
 
+    /// Lock-free mutation guard when no RLS scopes have been registered on this table.
+    ///
+    /// Uses a SeqCst Dekker handshake with [`Self::ensure_scope`]: writers
+    /// increment `fast_active` before checking `has_scopes`, while scope
+    /// registration sets `has_scopes = true` before inspecting `fast_active`
+    /// and adding it to `ScopeRegistry::draining`.
+    #[inline]
+    fn try_begin_unscoped(&self) -> Option<AuthorizationMutationGuard> {
+        if self.has_scopes.load(Ordering::Acquire) {
+            return None;
+        }
+        self.fast_active.fetch_add(1, Ordering::SeqCst);
+        if self.has_scopes.load(Ordering::SeqCst) {
+            self.fast_active.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        self.table_global.begin();
+        Some(AuthorizationMutationGuard::from_started_one(
+            Arc::clone(&self.fast_active),
+            EpochTarget::TableGlobal(Arc::clone(&self.table_global)),
+        ))
+    }
+
     fn begin_scoped_images<'a, T: 'a>(
         &self,
         images: impl IntoIterator<Item = (&'a T, Option<&'a T>)>,
         value: impl Fn(&'a T, &str) -> Option<&'a ScalarValue>,
     ) -> AuthorizationMutationGuard {
+        if let Some(guard) = self.try_begin_unscoped() {
+            return guard;
+        }
         let registry = self.scopes.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         let scopes = &registry.entries;
         if scopes.is_empty() {
@@ -218,6 +253,12 @@ impl TableAuthorization {
         &self,
         rows: impl IntoIterator<Item = &'a Row>,
     ) -> AuthorizationMutationGuard {
+        if let Some(guard) = self.try_begin_unscoped() {
+            if !self.live.is_empty() {
+                self.live.invalidate(rows);
+            }
+            return guard;
+        }
         let rows: Vec<&'a Row> = rows.into_iter().collect();
         let guard = self
             .begin_scoped_images(rows.iter().copied().map(|row| (row, None)), |row, col| {
@@ -231,6 +272,12 @@ impl TableAuthorization {
         &self,
         pairs: impl IntoIterator<Item = (&'a Row, &'a Row)>,
     ) -> AuthorizationMutationGuard {
+        if let Some(guard) = self.try_begin_unscoped() {
+            if !self.live.is_empty() {
+                self.live.invalidate_updates(pairs);
+            }
+            return guard;
+        }
         let pairs: Vec<(&'a Row, &'a Row)> = pairs.into_iter().collect();
         let images = pairs
             .iter()
@@ -246,6 +293,12 @@ impl TableAuthorization {
         rows: &[Vec<ScalarValue>],
         ordinal: impl Fn(&str) -> Option<usize>,
     ) -> AuthorizationMutationGuard {
+        if let Some(guard) = self.try_begin_unscoped() {
+            if !self.live.is_empty() {
+                self.live.invalidate_by(rows, |row, column| row.get(ordinal(column)?));
+            }
+            return guard;
+        }
         let guard = self.begin_scoped_images(rows.iter().map(|row| (row, None)), |row, column| {
             row.get(ordinal(column)?)
         });
@@ -254,6 +307,9 @@ impl TableAuthorization {
     }
 
     pub(crate) fn begin_commit(&self) -> AuthorizationMutationGuard {
+        if let Some(guard) = self.try_begin_unscoped() {
+            return guard;
+        }
         let registry = self.scopes.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         AuthorizationMutationGuard::begin_one(
             Arc::clone(&registry.active),

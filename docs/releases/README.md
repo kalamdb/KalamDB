@@ -6,10 +6,11 @@ When cutting a release, paste the version file into the Release workflow's `rele
 
 ## Unreleased
 
-[0.9.0](0.9.0.md) is the draft for this branch. The Python schema-generation pull requests are not merged yet.
+[0.9.3-beta.1](0.9.3-beta.1.md) is the draft for the current pre-release. It records the 29 December 2026 SQL OLTP totals against v0.9.2.
 
 ## Versions
 
+- [0.9.3-beta.1](0.9.3-beta.1.md) — draft pre-release; 29 December 2026 SQL comparison totals versus 0.9.2
 - [0.9.0](0.9.0.md) — one table provider, single-group atomic commits, OpenRaft 0.10.1
 - [0.8.0](0.8.0.md) — PostgreSQL grammar and wire clients, one binary frame, index seeks
 - [0.7.1](0.7.1.md) — Raft-derived row versions and one persisted owner per shared table

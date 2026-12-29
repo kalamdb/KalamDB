@@ -708,9 +708,12 @@ pub(super) async fn execute_batch_path(
                         .collect();
                     let batch_start = Instant::now();
 
-                    match sql_executor
-                        .try_batch_insert_in_transaction(&batch_stmts, exec_ctx, transaction_id)
-                        .await
+                    match Box::pin(sql_executor.try_batch_insert_in_transaction(
+                        &batch_stmts,
+                        exec_ctx,
+                        transaction_id,
+                    ))
+                    .await
                     {
                         Ok(Some(results)) => {
                             let batch_rows: usize = results.iter().map(|r| r.affected_rows()).sum();
@@ -780,7 +783,7 @@ pub(super) async fn execute_batch_path(
                 prepared_statement_target_group(stmt, app_context.as_ref(), routing_user_id)
             {
                 if !app_context.executor().is_leader(target_group).await {
-                    match forward_batch_statement_to_group(
+                    match Box::pin(forward_batch_statement_to_group(
                         target_group,
                         stmt,
                         http_req,
@@ -789,7 +792,7 @@ pub(super) async fn execute_batch_path(
                         statement_exec_ctx.request_id(),
                         start_time,
                         meta_changed_in_batch,
-                    )
+                    ))
                     .await
                     {
                         Ok(forwarded_response) => {
@@ -950,14 +953,14 @@ pub(super) async fn execute_batch_path(
                     request_transaction_guard.rollback_if_active(&request_transaction_coordinator);
 
                 if let Some(kalamdb_err) = err.downcast_ref::<kalamdb_core::error::KalamDbError>() {
-                    if let Some(response) = handle_not_leader_error(
+                    if let Some(response) = Box::pin(handle_not_leader_error(
                         kalamdb_err,
                         http_req,
                         req_for_forward,
                         app_context,
                         statement_exec_ctx.request_id(),
                         start_time,
-                    )
+                    ))
                     .await
                     {
                         return response;

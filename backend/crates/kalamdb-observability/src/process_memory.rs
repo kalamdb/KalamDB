@@ -12,11 +12,9 @@ use std::ops::Range;
 
 const MIMALLOC_ENV_DEFAULTS: &[(&str, &str)] = &[
     ("MIMALLOC_ALLOW_THP", "0"),
-    ("MIMALLOC_PURGE_DELAY", "0"),
+    ("MIMALLOC_PURGE_DELAY", "10"),
     ("MIMALLOC_PURGE_DECOMMITS", "1"),
-    ("MIMALLOC_EAGER_COMMIT", "0"),
     ("MIMALLOC_ARENA_EAGER_COMMIT", "0"),
-    ("MIMALLOC_ABANDONED_PAGE_PURGE", "1"),
 ];
 
 #[cfg_attr(

@@ -32,9 +32,12 @@ use super::{
 };
 use crate::{
     error::KalamDbError,
-    utils::row_utils::{
-        extract_seq_bounds_from_filter, materialize_scan_rows, rows_to_arrow_batch,
-        rows_to_arrow_batches, ScanRow,
+    utils::{
+        core::TableProviderCore,
+        row_utils::{
+            extract_seq_bounds_from_filter, materialize_scan_rows, rows_to_arrow_batch,
+            rows_to_arrow_batches, ScanRow,
+        },
     },
 };
 
@@ -934,27 +937,73 @@ fn storage_key_literal(
     row.values.remove(pk_name)
 }
 
+pub(crate) fn coerce_pk_scalar<'a>(
+    schema: &SchemaRef,
+    pk_name: &str,
+    pk_literal: &'a ScalarValue,
+) -> Option<std::borrow::Cow<'a, ScalarValue>> {
+    if pk_literal.is_null() {
+        return None;
+    }
+    if let Ok(field) = schema.field_with_name(pk_name) {
+        if field.data_type() == &pk_literal.data_type() {
+            return Some(std::borrow::Cow::Borrowed(pk_literal));
+        }
+        if let Ok(coerced) = kalamdb_commons::conversions::parse_string_as_scalar(
+            &scalar_to_pk_string(pk_literal).ok()?,
+            field.data_type(),
+        ) {
+            return Some(std::borrow::Cow::Owned(coerced));
+        }
+    }
+
+    Some(std::borrow::Cow::Borrowed(pk_literal))
+}
+
 pub fn typed_pk_literal_from_filter(
     schema: &SchemaRef,
     filter: Option<&Expr>,
     pk_name: &str,
 ) -> Option<ScalarValue> {
     let pk_literal = filter.and_then(|expr| extract_pk_equality_literal(expr, pk_name))?;
-    let pk_scalar = if let Ok(field) = schema.field_with_name(pk_name) {
-        if field.data_type() == &pk_literal.data_type() {
-            return Some(pk_literal);
-        }
-        kalamdb_commons::conversions::parse_string_as_scalar(
-            &scalar_to_pk_string(&pk_literal).ok()?,
-            field.data_type(),
-        )
-        .ok()
-        .unwrap_or(pk_literal)
-    } else {
-        pk_literal
-    };
+    coerce_pk_scalar(schema, pk_name, &pk_literal).map(std::borrow::Cow::into_owned)
+}
 
-    Some(pk_scalar)
+pub(crate) fn storage_ordinals_for_point_get(
+    core: &TableProviderCore,
+    arrow_schema: &SchemaRef,
+    pk_name: &str,
+    projection: Option<&[usize]>,
+) -> Option<Vec<usize>> {
+    let storage = core.storage_schema();
+    if storage.fields.is_empty() {
+        return None;
+    }
+    let proj = projection?;
+    let mut ordinals = Vec::with_capacity(proj.len() + 1);
+    if let Some(pk_ordinal) = storage.fields.iter().position(|stored| stored.name == pk_name) {
+        ordinals.push(pk_ordinal);
+    }
+    for &idx in proj {
+        let Some(field) = arrow_schema.fields().get(idx) else {
+            continue;
+        };
+        if let Some(ordinal) = storage.fields.iter().position(|stored| stored.name == *field.name())
+        {
+            if !ordinals.contains(&ordinal) {
+                ordinals.push(ordinal);
+            }
+        }
+    }
+    let covers_all_live = storage
+        .fields
+        .iter()
+        .enumerate()
+        .all(|(index, field)| field.dropped || ordinals.contains(&index));
+    if covers_all_live {
+        return None;
+    }
+    Some(ordinals)
 }
 
 pub fn is_count_only_projection(projection: Option<&[usize]>, filter: Option<&Expr>) -> bool {
@@ -984,7 +1033,7 @@ fn visible_hot_entry<K, V: ScanRow>(entry: Option<(K, V)>) -> Option<(K, V)> {
 /// Missing or failed loads return `false` so we still scan cold (manual
 /// `STORAGE FLUSH` and degraded listings can have files without a cached empty
 /// manifest).
-fn cached_manifest_is_hot_only(entry: Option<&ManifestCacheEntry>) -> bool {
+pub(crate) fn cached_manifest_is_hot_only(entry: Option<&ManifestCacheEntry>) -> bool {
     entry.is_some_and(|cached| cached.manifest.segments.is_empty())
 }
 

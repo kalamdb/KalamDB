@@ -5,10 +5,10 @@
 
 use std::sync::Arc;
 
-use datafusion::{logical_expr::Expr, scalar::ScalarValue};
+use datafusion::{arrow::datatypes::SchemaRef, logical_expr::Expr, scalar::ScalarValue};
 use kalamdb_commons::{
     ids::{SharedTableRowId, UserTableRowId, VersionId},
-    models::{rows::Row, UserId},
+    models::{rows::Row, ReadContext, UserId},
     websocket::ChangeNotification,
     PolicyCommand, Role,
 };
@@ -723,5 +723,45 @@ impl KalamTableProvider {
             )
             .await?;
         Ok(!rows.is_empty())
+    }
+
+    /// Direct non-transaction single-PK point lookup that skips DataFusion
+    /// `SessionState`, `Expr` construction, `provider.scan`, and `DeferredBatchExec`.
+    ///
+    /// Returns `Ok(None)` whenever the caller should fall back to `provider.scan`.
+    pub async fn try_direct_point_get(
+        &self,
+        user_id: &UserId,
+        role: Role,
+        read_context: ReadContext,
+        missing_partition_user: bool,
+        pk_value: &ScalarValue,
+        projection: Option<&[usize]>,
+    ) -> Result<Option<(SchemaRef, Vec<Row>)>, KalamDbError> {
+        if let Some(provider) = self.as_user() {
+            return provider
+                .try_direct_point_get(
+                    user_id,
+                    role,
+                    read_context,
+                    missing_partition_user,
+                    pk_value,
+                    projection,
+                )
+                .await;
+        }
+        if let Some(provider) = self.as_shared() {
+            return provider
+                .try_direct_point_get(
+                    user_id,
+                    role,
+                    read_context,
+                    missing_partition_user,
+                    pk_value,
+                    projection,
+                )
+                .await;
+        }
+        Ok(None)
     }
 }

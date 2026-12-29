@@ -57,6 +57,15 @@ impl AuthorizationMutationGuard {
         }
     }
 
+    /// Wrap an already-incremented `(any_active, target)` pair so callers using
+    /// a lock-free fast path can verify state before entering the guard.
+    pub fn from_started_one(any_active: Arc<AtomicU64>, target: EpochTarget) -> Self {
+        Self {
+            any_active,
+            targets: Targets::One(Some(target)),
+        }
+    }
+
     pub fn begin_many(any_active: Arc<AtomicU64>, mut targets: Vec<EpochTarget>) -> Self {
         if targets.len() <= 1 {
             return Self::begin_one(any_active, targets.pop());

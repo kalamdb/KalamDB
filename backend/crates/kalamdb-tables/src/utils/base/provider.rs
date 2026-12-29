@@ -14,7 +14,7 @@ use datafusion::{
 };
 use kalamdb_commons::{
     ids::VersionId,
-    models::{rows::Row, UserId},
+    models::{rows::Row, ReadContext, UserId},
     schemas::TableType,
     NotLeaderError, StorageKey, TableId,
 };
@@ -447,6 +447,15 @@ pub(crate) trait BaseTableProvider<K: StorageKey, V>: Send + Sync {
     /// Enforce leader-only reads for client contexts in cluster mode.
     async fn ensure_leader_read(&self, state: &dyn Session) -> Result<(), KalamDbError> {
         let (user_id, _role, read_context) = extract_full_user_context(state)?;
+        self.ensure_leader_read_for_context(user_id, read_context).await
+    }
+
+    /// Enforce leader-only reads without constructing a DataFusion `Session`.
+    async fn ensure_leader_read_for_context(
+        &self,
+        user_id: &UserId,
+        read_context: ReadContext,
+    ) -> Result<(), KalamDbError> {
         if !read_context.requires_leader() {
             return Ok(());
         }

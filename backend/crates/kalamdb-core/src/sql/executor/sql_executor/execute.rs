@@ -245,23 +245,34 @@ impl SqlExecutor {
                         .await
                     },
 
-                    // Hot path: SELECT queries use DataFusion
-                    // Tables are already registered in base session, we just inject user_id
+                    // Hot path: SELECT queries use cached direct point-get inline,
+                    // boxing only the cold DataFusion planning/execution fallback.
                     SqlStatementKind::Select => {
-                        Box::pin(self.execute_via_datafusion(
-                            classified.as_str(),
-                            Some(metadata),
-                            params,
-                            exec_ctx,
-                        ))
-                        .await
+                        if let Some(result) = self
+                            .try_execute_cached_select_point_get(
+                                classified.as_str(),
+                                &params,
+                                exec_ctx,
+                            )
+                            .await?
+                        {
+                            Ok(result)
+                        } else {
+                            Box::pin(self.execute_via_datafusion(
+                                classified.as_str(),
+                                Some(metadata),
+                                params,
+                                exec_ctx,
+                            ))
+                            .await
+                        }
                     },
 
                     // DataFusion meta commands (EXPLAIN, SET, SHOW, etc.) - admin only
                     // No caching needed - these are diagnostic/config commands
                     // Authorization already checked in classifier
                     SqlStatementKind::DataFusionMetaCommand => {
-                        self.execute_meta_command(sql, exec_ctx).await
+                        Box::pin(self.execute_meta_command(sql, exec_ctx)).await
                     },
                     // SET/RESET search_path is a session clause (contract/USE
                     // canonicalization) with no DDL handler. GUI clients such as
@@ -274,13 +285,13 @@ impl SqlExecutor {
 
                     // Native DataFusion DML path (provider insert/update/delete hooks)
                     SqlStatementKind::Insert(_) => {
-                        Box::pin(self.execute_table_dml(
+                        self.execute_table_dml(
                             classified.as_str(),
                             metadata,
                             params,
                             exec_ctx,
                             DmlKind::Insert,
-                        ))
+                        )
                         .await
                     },
                     SqlStatementKind::Update(_) => {
@@ -321,11 +332,13 @@ impl SqlExecutor {
                     | SqlStatementKind::DropType(_)
                     | SqlStatementKind::CreateDomain(_)
                     | SqlStatementKind::AlterDomain(_)
-                    |                     SqlStatementKind::DropDomain(_) => {
-                        let result = self
-                            .handler_registry
-                            .handle(classified.clone(), params, exec_ctx)
-                            .await;
+                    | SqlStatementKind::DropDomain(_) => {
+                        let result = Box::pin(self.handler_registry.handle(
+                            classified.clone(),
+                            params,
+                            exec_ctx,
+                        ))
+                        .await;
                         // Clear plan cache after DDL to invalidate any cached plans
                         // that may reference the modified schema
                         if result.is_ok() {
@@ -340,10 +353,12 @@ impl SqlExecutor {
                     | SqlStatementKind::CreateUser(_)
                     | SqlStatementKind::AlterUser(_)
                     | SqlStatementKind::DropUser(_) => {
-                        let result = self
-                            .handler_registry
-                            .handle(classified.clone(), params, exec_ctx)
-                            .await;
+                        let result = Box::pin(self.handler_registry.handle(
+                            classified.clone(),
+                            params,
+                            exec_ctx,
+                        ))
+                        .await;
                         if result.is_ok() {
                             self.sql_cache_registry.plan_cache().bump_permission_epoch();
                         }
@@ -351,7 +366,11 @@ impl SqlExecutor {
                     },
 
                     // All other statements: Delegate to handler registry (no cache invalidation needed)
-                    _ => self.handler_registry.handle(classified.clone(), params, exec_ctx).await}
+                    _ => {
+                        Box::pin(self.handler_registry.handle(classified.clone(), params, exec_ctx))
+                            .await
+                    },
+                }
             };
             if let Err(ref error) = result {
                 if !matches!(
@@ -363,12 +382,12 @@ impl SqlExecutor {
                         | SqlStatementKind::ReleaseSavepoint(_)
                         | SqlStatementKind::RollbackToSavepoint(_)
                 ) {
-                    self.abort_active_transaction_on_statement_failure(
+                    Box::pin(self.abort_active_transaction_on_statement_failure(
                         classified,
                         metadata,
                         error,
                         exec_ctx,
-                    )
+                    ))
                     .await;
                 }
             }

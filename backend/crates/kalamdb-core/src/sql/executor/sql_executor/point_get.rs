@@ -160,42 +160,71 @@ impl SqlExecutor {
         Some(rows)
     }
 
-    /// Fast path for a single `pk = $n` or `$n = pk` equality filter.
-    /// Avoids cloning the `Expr` tree and running two `TreeNode::transform_up`
-    /// traversals on every point read.
-    fn try_bind_simple_pk_eq_filter(
+    /// Fast path for a single `pk = $n`, `$n = pk`, `pk = <lit>`, or `<lit> = pk`
+    /// equality filter. Returns the bound non-null [`ScalarValue`] directly without
+    /// allocating a `BinaryExpr` or traversing the expression tree.
+    fn try_bind_simple_pk_eq_value(
         filter: &DataFusionExpr,
         primary_key: &str,
         params: &[ScalarValue],
-    ) -> Option<DataFusionExpr> {
+    ) -> Option<ScalarValue> {
         let DataFusionExpr::BinaryExpr(binary) = filter else {
             return None;
         };
         if binary.op != Operator::Eq {
             return None;
         }
-        let placeholder = match (binary.left.as_ref(), binary.right.as_ref()) {
+        let value = match (binary.left.as_ref(), binary.right.as_ref()) {
             (DataFusionExpr::Column(col), DataFusionExpr::Placeholder(p))
+            | (DataFusionExpr::Placeholder(p), DataFusionExpr::Column(col))
                 if col.name == primary_key =>
             {
-                p
+                bind_placeholder_value(p, params).ok().flatten()?
             },
-            (DataFusionExpr::Placeholder(p), DataFusionExpr::Column(col))
+            (DataFusionExpr::Column(col), DataFusionExpr::Literal(val, _))
+            | (DataFusionExpr::Literal(val, _), DataFusionExpr::Column(col))
                 if col.name == primary_key =>
             {
-                p
+                val.clone()
             },
             _ => return None,
         };
-        let value = bind_placeholder_value(placeholder, params).ok().flatten()?;
         if value.is_null() {
             return None;
         }
-        Some(DataFusionExpr::BinaryExpr(BinaryExpr::new(
+        Some(value)
+    }
+
+    fn pk_eq_filter_expr(primary_key: &str, value: ScalarValue) -> DataFusionExpr {
+        DataFusionExpr::BinaryExpr(BinaryExpr::new(
             Box::new(DataFusionExpr::Column(Column::new_unqualified(primary_key))),
             Operator::Eq,
             Box::new(DataFusionExpr::Literal(value, None)),
-        )))
+        ))
+    }
+
+    /// Inline-safe wrapper for cached SELECT point-gets so `SqlExecutor::execute`
+    /// avoids allocating a 24 KiB boxed `execute_via_datafusion` future on hits.
+    pub(super) async fn try_execute_cached_select_point_get(
+        &self,
+        sql: &str,
+        params: &[ScalarValue],
+        exec_ctx: &ExecutionContext,
+    ) -> Result<Option<ExecutionResult>, KalamDbError> {
+        if exec_ctx.allows_stream_autocommit() {
+            return Ok(None);
+        }
+        if !params.is_empty() {
+            crate::sql::executor::parameter_binding::validate_params(params)?;
+        }
+        let cache_key = self.logical_plan_cache_key(exec_ctx, sql);
+        let Some(template_plan) = self.sql_cache_registry.plan_cache().get(&cache_key) else {
+            return Ok(None);
+        };
+        kalamdb_observability::kdb_await_in_info_span!(
+            self.try_execute_cached_point_get(template_plan.as_ref(), params, exec_ctx),
+            "sql.point_get"
+        )
     }
 
     /// Execute a cached, optimized single-PK table scan without rebuilding a
@@ -259,47 +288,130 @@ impl SqlExecutor {
         }
 
         let _point_get = stage_guard(SqlStage::PointGet);
-        let mut filters = Vec::with_capacity(scan.filters.len());
-        {
+        let simple_pk_value = {
             let _bind = stage_guard(SqlStage::Bind);
             let _span = kalamdb_observability::kdb_info_span_entered!("sql.point_get.bind");
             if let [single] = scan.filters.as_slice() {
-                if let Some(bound_pk) =
-                    Self::try_bind_simple_pk_eq_filter(single, primary_key, params)
-                {
-                    filters.push(bound_pk);
+                Self::try_bind_simple_pk_eq_value(single, primary_key, params)
+            } else {
+                None
+            }
+        };
+
+        // Direct non-transaction single-PK fast path: bypasses SessionState,
+        // DataFusion Expr construction, provider.scan, and DeferredBatchExec.
+        if let Some(pk_value) = simple_pk_value.as_ref() {
+            if scan.fetch != Some(0) && self.active_request_transaction_id(exec_ctx)?.is_none() {
+                if let Some(kalam_provider) = cached_table.get_kalam_provider() {
+                    let _scalar = stage_guard(SqlStage::Scalar);
+                    if let Some((schema, rows)) = kalamdb_observability::kdb_await_in_info_span!(
+                        kalam_provider.try_direct_point_get(
+                            exec_ctx.user_id(),
+                            exec_ctx.user_role(),
+                            exec_ctx.read_context(),
+                            exec_ctx.missing_partition_user(),
+                            pk_value,
+                            scan.projection.as_deref(),
+                        ),
+                        "sql.point_get.direct"
+                    )? {
+                        return Ok(self.finalize_point_get_scalar_rows(
+                            rows,
+                            schema,
+                            requested_schema,
+                            projection_exprs,
+                        ));
+                    }
                 }
             }
-            if filters.is_empty() {
-                for filter in &scan.filters {
-                    let bound = match bind_placeholders_in_expr(filter.clone(), params) {
-                        Ok(expr) => expr,
-                        Err(_) => return Ok(None),
-                    };
-                    filters.push(Self::unqualify_scan_filter(bound)?);
-                }
-                if !filters.iter().any(|filter| {
-                    kalamdb_tables::utils::base::extract_pk_equality_literal(filter, primary_key)
-                        .is_some()
-                }) {
-                    return Ok(None);
-                }
+        }
+
+        let mut filters = Vec::with_capacity(scan.filters.len());
+        if let Some(pk_value) = simple_pk_value {
+            filters.push(Self::pk_eq_filter_expr(primary_key, pk_value));
+        } else {
+            let _bind = stage_guard(SqlStage::Bind);
+            let _span = kalamdb_observability::kdb_info_span_entered!("sql.point_get.bind");
+            for filter in &scan.filters {
+                let bound = match bind_placeholders_in_expr(filter.clone(), params) {
+                    Ok(expr) => expr,
+                    Err(_) => return Ok(None),
+                };
+                filters.push(Self::unqualify_scan_filter(bound)?);
+            }
+            if !filters.iter().any(|filter| {
+                kalamdb_tables::utils::base::extract_pk_equality_literal(filter, primary_key)
+                    .is_some()
+            }) {
+                return Ok(None);
             }
         }
 
         let Some(provider) = cached_table.get_provider() else {
             return Ok(None);
         };
+        let limit = Some(scan.fetch.unwrap_or(1).min(1));
+        Box::pin(self.execute_point_get_via_provider_scan(
+            provider,
+            scan.projection.as_deref(),
+            filters,
+            limit,
+            requested_schema,
+            projection_exprs,
+            exec_ctx,
+        ))
+        .await
+    }
+
+    fn finalize_point_get_scalar_rows(
+        &self,
+        rows: Vec<Row>,
+        schema: datafusion::arrow::datatypes::SchemaRef,
+        requested_schema: Option<datafusion::arrow::datatypes::SchemaRef>,
+        projection_exprs: Option<&[DataFusionExpr]>,
+    ) -> Option<ExecutionResult> {
+        let (rows, schema) = if let Some(target_schema) = requested_schema {
+            let _span = kalamdb_observability::kdb_info_span_entered!("sql.point_get.project");
+            let projected = Self::project_point_get_scalar_rows(
+                rows,
+                &schema,
+                Arc::clone(&target_schema),
+                projection_exprs,
+            )?;
+            (projected, target_schema)
+        } else {
+            (rows, schema)
+        };
+        let row_count = rows.len();
+        #[cfg(test)]
+        self.point_get_fast_path_hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(ExecutionResult::ScalarRows {
+            rows,
+            row_count,
+            schema,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_point_get_via_provider_scan(
+        &self,
+        provider: Arc<dyn datafusion::datasource::TableProvider>,
+        projection: Option<&[usize]>,
+        filters: Vec<DataFusionExpr>,
+        limit: Option<usize>,
+        requested_schema: Option<datafusion::arrow::datatypes::SchemaRef>,
+        projection_exprs: Option<&[DataFusionExpr]>,
+        exec_ctx: &ExecutionContext,
+    ) -> Result<Option<ExecutionResult>, KalamDbError> {
         let state = {
             let _session = stage_guard(SqlStage::Session);
             let _span = kalamdb_observability::kdb_info_span_entered!("sql.point_get.session");
             self.point_read_session_state(exec_ctx)?
         };
-        let limit = Some(scan.fetch.unwrap_or(1).min(1));
         let physical_plan = {
             let _scan_plan = stage_guard(SqlStage::ScanPlan);
             kalamdb_observability::kdb_await_in_info_span!(
-                provider.scan(state.as_ref(), scan.projection.as_deref(), &filters, limit),
+                provider.scan(state.as_ref(), projection, &filters, limit),
                 "sql.point_get.scan"
             )
             .map_err(Self::datafusion_to_execution_error)?
@@ -316,29 +428,12 @@ impl SqlExecutor {
             )
             .map_err(Self::datafusion_to_execution_error)?
             {
-                let (rows, schema) = if let Some(target_schema) = requested_schema {
-                    let _span =
-                        kalamdb_observability::kdb_info_span_entered!("sql.point_get.project");
-                    let Some(projected) = Self::project_point_get_scalar_rows(
-                        rows,
-                        &schema,
-                        Arc::clone(&target_schema),
-                        projection_exprs,
-                    ) else {
-                        return Ok(None);
-                    };
-                    (projected, target_schema)
-                } else {
-                    (rows, schema)
-                };
-                let row_count = rows.len();
-                #[cfg(test)]
-                self.point_get_fast_path_hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return Ok(Some(ExecutionResult::ScalarRows {
+                return Ok(self.finalize_point_get_scalar_rows(
                     rows,
-                    row_count,
                     schema,
-                }));
+                    requested_schema,
+                    projection_exprs,
+                ));
             }
         }
         let _arrow = stage_guard(SqlStage::Arrow);
