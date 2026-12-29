@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "label": "dart sdk tests (0)",
-  "message": "failed",
-  "color": "red"
+  "label": "dart sdk tests (242)",
+  "message": "242/242 passed",
+  "color": "brightgreen"
 }
