@@ -47,10 +47,10 @@ class QueryResult {
 
   QueryResult({
     required this.columns,
-    required List<String> namedRowsJson,
+    required this._namedRowsJson,
     required this.rowCount,
     this.message,
-  }) : _namedRowsJson = namedRowsJson;
+  });
 
   /// Rows as maps keyed by column name, with values wrapped as [KalamCellValue].
   ///
@@ -329,12 +329,11 @@ final class InitialDataBatch extends ChangeEvent {
 
   InitialDataBatch({
     required this.subscriptionId,
-    required List<String> rowsJson,
+    required this._rowsJson,
     required this.batchNum,
     required this.hasMore,
     required this.status,
-  })  : _rowsJson = rowsJson,
-        super._();
+  }) : super._();
 
   /// Rows with every cell wrapped as [KalamCellValue] for type-safe access.
   ///
@@ -357,9 +356,8 @@ final class InsertEvent extends ChangeEvent {
 
   InsertEvent({
     required this.subscriptionId,
-    required List<String> rowsJson,
-  })  : _rowsJson = rowsJson,
-        super._();
+    required this._rowsJson,
+  }) : super._();
 
   /// Rows with every cell wrapped as [KalamCellValue] for type-safe access.
   late final List<Map<String, KalamCellValue>> rows =
@@ -377,11 +375,9 @@ final class UpdateEvent extends ChangeEvent {
 
   UpdateEvent({
     required this.subscriptionId,
-    required List<String> rowsJson,
-    required List<String> oldRowsJson,
-  })  : _rowsJson = rowsJson,
-        _oldRowsJson = oldRowsJson,
-        super._();
+    required this._rowsJson,
+    required this._oldRowsJson,
+  }) : super._();
 
   /// Rows with every cell wrapped as [KalamCellValue] for type-safe access.
   late final List<Map<String, KalamCellValue>> rows =
@@ -406,9 +402,8 @@ final class DeleteEvent extends ChangeEvent {
 
   DeleteEvent({
     required this.subscriptionId,
-    required List<String> oldRowsJson,
-  })  : _oldRowsJson = oldRowsJson,
-        super._();
+    required this._oldRowsJson,
+  }) : super._();
 
   /// Deleted rows with typed cell values.
   late final List<Map<String, KalamCellValue>> oldRows =

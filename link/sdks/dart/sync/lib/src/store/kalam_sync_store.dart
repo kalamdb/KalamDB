@@ -968,7 +968,10 @@ final class KalamSyncStore {
                   row.subscriptionId.equals(subscriptionId),
             ))
             .getSingleOrNull();
-    if (stored == null) return null;
+    return stored == null ? null : _checkpoint(stored);
+  }
+
+  static KalamCheckpoint _checkpoint(StoredCheckpoint stored) {
     final result = stored.seq.startsWith('{')
         ? jsonDecode(stored.seq) as Map<String, dynamic>
         : null;
@@ -1353,4 +1356,23 @@ bool _sameJsonValue(Object? left, Object? right) {
     return false;
   }
   return left == right;
+}
+
+/// Internal bulk read for one set of detached consumers. Do not retain
+/// these rows across pauses: a background writer may have advanced them.
+extension ResumeCheckpoints on KalamSyncStore {
+  Future<Map<String, KalamCheckpoint>> readResumeCheckpoints(
+    String accountKey,
+    Iterable<String> ids,
+  ) async {
+    final query = database.select(_tables.kalamCheckpoints)
+      ..where(
+        (row) =>
+            row.accountKey.equals(accountKey) & row.subscriptionId.isIn(ids),
+      );
+    return {
+      for (final row in await query.get())
+        row.subscriptionId: KalamSyncStore._checkpoint(row),
+    };
+  }
 }

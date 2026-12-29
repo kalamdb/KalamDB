@@ -1,16 +1,22 @@
 use std::{
     borrow::Cow,
     collections::HashMap,
+    future::Future,
     sync::{Arc, RwLock},
+    time::Duration,
 };
 
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use tokio::{
     sync::{mpsc, oneshot, watch},
-    time::Instant as TokioInstant,
+    task::JoinSet,
+    time::{error::Elapsed, Instant as TokioInstant},
 };
-use tokio_tungstenite::tungstenite::{client::IntoClientRequest, protocol::Message};
+use tokio_tungstenite::{
+    client_async,
+    tungstenite::{client::IntoClientRequest, protocol::Message, Error as WsError},
+};
 
 use super::{
     registry::{
@@ -18,25 +24,28 @@ use super::{
         merge_resume_from, next_startup_deadline, now_ms, register_subscription_entry,
         remove_subscription_entry, reset_startup_deadline, should_send_subscription_options,
         snapshot_subscriptions, take_acknowledged_next_batch, ConnCmd, ResumeCache, SubEntry,
+        VerifiedBinding,
     },
-    routing::{deliver_snapshot_reset, route_event, send_subscribe, send_unsubscribe},
+    routing::{
+        deliver_snapshot_reset, route_event, send_subscribe, send_unsubscribe, subscribe_message,
+    },
     sync_entry::SyncEntry,
 };
 use crate::{
     auth::{exchange_login_credentials, AuthProvider, ResolvedAuth},
     client::network::{Network, NetworkState},
     connection::{
-        apply_ws_auth_headers, authenticate_ws, connect_with_optional_local_bind,
-        decode_ws_payload, jitter_keepalive_interval, parse_message, parse_message_domain,
-        resolve_ws_url, send_client_message, send_next_batch_request_with_format, WebSocketStream,
-        FAR_FUTURE,
+        apply_ws_auth_headers, authenticate_ws, decode_ws_payload, jitter_keepalive_interval,
+        parse_message, parse_message_domain, prepare_ws_stream, resolve_ws_url,
+        send_client_message, send_next_batch_request_with_format, websocket::encode_frame,
+        WebSocketStream, FAR_FUTURE,
     },
     error::{KalamLinkError, Result},
     event_handlers::{ConnectionError, DisconnectReason, EventHandlers},
     models::{
-        ChangeEvent, CompressionType, ConnectionOptions, SerializationType, SubscriptionAckMode,
+        ChangeEvent, ClientMessage, CompressionType, ConnectionOptions, SerializationType,
+        ServerMessage, SubscriptionAckMode, SubscriptionInfo, SubscriptionOptions,
     },
-    models::{ClientMessage, ServerMessage, SubscriptionInfo, SubscriptionOptions},
     realtime::{resume_from, RetryBackoff},
     subscription::SubscriptionDelivery,
     timeouts::KalamLinkTimeouts,
@@ -164,6 +173,33 @@ fn mark_disconnected(
     }
 }
 
+async fn with_timeout<T>(
+    limit: Duration,
+    task: impl Future<Output = T>,
+) -> std::result::Result<T, Elapsed> {
+    if KalamLinkTimeouts::is_no_timeout(limit) {
+        return Ok(task.await);
+    }
+    tokio::time::timeout(limit, task).await
+}
+
+async fn resolve_credentials(
+    http_client: &reqwest::Client,
+    base_url: &str,
+    resolved: &ResolvedAuth,
+) -> Result<(AuthProvider, Option<String>)> {
+    match resolved.resolve().await? {
+        AuthProvider::BasicAuth(user, password) => {
+            let login = exchange_login_credentials(http_client, base_url, &user, &password).await?;
+            Ok((AuthProvider::jwt_token(login.access_token), Some(user)))
+        },
+        auth => Ok((auth, None)),
+    }
+}
+
+type AuthenticatedSocket =
+    (WebSocketStream, SerializationType, SerializationType, Option<VerifiedBinding>);
+
 async fn establish_ws(
     base_url: &str,
     http_client: &reqwest::Client,
@@ -171,7 +207,7 @@ async fn establish_ws(
     timeouts: &KalamLinkTimeouts,
     connection_options: &ConnectionOptions,
     event_handlers: &EventHandlers,
-) -> Result<(WebSocketStream, SerializationType, SerializationType)> {
+) -> Result<AuthenticatedSocket> {
     log::debug!("[kalam-sdk] Establishing WebSocket connection to {}", base_url);
     let resolved = resolved_auth.read().unwrap().clone();
     for attempt in 0..=1 {
@@ -190,11 +226,7 @@ async fn establish_ws(
             if provider.request_binding() {
                 let allowed = status == 401 && attempt == 0;
                 let notify = provider.socket_rejected(status, allowed);
-                let retry = if KalamLinkTimeouts::is_no_timeout(timeouts.auth_timeout) {
-                    notify.await
-                } else {
-                    tokio::time::timeout(timeouts.auth_timeout, notify).await.unwrap_or(false)
-                };
+                let retry = with_timeout(timeouts.auth_timeout, notify).await.unwrap_or(false);
                 if allowed && retry {
                     continue;
                 }
@@ -216,134 +248,104 @@ async fn dial_ws(
     connection_options: &ConnectionOptions,
     event_handlers: &EventHandlers,
     rejection: &mut Option<u16>,
-) -> Result<(WebSocketStream, SerializationType, SerializationType)> {
-    let auth = async {
-        match resolved.resolve().await? {
-            AuthProvider::BasicAuth(user, password) => {
-                let response =
-                    exchange_login_credentials(http_client, base_url, &user, &password).await?;
-                Ok::<_, KalamLinkError>((
-                    AuthProvider::jwt_token(response.access_token),
-                    Some(user),
-                ))
-            },
-            auth => Ok((auth, None)),
-        }
+) -> Result<AuthenticatedSocket> {
+    let credentials = async {
+        let auth = resolve_credentials(http_client, base_url, resolved);
+        with_timeout(timeouts.auth_timeout, auth).await.map_err(|_| {
+            KalamLinkError::TimeoutError("WebSocket credential resolution timed out".into())
+        })?
     };
-    let (auth, auth_user) = if KalamLinkTimeouts::is_no_timeout(timeouts.auth_timeout) {
-        auth.await?
+    let mut request_url = resolve_ws_url(base_url, None, connection_options.disable_compression)?;
+    let limit = timeouts.connection_timeout;
+    let prepare = async {
+        let started = TokioInstant::now();
+        let connect = prepare_ws_stream(
+            &request_url,
+            &connection_options.ws_local_bind_addresses,
+            "shared-conn",
+        );
+        let result = with_timeout(limit, connect).await;
+        (result, limit.saturating_sub(started.elapsed()))
+    };
+    // Overlap DNS, TCP and TLS with the local credential read. Drop the
+    // in-flight dial on auth failure. Never race the provider with itself.
+    let ((auth, auth_user), (stream, remaining)) = if matches!(resolved, ResolvedAuth::Dynamic(_)) {
+        tokio::try_join!(credentials, async { Ok(prepare.await) })?
     } else {
-        tokio::time::timeout(timeouts.auth_timeout, auth).await.map_err(|_| {
-            KalamLinkError::TimeoutError("WebSocket credential resolution timed out".to_string())
-        })??
+        (credentials.await?, prepare.await)
     };
     let auth_user = auth_user.as_deref();
-
     let uses_header_auth = matches!(&auth, AuthProvider::JwtToken(_));
-
-    let mut request_url = resolve_ws_url(base_url, None, connection_options.disable_compression)?;
-
     if uses_header_auth {
         let protocol = connection_options.protocol;
         if protocol.serialization != SerializationType::Json {
-            let separator = if request_url.contains('?') { "&" } else { "?" };
-            request_url.push_str(&format!("{}serialization=domain", separator));
+            request_url.query_pairs_mut().append_pair("serialization", "domain");
         }
         if protocol.compression == CompressionType::None {
-            let separator = if request_url.contains('?') { "&" } else { "?" };
-            request_url.push_str(&format!("{}compression=none", separator));
+            request_url.query_pairs_mut().append_pair("compression", "none");
         }
     }
 
-    let mut request = request_url.into_client_request().map_err(|error| {
+    let mut request = request_url.as_str().into_client_request().map_err(|error| {
         KalamLinkError::WebSocketError(format!("Failed to build WebSocket request: {}", error))
     })?;
 
     apply_ws_auth_headers(&mut request, &auth)?;
-    if matches!(resolved, ResolvedAuth::Dynamic(p) if p.request_binding()) {
+    let request_binding = matches!(resolved, ResolvedAuth::Dynamic(p) if p.request_binding());
+    if request_binding {
         request.headers_mut().insert("x-kalam-binding", "1".parse().unwrap());
     }
 
-    let connect_result = if !KalamLinkTimeouts::is_no_timeout(timeouts.connection_timeout) {
-        tokio::time::timeout(
-            timeouts.connection_timeout,
-            connect_with_optional_local_bind(
-                request,
-                &connection_options.ws_local_bind_addresses,
-                "shared-conn",
-            ),
-        )
-        .await
-    } else {
-        Ok(connect_with_optional_local_bind(
-            request,
-            &connection_options.ws_local_bind_addresses,
-            "shared-conn",
-        )
-        .await)
+    let report = |message: &str, retryable| {
+        event_handlers.emit_error(connection_error_with_context(
+            "Failed to connect to KalamDB",
+            message,
+            base_url,
+            auth_user,
+            retryable,
+        ));
+    };
+    let timed_out = |_: Elapsed| {
+        let message = format!("Connection timeout ({limit:?})");
+        report(&message, true);
+        KalamLinkError::TimeoutError(message)
+    };
+    let failed = |error: WsError| {
+        let message = format!("Connection failed: {error}");
+        report(&message, true);
+        KalamLinkError::WebSocketError(message)
     };
 
-    let (mut ws_stream, response) = match connect_result {
-        Ok(Ok(connection)) => connection,
-        Ok(Err(tokio_tungstenite::tungstenite::error::Error::Http(response))) => {
-            let status = response.status();
-            if matches!(status.as_u16(), 401 | 403) {
-                *rejection = Some(status.as_u16());
-            }
-            let body_text = response
-                .into_body()
-                .as_ref()
-                .and_then(|body| {
-                    if body.is_empty() {
-                        None
-                    } else {
-                        Some(String::from_utf8_lossy(body).into_owned())
-                    }
-                })
-                .unwrap_or_default();
-            let message = match status.as_u16() {
-                401 => "Unauthorized: WebSocket requires valid credentials".to_string(),
-                403 => "Forbidden: Access to WebSocket denied".to_string(),
-                code => {
-                    if body_text.is_empty() {
-                        format!("WebSocket HTTP error: {}", code)
-                    } else {
-                        format!("WebSocket HTTP error {}: {}", code, body_text)
-                    }
-                },
-            };
-            event_handlers.emit_error(connection_error_with_context(
-                "Failed to connect to KalamDB",
-                &message,
-                base_url,
-                auth_user,
-                false,
-            ));
-            return Err(KalamLinkError::WebSocketError(message));
-        },
-        Ok(Err(error)) => {
-            let message = format!("Connection failed: {}", error);
-            event_handlers.emit_error(connection_error_with_context(
-                "Failed to connect to KalamDB",
-                &message,
-                base_url,
-                auth_user,
-                true,
-            ));
-            return Err(KalamLinkError::WebSocketError(message));
-        },
-        Err(_) => {
-            let message = format!("Connection timeout ({:?})", timeouts.connection_timeout);
-            event_handlers.emit_error(connection_error_with_context(
-                "Failed to connect to KalamDB",
-                &message,
-                base_url,
-                auth_user,
-                true,
-            ));
-            return Err(KalamLinkError::TimeoutError(message));
-        },
+    // Only connection setup and the upgrade consume the connection budget.
+    // A finite budget can reach zero here, which means expired, not unlimited.
+    let stream = stream.map_err(timed_out)?.map_err(failed)?;
+    let upgrade = client_async(request, stream);
+    let result = if KalamLinkTimeouts::is_no_timeout(limit) {
+        upgrade.await
+    } else {
+        tokio::time::timeout(remaining, upgrade).await.map_err(timed_out)?
     };
+    let (mut ws_stream, response) = result.map_err(|error| {
+        let WsError::Http(response) = error else {
+            return failed(error);
+        };
+        let status = response.status().as_u16();
+        if matches!(status, 401 | 403) {
+            *rejection = Some(status);
+        }
+        let message = match status {
+            401 => "Unauthorized: WebSocket requires valid credentials".into(),
+            403 => "Forbidden: Access to WebSocket denied".into(),
+            _ => match response.body().as_deref() {
+                Some(body) if !body.is_empty() => {
+                    format!("WebSocket HTTP error {status}: {}", String::from_utf8_lossy(body))
+                },
+                _ => format!("WebSocket HTTP error: {status}"),
+            },
+        };
+        report(&message, false);
+        KalamLinkError::WebSocketError(message)
+    })?;
 
     let (serialization, principal, role) = authenticate_ws(
         &mut ws_stream,
@@ -358,6 +360,7 @@ async fn dial_ws(
             *rejection = Some(401);
         }
     })?;
+    let mut binding = None;
     if let ResolvedAuth::Dynamic(provider) = resolved {
         let generation = response
             .headers()
@@ -365,14 +368,16 @@ async fn dial_ws(
             .map(|value| value.to_str().map(str::to_owned))
             .transpose()
             .map_err(|_| KalamLinkError::AuthenticationError("Invalid partition proof".into()))?;
+        if request_binding {
+            binding = generation
+                .as_ref()
+                .filter(|value| !value.is_empty())
+                .map(|value| (principal.clone(), role.clone(), value.clone()));
+        }
         let verify = provider.verify_socket(principal, role, generation);
-        let accepted = if KalamLinkTimeouts::is_no_timeout(timeouts.auth_timeout) {
-            verify.await
-        } else {
-            tokio::time::timeout(timeouts.auth_timeout, verify)
-                .await
-                .map_err(|_| KalamLinkError::TimeoutError("Socket verification timed out".into()))?
-        };
+        let accepted = with_timeout(timeouts.auth_timeout, verify)
+            .await
+            .map_err(|_| KalamLinkError::TimeoutError("Socket verification timed out".into()))?;
         if !accepted {
             return Err(KalamLinkError::AuthenticationError("Socket identity rejected".into()));
         }
@@ -389,7 +394,7 @@ async fn dial_ws(
     } else {
         SerializationType::Json
     };
-    Ok((ws_stream, serialization, sync_encoding))
+    Ok((ws_stream, serialization, sync_encoding, binding))
 }
 
 fn http_base_url(base_url: &str) -> String {
@@ -406,8 +411,8 @@ fn http_base_url(base_url: &str) -> String {
 async fn server_supports_replay_pages(
     http_client: &reqwest::Client,
     base_url: &str,
-    resolved_auth: &Arc<RwLock<ResolvedAuth>>,
-    probe_timeout: Option<std::time::Duration>,
+    resolved_auth: &RwLock<ResolvedAuth>,
+    probe_timeout: Option<Duration>,
 ) -> Result<bool> {
     let http_base = http_base_url(base_url);
     let resolved = resolved_auth
@@ -418,15 +423,7 @@ async fn server_supports_replay_pages(
             )
         })?
         .clone();
-    let provider = resolved.resolve().await?;
-    let provider = match provider {
-        AuthProvider::BasicAuth(user, password) => {
-            let login =
-                exchange_login_credentials(http_client, &http_base, &user, &password).await?;
-            AuthProvider::JwtToken(login.access_token)
-        },
-        other => other,
-    };
+    let (provider, _) = resolve_credentials(http_client, &http_base, &resolved).await?;
     let url = format!("{http_base}/v1/api/capabilities");
     let mut request = provider.apply_to_request(http_client.get(url))?;
     if let Some(timeout) = probe_timeout {
@@ -460,50 +457,29 @@ async fn server_supports_replay_pages(
         }))
 }
 
-async fn replay_pages_supported(
-    cached: &mut Option<bool>,
-    requested: bool,
+async fn discover_replay_pages(
     http_client: &reqwest::Client,
     base_url: &str,
-    resolved_auth: &Arc<RwLock<ResolvedAuth>>,
-    auth_timeout: std::time::Duration,
+    resolved_auth: &RwLock<ResolvedAuth>,
+    auth_timeout: Duration,
 ) -> Result<bool> {
-    if !requested {
-        return Ok(cached.unwrap_or(false));
-    }
-    if let Some(supported) = *cached {
-        return Ok(supported);
-    }
+    // A pooled HTTP connection can be half-open after a handoff. Give a
+    // fresh request the remaining time under the same overall deadline.
     let discovery = async {
-        let mut last_error = None;
-        // After a network change the pooled HTTP socket can be half-open.
-        // Leave time for a fresh GET within the existing overall deadline.
-        // Keep credential resolution under the original auth timeout.
-        let first_probe = (!KalamLinkTimeouts::is_no_timeout(auth_timeout))
-            .then(|| (auth_timeout / 2).min(std::time::Duration::from_secs(1)));
-        for timeout in [first_probe, None] {
-            match server_supports_replay_pages(http_client, base_url, resolved_auth, timeout).await
-            {
-                Ok(supported) => return Ok(supported),
-                Err(error) => last_error = Some(error),
-            }
+        let first = (!KalamLinkTimeouts::is_no_timeout(auth_timeout))
+            .then(|| (auth_timeout / 2).min(Duration::from_secs(1)));
+        match server_supports_replay_pages(http_client, base_url, resolved_auth, first).await {
+            Ok(supported) => Ok(supported),
+            Err(_) => {
+                server_supports_replay_pages(http_client, base_url, resolved_auth, None).await
+            },
         }
-        Err(last_error.unwrap_or_else(|| {
-            KalamLinkError::NetworkError("Capability discovery failed".to_string())
-        }))
     };
-    let supported = if KalamLinkTimeouts::is_no_timeout(auth_timeout) {
-        discovery.await?
-    } else {
-        tokio::time::timeout(auth_timeout, discovery).await.map_err(|_| {
-            KalamLinkError::TimeoutError(
-                "Capability discovery timed out before credentials or the probe completed"
-                    .to_string(),
-            )
-        })??
-    };
-    *cached = Some(supported);
-    Ok(supported)
+    with_timeout(auth_timeout, discovery).await.map_err(|_| {
+        KalamLinkError::TimeoutError(
+            "Capability discovery timed out before credentials or the probe completed".into(),
+        )
+    })?
 }
 
 fn requests_replay_pages(options: &SubscriptionOptions) -> bool {
@@ -544,6 +520,12 @@ impl PendingSubscribe {
     }
 }
 
+fn cancel_pending_subscribe(waiting: &mut Vec<PendingSubscribe>, id: &str) {
+    if let Some(index) = waiting.iter().position(|pending| pending.id == id) {
+        let _ = waiting.remove(index).result_tx.send(Err(KalamLinkError::Cancelled));
+    }
+}
+
 fn fail_pending_subscribes(waiting: &mut Vec<PendingSubscribe>, message: &str) {
     for pending in waiting.drain(..) {
         let _ = pending.result_tx.send(Err(KalamLinkError::WebSocketError(message.to_string())));
@@ -574,51 +556,6 @@ async fn dispatch_subscribe(
     } else {
         let _ = pending.result_tx.send(result.map(|()| (*next_generation, effective_from)));
     }
-}
-
-struct AbortDiscovery(Option<tokio::task::JoinHandle<()>>);
-
-impl AbortDiscovery {
-    fn replace(&mut self, handle: tokio::task::JoinHandle<()>) {
-        if let Some(previous) = self.0.replace(handle) {
-            previous.abort();
-        }
-    }
-
-    fn abort(&mut self) {
-        if let Some(handle) = self.0.take() {
-            handle.abort();
-        }
-    }
-}
-
-impl Drop for AbortDiscovery {
-    fn drop(&mut self) {
-        self.abort();
-    }
-}
-
-fn start_replay_pages_discovery(
-    epoch: u64,
-    http_client: reqwest::Client,
-    base_url: String,
-    resolved_auth: Arc<RwLock<ResolvedAuth>>,
-    auth_timeout: std::time::Duration,
-    tx: mpsc::UnboundedSender<(u64, Result<bool>)>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut cached = None;
-        let result = replay_pages_supported(
-            &mut cached,
-            true,
-            &http_client,
-            &base_url,
-            &resolved_auth,
-            auth_timeout,
-        )
-        .await;
-        let _ = tx.send((epoch, result));
-    })
 }
 
 async fn resubscribe_all(
@@ -664,8 +601,17 @@ async fn resubscribe_all(
         let send_options =
             should_send_subscription_options(entry.request_initial_data, &entry.options)
                 .then(|| entry.options.clone());
-        send_subscribe(ws, id, &entry.sql, send_options, serialization, replay_pages_supported)
-            .await?;
+        // One writer, independent registrations. Let tungstenite bound the
+        // write buffer and flush the burst without an ACK wait per route.
+        let msg = subscribe_message(id, &entry.sql, send_options, replay_pages_supported);
+        ws.feed(encode_frame(&msg, serialization)?).await.map_err(|error| {
+            KalamLinkError::WebSocketError(format!("Subscription send failed: {error}"))
+        })?;
+    }
+    if !subs.is_empty() {
+        ws.flush().await.map_err(|error| {
+            KalamLinkError::WebSocketError(format!("Subscription flush failed: {error}"))
+        })?;
     }
     Ok(())
 }
@@ -765,11 +711,11 @@ pub(super) async fn connection_task(
     let mut sync_encoding = SerializationType::Json;
     let mut retry = RetryBackoff::default();
     let mut replay_pages_capability: Option<bool> = None;
-    let (discovery_tx, mut discovery_rx) = mpsc::unbounded_channel::<(u64, Result<bool>)>();
-    let mut discovery_pending = false;
-    let mut discovery_epoch = 0u64;
+    let mut verified_binding = None;
+    // At most one probe per socket. Dropping the set cancels the probe and
+    // discards its result, including on network handoff.
+    let mut discovery = JoinSet::new();
     let mut waiting_subscribes: Vec<PendingSubscribe> = Vec::new();
-    let mut discovery_task = AbortDiscovery(None);
 
     let keepalive_duration = if timeouts.keepalive_interval.is_zero() {
         FAR_FUTURE
@@ -799,7 +745,13 @@ pub(super) async fn connection_task(
         ) => result,
     };
     match initial {
-        Ok((stream, serialization, sync_codec)) => {
+        Ok((stream, serialization, sync_codec, binding)) => {
+            // Only an explicitly reopened slot with a freshly verified,
+            // matching partition may skip the replay_pages HTTP round trip.
+            verified_binding = binding;
+            if resume_cache.supports_replay_pages(verified_binding.as_ref()) {
+                replay_pages_capability = Some(true);
+            }
             sync_encoding = sync_codec;
             ws_stream = Some(stream);
             negotiated_ser = serialization;
@@ -814,6 +766,10 @@ pub(super) async fn connection_task(
 
     'connection: loop {
         if shutdown_requested {
+            fail_pending_subscribes(
+                &mut waiting_subscribes,
+                "Capability discovery stopped because the client disconnected",
+            );
             if let Some(ref mut ws) = ws_stream {
                 for id in subs.keys().chain(syncs.keys()) {
                     let _ = send_unsubscribe(ws, id, negotiated_ser).await;
@@ -895,25 +851,20 @@ pub(super) async fn connection_task(
                     continue;
                 }
 
-                discovered = discovery_rx.recv(), if discovery_pending => {
+                discovered = discovery.join_next(), if !discovery.is_empty() => {
                     let outcome = match discovered {
-                        Some((epoch, result)) if epoch == discovery_epoch => {
-                            discovery_pending = false;
-                            result
-                        },
-                        Some(_) => continue,
-                        None => {
-                            discovery_pending = false;
-                            Err(KalamLinkError::NetworkError(
-                                "Capability discovery stopped before it completed".to_string(),
-                            ))
-                        },
+                        Some(Ok(result)) => result,
+                        _ => Err(KalamLinkError::NetworkError(
+                            "Capability discovery stopped before it completed".into(),
+                        )),
                     };
                     if let Ok(supported) = &outcome {
                         replay_pages_capability = Some(*supported);
+                        if *supported {
+                            resume_cache.remember_replay_pages(verified_binding.as_ref());
+                        }
                     }
-                    let waiting = std::mem::take(&mut waiting_subscribes);
-                    for pending in waiting {
+                    for pending in waiting_subscribes.drain(..) {
                         match &outcome {
                             Ok(supported) => {
                                 dispatch_subscribe(
@@ -980,25 +931,9 @@ pub(super) async fn connection_task(
                             if subs.contains_key(&id) {
                                 log::debug!("[kalam-sdk] Replacing existing subscription '{}'", id);
                                 let _ = send_unsubscribe(ws, &id, negotiated_ser).await;
-                                if let Some(mut old_entry) =
-                                    remove_subscription_entry(
-                                        &mut subs,
-                                        &resume_cache,
-                                        &id,
-                                        None,
-                                    )
-                                {
-                                    if let Some(old_tx) = old_entry.pending_result_tx.take() {
-                                        let _ = old_tx.send(Err(KalamLinkError::Cancelled));
-                                    }
-                                }
+                                remove_subscription_entry(&mut subs, &resume_cache, &id, None);
                             }
-                            if let Some(index) =
-                                waiting_subscribes.iter().position(|pending| pending.id == id)
-                            {
-                                let old = waiting_subscribes.remove(index);
-                                let _ = old.result_tx.send(Err(KalamLinkError::Cancelled));
-                            }
+                            cancel_pending_subscribe(&mut waiting_subscribes, &id);
                             let pending = PendingSubscribe {
                                 id,
                                 sql,
@@ -1011,16 +946,14 @@ pub(super) async fn connection_task(
                             let requested = requests_replay_pages(&pending.options);
                             if requested && replay_pages_capability.is_none() {
                                 waiting_subscribes.push(pending);
-                                if !discovery_pending {
-                                    discovery_pending = true;
-                                    discovery_task.replace(start_replay_pages_discovery(
-                                        discovery_epoch,
-                                        http_client.clone(),
-                                        base_url.clone(),
-                                        Arc::clone(&resolved_auth),
-                                        timeouts.auth_timeout,
-                                        discovery_tx.clone(),
-                                    ));
+                                if discovery.is_empty() {
+                                    let client = http_client.clone();
+                                    let url = base_url.clone();
+                                    let auth = Arc::clone(&resolved_auth);
+                                    let timeout = timeouts.auth_timeout;
+                                    discovery.spawn(async move {
+                                        discover_replay_pages(&client, &url, &auth, timeout).await
+                                    });
                                 }
                             } else {
                                 let supported = replay_pages_capability.unwrap_or(false);
@@ -1047,24 +980,9 @@ pub(super) async fn connection_task(
                             // registered subscription. A queued replacement has
                             // no generation yet and must stay in the wait list.
                             if generation.is_none() {
-                                if let Some(index) =
-                                    waiting_subscribes.iter().position(|pending| pending.id == id)
-                                {
-                                    let old = waiting_subscribes.remove(index);
-                                    let _ = old.result_tx.send(Err(KalamLinkError::Cancelled));
-                                }
+                                cancel_pending_subscribe(&mut waiting_subscribes, &id);
                             }
-                            if let Some(mut entry) =
-                                remove_subscription_entry(
-                                    &mut subs,
-                                    &resume_cache,
-                                    &id,
-                                    generation,
-                                )
-                            {
-                                if let Some(result_tx) = entry.pending_result_tx.take() {
-                                    let _ = result_tx.send(Err(KalamLinkError::Cancelled));
-                                }
+                            if remove_subscription_entry(&mut subs, &resume_cache, &id, generation) {
                                 let _ = send_unsubscribe(ws, &id, negotiated_ser).await;
                             } else {
                                 log::debug!(
@@ -1119,19 +1037,11 @@ pub(super) async fn connection_task(
                             let _ = result_tx.send(entries);
                         },
                         Some(ConnCmd::Shutdown { completed }) => {
-                            fail_pending_subscribes(
-                                &mut waiting_subscribes,
-                                "Capability discovery stopped because the client disconnected",
-                            );
                             shutdown_completed = completed;
                             shutdown_requested = true;
                             continue;
                         },
                         None => {
-                            fail_pending_subscribes(
-                                &mut waiting_subscribes,
-                                "Capability discovery stopped because the client disconnected",
-                            );
                             shutdown_requested = true;
                             continue;
                         },
@@ -1180,6 +1090,9 @@ pub(super) async fn connection_task(
                                         continue;
                                     }
                                     let Some(event) = ChangeEvent::from_server_message(message) else { continue };
+                                    if matches!(&event, ChangeEvent::Error { .. }) {
+                                        resume_cache.remember_replay_pages(None);
+                                    }
                                     route_event(
                                         event,
                                         ws,
@@ -1255,6 +1168,8 @@ pub(super) async fn connection_task(
                 mark_connected(&connected, &event_handlers);
             }
         } else {
+            // Socket loss or network handoff requires fresh discovery.
+            resume_cache.remember_replay_pages(None);
             // A new sync must reopen from the caller's durable receipt.
             // Never turn a sync into ordinary event replay on reconnect.
             syncs.clear();
@@ -1262,9 +1177,7 @@ pub(super) async fn connection_task(
                 &mut waiting_subscribes,
                 "Capability discovery stopped because the WebSocket disconnected",
             );
-            discovery_task.abort();
-            discovery_pending = false;
-            discovery_epoch = discovery_epoch.wrapping_add(1);
+            discovery = JoinSet::new();
             // Keep draining commands offline, without timers or retry charges.
             let delay = if offline && connection_options.auto_reconnect {
                 Some(std::time::Duration::ZERO)
@@ -1316,47 +1229,13 @@ pub(super) async fn connection_task(
                             },
                             Some(ConnCmd::NextSyncPage {..}) => {},
                             Some(ConnCmd::Subscribe { id, sql, options, request_initial_data, ack_mode, event_tx, result_tx }) => {
-                                if subs.contains_key(&id) {
-                                    if let Some(mut old_entry) =
-                                        remove_subscription_entry(
-                                            &mut subs,
-                                            &resume_cache,
-                                            &id,
-                                            None,
-                                        )
-                                    {
-                                        if let Some(old_tx) = old_entry.pending_result_tx.take() {
-                                            let _ = old_tx.send(Err(KalamLinkError::Cancelled));
-                                        }
-                                    }
-                                }
-                                register_subscription_entry(
-                                    &mut subs,
-                                    &resume_cache,
-                                    &mut next_generation,
-                                    &timeouts,
-                                    id,
-                                    sql,
-                                    options,
-                                    request_initial_data,
-                                    ack_mode,
-                                    event_tx,
-                                    result_tx,
-                                );
+                                remove_subscription_entry(&mut subs, &resume_cache, &id, None);
+                                PendingSubscribe {
+                                    id, sql, options, request_initial_data, ack_mode, event_tx, result_tx,
+                                }.register(&mut subs, &resume_cache, &mut next_generation, &timeouts);
                             },
                             Some(ConnCmd::Unsubscribe { id, generation }) => {
-                                if let Some(mut entry) =
-                                    remove_subscription_entry(
-                                        &mut subs,
-                                        &resume_cache,
-                                        &id,
-                                        generation,
-                                    )
-                                {
-                                    if let Some(result_tx) = entry.pending_result_tx.take() {
-                                        let _ = result_tx.send(Err(KalamLinkError::Cancelled));
-                                    }
-                                }
+                                remove_subscription_entry(&mut subs, &resume_cache, &id, generation);
                             },
                             Some(ConnCmd::Progress {
                                 id,
@@ -1399,17 +1278,8 @@ pub(super) async fn connection_task(
             }
 
             replay_pages_capability = None;
-            discovery_task.abort();
-            discovery_epoch = discovery_epoch.wrapping_add(1);
-            discovery_pending = false;
-            fail_pending_subscribes(
-                &mut waiting_subscribes,
-                "Capability discovery stopped because the WebSocket disconnected",
-            );
-            let supported = if subs.values().any(|entry| requests_replay_pages(&entry.options)) {
-                let probe = replay_pages_supported(
-                    &mut replay_pages_capability,
-                    true,
+            if subs.values().any(|entry| requests_replay_pages(&entry.options)) {
+                let probe = discover_replay_pages(
                     &http_client,
                     &base_url,
                     &resolved_auth,
@@ -1420,7 +1290,7 @@ pub(super) async fn connection_task(
                     _ = route_changed(&mut routes) => continue,
                     result = probe => result,
                 } {
-                    Ok(supported) => supported,
+                    Ok(supported) => replay_pages_capability = Some(supported),
                     Err(error) => {
                         event_handlers.emit_error(ConnectionError::new(
                             format!("Failed to discover replay_pages capability: {error}"),
@@ -1429,9 +1299,8 @@ pub(super) async fn connection_task(
                         continue;
                     },
                 }
-            } else {
-                false
-            };
+            }
+            let supported = replay_pages_capability.unwrap_or(false);
 
             let dial = establish_ws(
                 &base_url,
@@ -1446,7 +1315,11 @@ pub(super) async fn connection_task(
                 _ = route_changed(&mut routes) => continue,
                 result = dial => result,
             } {
-                Ok((mut stream, serialization, sync_codec)) => {
+                Ok((mut stream, serialization, sync_codec, binding)) => {
+                    verified_binding = binding;
+                    if supported {
+                        resume_cache.remember_replay_pages(verified_binding.as_ref());
+                    }
                     sync_encoding = sync_codec;
                     negotiated_ser = serialization;
                     if let Err(error) = tokio::select! {

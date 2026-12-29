@@ -3,14 +3,11 @@ part of 'kalam_remote_table.dart';
 /// Immutable filter over one remote table.
 final class KalamTableQuery<Row> {
   const KalamTableQuery._(
-    KalamTableClient<Row> client, {
-    List<KalamPredicate> filters = const [],
-    List<KalamOrderKey> orders = const [],
-    int? limit,
-  })  : _client = client,
-        _filters = filters,
-        _orders = orders,
-        _limit = limit;
+    this._client, {
+    this._filters = const [],
+    this._orders = const [],
+    this._limit,
+  });
 
   final KalamTableClient<Row> _client;
   final List<KalamPredicate> _filters;

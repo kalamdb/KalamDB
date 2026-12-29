@@ -4,10 +4,11 @@ import 'dart:io';
 import 'package:connectivity_plus/connectivity_plus.dart';
 
 import '../actions/kalam_action_runner.dart';
-import '../models/kalam_action_status.dart';
 import '../models/kalam_action_record.dart';
+import '../models/kalam_action_status.dart';
 import '../models/kalam_catch_up_mode.dart';
 import '../models/kalam_catch_up_result.dart';
+import '../models/kalam_checkpoint.dart';
 import '../models/kalam_sync_error_source.dart';
 import '../models/kalam_sync_state.dart';
 import '../store/kalam_sync_store.dart';
@@ -299,7 +300,7 @@ final class KalamSyncCoordinator {
   }
 
   Future<void> _retire(_ActiveConsumer active) async {
-    active.cancelled = true;
+    active.isCancelled = true;
     try {
       await active.detach();
     } finally {
@@ -371,6 +372,9 @@ final class KalamSyncCoordinator {
     await transport.pause();
   }
 
+  bool _isCurrentResume(int generation) =>
+      generation == _lifecycleGeneration && !_disposed && !_paused;
+
   Future<void> resume() async {
     _ensureOpen();
     if (!_paused && !_retryResume) return;
@@ -378,9 +382,7 @@ final class KalamSyncCoordinator {
     _paused = false;
     _watchNetworkIfNeeded();
     _retryResume = false;
-    if (generation != _lifecycleGeneration || _disposed || _paused) {
-      return;
-    }
+    if (!_isCurrentResume(generation)) return;
     // Some transports keep the connection open while paused and emit no
     // new connected event. Prepare recovery before either path can flush.
     actions.connectionRestored();
@@ -389,25 +391,25 @@ final class KalamSyncCoordinator {
     } catch (error) {
       // Keep listening for native recovery. An explicit retry must also work
       // if the network returns before the next automatic attempt.
-      if (generation == _lifecycleGeneration && !_disposed && !_paused) {
+      if (_isCurrentResume(generation)) {
         _connected = false;
         _retryResume = true;
         _onError(error);
       }
       rethrow;
     }
-    if (generation != _lifecycleGeneration || _disposed || _paused) return;
+    if (!_isCurrentResume(generation)) return;
     // Mirror transport resume into coordinator state. Connection-stream
     // handlers can race pause/resume and leave pending outbox work stranded.
     _connected = true;
     _scheduleRetry(_latestActions);
     await _openAll();
-    if (generation != _lifecycleGeneration || _disposed || _paused) return;
+    if (!_isCurrentResume(generation)) return;
     if (actions.outboxDirty ||
         _state.pendingActions > 0 ||
         actions.policy.recoverFailed != null) {
       await _flushWhenIdle(generation);
-      if (generation != _lifecycleGeneration || _disposed || _paused) return;
+      if (!_isCurrentResume(generation)) return;
     }
     // A consumer delivery during this resume already reached live. Forcing
     // catchingUp here is what made the chip drop back to connecting.
@@ -421,12 +423,10 @@ final class KalamSyncCoordinator {
 
   Future<void> _flushWhenIdle(int generation) async {
     while ((_flushInProgress || _applying.isNotEmpty) &&
-        !_disposed &&
-        !_paused &&
-        generation == _lifecycleGeneration) {
+        _isCurrentResume(generation)) {
       await Future<void>.delayed(const Duration(milliseconds: 10));
     }
-    if (generation != _lifecycleGeneration || _disposed || _paused) return;
+    if (!_isCurrentResume(generation)) return;
     await _flushActions();
   }
 
@@ -464,18 +464,51 @@ final class KalamSyncCoordinator {
     _consumers.values.toList(growable: false).map((active) => active.detach()),
   );
 
-  Future<void> _openAll() =>
-      Future.wait(_consumers.values.toList(growable: false).map(_open));
+  Future<void> _openAll() async {
+    if (_disposed || _paused || _consumers.isEmpty) return;
+    // A transport callback can race resume(). Only consumers with no open
+    // or close in flight may share a read of their current checkpoints.
+    final waiting = <Future<void>>[];
+    final detached = <_ActiveConsumer>[];
+    for (final active in _consumers.values) {
+      if (active.subscription != null || active.isCancelled) continue;
+      if (active.inFlight == null) {
+        detached.add(active);
+      } else {
+        waiting.add(_open(active));
+      }
+    }
 
-  Future<void> _open(_ActiveConsumer active) async {
+    const limit = 256; // Keep SQLite parameter counts bounded.
+    for (var i = 0; i < detached.length; i += limit) {
+      final end = (i + limit).clamp(i, detached.length);
+      final group = detached.getRange(i, end);
+      final checkpoints = group.length == 1
+          ? null
+          : store.readResumeCheckpoints(
+              accountKey,
+              group.map((a) => a.consumer.id),
+            );
+      for (final active in group) {
+        waiting.add(_open(active, checkpoints: checkpoints));
+      }
+    }
+    await Future.wait(waiting);
+  }
+
+  Future<void> _open(
+    _ActiveConsumer active, {
+    Future<Map<String, KalamCheckpoint>>? checkpoints,
+  }) async {
     while (!active.isCancelled && !_disposed && !_paused) {
       if (active.subscription != null) return;
-      final inFlight = active.closing ?? active.opening;
+      final inFlight = active.inFlight;
       if (inFlight != null) {
+        checkpoints = null;
         await inFlight;
         continue;
       }
-      final opening = _startSubscription(active);
+      final opening = _startSubscription(active, checkpoints);
       active.opening = opening;
       try {
         await opening;
@@ -486,12 +519,17 @@ final class KalamSyncCoordinator {
     }
   }
 
-  Future<void> _startSubscription(_ActiveConsumer active) async {
+  Future<void> _startSubscription(
+    _ActiveConsumer active,
+    Future<Map<String, KalamCheckpoint>>? checkpoints,
+  ) async {
     final initialGeneration = active.generation;
-    final checkpoint = await store.readCheckpoint(
-      accountKey: accountKey,
-      subscriptionId: active.consumer.id,
-    );
+    final checkpoint = checkpoints != null
+        ? (await checkpoints)[active.consumer.id]
+        : await store.readCheckpoint(
+            accountKey: accountKey,
+            subscriptionId: active.consumer.id,
+          );
     if (_paused || active.isCancelled || _disposed) return;
     if (active.subscription != null || initialGeneration != active.generation) {
       return;
@@ -934,8 +972,8 @@ final class _ActiveConsumer {
   int generation = 0;
   int cancelRecoveries = 0;
   bool loadingResult = false;
-  bool cancelled = false;
+  bool isCancelled = false;
   ({Object error, KalamSyncErrorSource source})? failure;
 
-  bool get isCancelled => cancelled;
+  Future<void>? get inFlight => closing ?? opening;
 }

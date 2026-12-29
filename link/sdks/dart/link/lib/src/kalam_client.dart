@@ -57,9 +57,8 @@ class KalamClient {
   int _subscriptionIdCounter = 0;
 
   KalamClient._(this._handle, this._baseUrl, this._connectionHandlers,
-      {required Auth initialAuth, required AuthProvider authProvider})
-      : _authProvider = authProvider,
-        _auth = initialAuth;
+      {required Auth initialAuth, required this._authProvider})
+      : _auth = initialAuth;
 
   /// Initialize the Rust runtime.
   ///
