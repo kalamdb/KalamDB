@@ -12,7 +12,7 @@ final receipt = await ShopActionsQueue.forDatabase(db).sendSummary(
 
 [Commented example](https://pub.dev/packages/kalam_sync_generator/example) · [Offline actions guide](https://kalamdb.org/docs/dart-sdk/sync-actions)
 
-## Drift repositories in 0.9.9
+## Drift repositories in 0.9.3
 
 Use the matching generator and runtime with a Dart-capable Kalam CLI. The example under [test/repositories](test/repositories) includes a shared catalog, private properties, a read-only news feed and device-only drafts.
 
@@ -167,7 +167,7 @@ It skips the default editable table stub for that model. Import the generated
 base from your table. Use `--models lib/kalam/_generated/kalam.dart` if you
 already generated the CLI models there.
 
-Use a matching `kalam_sync` and `kalam_sync_generator` 0.9.9 with `drift`, `drift_dev`, `build_runner` and the Kalam CLI. Start with a SQL file or a directory of ordered declarations. For example, for a `sample.notes` table with `id`, `title` and `hits` columns, run these commands from the Flutter project.
+Use a matching `kalam_sync` and `kalam_sync_generator` 0.9.3 with `drift`, `drift_dev`, `build_runner` and the Kalam CLI. Start with a SQL file or a directory of ordered declarations. For example, for a `sample.notes` table with `id`, `title` and `hits` columns, run these commands from the Flutter project.
 
 ```sh
 dart run kalam_sync_generator:kalam_drift --schema kalam/schema.sql --namespace sample \

@@ -37,15 +37,15 @@ Build chat, collaborative apps, live dashboards, and event-driven backends with 
 
 ## Latest comparison totals
 
-Same-machine OLTP totals on an Apple M5 Pro, 16 concurrent clients. Previous published sample: 16 December 2026, KalamDB **v0.9.2**. New sample: 29 December 2026, KalamDB **v0.9.3-beta.1** SQL after the SQL hot-path work. Functions and peer engines remain the 28 December 2026 samples.
+Same-machine OLTP totals on an Apple M5 Pro, 16 concurrent clients. Previous published sample: 16 December 2026, KalamDB **v0.9.2**. New sample: 29 December 2026, KalamDB **v0.9.3** SQL after the SQL hot-path work. Functions and peer engines remain the 28 December 2026 samples.
 
-| KalamDB SQL | v0.9.2 | v0.9.3-beta.1 | Change |
+| KalamDB SQL | v0.9.2 | v0.9.3 | Change |
 | --- | ---: | ---: | --- |
 | 100,000 inserts | 2.194 s (45,579/s) | 2.007 s (49,829/s) | 9% faster |
 | 1,000,000 point reads | 15.417 s (64,863/s) | 11.857 s (84,337/s) | 30% faster |
 | Peak memory | 99.2 MiB | 104.7 MiB | 5% higher |
 
-| KalamDB functions | v0.9.2 | v0.9.3-beta.1 | Change |
+| KalamDB functions | v0.9.2 | v0.9.3 | Change |
 | --- | ---: | ---: | --- |
 | 100,000 inserts | 6.586 s (15,183/s) | 4.142 s (24,142/s) | 59% faster |
 | 1,000,000 point reads | 75.207 s (13,297/s) | 37.520 s (26,653/s) | 100% faster |

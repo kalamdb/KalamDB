@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use tokio::{
@@ -12,7 +12,7 @@ pub(super) use super::pending_next_batch::PendingNextBatch;
 
 use crate::{
     connection::FAR_FUTURE,
-    error::Result,
+    error::{KalamLinkError, Result},
     models::{
         ServerMessage, SubscriptionAckMode, SubscriptionInfo, SubscriptionOptions,
         SubscriptionRequest,
@@ -33,8 +33,13 @@ pub(crate) struct CachedResume {
     pub same_subscription: bool,
 }
 
+// Only a positive protocol capability, never a credential or admission
+// decision. One bounded entry per client slot, with a non-sliding lifetime.
+pub(super) type VerifiedBinding = (String, String, String);
+
 #[derive(Default)]
 struct ResumeMaps {
+    replay_pages: Option<(VerifiedBinding, TokioInstant)>,
     by_id: HashMap<String, CachedResume>,
     by_sql: HashMap<String, CachedResume>,
 }
@@ -48,6 +53,22 @@ pub(crate) struct ResumeCache {
 impl ResumeCache {
     fn lock(&self) -> std::sync::MutexGuard<'_, ResumeMaps> {
         self.maps.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(super) fn supports_replay_pages(&self, verified: Option<&VerifiedBinding>) -> bool {
+        let mut maps = self.lock();
+        if let Some((binding, expires)) = &maps.replay_pages {
+            if Some(binding) == verified && TokioInstant::now() < *expires {
+                return true;
+            }
+            maps.replay_pages = None;
+        }
+        false
+    }
+
+    pub(super) fn remember_replay_pages(&self, binding: Option<&VerifiedBinding>) {
+        self.lock().replay_pages =
+            binding.map(|key| (key.clone(), TokioInstant::now() + Duration::from_secs(300)));
     }
 
     pub(super) fn closed_cursors(&self) -> Vec<(String, crate::VersionId)> {
@@ -295,20 +316,20 @@ pub(super) fn remove_subscription_entry(
     resume_cache: &ResumeCache,
     id: &str,
     generation: Option<u64>,
-) -> Option<SubEntry> {
-    let should_remove = match generation {
-        Some(expected_generation) => {
-            subs.get(id).is_some_and(|entry| entry.generation == expected_generation)
-        },
-        None => true,
-    };
-    if !should_remove {
-        return None;
+) -> bool {
+    if let Some(expected) = generation {
+        if subs.get(id).is_none_or(|entry| entry.generation != expected) {
+            return false;
+        }
     }
-
-    subs.remove(id).inspect(|entry| {
-        cache_entry_seq(resume_cache, id, entry);
-    })
+    let Some(entry) = subs.remove(id) else {
+        return false;
+    };
+    cache_entry_seq(resume_cache, id, &entry);
+    if let Some(tx) = entry.pending_result_tx {
+        let _ = tx.send(Err(KalamLinkError::Cancelled));
+    }
+    true
 }
 
 pub(super) fn advance_entry_progress(
@@ -453,4 +474,29 @@ pub(super) struct SubEntry {
     pub(super) pending_result_tx: Option<SubscriptionReadySender>,
     pub(super) ready_deadline: Option<TokioInstant>,
     pub(super) reconnect_resubscribe_pending: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replay_hint_needs_the_same_verified_binding_and_does_not_slide() {
+        let cache = ResumeCache::default();
+        let binding = ("a".into(), "user".into(), "one".into());
+        assert!(!cache.supports_replay_pages(Some(&binding)));
+        for other in [
+            None,
+            Some(("b".into(), "user".into(), "one".into())),
+            Some(("a".into(), "guest".into(), "one".into())),
+            Some(("a".into(), "user".into(), "two".into())),
+        ] {
+            cache.remember_replay_pages(Some(&binding));
+            assert!(cache.supports_replay_pages(Some(&binding)));
+            assert!(!cache.supports_replay_pages(other.as_ref()));
+            assert!(!cache.supports_replay_pages(Some(&binding)));
+        }
+        cache.lock().replay_pages = Some((binding.clone(), TokioInstant::now()));
+        assert!(!cache.supports_replay_pages(Some(&binding)));
+    }
 }

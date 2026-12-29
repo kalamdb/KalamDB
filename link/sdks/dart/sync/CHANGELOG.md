@@ -1,3 +1,7 @@
+## 0.9.3
+
+- Align the package with the 0.9.3 server and SDK cohort. This release includes the 0.9.4 through 0.9.9 sync, action, and Drift work.
+
 ## 0.9.9
 
 - Add optional account-wide sequential replay, reconnect recovery and a transactional onBatch hook for aggregate actions.

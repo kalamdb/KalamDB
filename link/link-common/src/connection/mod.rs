@@ -20,9 +20,9 @@ pub mod websocket;
 pub(crate) use shared::{SharedConnection, SharedResumeCache, SharedSubscriptionControl};
 #[cfg(feature = "tokio-runtime")]
 pub(crate) use websocket::{
-    apply_ws_auth_headers, authenticate_ws, connect_with_optional_local_bind, decode_ws_payload,
-    jitter_keepalive_interval, parse_message, parse_message_domain, resolve_ws_url,
-    send_client_message, send_next_batch_request_with_format, WebSocketStream,
+    apply_ws_auth_headers, authenticate_ws, decode_ws_payload, jitter_keepalive_interval,
+    parse_message, parse_message_domain, prepare_ws_stream, resolve_ws_url, send_client_message,
+    send_next_batch_request_with_format, WebSocketStream,
 };
 
 #[cfg(feature = "tokio-runtime")]

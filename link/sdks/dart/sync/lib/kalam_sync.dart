@@ -23,7 +23,7 @@ export 'src/flutter/kalam_scope.dart';
 export 'src/kalam.dart';
 export 'src/kalam_batch.dart';
 export 'src/kalam_schema.dart';
-export 'src/store/kalam_sync_store.dart';
+export 'src/store/kalam_sync_store.dart' hide ResumeCheckpoints;
 export 'src/models/kalam_account_identity.dart';
 export 'src/models/kalam_action_status.dart';
 export 'src/models/kalam_action_draft.dart';

@@ -7,8 +7,8 @@ final class LiveEventDelivery {
   LiveEventDelivery({
     required this.event,
     required this.checkpoint,
-    required Future<void> Function() acknowledge,
-  }) : _acknowledge = acknowledge;
+    required this._acknowledge,
+  });
 
   final ChangeEvent event;
   final LiveCheckpoint? checkpoint;
