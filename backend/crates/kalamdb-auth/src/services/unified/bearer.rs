@@ -102,7 +102,13 @@ pub(super) async fn authenticate_bearer(
 
         tracing::trace!(user_id = %user.user_id, role = ?role, "Bearer authentication succeeded");
 
+        // Cache the resolved owner so user mutations invalidate mapped sessions too.
         store_cached_bearer_session_at_generation(token, &user, claims.exp, generation);
+        if !is_internal && config.oidc_mapped_user_ids {
+            return lookup_cached_bearer_session(token, connection_info)
+                .filter(|verified| verified.user_id == user.user_id)
+                .ok_or_else(|| AuthError::InvalidCredentials("Authorization changed".into()));
+        }
 
         Ok(user)
     }
@@ -168,12 +174,18 @@ pub(super) async fn resolve_internal_authenticated_user(
     let user_id = user_id_from_token_subject(&claims.sub)?;
 
     if matches!(claims.auth_type, Some(AuthType::Oidc)) {
+        // Internal OIDC tokens lack the external pair needed for per-link revocation.
+        if config.oidc_mapped_user_ids {
+            return Err(AuthError::InvalidCredentials("Use the provider ID token".into()));
+        }
         return resolve_internal_oauth_session_user(repo, config, claims, user_id, connection_info)
             .await;
     }
 
     let user = repo.get_user_by_id(&user_id).await?;
-    if user.deleted_at.is_some() {
+    if user.deleted_at.is_some()
+        || (config.oidc_mapped_user_ids && user.auth_type == AuthType::Oidc)
+    {
         return Err(AuthError::InvalidCredentials("Invalid credentials".to_string()));
     }
     verify_claimed_role(&user.user_id, claims.role.as_ref(), user.role)?;
@@ -225,6 +237,29 @@ async fn resolve_external_authenticated_user(
     claims: &jwt_auth::JwtClaims,
     connection_info: &ConnectionInfo,
 ) -> AuthResult<AuthenticatedUser> {
+    if config.oidc_mapped_user_ids {
+        let denied = || AuthError::InvalidCredentials("Invalid credentials".to_string());
+        let user = repo.get_oidc_user(&claims.iss, &claims.sub).await?.ok_or_else(denied)?;
+        if user.role != Role::User
+            || user.user_id.is_admin()
+            || user.deleted_at.is_some()
+            || user
+                .locked_until
+                .is_some_and(|until| until > chrono::Utc::now().timestamp_millis())
+        {
+            return Err(denied());
+        }
+        if user.auth_type != AuthType::Oidc
+            || !user.auth_data.as_ref().is_some_and(|data| {
+                data.identities()
+                    .any(|(issuer, subject)| issuer == claims.iss && subject == claims.sub)
+            })
+        {
+            return Err(denied());
+        }
+        verify_claimed_role(&user.user_id, claims.role.as_ref(), user.role)?;
+        return Ok(authenticated_user_from_persisted_user(user, connection_info));
+    }
     let user_id = user_id_from_oidc_subject(&claims.sub)?;
 
     match repo.get_user_by_id(&user_id).await {
@@ -519,6 +554,18 @@ mod tests {
 
     #[async_trait::async_trait]
     impl UserRepository for CountingRepo {
+        async fn get_oidc_user(&self, issuer: &str, subject: &str) -> AuthResult<Option<User>> {
+            Ok(self
+                .users
+                .lock()
+                .unwrap()
+                .values()
+                .find(|u| {
+                    u.auth_data.as_ref().is_some_and(|d| d.issuer == issuer && d.subject == subject)
+                })
+                .cloned())
+        }
+
         async fn get_user_by_id(&self, user_id: &UserId) -> AuthResult<User> {
             self.lookups.fetch_add(1, Ordering::SeqCst);
             self.users
@@ -633,6 +680,59 @@ mod tests {
 
     fn connection_info() -> ConnectionInfo {
         ConnectionInfo::new(Some("127.0.0.1".to_string()))
+    }
+
+    #[tokio::test]
+    async fn internal_tokens_cannot_bypass_mapped_link_revocation() {
+        let owner = test_user(UserId::new("masky-1"), Role::User, AuthType::Oidc);
+        let users: Arc<dyn UserRepository> =
+            Arc::new(CountingRepo::with_users(vec![owner.clone()]));
+        let mut config = JwtConfig::for_tests(false, Role::User);
+        config.oidc_mapped_user_ids = true;
+        for kind in [AuthType::Oidc, AuthType::Password] {
+            let internal = internal_claims(&owner.user_id, Role::User, kind);
+            assert!(resolve_internal_authenticated_user(
+                &users,
+                &config,
+                &internal,
+                &connection_info()
+            )
+            .await
+            .is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn mapped_oidc_uses_only_the_verified_pair() {
+        let mut claims = external_claims(None);
+        let mut owner = test_user(UserId::new("masky-1"), Role::User, AuthType::Oidc);
+        owner.auth_data = Some(AuthData::new(&claims.iss, &claims.sub));
+        let local = test_user(UserId::new(&claims.sub), Role::User, AuthType::Password);
+        let repo = Arc::new(CountingRepo::with_users(vec![owner.clone(), local]));
+        let users: Arc<dyn UserRepository> = repo.clone();
+        let mut config = JwtConfig::for_tests(false, Role::User);
+        config.oidc_mapped_user_ids = true;
+        let session =
+            resolve_external_authenticated_user(&users, &config, &claims, &connection_info())
+                .await
+                .unwrap();
+        assert_eq!(session.user_id, owner.user_id);
+        assert_eq!(session.role, Role::User);
+        claims.iss.push_str("/other");
+        assert!(
+            resolve_external_authenticated_user(&users, &config, &claims, &connection_info())
+                .await
+                .is_err()
+        );
+        claims = external_claims(None);
+        owner.deleted_at = Some(1);
+        repo.users.lock().unwrap().insert(owner.user_id.clone(), owner);
+        assert!(
+            resolve_external_authenticated_user(&users, &config, &claims, &connection_info())
+                .await
+                .is_err()
+        );
+        assert_eq!(repo.lookup_count(), 0);
     }
 
     #[test]

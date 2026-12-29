@@ -10,7 +10,7 @@ use kalamdb_commons::{
     conversions::arrow_json_conversion::arrow_value_to_scalar,
     models::{TableId, TransactionId},
     schemas::TableType,
-    Role, SystemTable,
+    PolicyCommand, SystemTable,
 };
 use sqlparser::ast::Statement;
 use uuid::Uuid;
@@ -62,29 +62,47 @@ impl SqlExecutor {
         Ok(())
     }
 
+    /// No matching command grant on a protected partition is a permission
+    /// error, including when an UPDATE or DELETE would match zero rows.
+    fn check_partition_write_policy(
+        &self,
+        table_id: Option<&TableId>,
+        ctx: &ExecutionContext,
+        kind: DmlKind,
+    ) -> Result<bool, KalamDbError> {
+        let Some(id) = table_id else { return Ok(false) };
+        let Some(provider) = self.app_context.schema_registry().get_kalam_provider(id) else {
+            return Ok(false);
+        };
+        if provider.is_shared() {
+            return Ok(false);
+        }
+        let command = match kind {
+            DmlKind::Insert => PolicyCommand::Insert,
+            DmlKind::Update => PolicyCommand::Update,
+            DmlKind::Delete => PolicyCommand::Delete,
+        };
+        let policies = provider.bind_policies(
+            ctx.user_id(),
+            ctx.authenticated_role(),
+            command,
+            matches!(kind, DmlKind::Insert),
+        )?;
+        if policies.is_default_deny() {
+            return Err(KalamDbError::PermissionDenied(format!(
+                "row-level security policy denied {} on {id}",
+                Self::dml_operation_name(kind)
+            )));
+        }
+        Ok(!policies.bypasses_rls())
+    }
+
     fn check_partition_user_for_dml(
         &self,
         table_id: Option<&TableId>,
         exec_ctx: &ExecutionContext,
     ) -> Result<(), KalamDbError> {
-        let restricted = &self.app_context.config().security.server_write_only;
-        if !restricted.is_empty()
-            && !matches!(exec_ctx.authenticated_role(), Role::Service | Role::System | Role::Dba)
-        {
-            let id = table_id.ok_or_else(|| {
-                KalamDbError::PermissionDenied(
-                    "Cannot determine write target under server-only table policy".into(),
-                )
-            })?;
-            if restricted
-                .get(id.namespace_id().as_str())
-                .is_some_and(|names| names.iter().any(|name| name == id.table_name().as_str()))
-            {
-                return Err(KalamDbError::PermissionDenied(format!(
-                    "Permission denied: {id} requires a server writer"
-                )));
-            }
-        }
+        self.app_context.check_server_writer(table_id, exec_ctx.authenticated_role())?;
         if exec_ctx.missing_partition_user()
             && table_id.and_then(|id| self.app_context.schema_registry().get(id)).is_some_and(
                 |table| {
@@ -108,6 +126,7 @@ impl SqlExecutor {
         dml_kind: DmlKind,
     ) -> Result<ExecutionResult, KalamDbError> {
         self.check_partition_user_for_dml(metadata.table_id.as_ref(), exec_ctx)?;
+        self.check_partition_write_policy(metadata.table_id.as_ref(), exec_ctx, dml_kind)?;
         let isolated;
         let dml_ctx = if self.should_autocommit_stream_dml(metadata, exec_ctx).await? {
             isolated = Self::isolated_stream_exec_ctx(exec_ctx);
@@ -120,8 +139,10 @@ impl SqlExecutor {
             .await?;
 
         if matches!(dml_kind, DmlKind::Update | DmlKind::Delete) {
-            if let Some(result) = self
-                .try_execute_update_or_delete_returning(sql, metadata, &params, dml_ctx, dml_kind)
+            if let Some(result) =
+                Box::pin(self.try_execute_update_or_delete_returning(
+                    sql, metadata, &params, dml_ctx, dml_kind,
+                ))
                 .await?
             {
                 return Ok(result);
@@ -130,7 +151,8 @@ impl SqlExecutor {
 
         if matches!(dml_kind, DmlKind::Update) {
             if let Some(result) =
-                self.try_execute_literal_equality_update(metadata, &params, dml_ctx).await?
+                Box::pin(self.try_execute_literal_equality_update(metadata, &params, dml_ctx))
+                    .await?
             {
                 return Ok(result);
             }
@@ -143,12 +165,16 @@ impl SqlExecutor {
             ) {
                 Ok(Some(result)) => Ok(result),
                 Ok(None) => {
-                    self.execute_dml_via_datafusion(sql, metadata, params, dml_ctx, dml_kind).await
+                    Box::pin(
+                        self.execute_dml_via_datafusion(sql, metadata, params, dml_ctx, dml_kind),
+                    )
+                    .await
                 },
                 Err(error) => Err(error),
             }
         } else {
-            self.execute_dml_via_datafusion(sql, metadata, params, dml_ctx, dml_kind).await
+            Box::pin(self.execute_dml_via_datafusion(sql, metadata, params, dml_ctx, dml_kind))
+                .await
         }
     }
 
@@ -177,6 +203,10 @@ impl SqlExecutor {
         };
 
         self.check_partition_user_for_dml(Some(table_id), exec_ctx)?;
+        // Use statement-level WITH CHECK and RETURNING checks for protected partitions.
+        if self.check_partition_write_policy(Some(table_id), exec_ctx, DmlKind::Insert)? {
+            return Ok(None);
+        }
 
         match crate::sql::executor::transaction_batch_insert::try_batch_inserts_in_transaction(
             &parsed_stmts,

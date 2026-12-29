@@ -44,53 +44,111 @@ List<KalamActionDefinition<dynamic>> chatActionsDefinitions(
   ChatActions module,
 ) => [
   KalamActionDefinition<SendMessageArgs>(
-    key: 'chat.sendMessage',
+    key: ChatActionsKeys.sendMessage,
     version: 1,
     codec: KalamActionCodec(
       encode: _$SendMessageArgsToJson,
       decode: _$SendMessageArgsFromJson,
     ),
+
     execute: module.sendMessage,
   ),
   KalamActionDefinition<MarkMessageReadArgs>(
-    key: 'chat.markMsgRead',
+    key: ChatActionsKeys.markMsgRead,
     version: 1,
     codec: KalamActionCodec(
       encode: _$MarkMessageReadArgsToJson,
       decode: _$MarkMessageReadArgsFromJson,
     ),
+
     execute: module.markMsgRead,
   ),
 ];
 
+abstract final class ChatActionsKeys {
+  static const sendMessage = "chat.sendMessage";
+  static const markMsgRead = "chat.markMsgRead";
+  static const allKeys = <String>[sendMessage, markMsgRead];
+}
+
+final class ChatActionsEvents {
+  const ChatActionsEvents(
+    this._context, {
+    required this.consumerId,
+    required this.rowKey,
+    required this.version,
+  });
+
+  final KalamConsumeContext _context;
+  final String consumerId;
+  final String rowKey;
+  final VersionId version;
+
+  Future<KalamActionRecord> sendMessage(
+    SendMessageArgs payload, {
+    String? orderingKey,
+    DateTime? notBefore,
+  }) => _context.enqueueForEvent(
+    actionKey: ChatActionsKeys.sendMessage,
+    consumerId: consumerId,
+    rowKey: rowKey,
+    version: version,
+    payload: payload,
+    orderingKey: orderingKey,
+    notBefore: notBefore,
+  );
+
+  Future<KalamActionRecord> markMsgRead(
+    MarkMessageReadArgs payload, {
+    String? orderingKey,
+    DateTime? notBefore,
+  }) => _context.enqueueForEvent(
+    actionKey: ChatActionsKeys.markMsgRead,
+    consumerId: consumerId,
+    rowKey: rowKey,
+    version: version,
+    payload: payload,
+    orderingKey: orderingKey,
+    notBefore: notBefore,
+  );
+}
+
 final class ChatActionsQueue {
   const ChatActionsQueue(this._runner);
-
+  ChatActionsQueue.forDatabase(Kalam db) : this(db.outbox);
   final KalamActionRunner _runner;
 
   Future<KalamActionRecord> sendMessage(
     SendMessageArgs payload, {
     String? actionId,
     String? orderingKey,
+    DateTime? notBefore,
     KalamOptimisticMutation? optimistic,
+    Future<void> Function()? applyOptimistic,
   }) => _runner.enqueue(
-    actionKey: 'chat.sendMessage',
+    actionKey: ChatActionsKeys.sendMessage,
     actionId: actionId ?? Kalam.id(),
     payload: payload,
     orderingKey: orderingKey,
+    notBefore: notBefore,
     optimistic: optimistic,
+    applyOptimistic: applyOptimistic,
   );
 
   Future<KalamActionRecord> markMsgRead(
     MarkMessageReadArgs payload, {
     String? actionId,
     String? orderingKey,
+    DateTime? notBefore,
     KalamOptimisticMutation? optimistic,
+    Future<void> Function()? applyOptimistic,
   }) => _runner.enqueue(
-    actionKey: 'chat.markMsgRead',
+    actionKey: ChatActionsKeys.markMsgRead,
     actionId: actionId ?? Kalam.id(),
     payload: payload,
     orderingKey: orderingKey,
+    notBefore: notBefore,
     optimistic: optimistic,
+    applyOptimistic: applyOptimistic,
   );
 }

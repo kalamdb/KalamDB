@@ -1,7 +1,9 @@
 use actix_web::{HttpRequest, HttpResponse};
 use kalamdb_auth::is_direct_localhost_request;
 use kalamdb_commons::HealthCheckResponse;
-use kalamdb_observability::{BUILD_DATE, SERVER_VERSION};
+use kalamdb_observability::SERVER_VERSION;
+
+use crate::build_info::BUILD_DATE;
 use serde_json::json;
 
 pub(crate) async fn healthcheck_handler(req: HttpRequest) -> HttpResponse {

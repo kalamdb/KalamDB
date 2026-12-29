@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import datetime as _dt
 import json as _json
+import math as _math
 from enum import Enum
 from typing import (
     TYPE_CHECKING,
@@ -100,7 +101,7 @@ def as_int(value: Any) -> int:
         return int(value)
     if isinstance(value, int):
         return value
-    if isinstance(value, float) and value.is_integer():
+    if isinstance(value, float) and _math.isfinite(value) and value.is_integer():
         return int(value)
     if isinstance(value, str):
         return int(value.strip())
@@ -110,9 +111,15 @@ def as_int(value: Any) -> int:
 def as_float(value: Any) -> float:
     value = _required(value, "float")
     if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return float(value)
+        result = float(value)
+        if not _math.isfinite(result):
+            raise ValueError(f"cannot read non-finite float {value!r}")
+        return result
     if isinstance(value, str):
-        return float(value.strip())
+        result = float(value.strip())
+        if not _math.isfinite(result):
+            raise ValueError(f"cannot read non-finite float {value!r}")
+        return result
     raise ValueError(f"cannot read {value!r} as a float")
 
 
@@ -214,6 +221,8 @@ def as_datetime(value: Any) -> _dt.datetime:
             return _from_epoch_micros(micros)
         return _dt.datetime.fromisoformat(_iso(value))
     if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if isinstance(value, float) and not _math.isfinite(value):
+            raise ValueError(f"cannot read {value!r} as a timestamp")
         return _from_epoch_micros(value)
     raise ValueError(f"cannot read {value!r} as a timestamp")
 
@@ -234,7 +243,7 @@ def as_date(value: Any) -> _dt.date:
         raise ValueError(f"cannot read {value!r} as a date")
     if isinstance(value, int):
         return _from_epoch_days(value)
-    if isinstance(value, float) and value.is_integer():
+    if isinstance(value, float) and _math.isfinite(value) and value.is_integer():
         return _from_epoch_days(int(value))
     if isinstance(value, str):
         days = _integer_text(value)
@@ -259,7 +268,7 @@ def as_time(value: Any) -> _dt.time:
         raise ValueError(f"cannot read {value!r} as a time")
     if isinstance(value, int):
         return _from_midnight_micros(value)
-    if isinstance(value, float) and value.is_integer():
+    if isinstance(value, float) and _math.isfinite(value) and value.is_integer():
         return _from_midnight_micros(int(value))
     if isinstance(value, str):
         micros = _integer_text(value)
@@ -310,13 +319,25 @@ def as_float_list(value: Any) -> List[float]:
     return as_list(value, as_float)
 
 
+_FILE_REF_TYPE: Optional[Type[FileRef]] = None
+
+
+def _file_ref_type() -> Type[FileRef]:
+    global _FILE_REF_TYPE
+    if _FILE_REF_TYPE is None:
+        from .._native import FileRef as _FileRef
+
+        _FILE_REF_TYPE = _FileRef
+    return _FILE_REF_TYPE
+
+
 def as_file_ref(value: Any) -> "FileRef":
     value = _required(value, "file reference")
-    from .._native import FileRef  # imported lazily: the SDK works without a file column
+    file_ref_cls = _file_ref_type()
 
-    if isinstance(value, FileRef):
+    if isinstance(value, file_ref_cls):
         return value
-    parsed = FileRef.from_value(value)
+    parsed = file_ref_cls.from_value(value)
     if parsed is None:
         raise ValueError(f"cannot read {value!r} as a file reference")
     return parsed

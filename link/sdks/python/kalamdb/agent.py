@@ -8,11 +8,32 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from typing import Any, Awaitable, Callable, Optional
 
-from ._native import KalamClient, Consumer
+from ._native import KalamClient
 
 _log = logging.getLogger("kalamdb.agent")
+
+
+async def _sleep_or_stop(seconds: float, stop_signal: Optional[asyncio.Event]) -> bool:
+    """Sleep for up to ``seconds``, waking immediately if ``stop_signal`` is set.
+
+    Returns ``True`` when the stop signal fired.
+    """
+    if stop_signal is None:
+        if seconds > 0:
+            await asyncio.sleep(seconds)
+        return False
+    if stop_signal.is_set():
+        return True
+    if seconds <= 0:
+        return stop_signal.is_set()
+    try:
+        await asyncio.wait_for(stop_signal.wait(), timeout=seconds)
+        return True
+    except asyncio.TimeoutError:
+        return stop_signal.is_set()
 
 
 async def run_agent(
@@ -23,6 +44,8 @@ async def run_agent(
     on_record: Callable[[dict[str, Any]], Awaitable[None]],
     on_failed: Optional[Callable[[dict[str, Any], Exception], Awaitable[None]]] = None,
     start: str = "latest",
+    partition_id: Optional[int] = None,
+    max_records: Optional[int] = None,
     max_attempts: int = 3,
     initial_backoff_ms: int = 250,
     max_backoff_ms: int = 2000,
@@ -40,17 +63,19 @@ async def run_agent(
         on_record: Async callback for each record. Raise to trigger retry.
         on_failed: Optional callback invoked when a record exhausts retries.
         start: Where to start reading: "earliest" or "latest" (default "latest").
-        max_attempts: Max attempts per record before giving up (default 3).
+        partition_id: Optional partition index (default 0).
+        max_records: Optional maximum records fetched per poll batch.
+        max_attempts: Max attempts per record before giving up (default 3, must be >= 1).
         initial_backoff_ms: Initial retry delay in ms (default 250).
         max_backoff_ms: Maximum retry delay in ms (default 2000).
-        multiplier: Backoff multiplier per retry (default 2.0).
+        multiplier: Backoff multiplier per retry (default 2.0, must be >= 1.0).
         poll_idle_sleep_ms: Sleep when no records are available (default 500).
         ack_on_failed: If True, commit offset even on permanent failure.
             If False, the failed record is never committed. Commits are
             cumulative, so the loop holds it and the rest of its batch, and
             retries them before polling for newer records. `on_failed` runs
             each time the record exhausts `max_attempts`.
-        stop_signal: Optional asyncio.Event — loop exits when set.
+        stop_signal: Optional asyncio.Event — loop exits promptly when set.
 
     Example:
         async def handle(record):
@@ -65,8 +90,26 @@ async def run_agent(
             start="earliest",
         )
     """
+    if max_attempts < 1:
+        raise ValueError(f"max_attempts must be >= 1, got {max_attempts}")
+    if initial_backoff_ms < 0 or max_backoff_ms < 0 or poll_idle_sleep_ms < 0:
+        raise ValueError("backoff and poll sleep durations must be non-negative")
+    if not math.isfinite(multiplier) or multiplier < 1.0:
+        raise ValueError(f"multiplier must be a finite number >= 1.0, got {multiplier}")
 
-    async with await client.consume(topic=topic, group_id=group_id, start=start) as consumer:
+    idle_sleep_s = poll_idle_sleep_ms / 1000.0
+    retry_delay_ms = max(initial_backoff_ms, poll_idle_sleep_ms)
+    retry_delay_cap_ms = max(max_backoff_ms, retry_delay_ms)
+
+    async with await client.consume(
+        topic=topic,
+        group_id=group_id,
+        start=start,
+        partition_id=partition_id,
+        max_records=max_records,
+    ) as consumer:
+        consecutive_poll_errors = 0
+        poll_error_delay_ms = retry_delay_ms
         pending: list[dict[str, Any]] = []
         while True:
             if stop_signal is not None and stop_signal.is_set():
@@ -74,18 +117,27 @@ async def run_agent(
                 return
 
             if pending:
-                records = pending
-                pending = []
+                records, pending = pending, []
             else:
                 try:
                     records = await consumer.poll()
                 except Exception as e:
-                    _log.error("poll failed: %s", e)
-                    await asyncio.sleep(poll_idle_sleep_ms / 1000.0)
+                    consecutive_poll_errors += 1
+                    _log.error("poll failed (attempt %d): %s", consecutive_poll_errors, e)
+                    if await _sleep_or_stop(poll_error_delay_ms / 1000.0, stop_signal):
+                        _log.info("run_agent stopping (signal)")
+                        return
+                    poll_error_delay_ms = min(
+                        int(poll_error_delay_ms * multiplier), retry_delay_cap_ms
+                    )
                     continue
+                consecutive_poll_errors = 0
+                poll_error_delay_ms = retry_delay_ms
 
             if not records:
-                await asyncio.sleep(poll_idle_sleep_ms / 1000.0)
+                if await _sleep_or_stop(idle_sleep_s, stop_signal):
+                    _log.info("run_agent stopping (signal)")
+                    return
                 continue
 
             any_marked = False
@@ -100,7 +152,12 @@ async def run_agent(
                     initial_backoff_ms=initial_backoff_ms,
                     max_backoff_ms=max_backoff_ms,
                     multiplier=multiplier,
+                    stop_signal=stop_signal,
                 )
+                if not success and stop_signal is not None and stop_signal.is_set():
+                    # Shutdown interrupted retries — do not ack this record so
+                    # it can be redelivered on restart.
+                    break
                 if success or ack_on_failed:
                     await consumer.mark_processed(record)
                     any_marked = True
@@ -116,8 +173,9 @@ async def run_agent(
                 except Exception as e:
                     _log.error("commit failed: %s", e)
 
-            if pending:
-                await asyncio.sleep(max_backoff_ms / 1000.0)
+            if pending and await _sleep_or_stop(max_backoff_ms / 1000.0, stop_signal):
+                _log.info("run_agent stopping (signal)")
+                return
 
 
 async def _process_one(
@@ -129,6 +187,7 @@ async def _process_one(
     initial_backoff_ms: int,
     max_backoff_ms: int,
     multiplier: float,
+    stop_signal: Optional[asyncio.Event] = None,
 ) -> bool:
     """Process a single record with retry. Returns True if eventually ok."""
     backoff_ms = initial_backoff_ms
@@ -148,7 +207,8 @@ async def _process_one(
                 e,
             )
             if attempt < max_attempts:
-                await asyncio.sleep(backoff_ms / 1000.0)
+                if await _sleep_or_stop(backoff_ms / 1000.0, stop_signal):
+                    return False
                 backoff_ms = min(int(backoff_ms * multiplier), max_backoff_ms)
 
     if on_failed is not None and last_error is not None:

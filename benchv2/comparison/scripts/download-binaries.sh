@@ -7,8 +7,8 @@ BIN="$ROOT/bin"
 mkdir -p "$BIN"
 
 # The other benchmark servers are built locally for the verified workload.
-SURREAL_VERSION="v3.3.0"
-SPACETIME_VERSION="v2.16.1"
+SURREAL_VERSION="v4.0.2"
+SPACETIME_VERSION="v2.19.0"
 
 if [[ $# == 0 ]]; then
   set -- surrealdb spacetimedb
@@ -48,10 +48,6 @@ esac
 download() {
   local url="$1"
   local out="$2"
-  if [[ -f "$out" ]]; then
-    echo "exists: $out"
-    return
-  fi
   echo "Downloading $url"
   curl -fL --retry 3 -o "$out" "$url"
 }
@@ -69,6 +65,7 @@ needs_refresh() {
 
 # SurrealDB release (RocksDB-backed official binary)
 if [[ "$FETCH_SURREAL" == 1 ]] && needs_refresh "$BIN/surreal" "$BIN/.surreal-version" "$SURREAL_VERSION"; then
+  rm -f "$BIN/${surreal_asset}"
   download "https://github.com/surrealdb/surrealdb/releases/download/${SURREAL_VERSION}/${surreal_asset}" "$BIN/${surreal_asset}"
   mkdir -p "$BIN/surreal-extract"
   tar -xzf "$BIN/${surreal_asset}" -C "$BIN/surreal-extract"
@@ -83,6 +80,7 @@ fi
 
 # SpaceTimeDB CLI + standalone (file-backed; module is built at publish time)
 if [[ "$FETCH_SPACETIME" == 1 ]] && needs_refresh "$BIN/spacetimedb-cli" "$BIN/.spacetimedb-version" "$SPACETIME_VERSION"; then
+  rm -f "$BIN/${spacetime_asset}"
   download "https://github.com/clockworklabs/SpacetimeDB/releases/download/${SPACETIME_VERSION}/${spacetime_asset}" "$BIN/${spacetime_asset}"
   rm -rf "$BIN/spacetime-extract"
   mkdir -p "$BIN/spacetime-extract"

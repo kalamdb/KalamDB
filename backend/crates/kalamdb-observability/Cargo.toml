@@ -32,5 +32,4 @@ libc = { workspace = true }
 doctest = false
 
 [build-dependencies]
-chrono = { workspace = true }
 cc = { workspace = true }

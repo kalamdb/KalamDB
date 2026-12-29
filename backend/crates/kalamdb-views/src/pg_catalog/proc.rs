@@ -16,7 +16,7 @@ use kalamdb_system::{CatalogRoutine, CatalogRoutineParameter, SystemTablesRegist
 use crate::{
     error::RegistryError,
     pg_catalog::{
-        namespace_oid, oid_for_qualified_type_id, proc_oid,
+        namespace_oid, proc_oid,
         type_mapping::{pg_type_oid, PG_VOID_OID},
         PgCatalogView,
     },
@@ -178,9 +178,7 @@ impl PgCatalogView for PgProcView {
 
 pub(crate) fn routine_prorettype(routine: &CatalogRoutine) -> i64 {
     if let Some(type_id) = routine.return_type_id.as_ref() {
-        if let Some(oid) = oid_for_qualified_type_id(type_id.as_str()) {
-            return oid;
-        }
+        return i64::from(type_id.pg_oid());
     }
     if let Some(data_type) = routine.return_data_type {
         return pg_type_oid(&data_type);
@@ -204,9 +202,7 @@ fn proargtypes_text(parameters: &[CatalogRoutineParameter]) -> String {
 
 fn parameter_type_oid(parameter: &CatalogRoutineParameter) -> i64 {
     if let Some(type_id) = parameter.type_id.as_ref() {
-        if let Some(oid) = oid_for_qualified_type_id(type_id.as_str()) {
-            return oid;
-        }
+        return i64::from(type_id.pg_oid());
     }
     parameter
         .builtin_data_type()

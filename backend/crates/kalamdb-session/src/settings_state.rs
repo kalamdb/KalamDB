@@ -13,6 +13,8 @@ pub(crate) type SavepointSnapshot = (
 /// Copy-on-write snapshots keep savepoints cheap until a setting is changed.
 #[derive(Debug, Default)]
 pub(crate) struct SettingsState {
+    /// Transaction property, unaffected by RESET ALL and savepoint rollback.
+    pub read_only: bool,
     pub parsed_path: Option<(String, Arc<crate::SearchPath>)>,
     /// Resolved schema for the current path text and user. Recomputed only when
     /// either changes, or the previously chosen schema disappears.

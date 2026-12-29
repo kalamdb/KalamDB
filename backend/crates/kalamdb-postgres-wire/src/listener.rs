@@ -1,8 +1,9 @@
 use std::{sync::Arc, time::Duration};
 
 use kalamdb_auth::UserRepository;
-use kalamdb_configs::{PostgresWireSettings, ServerConfig};
+use kalamdb_configs::{parse_trusted_proxy_entries, PostgresWireSettings, ServerConfig};
 use kalamdb_core::{app_context::AppContext, sql::executor::SqlExecutor};
+use pgwire::{api::ConnectionManager, tokio::ProxyProtocolConfig};
 use tokio::sync::oneshot;
 
 use crate::{
@@ -45,19 +46,26 @@ impl PostgresWireListener {
             Duration::from_secs(server_config.performance.client_disconnect_timeout.max(1));
         let listener_config = PostgresWireListenerConfig::from(&server_config.postgres_wire);
         let tls_acceptor = load_tls_acceptor(&listener_config)?;
+        let proxy_protocol = proxy_protocol_config(&server_config.postgres_wire)?;
         let listener = bind_listener(&listener_config).await?;
         let session_manager = deps.app_context.backend_session_manager();
+        let connection_manager = Arc::new(ConnectionManager::new());
         let startup_handler = Arc::new(
-            KalamStartupHandler::new(session_manager.clone(), deps.user_repo)
-                .with_statement_limits(
-                    server_config.postgres_wire.prepared_statement_limit,
-                    server_config.postgres_wire.portal_limit,
-                ),
+            KalamStartupHandler::new(
+                session_manager.clone(),
+                deps.user_repo,
+                connection_manager.clone(),
+            )
+            .with_statement_limits(
+                server_config.postgres_wire.prepared_statement_limit,
+                server_config.postgres_wire.portal_limit,
+            ),
         );
         let wire_sql_executor =
             Arc::new(WireSqlExecutor::new(deps.app_context, deps.sql_executor, session_manager));
         let query_handler = Arc::new(KalamQueryHandler::new(wire_sql_executor));
-        let handlers = Arc::new(KalamWireHandlers::new(startup_handler, query_handler));
+        let handlers =
+            Arc::new(KalamWireHandlers::new(startup_handler, query_handler, connection_manager));
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
 
         let task = tokio::spawn(async move {
@@ -68,6 +76,7 @@ impl PostgresWireListener {
                 listener,
                 handlers,
                 tls_acceptor,
+                proxy_protocol,
                 connection_drain_timeout,
                 shutdown,
             )
@@ -133,6 +142,30 @@ impl From<&PostgresWireSettings> for PostgresWireListenerConfig {
             tls_key_path: settings.tls_key_path.clone(),
         }
     }
+}
+
+fn proxy_protocol_config(
+    settings: &PostgresWireSettings,
+) -> std::io::Result<Option<ProxyProtocolConfig>> {
+    if !settings.proxy_protocol {
+        return Ok(None);
+    }
+
+    let networks =
+        parse_trusted_proxy_entries(&settings.trusted_proxy_ranges).map_err(|error| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid postgres_wire.trusted_proxy_ranges: {error}"),
+            )
+        })?;
+    if networks.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "postgres_wire.proxy_protocol requires postgres_wire.trusted_proxy_ranges",
+        ));
+    }
+
+    Ok(Some(ProxyProtocolConfig::new(networks)))
 }
 
 /// Startup log segment for the PostgreSQL wire listener, when enabled.

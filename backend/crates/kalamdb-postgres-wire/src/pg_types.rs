@@ -2,6 +2,7 @@
 
 use arrow::datatypes::{DataType, Field};
 use kalamdb_commons::{
+    constants::{PG_CATALOG_WIRE_TYPE, PG_CATALOG_WIRE_TYPE_CHAR, PG_CATALOG_WIRE_TYPE_OID},
     conversions::{
         read_kalam_data_type_metadata, read_kalam_type_id_metadata, read_logical_type_modifier,
     },
@@ -174,14 +175,38 @@ fn pg_array_type_for_logical_type(element: &LogicalTypeRef) -> PgWireResult<Type
 
 /// Derive the PostgreSQL wire [`Type`] for an Arrow [`Field`] via [`LogicalTypeRef`].
 pub fn pg_type_for_field(field: &Field) -> PgWireResult<Type> {
-    let logical_type = logical_type_ref_for_field(field)?;
-    pg_type_for_logical_type(&logical_type)
+    pg_type_with_catalog_metadata(field, &logical_type_ref_for_field(field)?)
 }
 
-/// Derive the PostgreSQL wire [`Type`] for an Arrow [`DataType`] via [`LogicalTypeRef`].
-pub fn pg_type_for_arrow(data_type: &DataType) -> PgWireResult<Type> {
-    let logical_type = logical_type_ref_for_arrow(data_type)?;
-    pg_type_for_logical_type(&logical_type)
+pub(crate) fn pg_type_with_catalog_metadata(
+    field: &Field,
+    logical: &LogicalTypeRef,
+) -> PgWireResult<Type> {
+    match (
+        field.data_type(),
+        field.metadata().get(PG_CATALOG_WIRE_TYPE).map(String::as_str),
+    ) {
+        (DataType::Int64, Some(PG_CATALOG_WIRE_TYPE_OID)) => Ok(Type::OID),
+        (
+            DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8,
+            Some(PG_CATALOG_WIRE_TYPE_CHAR),
+        ) => Ok(Type::CHAR),
+        _ => pg_type_for_logical_type(logical),
+    }
+}
+
+/// Retain physical input types for ordinary parameters (including enum labels).
+/// Catalog lookups bind OIDs as four-byte unsigned integers, not BIGINT.
+pub(crate) fn pg_parameter_type(field: &Field) -> PgWireResult<Type> {
+    if field.data_type() == &DataType::Int64
+        && field
+            .metadata()
+            .get(PG_CATALOG_WIRE_TYPE)
+            .is_some_and(|kind| kind == PG_CATALOG_WIRE_TYPE_OID)
+    {
+        return Ok(Type::OID);
+    }
+    pg_type_for_logical_type(&logical_type_ref_for_arrow(field.data_type())?)
 }
 
 pub fn unsupported_arrow_type_error(data_type: &DataType) -> PgWireError {

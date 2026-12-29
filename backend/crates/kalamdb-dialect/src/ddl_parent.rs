@@ -40,6 +40,7 @@ impl DdlAst for DropUserStatement {}
 impl DdlAst for JobCommand {}
 impl DdlAst for ShowManifestStatement {}
 impl DdlAst for CreateViewStatement {}
+impl DdlAst for DropViewStatement {}
 impl DdlAst for CreateTypeStatement {}
 impl DdlAst for DropTypeStatement {}
 impl DdlAst for AlterTypeStatement {}

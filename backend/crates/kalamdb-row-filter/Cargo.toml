@@ -11,6 +11,7 @@ keywords = ["kalamdb", "sql", "filter", "where"]
 categories = ["database"]
 
 [dependencies]
+chrono = { workspace = true }
 kalamdb-commons = { workspace = true, features = ["full"] }
 kalamdb-sql = { package = "kalamdb-dialect", path = "../kalamdb-dialect" }
 datafusion-common = { workspace = true }

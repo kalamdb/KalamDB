@@ -13,20 +13,21 @@
   "dependencies": {
     "@kalamdb/client": "file:../../link/sdks/typescript/client",
     "@kalamdb/orm": "file:../../link/sdks/typescript/orm",
-    "chokidar": "^4.0.3",
-    "better-sqlite3": "^12.6.2",
-    "dotenv": "^17.4.2",
-    "drizzle-orm": "^0.45.2"
+    "chokidar": "^6.0.1",
+    "better-sqlite3": "^13.2.0",
+    "dotenv": "^18.0.10",
+    "drizzle-orm": "^0.45.4"
   },
   "devDependencies": {
-    "@types/better-sqlite3": "^7.6.13",
-    "@types/node": "^25.7.0",
-    "tsx": "^4.21.0",
-    "typescript": "^6.0.3"
+    "@types/better-sqlite3": "^9.6.0",
+    "@types/node": "^26.6.12",
+    "tsx": "^4.23.16",
+    "typescript": "^7.1.2"
   },
   "overrides": {
     "@kalamdb/orm": {
       "drizzle-orm": "$drizzle-orm"
-    }
+    },
+    "semver": ">=7.8.6"
   }
 }

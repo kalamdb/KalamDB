@@ -19,6 +19,7 @@ mod logout;
 mod me;
 mod oidc_device;
 mod oidc_exchange;
+mod oidc_session;
 mod refresh;
 mod setup;
 

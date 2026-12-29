@@ -105,6 +105,15 @@ pub trait SchemaRegistry: Send + Sync {
 pub trait ClusterCoordinator: Send + Sync {
     async fn is_cluster_mode(&self) -> bool;
 
+    /// Whether another node holds a copy of this node's stream log.
+    ///
+    /// A `[cluster]` section with no peers is still cluster mode, and it has no
+    /// replica. Defaults to [`Self::is_cluster_mode`] so a test double that only
+    /// sets cluster mode still describes a replicated deployment.
+    async fn has_remote_cluster_peers(&self) -> bool {
+        self.is_cluster_mode().await
+    }
+
     /// Check if this node is the Meta group leader (where all DML data lives).
     async fn is_meta_leader(&self) -> bool;
 

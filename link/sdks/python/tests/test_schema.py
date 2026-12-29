@@ -494,3 +494,58 @@ def test_column_rejects_an_empty_name_and_negative_ordinal():
         bigint("")
     with pytest.raises(ValueError, match="ordinal"):
         bigint("id").primary_key(-1)
+
+
+def test_table_rejects_empty_namespace_at_declaration_time():
+    with pytest.raises(ValueError, match="empty namespace"):
+        KTable.shared(".notes", {"id": bigint("id").primary_key()})
+
+
+def test_insert_many_sql_batches_rows_and_validates():
+    notes = notes_table()
+    sql, params = notes.insert_many_sql(
+        [
+            {"author": "alice", "body": "one"},
+            {"author": "bob", "body": "two"},
+        ]
+    )
+    assert sql == (
+        'INSERT INTO "playground"."notes" ("author", "body") '
+        "VALUES ($1, $2), ($3, $4)"
+    )
+    assert params == ["alice", "one", "bob", "two"]
+
+    with pytest.raises(ValueError, match="at least one row"):
+        notes.insert_many_sql([])
+    with pytest.raises(ValueError, match="row 1"):
+        notes.insert_many_sql(
+            [{"author": "alice", "body": "one"}, {"author": "bob"}]
+        )
+
+
+def test_decode_many_decodes_sequence_of_rows():
+    notes = notes_table()
+    decoded = notes.decode_many(
+        [
+            {"id": 1, "author": "alice", "body": "one"},
+            {"id": 2, "author": "bob", "body": "two"},
+        ]
+    )
+    assert decoded == [
+        Note(id=1, author="alice", body="one"),
+        Note(id=2, author="bob", body="two"),
+    ]
+
+
+def test_select_sql_supports_limit_and_offset():
+    notes = notes_table()
+    sql, params = notes.select_sql("author = $1", ["alice"], limit=20, offset=40)
+    assert sql == 'SELECT * FROM "playground"."notes" WHERE author = $1 LIMIT 20 OFFSET 40'
+    assert params == ["alice"]
+
+    with pytest.raises(ValueError, match="limit"):
+        notes.select_sql(limit=-1)
+    with pytest.raises(ValueError, match="limit"):
+        notes.select_sql(limit=True)
+    with pytest.raises(ValueError, match="offset"):
+        notes.select_sql(offset=-5)

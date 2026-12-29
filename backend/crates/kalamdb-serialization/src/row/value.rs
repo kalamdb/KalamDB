@@ -290,6 +290,10 @@ pub(crate) fn encode_value(
             write_u8(buf, TAG_UTF8);
             write_str(buf, v)?;
         },
+        (ScalarValue::FixedSizeBinary(16, Some(v)), StorageDataType::Uuid) if v.len() == 16 => {
+            write_u8(buf, TAG_BYTES);
+            write_bytes(buf, v)?;
+        },
         (ScalarValue::Binary(Some(v)), StorageDataType::Binary)
         | (ScalarValue::LargeBinary(Some(v)), StorageDataType::Binary)
         | (ScalarValue::BinaryView(Some(v)), StorageDataType::Binary)
@@ -353,6 +357,13 @@ fn scale_timestamp(value: i64, factor: i64) -> Result<i64> {
     })
 }
 
+pub(super) fn decode_uuid(bytes: &[u8]) -> Result<ScalarValue> {
+    if bytes.len() != 16 {
+        return Err(SerializationError::Decode("expected 16 UUID bytes".into()));
+    }
+    Ok(ScalarValue::FixedSizeBinary(16, Some(bytes.to_vec())))
+}
+
 pub(crate) fn decode_value(
     reader: &mut Reader<'_>,
     expected: &StorageDataType,
@@ -411,6 +422,7 @@ pub(crate) fn decode_value(
         },
         (TAG_F64, StorageDataType::Float64) => Ok(ScalarValue::Float64(Some(reader.f64()?))),
         (TAG_UTF8, StorageDataType::Utf8) => Ok(ScalarValue::Utf8(Some(reader.string()?))),
+        (TAG_BYTES, StorageDataType::Uuid) => decode_uuid(reader.bytes()?),
         (TAG_BYTES, StorageDataType::Binary) => {
             Ok(ScalarValue::Binary(Some(reader.bytes()?.to_vec())))
         },
@@ -613,6 +625,7 @@ pub(crate) fn null_for_type(data_type: &StorageDataType) -> ScalarValue {
         StorageDataType::Float64 => ScalarValue::Float64(None),
         StorageDataType::Utf8 => ScalarValue::Utf8(None),
         StorageDataType::Binary => ScalarValue::Binary(None),
+        StorageDataType::Uuid => ScalarValue::FixedSizeBinary(16, None),
         StorageDataType::Date32 => ScalarValue::Date32(None),
         StorageDataType::Time64Microsecond => ScalarValue::Time64Microsecond(None),
         StorageDataType::TimestampMillisecond => ScalarValue::TimestampMillisecond(None, None),
@@ -771,6 +784,7 @@ fn arrow_type(data_type: &StorageDataType) -> DataType {
         StorageDataType::Float64 => DataType::Float64,
         StorageDataType::Utf8 => DataType::Utf8,
         StorageDataType::Binary => DataType::Binary,
+        StorageDataType::Uuid => DataType::FixedSizeBinary(16),
         StorageDataType::Date32 => DataType::Date32,
         StorageDataType::Time64Microsecond => {
             DataType::Time64(arrow::datatypes::TimeUnit::Microsecond)

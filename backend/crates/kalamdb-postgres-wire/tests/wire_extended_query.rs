@@ -32,6 +32,9 @@ use kalamdb_system::{providers::storages::models::StorageType, Storage, User};
 use tokio::net::TcpListener;
 use tokio_postgres::{NoTls, SimpleQueryMessage};
 
+#[path = "wire_extended_query/tabularis.rs"]
+mod tabularis;
+
 static WIRE_TEST_PORT_OFFSET: AtomicU16 = AtomicU16::new(0);
 
 async fn connect_settings_client(url: &str) -> tokio_postgres::Client {
@@ -256,6 +259,105 @@ impl UserRepository for InMemoryUserRepo {
 
 fn auth() -> BackendAuth {
     BackendAuth::new(UserId::new("wire_user"), Role::User, "password", i64::MAX)
+}
+
+#[tokio::test]
+#[ntest::timeout(30000)]
+async fn user_rls_preserves_partition_and_delegated_writes() {
+    let (url, listener, _app_ctx, _test_db) = spawn_wire_test_server_with_config(
+        ServerConfig::default(),
+        &[
+            ("partition_owner", Role::User),
+            ("other_owner", Role::User),
+            ("server_writer", Role::Service),
+        ],
+    )
+    .await;
+    let admin = connect_settings_client(&url).await;
+    admin
+        .batch_execute(
+            "CREATE SCHEMA protected;
+         CREATE TABLE protected.items (id BIGINT PRIMARY KEY, viewer TEXT) WITH (TYPE = 'USER');
+         CREATE POLICY owner_read ON protected.items FOR SELECT TO user USING (viewer = \
+             CURRENT_USER);
+         CREATE POLICY server_write ON protected.items FOR ALL TO service USING (true) WITH CHECK \
+             (true)",
+        )
+        .await
+        .expect("configure USER policies without server_write_only");
+    let owner = connect_settings_client(&url.replace("user=admin", "user=partition_owner")).await;
+    let other = connect_settings_client(&url.replace("user=admin", "user=other_owner")).await;
+    let mut writer =
+        connect_settings_client(&url.replace("user=admin", "user=server_writer")).await;
+    let transaction = writer.transaction().await.unwrap();
+    transaction
+        .batch_execute("SET LOCAL kalam.user_id = 'partition_owner'")
+        .await
+        .unwrap();
+    let inserted = transaction
+        .execute(
+            "INSERT INTO protected.items (id, viewer) VALUES ($1, 'partition_owner'), ($2, \
+             'other_owner')",
+            &[&1_i64, &2_i64],
+        )
+        .await
+        .expect("service can write to selected partition");
+    assert_eq!(inserted, 2);
+    let staged = transaction
+        .query_one("SELECT id FROM protected.items", &[])
+        .await
+        .expect("apply owner policy to staged rows");
+    assert_eq!(staged.get::<_, i64>(0), 1);
+    transaction.commit().await.unwrap();
+    for sql in [
+        "INSERT INTO protected.items (id, viewer) VALUES (3, 'partition_owner')",
+        "UPDATE protected.items SET viewer = 'other_owner' WHERE id = 1",
+        "DELETE FROM protected.items WHERE id = 1",
+        "INSERT INTO protected.items (id, viewer) VALUES (1, 'partition_owner') ON CONFLICT (id) \
+         DO UPDATE SET viewer = 'other_owner'",
+    ] {
+        let error = owner.execute(sql, &[]).await.expect_err("regular write must fail");
+        assert_eq!(error.code().map(|code| code.code()), Some("42501"), "{sql}: {error:?}");
+    }
+    let row = owner.query_one("SELECT id FROM protected.items", &[]).await.unwrap();
+    assert_eq!(row.get::<_, i64>(0), 1);
+    assert!(owner
+        .query("SELECT id FROM protected.items WHERE id = 2", &[])
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(other.query("SELECT id FROM protected.items", &[]).await.unwrap().is_empty());
+    admin
+        .batch_execute(
+            "CREATE POLICY own_insert ON protected.items FOR INSERT TO user \
+             WITH CHECK (viewer = CURRENT_USER)",
+        )
+        .await
+        .expect("grant conditional inserts");
+    let denied = owner
+        .execute("INSERT INTO protected.items (id, viewer) VALUES (3, 'other_owner')", &[])
+        .await
+        .expect_err("WITH CHECK rejects a different identity");
+    assert_eq!(denied.code().map(|code| code.code()), Some("42501"), "{denied:?}");
+    assert_eq!(
+        owner
+            .execute("INSERT INTO protected.items (id, viewer) VALUES (3, 'partition_owner')", &[])
+            .await
+            .expect("WITH CHECK allows the owner"),
+        1
+    );
+    admin
+        .batch_execute(
+            "DROP POLICY own_insert ON protected.items;
+             DROP POLICY server_write ON protected.items;
+             DROP POLICY owner_read ON protected.items",
+        )
+        .await
+        .expect("remove all policies");
+    assert_eq!(owner.query("SELECT id FROM protected.items", &[]).await.unwrap().len(), 3);
+    assert!(other.query("SELECT id FROM protected.items", &[]).await.unwrap().is_empty());
+    drop((owner, other, writer, admin));
+    listener.shutdown().await.unwrap();
 }
 
 #[tokio::test]

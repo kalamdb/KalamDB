@@ -252,10 +252,7 @@ async fn exchange_provider_device_token(
 }
 
 fn map_device_token_error(
-    error: RequestTokenError<
-        HttpClientError<openidconnect::reqwest::Error>,
-        DeviceCodeErrorResponse,
-    >,
+    error: RequestTokenError<HttpClientError<reqwest::Error>, DeviceCodeErrorResponse>,
 ) -> ProviderDevicePollResult {
     match error {
         RequestTokenError::ServerResponse(response) => match response.error() {
@@ -303,6 +300,8 @@ mod tests {
             scopes: vec!["openid".to_string(), "email".to_string()],
             device_authorization_endpoint: None,
             broker_device_flow_enabled: false,
+            mapped_user_ids: false,
+            additional_issuers: Default::default(),
             auto_provision: false,
             default_role: "user".to_string(),
             audience: None,
@@ -324,6 +323,8 @@ mod tests {
             scopes: vec!["openid".to_string(), "email".to_string()],
             device_authorization_endpoint: None,
             broker_device_flow_enabled: false,
+            mapped_user_ids: false,
+            additional_issuers: Default::default(),
             auto_provision: false,
             default_role: "user".to_string(),
             audience: None,

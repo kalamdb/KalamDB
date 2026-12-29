@@ -25,6 +25,7 @@ import {
   SERIES_MEMORY,
   chartTooltipStyle,
 } from "./theme";
+import { timeLabelFormatters } from "./timeLabels";
 
 interface TimeSeriesData {
   time: string;
@@ -36,11 +37,6 @@ interface MetricsChartProps {
   data: DashboardMetricSample[];
   isLoading?: boolean;
   trailingPanel?: ReactNode;
-}
-
-function formatTimeLabel(timestamp: number): string {
-  const date = new Date(timestamp);
-  return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 }
 
 function formatRateValue(value: number | string): string {
@@ -84,12 +80,14 @@ function ChartCard({ title, icon: Icon, children }: { title: string; icon: Lucid
 export function buildMetricChartData(data: DashboardMetricSample[]): TimeSeriesData[] {
   if (!data || data.length === 0) return [];
 
-  return [...data]
+  const sorted = [...data]
     .filter((row) => Number.isFinite(row.sampled_at) && row.sampled_at > 0)
-    .sort((a, b) => a.sampled_at - b.sampled_at)
-    .map((row) => {
+    .sort((a, b) => a.sampled_at - b.sampled_at);
+  const labels = timeLabelFormatters(sorted.map((row) => Math.floor(row.sampled_at / 1000) * 1000));
+
+  return sorted.map((row) => {
     const ts = Math.floor(row.sampled_at / 1000) * 1000;
-    const point: TimeSeriesData = { time: formatTimeLabel(ts), timestamp: ts };
+    const point: TimeSeriesData = { time: labels.axis(ts), timestamp: ts };
 
     for (const [key, value] of Object.entries(row)) {
       if (key !== "sampled_at" && typeof value === "number") {
@@ -103,6 +101,10 @@ export function buildMetricChartData(data: DashboardMetricSample[]): TimeSeriesD
 
 export function MetricsChart({ data, isLoading, trailingPanel }: MetricsChartProps) {
   const chartData = useMemo(() => buildMetricChartData(data), [data]);
+  const timeLabels = useMemo(
+    () => timeLabelFormatters(chartData.map((point) => point.timestamp)),
+    [chartData],
+  );
   const subscriptionDelivery = useMemo(() => {
     const values = chartData.map((point) => Number(point[SUBSCRIPTION_BYTES_PER_SECOND]));
     return subscriptionDeliveryScale(values);
@@ -163,9 +165,9 @@ export function MetricsChart({ data, isLoading, trailingPanel }: MetricsChartPro
         <ResponsiveContainer width="100%" height="100%">
           <LineChart data={chartData} margin={{ top: 10, right: 30, left: 0, bottom: 0 }}>
             <CartesianGrid strokeDasharray="3 3" vertical={false} stroke={CHART_GRID} />
-            <XAxis dataKey="timestamp" type="number" domain={["dataMin", "dataMax"]} tickFormatter={formatTimeLabel} tick={AXIS_TICK} stroke={CHART_GRID} tickMargin={10} minTickGap={30} />
+            <XAxis dataKey="timestamp" type="number" domain={["dataMin", "dataMax"]} tickFormatter={timeLabels.axis} tick={AXIS_TICK} stroke={CHART_GRID} tickMargin={10} minTickGap={30} />
             <YAxis tick={AXIS_TICK} stroke={CHART_GRID} tickFormatter={formatRateValue} />
-            <Tooltip formatter={(value) => formatRateValue(value as number)} labelFormatter={(value) => formatTimeLabel(Number(value))} contentStyle={chartTooltipStyle} />
+            <Tooltip formatter={(value) => formatRateValue(value as number)} labelFormatter={(value) => timeLabels.tooltip(Number(value))} contentStyle={chartTooltipStyle} />
             <Legend iconType="circle" iconSize={8} wrapperStyle={{ paddingTop: 12, fontSize: 12 }} />
             <Line type="step" dataKey="select_queries_per_second" name="Selects/s" stroke={SERIES_MEMORY} strokeWidth={2} dot={false} connectNulls />
             <Line type="step" dataKey="insert_queries_per_second" name="Inserts/s" stroke={SERIES_FILES} strokeWidth={2} dot={false} connectNulls />
@@ -179,10 +181,10 @@ export function MetricsChart({ data, isLoading, trailingPanel }: MetricsChartPro
         <ResponsiveContainer width="100%" height="100%">
           <LineChart data={connectionData} margin={{ top: 10, right: 30, left: 0, bottom: 0 }}>
             <CartesianGrid strokeDasharray="3 3" vertical={false} stroke={CHART_GRID} />
-            <XAxis dataKey="timestamp" type="number" domain={["dataMin", "dataMax"]} tickFormatter={formatTimeLabel} tick={AXIS_TICK} stroke={CHART_GRID} tickMargin={10} minTickGap={30} />
+            <XAxis dataKey="timestamp" type="number" domain={["dataMin", "dataMax"]} tickFormatter={timeLabels.axis} tick={AXIS_TICK} stroke={CHART_GRID} tickMargin={10} minTickGap={30} />
             <YAxis yAxisId="count" tick={AXIS_TICK} stroke={CHART_GRID} allowDecimals={false} />
             <YAxis yAxisId="rate" orientation="right" tick={AXIS_TICK} stroke={CHART_GRID} tickFormatter={formatRateValue} />
-            <Tooltip formatter={(value, name) => formatMetricTooltip(value as number, name)} labelFormatter={(value) => formatTimeLabel(Number(value))} contentStyle={chartTooltipStyle} />
+            <Tooltip formatter={(value, name) => formatMetricTooltip(value as number, name)} labelFormatter={(value) => timeLabels.tooltip(Number(value))} contentStyle={chartTooltipStyle} />
             <Legend iconType="circle" iconSize={8} wrapperStyle={{ paddingTop: 12, fontSize: 12 }} />
             <Line yAxisId="count" type="monotone" dataKey="active_connections" name="Connections" stroke={SERIES_FILES} strokeWidth={2} dot={false} connectNulls activeDot={{ r: 4 }} />
             <Line yAxisId="count" type="monotone" dataKey="active_subscriptions" name="Subscriptions" stroke={ACCENT} strokeWidth={2} dot={false} connectNulls activeDot={{ r: 4 }} />
@@ -196,9 +198,9 @@ export function MetricsChart({ data, isLoading, trailingPanel }: MetricsChartPro
         <ResponsiveContainer width="100%" height="100%">
           <LineChart data={chartData} margin={{ top: 10, right: 30, left: 0, bottom: 0 }}>
             <CartesianGrid strokeDasharray="3 3" vertical={false} stroke={CHART_GRID} />
-            <XAxis dataKey="timestamp" type="number" domain={["dataMin", "dataMax"]} tickFormatter={formatTimeLabel} tick={AXIS_TICK} stroke={CHART_GRID} tickMargin={10} minTickGap={30} />
+            <XAxis dataKey="timestamp" type="number" domain={["dataMin", "dataMax"]} tickFormatter={timeLabels.axis} tick={AXIS_TICK} stroke={CHART_GRID} tickMargin={10} minTickGap={30} />
             <YAxis yAxisId="rate" tick={AXIS_TICK} stroke={CHART_GRID} tickFormatter={formatRateValue} />
-            <Tooltip formatter={(value, name) => formatMetricTooltip(value as number, name)} labelFormatter={(value) => formatTimeLabel(Number(value))} contentStyle={chartTooltipStyle} />
+            <Tooltip formatter={(value, name) => formatMetricTooltip(value as number, name)} labelFormatter={(value) => timeLabels.tooltip(Number(value))} contentStyle={chartTooltipStyle} />
             <Legend iconType="circle" iconSize={8} wrapperStyle={{ paddingTop: 12, fontSize: 12 }} />
             <Line yAxisId="rate" type="step" dataKey="pubsub_messages_consumed_per_second" name="Msg/s" stroke={ACCENT} strokeWidth={2} dot={false} connectNulls />
             <Line yAxisId="rate" type="step" dataKey="pubsub_messages_consumed_peak_per_second" name="Peak Msg/s" stroke="#f59e0b" strokeDasharray="5 5" strokeWidth={2} dot={false} connectNulls />
@@ -211,11 +213,11 @@ export function MetricsChart({ data, isLoading, trailingPanel }: MetricsChartPro
         <ResponsiveContainer width="100%" height="100%">
           <AreaChart data={chartData} margin={{ top: 10, right: 30, left: 0, bottom: 0 }}>
             <CartesianGrid strokeDasharray="3 3" vertical={false} stroke={CHART_GRID} />
-            <XAxis dataKey="timestamp" type="number" domain={["dataMin", "dataMax"]} tickFormatter={formatTimeLabel} tick={AXIS_TICK} stroke={CHART_GRID} tickMargin={10} minTickGap={30} />
+            <XAxis dataKey="timestamp" type="number" domain={["dataMin", "dataMax"]} tickFormatter={timeLabels.axis} tick={AXIS_TICK} stroke={CHART_GRID} tickMargin={10} minTickGap={30} />
             <YAxis yAxisId="memory" tick={AXIS_TICK} stroke={CHART_GRID} />
             <YAxis yAxisId="cpu" orientation="right" tick={AXIS_TICK} stroke={CHART_GRID} domain={[0, 100]} />
             <YAxis yAxisId="files" orientation="right" hide />
-            <Tooltip labelFormatter={(value) => formatTimeLabel(Number(value))} contentStyle={chartTooltipStyle} />
+            <Tooltip labelFormatter={(value) => timeLabels.tooltip(Number(value))} contentStyle={chartTooltipStyle} />
             <Legend iconType="circle" iconSize={8} wrapperStyle={{ paddingTop: 12, fontSize: 12 }} />
             <Area yAxisId="memory" type="monotone" dataKey="memory_usage_mb" name="Usage (MB)" stroke={SERIES_MEMORY} fill={SERIES_MEMORY} fillOpacity={0.16} connectNulls />
             <Area yAxisId="memory" type="monotone" dataKey="memory_rss_mb" name="RSS (MB)" stroke="#0284c7" fill="#0284c7" fillOpacity={0.12} connectNulls />
@@ -230,10 +232,10 @@ export function MetricsChart({ data, isLoading, trailingPanel }: MetricsChartPro
         <ResponsiveContainer width="100%" height="100%">
           <LineChart data={chartData} margin={{ top: 10, right: 30, left: 0, bottom: 0 }}>
             <CartesianGrid strokeDasharray="3 3" vertical={false} stroke={CHART_GRID} />
-            <XAxis dataKey="timestamp" type="number" domain={["dataMin", "dataMax"]} tickFormatter={formatTimeLabel} tick={AXIS_TICK} stroke={CHART_GRID} tickMargin={10} minTickGap={30} />
+            <XAxis dataKey="timestamp" type="number" domain={["dataMin", "dataMax"]} tickFormatter={timeLabels.axis} tick={AXIS_TICK} stroke={CHART_GRID} tickMargin={10} minTickGap={30} />
             <YAxis yAxisId="count" tick={AXIS_TICK} stroke={CHART_GRID} allowDecimals={false} />
             <YAxis yAxisId="rate" orientation="right" tick={AXIS_TICK} stroke={CHART_GRID} tickFormatter={formatRateValue} />
-            <Tooltip formatter={(value, name) => formatMetricTooltip(value as number, name)} labelFormatter={(value) => formatTimeLabel(Number(value))} contentStyle={chartTooltipStyle} />
+            <Tooltip formatter={(value, name) => formatMetricTooltip(value as number, name)} labelFormatter={(value) => timeLabels.tooltip(Number(value))} contentStyle={chartTooltipStyle} />
             <Legend iconType="circle" iconSize={8} wrapperStyle={{ paddingTop: 12, fontSize: 12 }} />
             <Line yAxisId="rate" type="step" dataKey="function_invocations_per_second" name="Invocations/s" stroke={SERIES_MEMORY} strokeWidth={2} dot={false} connectNulls />
             <Line yAxisId="count" type="monotone" dataKey="functions_deployed" name="Deployed" stroke={SERIES_FILES} strokeWidth={2} dot={false} connectNulls />
@@ -249,10 +251,10 @@ export function MetricsChart({ data, isLoading, trailingPanel }: MetricsChartPro
         <ResponsiveContainer width="100%" height="100%">
           <LineChart data={chartData} margin={{ top: 10, right: 30, left: 0, bottom: 0 }}>
             <CartesianGrid strokeDasharray="3 3" vertical={false} stroke={CHART_GRID} />
-            <XAxis dataKey="timestamp" type="number" domain={["dataMin", "dataMax"]} tickFormatter={formatTimeLabel} tick={AXIS_TICK} stroke={CHART_GRID} tickMargin={10} minTickGap={30} />
+            <XAxis dataKey="timestamp" type="number" domain={["dataMin", "dataMax"]} tickFormatter={timeLabels.axis} tick={AXIS_TICK} stroke={CHART_GRID} tickMargin={10} minTickGap={30} />
             <YAxis yAxisId="count" tick={AXIS_TICK} stroke={CHART_GRID} allowDecimals={false} />
             <YAxis yAxisId="rate" orientation="right" tick={AXIS_TICK} stroke={CHART_GRID} tickFormatter={formatRateValue} />
-            <Tooltip formatter={(value, name) => name === "Manifest Count" ? formatRateValue(value as number) : `${formatRateValue(value as number)}/s`} labelFormatter={(value) => formatTimeLabel(Number(value))} contentStyle={chartTooltipStyle} />
+            <Tooltip formatter={(value, name) => name === "Manifest Count" ? formatRateValue(value as number) : `${formatRateValue(value as number)}/s`} labelFormatter={(value) => timeLabels.tooltip(Number(value))} contentStyle={chartTooltipStyle} />
             <Legend iconType="circle" iconSize={8} wrapperStyle={{ paddingTop: 12, fontSize: 12 }} />
             <Line yAxisId="count" type="step" dataKey="manifest_cache_rocksdb_entries" name="Manifest Count" stroke={SERIES_FILES} strokeWidth={2} dot={false} connectNulls />
             <Line yAxisId="count" type="step" dataKey="flush_operations_total" name="Flush Count" stroke="#0f766e" strokeWidth={2} dot={false} connectNulls />

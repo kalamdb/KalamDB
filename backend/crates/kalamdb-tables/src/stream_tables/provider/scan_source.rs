@@ -3,6 +3,7 @@ struct StreamScanSource {
     store: Arc<StreamTableStore>,
     ttl_seconds: Option<u64>,
     user_id: UserId,
+    authorization: Option<BoundAuthorization>,
     descriptor: ScanDescriptor,
     filter: Option<Expr>,
     physical_filter: Option<Arc<dyn PhysicalExpr>>,
@@ -48,6 +49,7 @@ impl StreamScanSource {
         let schema = self.core.schema_ref();
         let projection = self.descriptor.projection.as_ref().map(|indices| indices.to_vec());
         let include_user_id = schema.field_with_name("user_id").is_ok();
+        let authorization = self.authorization.clone();
         let batches = tokio::task::spawn_blocking(move || {
             let mut batches = Vec::new();
             let mut scanned = 0usize;
@@ -58,8 +60,15 @@ impl StreamScanSource {
                 now_ms,
                 8_192,
                 None,
-                |page| {
+                |mut page| {
                     scanned += page.len();
+                    // Evaluate full rows before projection, WHERE, and LIMIT.
+                    if let Some(auth) = &authorization {
+                        page.retain(|(_, row)| auth.authorizes(&row.fields));
+                        if page.is_empty() {
+                            return Ok(true);
+                        }
+                    }
                     let batch = crate::utils::base::rows_to_arrow_batch(
                         &schema,
                         page,
@@ -99,13 +108,9 @@ impl StreamScanSource {
             Ok::<_, kalamdb_store::storage_trait::StorageError>((batches, scanned))
         })
         .await
+        .map_err(|error| DataFusionError::Execution(format!("stream scan task failed: {error}")))?
         .map_err(|error| {
-            DataFusionError::Execution(format!("stream scan task failed: {error}"))
-        })?
-        .map_err(|error| {
-            DataFusionError::Execution(format!(
-                "failed to scan stream table hot storage: {error}"
-            ))
+            DataFusionError::Execution(format!("failed to scan stream table hot storage: {error}"))
         })?;
         let hot_rows_scanned = batches.1;
         let mut batches = batches.0;

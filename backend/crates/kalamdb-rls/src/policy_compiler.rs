@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use kalamdb_commons::{
+    datatypes::KalamDataType, models::row_level_security::MembershipLowerBound,
     schemas::TableDefinition, AuthorizationRelation, BoundExprShape, InvalidationStrategy,
     PolicyProgram, PolicyScalar, PredicateOperator, PrincipalExpr, ScalarPredicate, TableId,
 };
@@ -117,9 +118,16 @@ where
         let predicates = flatten_and(selection);
         let mut principal_column = None;
         let mut key_pair = None;
+        let mut bound = None;
+        if relation_qualifier.eq_ignore_ascii_case(protected_table.table_name.as_str()) {
+            return Err("EXISTS requires distinct relation and protected qualifiers".into());
+        }
         let mut static_predicates = Vec::new();
         for predicate in predicates {
             if let Some(column) = principal_equality(predicate, &relation_qualifier) {
+                if principal_column.is_some() {
+                    return Err("authorization relation has multiple principal predicates".into());
+                }
                 principal_column = Some(resolve_column_id(&relation_table, column)?);
                 continue;
             }
@@ -128,10 +136,24 @@ where
                 &relation_qualifier,
                 protected_table.table_name.as_str(),
             ) {
+                if key_pair.is_some() {
+                    return Err("EXISTS requires exactly one equality key".into());
+                }
                 key_pair = Some((
                     resolve_column_id(&relation_table, relation_column)?,
                     resolve_column_id(protected_table, protected_column)?,
                 ));
+                continue;
+            }
+            if let Some(limit) = membership_lower_bound(
+                predicate,
+                &relation_table,
+                &relation_qualifier,
+                protected_table,
+            )? {
+                if bound.replace(limit).is_some() {
+                    return Err("EXISTS supports only one membership lower bound".into());
+                }
                 continue;
             }
             static_predicates.push(compile_static_predicate(
@@ -146,7 +168,7 @@ where
         let (relation_key, protected_key) = key_pair
             .ok_or_else(|| "EXISTS authorization relation must correlate one key".to_string())?;
 
-        Ok(PolicyProgram::AuthorizationRelation(AuthorizationRelation {
+        let relation = AuthorizationRelation {
             protected_table: table_id(protected_table),
             protected_keys: vec![protected_key],
             relation_table: relation_table_id.clone(),
@@ -156,7 +178,11 @@ where
             static_predicates,
             dependencies: vec![relation_table_id],
             invalidation: InvalidationStrategy::TargetedPrincipal,
-        }))
+        };
+        Ok(match bound {
+            Some(bound) => PolicyProgram::BoundedMembership { relation, bound },
+            None => PolicyProgram::AuthorizationRelation(relation),
+        })
     }
 
     fn authorization_select<'a>(
@@ -241,9 +267,7 @@ where
     }
 
     pub fn covering_membership_index_warning(&self, program: &PolicyProgram) -> Option<String> {
-        let PolicyProgram::AuthorizationRelation(relation) = program else {
-            return None;
-        };
+        let relation = program.relation()?;
         let relation_table = self.resolver.resolve_table(&relation.relation_table).ok()?;
         if has_covering_membership_primary_key(&relation_table, relation) {
             None
@@ -413,6 +437,53 @@ fn correlation_equality<'a>(
         }
     }
     None
+}
+
+fn membership_lower_bound(
+    expression: &Expr,
+    relation: &TableDefinition,
+    alias: &str,
+    protected: &TableDefinition,
+) -> Result<Option<MembershipLowerBound>, String> {
+    let Expr::BinaryOp { left, op, right } = expression else {
+        return Ok(None);
+    };
+    let (value, floor, inclusive) = match op {
+        BinaryOperator::Gt | BinaryOperator::GtEq => (left, right, *op == BinaryOperator::GtEq),
+        BinaryOperator::Lt | BinaryOperator::LtEq => (right, left, *op == BinaryOperator::LtEq),
+        _ => return Ok(None),
+    };
+    let (Some((Some(owner), value)), Some((Some(source), floor))) =
+        (column_name(value), column_name(floor))
+    else {
+        return Err("membership lower bound requires two qualified columns".into());
+    };
+    if !owner.eq_ignore_ascii_case(protected.table_name.as_str())
+        || !source.eq_ignore_ascii_case(alias)
+    {
+        return Err(
+            "membership lower bound must compare protected value > or >= relation value".into()
+        );
+    }
+    let bigint = |table: &TableDefinition, name: &str| {
+        table
+            .columns
+            .iter()
+            .find(|column| column.column_name.eq_ignore_ascii_case(name))
+            .filter(|column| column.data_type() == KalamDataType::BigInt)
+            .map(|column| column.column_id)
+            .ok_or_else(|| {
+                format!(
+                    "membership lower bound requires BIGINT column {}.{}",
+                    table.table_name, name
+                )
+            })
+    };
+    Ok(Some(MembershipLowerBound {
+        protected_column: bigint(protected, value)?,
+        relation_column: bigint(relation, floor)?,
+        inclusive,
+    }))
 }
 
 fn compile_relation_predicates(

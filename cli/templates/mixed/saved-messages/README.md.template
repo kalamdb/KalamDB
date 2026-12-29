@@ -1,0 +1,20 @@
+# Saved Messages
+
+Start an Android emulator or iOS simulator and run `kalam dev`. Use the development password from `.env` on the login screen. Keep this account local to development.
+
+## Try an offline restart
+
+1. On Apple Silicon, open Simulator with `open -a Simulator` and choose an iPhone. If none appear, install the iOS runtime in Xcode Settings → Components. Check `flutter devices` before starting `kalam dev`.
+2. Tap the cloud. A new account has zero messages. Stop `kalam dev` with Ctrl+C. Run `kalam up` and then `flutter run` in the project. This keeps Flutter running independently when you stop the server.
+3. In a second terminal in this project, run `kalam down` to stop the local server. Send a message and look for **Pending**.
+4. Quit the app and use `flutter run` to reopen it while the server is down. Use the same password. Your message should still be pending.
+5. Run `kalam up`. Wait for **Synced** and tap the cloud again. Expect one message. Check the row with `kalam -c "SELECT id, body FROM {{namespace}}.messages"`.
+
+- `schema.sql` declares the private table and both server calls.
+- `lib/main.dart` opens the local database and listens for changes.
+- `lib/kalam_local/{{namespace}}/send_message.dart` builds the pending row.
+- `functions/src/{{namespace}}/` contains the TypeScript send and count handlers.
+
+After schema edits, run `kalam schema gen`, `flutter analyze lib` and `kalam functions build`. Keep your implementations outside generated directories.
+
+[Full walkthrough](https://kalamdb.org/docs/dart-sdk/sync)

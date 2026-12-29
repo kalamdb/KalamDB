@@ -5,6 +5,22 @@ All notable changes to the `kalam_link` package will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.2+2]
+
+### Fixed
+- Load the iOS Rust bridge from the application process so CocoaPods and Swift Package Manager keep the arm64 device and simulator libraries linked.
+
+## [0.9.2]
+
+### Changed
+- Point the package guide at the 0.9.2 sync and generator releases.
+
+## [0.9.1]
+
+### Changed
+- Align the package with the 0.9.1 SDK and ship rebuilt Android transport libraries.
+- Refresh the package guide and add the commented example.
+
 ## [0.9.0] - Unreleased
 
 ### Fixed

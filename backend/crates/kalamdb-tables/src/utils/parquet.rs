@@ -5,6 +5,7 @@ use datafusion::{
 };
 use kalamdb_commons::{
     constants::SystemColumnNames,
+    ids::SeqId,
     models::{
         rows::{stored_scalar_cmp, StoredScalarValue},
         schemas::TableDefinition,
@@ -205,7 +206,15 @@ async fn scan_parquet_files_internal_async(
 
     let planner = ManifestAccessPlanner::new();
     let table_def = core.schema_registry().get_table_if_exists(table_id).ok().flatten();
-    let pruning = cold_scan_pruning(filter, table_def.as_deref());
+    let mut pruning = cold_scan_pruning(filter, table_def.as_deref());
+    if pruning.seq_range.is_none() {
+        if let (Some(expr), Some(entry)) = (filter, manifest_entry.as_ref()) {
+            if let Some(first) = earliest_matching_version(expr, core.table_def(), &entry.manifest)
+            {
+                pruning.seq_range = Some((first, SeqId::from_i64(i64::MAX)));
+            }
+        }
+    }
 
     let read = planner
         .scan_parquet_files_async(
@@ -231,6 +240,58 @@ async fn scan_parquet_files_internal_async(
     );
 
     Ok(ParquetScanResult { read })
+}
+
+/// Translate a BIGINT floor (including one supplied by RLS) to a conservative
+/// storage-version range for file and row-group pruning. A mutable sequence
+/// can fall below the floor on UPDATE. Keep every version from the earliest
+/// possible match onward so newer edits and tombstones still mask older rows.
+fn earliest_matching_version(
+    expr: &Expr,
+    table: &TableDefinition,
+    manifest: &Manifest,
+) -> Option<SeqId> {
+    let Expr::BinaryExpr(binary) = expr else {
+        return None;
+    };
+    if binary.op == Operator::And {
+        return earliest_matching_version(&binary.left, table, manifest)
+            .max(earliest_matching_version(&binary.right, table, manifest));
+    }
+    if binary.op != Operator::GtEq || manifest.segments.len() < 2 {
+        return None;
+    }
+    let (Expr::Column(column), Expr::Literal(ScalarValue::Int64(Some(floor)), _)) =
+        (binary.left.as_ref(), binary.right.as_ref())
+    else {
+        return None;
+    };
+    let id = table.columns.iter().find(|c| c.column_name == column.name)?.column_id;
+    // Avoid walking the segment list for unindexed or unselective filters.
+    let Some(StoredScalarValue::Int64(Some(min))) = &manifest.column_stats.get(&id)?.min else {
+        return None;
+    };
+    let Ok(min) = min.parse::<i64>() else {
+        return None;
+    };
+    if min >= *floor {
+        return None;
+    }
+    manifest
+        .segments
+        .iter()
+        .filter(|segment| segment.is_readable())
+        .filter(|segment| {
+            // Missing, mixed-type or old-schema statistics cannot rule out a match.
+            segment.schema_version != table.schema_version
+                || !matches!(
+                    segment.column_stats.get(&id).and_then(|s| s.max.as_ref()),
+                    Some(StoredScalarValue::Int64(Some(max)))
+                        if max.parse::<i64>().is_ok_and(|max| max < *floor)
+                )
+        })
+        .map(|segment| segment.min_seq)
+        .min()
 }
 
 /// Only reject a scan when direct, typed comparisons prove it empty.
@@ -302,10 +363,9 @@ fn cold_scan_pruning(
     let (min_version, max_version) =
         filter.map(extract_seq_bounds_from_filter).unwrap_or((None, None));
     let seq_range = match (min_version, max_version) {
-        (Some(min), Some(max)) => Some((
-            kalamdb_commons::ids::SeqId::from_i64(min.as_i64()),
-            kalamdb_commons::ids::SeqId::from_i64(max.as_i64()),
-        )),
+        (Some(min), Some(max)) => {
+            Some((SeqId::from_i64(min.as_i64()), SeqId::from_i64(max.as_i64())))
+        },
         _ => None,
     };
     let mut pruning = ColdScanPruning {

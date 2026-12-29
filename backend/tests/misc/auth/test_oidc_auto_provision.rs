@@ -6,7 +6,11 @@ use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use kalam_client::models::{QueryResponse, ResponseStatus};
-use kalamdb_auth::{providers::jwt_auth::create_and_sign_token, security::password::hash_password};
+use kalamdb_auth::{
+    providers::jwt_auth::create_and_sign_token, security::password::hash_password,
+    services::unified::try_cached_bearer_session,
+};
+use kalamdb_commons::models::ConnectionInfo;
 use kalamdb_commons::{
     websocket::{ClientMessage, ProtocolOptions, WsAuthCredentials},
     AuthType, Role, StorageId, UserId,
@@ -858,6 +862,221 @@ async fn create_user_table(server: &HttpTestServer, namespace: &str, table: &str
     Ok(())
 }
 
+async fn assert_oidc_websocket_owner(
+    server: &HttpTestServer,
+    token: String,
+    owner: &str,
+) -> Result<()> {
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(server.websocket_url().into_client_request()?).await?;
+    let request = ClientMessage::Authenticate {
+        credentials: WsAuthCredentials::Jwt { token },
+        protocol: ProtocolOptions::default(),
+    };
+    socket.send(Message::Text(serde_json::to_string(&request)?.into())).await?;
+    let frame = tokio::time::timeout(Duration::from_secs(5), socket.next())
+        .await?
+        .context("WebSocket closed before authentication")??;
+    let reply: JsonValue = serde_json::from_str(frame.to_text()?)?;
+    assert_eq!(reply["type"], "auth_success");
+    assert_eq!(reply["user"], owner);
+    assert_eq!(reply["role"], "user");
+    socket.close(None).await?;
+    Ok(())
+}
+
+#[actix_web::test]
+#[ntest::timeout(90000)]
+#[serial]
+async fn test_mapped_oidc_explicit_owner_partition_and_drop() -> Result<()> {
+    let provider = TestOidcProvider::start(TEST_OIDC_CLIENT_ID).await?;
+    let issuer = provider.issuer().to_string();
+    with_http_test_server_config(
+        move |config| {
+            configure_oidc_auth(config, &issuer, TEST_OIDC_CLIENT_ID, Role::User);
+            config.auth.oidc.auto_provision = false;
+            config.auth.oidc.mapped_user_ids = true;
+        },
+        |server| Box::pin(async move {
+            let subject = "firebase-uid-123";
+            // A valid external role claim cannot elevate the provisioned ordinary account.
+            let token = provider.issue_token(Some(subject), None, Some(Role::Dba), None, 3600)?;
+            let auth = format!("Bearer {token}");
+            let (before, _) = post_sql_raw(server, &auth, "SELECT 1").await?;
+            assert_eq!(before, StatusCode::UNAUTHORIZED);
+            let binding = serde_json::json!({"issuer": provider.issuer(), "subject": subject});
+            let create = server.execute_sql(&format!(
+                "CREATE USER 'masky-1' WITH OIDC '{binding}' ROLE user"
+            )).await?;
+            assert_success(&create, "bind independent ID");
+            let (status, body) = get_me_raw(server, Some(&auth), None).await?;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(parse_current_user(&body)?.user.id, "masky-1");
+            assert_oidc_websocket_owner(server, token, "masky-1").await?;
+            create_user_table(server, "mapped_test", "items").await?;
+            let target = UserId::new("other-owner");
+            insert_local_user(server, &target, Role::User)?;
+            let denied = server.execute_sql_with_auth(
+                "EXECUTE AS USER 'other-owner' (SELECT * FROM mapped_test.items)", &auth
+            ).await?;
+            assert_eq!(denied.status, ResponseStatus::Error);
+            let insert = server.execute_sql(
+                "EXECUTE AS USER 'masky-1' (INSERT INTO mapped_test.items (id, value) VALUES ('1', 'private'))"
+            ).await?;
+            assert_success(&insert, "write into mapped partition");
+            let read = server.execute_sql_with_auth("SELECT * FROM mapped_test.items", &auth).await?;
+            assert_success(&read, "read mapped partition");
+            assert_eq!(row_count(&read), 1);
+            let client = ConnectionInfo::new(Some("127.0.0.1".to_owned()));
+            let cached = try_cached_bearer_session(&auth, &client).context("mapped session should be cached")?;
+            assert_eq!(cached.user_id.as_str(), "masky-1");
+            let drop_user = server.execute_sql("DROP USER 'masky-1'").await?;
+            assert_success(&drop_user, "remove owner");
+            assert!(try_cached_bearer_session(&auth, &client).is_none());
+            let (after, _) = post_sql_raw(server, &auth, "SELECT 1").await?;
+            assert_eq!(after, StatusCode::UNAUTHORIZED);
+            Ok(())
+        }),
+    ).await
+}
+
+// Model an offline operator cutover using the storage API. This is intentionally
+// distinct from supporting two active links or a public account-linking command.
+#[actix_web::test]
+#[ntest::timeout(90000)]
+#[serial]
+async fn test_mapped_oidc_provider_switch_keeps_partition() -> Result<()> {
+    let first = TestOidcProvider::start(TEST_OIDC_CLIENT_ID).await?;
+    let second = TestOidcProvider::start(TEST_OIDC_CLIENT_ID).await?;
+    assert_ne!(first.issuer(), second.issuer());
+    let issuer = first.issuer().to_owned();
+    with_http_test_server_config(
+        move |config| {
+            configure_oidc_auth(config, &issuer, TEST_OIDC_CLIENT_ID, Role::User);
+            config.auth.oidc.auto_provision = false;
+            config.auth.oidc.mapped_user_ids = true;
+        },
+        |server| Box::pin(async move {
+            let owner = UserId::new("stable-owner");
+            let binding = json!({"issuer":first.issuer(),"subject":"original"});
+            let created = server.execute_sql(&format!(
+                "CREATE USER 'stable-owner' WITH OIDC '{binding}' ROLE user"
+            )).await?;
+            assert_success(&created, "create independent owner");
+            create_user_table(server, "swap_test", "history").await?;
+            let old = first.issue_token(Some("original"), None, None, None, 3600)?;
+            let new = second.issue_token(Some("replacement"), None, None, None, 3600)?;
+            let collision = second.issue_token(Some("original"), None, None, None, 3600)?;
+            let old_auth = format!("Bearer {old}");
+            let new_auth = format!("Bearer {new}");
+            assert_oidc_websocket_owner(server, old, owner.as_str()).await?;
+            let write = server.execute_sql_with_auth(
+                "INSERT INTO swap_test.history (id, value) VALUES ('1', 'original-history')", &old_auth
+            ).await?;
+            assert_success(&write, "write before switch");
+            assert_eq!(post_sql_raw(server, &new_auth, "SELECT 1").await?.0, StatusCode::UNAUTHORIZED);
+            let context = server.app_context();
+            let users = context.system_tables().users();
+            let mut row = users.get_user_by_id(&owner)?.context("missing owner")?;
+            row.auth_data = Some(kalamdb_system::AuthData::new(second.issuer(), "replacement"));
+            users.update_user(row)?;
+            let mut auth = context.config().auth.clone();
+            auth.oidc.issuer = Some(second.issuer().to_owned());
+            auth.jwt_trusted_issuers = format!("kalamdb,{}", second.issuer());
+            kalamdb_auth::services::unified::init_auth_config(&auth);
+            assert_eq!(post_sql_raw(server, &old_auth, "SELECT 1").await?.0, StatusCode::UNAUTHORIZED, "cached retired issuer");
+            assert_eq!(post_sql_raw(server, &format!("Bearer {collision}"), "SELECT 1").await?.0, StatusCode::UNAUTHORIZED);
+            assert_oidc_websocket_owner(server, new, owner.as_str()).await?;
+            let read = server.execute_sql_with_auth(
+                "SELECT * FROM swap_test.history WHERE value = 'original-history'", &new_auth
+            ).await?;
+            assert_success(&read, "read after switch");
+            assert_eq!(row_count(&read), 1);
+            Ok(())
+        }),
+    ).await
+}
+
+#[actix_web::test]
+#[ntest::timeout(45000)]
+#[serial]
+async fn test_mapped_oidc_overlapping_links_and_revocation() -> Result<()> {
+    let a = TestOidcProvider::start(TEST_OIDC_CLIENT_ID).await?;
+    let b = TestOidcProvider::start("second-client").await?;
+    let issuer = a.issuer().to_owned();
+    let other = b.issuer().to_owned();
+    with_http_test_server_config(
+        move |config| {
+            configure_oidc_auth(config, &issuer, TEST_OIDC_CLIENT_ID, Role::User);
+            config.auth.oidc.auto_provision = false;
+            config.auth.oidc.mapped_user_ids = true;
+            config.auth.jwt_trusted_issuers.push_str(&format!(",{other}"));
+            config.auth.oidc.additional_issuers.insert(other, "second-client".into());
+        },
+        |server| Box::pin(async move {
+            let original = json!({"issuer":a.issuer(),"subject":"original"});
+            let replacement = json!({"issuer":b.issuer(),"subject":"replacement"});
+            let create = server.execute_sql(&format!(
+                "CREATE USER 'linked-owner' WITH OIDC '{original}' ROLE user"
+            )).await?;
+            assert_success(&create, "provision original");
+            let old = a.issue_token(Some("original"), None, None, None, 3600)?;
+            let new = b.issue_token(Some("replacement"), None, Some(Role::Dba), None, 3600)?;
+            let old_auth = format!("Bearer {old}");
+            let new_auth = format!("Bearer {new}");
+            let attach = format!("ALTER USER 'linked-owner' SET OIDC '{}'",
+                json!({"revision":1,"links":[original,replacement]}));
+            let remove = format!("ALTER USER 'linked-owner' SET OIDC '{}'",
+                json!({"revision":2,"links":[replacement]}));
+            assert_eq!(post_sql_raw(server, &new_auth, "SELECT 1").await?.0, StatusCode::UNAUTHORIZED);
+            assert_eq!(server.execute_sql_with_auth(&attach, &old_auth).await?.status, ResponseStatus::Error);
+            assert_success(&server.execute_sql(&attach).await?, "link second issuer");
+            assert_success(&server.execute_sql(&attach).await?, "retry");
+            let (mut live, _) = tokio_tungstenite::connect_async(server.websocket_url().into_client_request()?).await?;
+            let request = ClientMessage::Authenticate {
+                credentials: WsAuthCredentials::Jwt { token: old },
+                protocol: ProtocolOptions::default(),
+            };
+            live.send(Message::Text(serde_json::to_string(&request)?.into())).await?;
+            let frame = live.next().await.context("no auth frame")??;
+            let reply: JsonValue = serde_json::from_str(frame.to_text()?)?;
+            assert_eq!(reply["type"], "auth_success");
+            assert_eq!(reply["user"], "linked-owner");
+            assert_oidc_websocket_owner(server, new, "linked-owner").await?;
+            create_user_table(server, "links_test", "history").await?;
+            assert_success(&server.execute_sql_with_auth(
+                "INSERT INTO links_test.history (id, value) VALUES ('1','before')", &old_auth
+            ).await?, "write");
+            let query = "SELECT * FROM links_test.history WHERE value = 'before'";
+            assert_eq!(row_count(&server.execute_sql_with_auth(query, &new_auth).await?), 1);
+            for sql in [
+                "CREATE TABLE links_test.shared_docs (id BIGINT PRIMARY KEY, owner_id TEXT NOT NULL) WITH (TYPE = 'SHARED')",
+                "CREATE POLICY owner_read ON links_test.shared_docs FOR SELECT TO user USING (owner_id = CURRENT_USER)",
+                "INSERT INTO links_test.shared_docs (id, owner_id) VALUES (1, 'linked-owner'), (2, 'other-owner')",
+            ] {
+                assert_success(&server.execute_sql(sql).await?, "shared owner fixture");
+            }
+            let shared = "SELECT * FROM links_test.shared_docs";
+            for auth in [&old_auth, &new_auth] {
+                assert_eq!(row_count(&server.execute_sql_with_auth(shared, auth).await?), 1);
+                let foreign = "SELECT * FROM links_test.shared_docs WHERE id = 2";
+                assert_eq!(row_count(&server.execute_sql_with_auth(foreign, auth).await?), 0);
+            }
+            let same = b.issue_token(Some("original"), None, None, None, 3600)?;
+            assert_eq!(post_sql_raw(server, &format!("Bearer {same}"), query).await?.0, StatusCode::UNAUTHORIZED);
+            assert_success(&server.execute_sql(&remove).await?, "revoke first");
+            let closed = tokio::time::timeout(Duration::from_secs(3), live.next()).await?;
+            assert!(matches!(closed, Some(Ok(Message::Close(Some(ref frame)))) if u16::from(frame.code) == 1008));
+            assert_eq!(server.execute_sql(&attach).await?.status, ResponseStatus::Error);
+            assert_eq!(post_sql_raw(server, &old_auth, query).await?.0, StatusCode::UNAUTHORIZED);
+            assert_eq!(post_sql_raw(server, &old_auth, shared).await?.0, StatusCode::UNAUTHORIZED);
+            assert_eq!(row_count(&server.execute_sql_with_auth(shared, &new_auth).await?), 1);
+            assert_eq!(row_count(&server.execute_sql_with_auth(query, &new_auth).await?), 1);
+            Ok(())
+        }),
+    ).await
+}
+
 #[actix_web::test]
 #[ntest::timeout(90000)]
 #[serial]
@@ -1420,6 +1639,7 @@ async fn test_oidc_missing_subject_is_rejected_and_missing_email_still_authentic
                 .await
                 .context("Missing-email token should still authenticate")?;
             assert_success(&response, "missing email oidc select");
+            assert_oidc_websocket_owner(server, token, &subject).await?;
 
             let user_id = oidc_user_id(&token_provider.issuer, &subject);
             let user = server

@@ -21,12 +21,30 @@ pub struct SettingEntry {
     pub source: &'static str,
 }
 
+/// Read-only access to the connection's existing prepared statement store.
+/// Only named statements belong in pg_prepared_statements.
+pub trait PreparedStatementSource: std::fmt::Debug + Send + Sync {
+    fn visit_named(&self, visit: &mut dyn FnMut(&str, &str));
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SessionSettings {
+    prepared: Option<Arc<dyn PreparedStatementSource>>,
     state: Arc<Mutex<SettingsState>>,
 }
 
 impl SessionSettings {
+    pub fn with_prepared_statements(mut self, source: Arc<dyn PreparedStatementSource>) -> Self {
+        self.prepared = Some(source);
+        self
+    }
+
+    pub fn visit_prepared_statements(&self, visit: &mut dyn FnMut(&str, &str)) {
+        if let Some(source) = &self.prepared {
+            source.visit_named(visit);
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, SettingsState> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -72,6 +90,9 @@ impl SessionSettings {
     pub fn get(&self, name: &str) -> Option<String> {
         let name = canonical_name(name);
         let state = self.lock();
+        if name == "transaction_read_only" && state.read_only {
+            return Some("on".into());
+        }
         if name == LOCAL_USER_SETTING {
             return state.local_user.as_ref().map(|(_, user)| user.to_string());
         }
@@ -99,6 +120,9 @@ impl SessionSettings {
         }
         let value = validate(&name, value)?;
         let mut state = self.lock();
+        if name == "transaction_read_only" && state.read_only {
+            return Err("cannot change a read-only transaction to read-write".into());
+        }
         if local && state.baseline.is_none() {
             return Ok(value);
         }
@@ -176,8 +200,12 @@ impl SessionSettings {
         rows
     }
     pub fn begin(&self) {
+        self.begin_with_access(false);
+    }
+    pub fn begin_with_access(&self, read_only: bool) {
         let mut state = self.lock();
         if state.baseline.is_none() {
+            state.read_only = read_only;
             state.baseline = Some(Arc::clone(&state.session));
         }
     }
@@ -186,6 +214,7 @@ impl SessionSettings {
         state.baseline = None;
         state.local = Arc::default();
         state.local_user = None;
+        state.read_only = false;
         state.savepoints.clear();
     }
     pub fn rollback(&self) {
@@ -195,6 +224,7 @@ impl SessionSettings {
         }
         state.local = Arc::default();
         state.local_user = None;
+        state.read_only = false;
         state.savepoints.clear();
     }
     pub fn savepoint(&self, name: &str) -> Result<(), String> {
@@ -229,7 +259,9 @@ impl SessionSettings {
 }
 
 fn effective(state: &SettingsState, name: &str, default: &str) -> (String, &'static str) {
-    if let Some(value) = state.local.get(name) {
+    if name == "transaction_read_only" && state.read_only {
+        ("on".into(), "override")
+    } else if let Some(value) = state.local.get(name) {
         (value.clone(), "override")
     } else if let Some(value) = state.session.get(name) {
         (value.clone(), "session")

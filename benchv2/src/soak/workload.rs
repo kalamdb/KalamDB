@@ -687,40 +687,6 @@ fn rewind_sweep_cursor(cursor: &AtomicI64, to: i64) {
     }
 }
 
-fn sweep_next_id(response: &SqlResponse) -> Option<i64> {
-    response.results.iter().find_map(|result| {
-        result
-            .rows
-            .as_ref()?
-            .iter()
-            .find_map(|row| row.iter().find_map(sweep_next_id_value))
-    })
-}
-
-fn sweep_next_id_value(value: &Value) -> Option<i64> {
-    match value {
-        Value::Object(map) => map
-            .get("next_id")
-            .and_then(json_i64)
-            .or_else(|| map.values().find_map(sweep_next_id_value)),
-        Value::Array(items) => items.iter().find_map(sweep_next_id_value),
-        Value::String(text) if text.starts_with('{') => serde_json::from_str::<Value>(text)
-            .ok()
-            .and_then(|parsed| sweep_next_id_value(&parsed)),
-        _ => None,
-    }
-}
-
-fn json_i64(value: &Value) -> Option<i64> {
-    match value {
-        Value::Number(number) => {
-            number.as_i64().or_else(|| number.as_u64().and_then(|n| i64::try_from(n).ok()))
-        },
-        Value::String(text) => text.parse().ok(),
-        _ => None,
-    }
-}
-
 async fn reader(
     client: KalamClient,
     namespace: String,
@@ -1076,13 +1042,5 @@ mod tests {
     fn reads_order_token_inside_binary_payload() {
         let payload = b"\x00\x01ord:17074\xff";
         assert_eq!(parse_order_id(payload), Some(17074));
-    }
-
-    #[test]
-    fn reads_sweep_cursor_from_function_json() {
-        let value = serde_json::json!({"ok": true, "next_id": 48, "caught_up": false});
-        assert_eq!(sweep_next_id_value(&value), Some(48));
-        let wrapped = Value::String(r#"{"next_id":"48","caught_up":true}"#.to_string());
-        assert_eq!(sweep_next_id_value(&wrapped), Some(48));
     }
 }

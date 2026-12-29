@@ -23,6 +23,7 @@ struct ManifestPackages {
     typescript: HashMap<String, PackageRecord>,
     #[serde(default)]
     dart: HashMap<String, PackageRecord>,
+    python: HashMap<String, PackageRecord>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -78,7 +79,19 @@ pub fn scaffold_typescript_package_version(package_name: &str) -> &'static str {
         .unwrap_or(CLI_VERSION)
 }
 
+/// The Python SDK has its own release cadence. Pin the version available on PyPI.
+pub fn scaffold_python_sdk_version() -> &'static str {
+    manifest().packages.python["kalamdb"]
+        .published
+        .as_deref()
+        .expect("versions.json must record the published kalamdb Python SDK")
+}
+
 pub fn scaffold_dart_package_version(package_name: &str) -> &'static str {
+    // Generated kalamSchema.open requires the matching Sync runtime.
+    if package_name == "kalam_sync" {
+        return dart_package_version(package_name).unwrap_or(CLI_VERSION);
+    }
     manifest()
         .packages
         .dart
@@ -130,6 +143,6 @@ mod tests {
             scaffold_package_version(client)
         );
         let sync = &manifest().packages.dart["kalam_sync"];
-        assert_eq!(scaffold_dart_package_version("kalam_sync"), scaffold_package_version(sync));
+        assert_eq!(scaffold_dart_package_version("kalam_sync"), sync.version);
     }
 }

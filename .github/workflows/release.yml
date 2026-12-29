@@ -91,7 +91,7 @@ env:
   WASM_PACK_VERSION: "0.15.0"
   PG_EXTENSION_MAJOR: "16"
   PG_EXTENSION_FLAVOR: "pg16"
-  PGRX_VERSION: "0.18.0"
+  PGRX_VERSION: "0.20.1"
   RUSTC_WRAPPER: ""
   CARGO_BUILD_RUSTC_WRAPPER: ""
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
@@ -424,7 +424,7 @@ jobs:
           cp target/license/THIRD_PARTY_LICENSES.md "dist/$VERSION/THIRD_PARTY_LICENSES.md"
 
       - name: Upload license artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: dist-licenses
           path: |
@@ -530,7 +530,7 @@ jobs:
           npm run build
 
       - name: Upload UI dist
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: ui-dist
           path: ui/dist/
@@ -550,7 +550,7 @@ jobs:
         uses: actions/checkout@v6
 
       - name: Cache manylinux cargo/target
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             .cargo-manylinux228
@@ -589,7 +589,7 @@ jobs:
           (cd "dist/$VERSION" && tar -czf "$CLI_OUT.tar.gz" "$CLI_OUT")
 
       - name: Upload CLI artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: dist-cli-linux-x86_64
           path: dist/${{ needs.read_version.outputs.version }}/*.tar.gz
@@ -664,7 +664,7 @@ jobs:
           & "$env:GITHUB_WORKSPACE/.github/scripts/verify-windows-release-zip.ps1" -ZipPath $zipPath
 
       - name: Upload CLI artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: dist-cli-windows-x86_64
           path: dist/${{ needs.read_version.outputs.version }}/*.zip
@@ -737,7 +737,7 @@ jobs:
           (cd "dist/$VERSION" && tar -czf "$CLI_OUT.tar.gz" "$CLI_OUT")
 
       - name: Upload CLI artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: dist-cli-macos-arm
           path: dist/${{ needs.read_version.outputs.version }}/*.tar.gz
@@ -833,7 +833,7 @@ jobs:
           (cd "dist/$VERSION" && tar -czf "$SRV_OUT.tar.gz" "$SRV_OUT")
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: dist-linux-x86_64
           path: dist/${{ needs.read_version.outputs.version }}/*
@@ -954,7 +954,7 @@ jobs:
           (cd "dist/$VERSION" && tar -czf "$SRV_OUT.tar.gz" "$SRV_OUT")
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: dist-linux-aarch64
           path: dist/${{ needs.read_version.outputs.version }}/*
@@ -1026,7 +1026,7 @@ jobs:
           (cd "dist/$VERSION" && tar -czf "$CLI_OUT.tar.gz" "$CLI_OUT")
 
       - name: Upload CLI artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: dist-cli-linux-aarch64
           path: dist/${{ needs.read_version.outputs.version }}/*.tar.gz
@@ -1147,7 +1147,7 @@ jobs:
           & "$env:GITHUB_WORKSPACE/.github/scripts/verify-windows-release-zip.ps1" -ZipPath $zipPath
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: dist-windows-x86_64
           path: dist/${{ needs.read_version.outputs.version }}/*.zip
@@ -1293,7 +1293,7 @@ jobs:
           (cd "dist/$VERSION" && tar -czf "$SRV_OUT.tar.gz" "$SRV_OUT")
 
       - name: Upload artifacts (macos arm)
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: dist-macos-arm
           path: dist/${{ needs.read_version.outputs.version }}/*
@@ -1368,7 +1368,7 @@ jobs:
           (cd "dist/$VERSION" && tar -czf "$CLI_OUT.tar.gz" "$CLI_OUT")
 
       - name: Upload CLI artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: dist-cli-macos-x86_64
           path: dist/${{ needs.read_version.outputs.version }}/*.tar.gz
@@ -1460,7 +1460,7 @@ jobs:
           (cd "dist/$VERSION" && tar -czf "$SRV_OUT.tar.gz" "$SRV_OUT")
 
       - name: Upload artifacts (macos intel)
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: dist-macos-x86_64
           path: dist/${{ needs.read_version.outputs.version }}/*
@@ -1525,7 +1525,7 @@ jobs:
           (cd "dist/$VERSION" && tar -czf "$CLI_OUT.tar.gz" "$CLI_OUT")
 
       - name: Upload CLI artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: dist-cli-linux-x86_64-musl
           path: dist/${{ needs.read_version.outputs.version }}/*.tar.gz
@@ -1619,7 +1619,7 @@ jobs:
           (cd "dist/$VERSION" && tar -czf "$SRV_OUT.tar.gz" "$SRV_OUT")
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: dist-linux-x86_64-musl
           path: dist/${{ needs.read_version.outputs.version }}/*
@@ -1682,7 +1682,7 @@ jobs:
           (cd "dist/$VERSION" && tar -czf "$CLI_OUT.tar.gz" "$CLI_OUT")
 
       - name: Upload CLI artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: dist-cli-linux-aarch64-musl
           path: dist/${{ needs.read_version.outputs.version }}/*.tar.gz
@@ -1783,7 +1783,7 @@ jobs:
           (cd "dist/$VERSION" && tar -czf "$SRV_OUT.tar.gz" "$SRV_OUT")
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: dist-linux-aarch64-musl
           path: dist/${{ needs.read_version.outputs.version }}/*
@@ -1882,7 +1882,7 @@ jobs:
           ls -lh "dist/${VERSION}/"
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: dist-pg-extension-linux-x86_64
           path: dist/${{ needs.read_version.outputs.version }}/*
@@ -2056,7 +2056,7 @@ jobs:
 
       - name: Upload test results
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: smoke-test-results
           path: |
@@ -2322,7 +2322,7 @@ jobs:
 
       - name: Upload PG native test results
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: pg-native-test-results
           path: pg-native-test-results/*
@@ -2528,6 +2528,11 @@ jobs:
             DRAFT=true
             PRERELEASE=false
             echo "Release $TAG does not exist; saving as a draft"
+          fi
+          VERSION="${{ needs.read_version.outputs.version }}"
+          if [[ "$VERSION" == *-* || "$VERSION" == *+* ]]; then
+            PRERELEASE=true
+            echo "Version $VERSION is a pre-release; Docker latest will stay unchanged"
           fi
           echo "draft=${DRAFT}" >> "$GITHUB_OUTPUT"
           echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
@@ -2780,7 +2785,7 @@ jobs:
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Build and push Docker image candidate (linux/amd64)
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: docker/build/Dockerfile.prebuilt
@@ -2802,7 +2807,7 @@ jobs:
             ${{ steps.vars.outputs.docker_repo }}:${{ steps.vars.outputs.docker_validate_tag_amd64 }}
 
       - name: Build and push Docker image candidate (linux/arm64)
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: docker/build/Dockerfile.prebuilt
@@ -2878,7 +2883,7 @@ jobs:
 
       - name: Upload Docker verification artifacts
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: docker-image-verification
           path: |
@@ -3073,7 +3078,7 @@ jobs:
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Build and push PG image candidate (amd64)
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: pg-ext-amd64
           file: pg/docker/Dockerfile.release-pg
@@ -3196,7 +3201,7 @@ jobs:
 
       - name: Upload PG Docker test artifacts
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: pg-docker-test-results
           path: |
@@ -3277,7 +3282,9 @@ jobs:
         needs.release.result == 'success' &&
         needs.release.outputs.draft == 'false' &&
         needs.release.outputs.prerelease == 'false' &&
-        needs.docker.result == 'success'
+        needs.docker.result == 'success' &&
+        !contains(needs.read_version.outputs.version, '-') &&
+        !contains(needs.read_version.outputs.version, '+')
       }}
     permissions:
       contents: read
@@ -3309,6 +3316,10 @@ jobs:
           set -euo pipefail
           REPO="${{ steps.vars.outputs.docker_repo }}"
           VERSION="${{ needs.read_version.outputs.version }}"
+          if [[ "$VERSION" == *-* || "$VERSION" == *+* ]]; then
+            echo "::error::Refusing to move ${REPO}:latest for pre-release ${VERSION}"
+            exit 1
+          fi
           docker buildx imagetools create -t "${REPO}:latest" "${REPO}:${VERSION}"
 
       - name: Login to GitHub Container Registry
@@ -3322,6 +3333,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          VERSION="${{ needs.read_version.outputs.version }}"
+          if [[ "$VERSION" == *-* || "$VERSION" == *+* ]]; then
+            echo "::error::Refusing to move GHCR latest for pre-release ${VERSION}"
+            exit 1
+          fi
           docker buildx imagetools create \
             -t "${{ steps.vars.outputs.ghcr_repo }}:latest" \
             "${{ steps.vars.outputs.docker_repo }}:latest"
@@ -3331,15 +3347,25 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          VERSION="${{ needs.read_version.outputs.version }}"
+          if [[ "$VERSION" == *-* || "$VERSION" == *+* ]]; then
+            echo "::error::Refusing to move pg-kalam latest for pre-release ${VERSION}"
+            exit 1
+          fi
           docker buildx imagetools create \
             -t "jamals86/pg-kalam:latest-${PG_EXTENSION_FLAVOR}" \
-            "jamals86/pg-kalam:${{ needs.read_version.outputs.version }}-${PG_EXTENSION_FLAVOR}"
+            "jamals86/pg-kalam:${VERSION}-${PG_EXTENSION_FLAVOR}"
 
       - name: Mirror stable PostgreSQL extension latest tag to GHCR
         if: needs.docker_pg.result == 'success'
         shell: bash
         run: |
           set -euo pipefail
+          VERSION="${{ needs.read_version.outputs.version }}"
+          if [[ "$VERSION" == *-* || "$VERSION" == *+* ]]; then
+            echo "::error::Refusing to move GHCR pg-kalam latest for pre-release ${VERSION}"
+            exit 1
+          fi
           docker buildx imagetools create \
             -t "${{ steps.vars.outputs.ghcr_pg_repo }}:latest-${PG_EXTENSION_FLAVOR}" \
             "jamals86/pg-kalam:latest-${PG_EXTENSION_FLAVOR}"

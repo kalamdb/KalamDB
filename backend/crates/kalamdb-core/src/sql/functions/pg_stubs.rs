@@ -125,3 +125,18 @@ scalar_udf! {
         Ok(utf8_nulls(args.number_rows))
     }
 }
+
+scalar_udf! {
+    /// pg_trigger has no native PostgreSQL triggers in KalamDB.
+    pub struct PgGetTriggerDefFunction;
+    name = "pg_get_triggerdef";
+    aliases = ["pg_catalog.pg_get_triggerdef"];
+    signature = stable_exact(&[
+        &[ArrowDataType::Int64],
+        &[ArrowDataType::Int64, ArrowDataType::Boolean],
+    ]);
+    returns utf8;
+    invoke(args) {
+        Ok(utf8_nulls(args.number_rows))
+    }
+}

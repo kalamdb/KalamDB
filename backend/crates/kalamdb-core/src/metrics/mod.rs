@@ -1,4 +1,6 @@
 pub mod runtime;
 
 // Re-export version constants for convenient access
-pub use runtime::{BUILD_DATE, GIT_BRANCH, GIT_COMMIT_HASH, SERVER_VERSION};
+pub use runtime::{
+    build_date, git_branch, git_commit_hash, install_build_stamp, BuildStamp, SERVER_VERSION,
+};

@@ -15,6 +15,7 @@ from kalamdb.schema import (
     as_date,
     as_datetime,
     as_enum,
+    as_float,
     as_int,
     as_json,
     as_list,
@@ -212,3 +213,17 @@ def test_json_codec_parses_text_and_passes_objects_through():
     assert as_json('{"a": 1}') == {"a": 1}
     assert as_json({"a": 1}) == {"a": 1}
     assert as_json(None) is None
+
+
+def test_numeric_and_temporal_codecs_reject_non_finite_floats():
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            as_float(bad)
+        with pytest.raises(ValueError):
+            as_int(bad)
+        with pytest.raises(ValueError):
+            as_datetime(bad)
+        with pytest.raises(ValueError):
+            as_date(bad)
+        with pytest.raises(ValueError):
+            as_time(bad)

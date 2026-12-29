@@ -219,6 +219,14 @@ impl BackendSessionManager {
     }
 
     pub async fn begin_block(&self, session_id: &str) -> BackendSessionResult<TransactionId> {
+        self.begin_block_with_access(session_id, false).await
+    }
+
+    pub async fn begin_block_with_access(
+        &self,
+        session_id: &str,
+        read_only: bool,
+    ) -> BackendSessionResult<TransactionId> {
         let (owner_key, origin) = self.prepare_begin(session_id)?;
         let transaction_id = self
             .transaction_engine
@@ -230,7 +238,7 @@ impl BackendSessionManager {
             .sessions
             .get_mut(session_id)
             .ok_or_else(|| BackendSessionError::SessionNotFound(session_id.to_string()))?;
-        session.begin_block(transaction_id.clone(), false);
+        session.begin_block(transaction_id.clone(), read_only);
         session.touch("BEGIN", None, current_timestamp_ms());
         Ok(transaction_id)
     }
@@ -303,6 +311,13 @@ impl BackendSessionManager {
         &self,
         session_id: &str,
     ) -> BackendSessionResult<Option<TransactionId>> {
+        self.active_transaction_with_access(session_id).map(|(id, _)| id)
+    }
+
+    pub fn active_transaction_with_access(
+        &self,
+        session_id: &str,
+    ) -> BackendSessionResult<(Option<TransactionId>, bool)> {
         let session = self
             .sessions
             .get(session_id)
@@ -310,7 +325,9 @@ impl BackendSessionManager {
         if matches!(session.block_state(), BackendSessionState::InFailedTransaction) {
             return Err(BackendSessionError::FailedBlock(session_id.to_string()));
         }
-        Ok(session.pinned_transaction_id())
+        let read_only =
+            matches!(session.block_state(), BackendSessionState::InTransaction { read_only: true });
+        Ok((session.pinned_transaction_id(), read_only))
     }
 
     pub async fn close_session(&self, session_id: &str) -> BackendSessionResult<()> {

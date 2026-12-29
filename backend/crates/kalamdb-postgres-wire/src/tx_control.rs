@@ -12,6 +12,7 @@ use kalamdb_commons::models::TransactionId;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WireTransactionControl {
     Begin,
+    BeginReadOnly,
     Commit,
     Rollback,
 }
@@ -29,8 +30,13 @@ pub async fn execute_transaction_control(
     control: WireTransactionControl,
 ) -> Result<WireTransactionOutcome, BackendSessionError> {
     match control {
-        WireTransactionControl::Begin => {
-            let transaction_id = manager.begin_block(session_id).await?;
+        WireTransactionControl::Begin | WireTransactionControl::BeginReadOnly => {
+            let transaction_id = manager
+                .begin_block_with_access(
+                    session_id,
+                    control == WireTransactionControl::BeginReadOnly,
+                )
+                .await?;
             Ok(WireTransactionOutcome::Began { transaction_id })
         },
         WireTransactionControl::Commit => {

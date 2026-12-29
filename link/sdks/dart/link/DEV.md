@@ -88,7 +88,7 @@ so consuming apps do not need Rust or cross-compilation toolchains.
 |----------|----------|----------|
 | Android arm64-v8a | `.so` (shared) | `android/src/main/jniLibs/arm64-v8a/` |
 | Android x86_64 | `.so` (shared) | `android/src/main/jniLibs/x86_64/` |
-| iOS (arm64 device and simulator) | `.xcframework` (static) | `ios/Frameworks/` |
+| iOS (arm64 device and simulator) | `.xcframework` (static) | `ios/kalam_link/` |
 | macOS (universal) | `.dylib` (shared) | `macos/Libs/` |
 | Linux x86_64 | `.so` (shared) | `linux/lib/` |
 | Windows x86_64 | `.dll` (shared) | `windows/lib/` |
@@ -182,3 +182,26 @@ Before a new release:
 | `link/kalam-link-dart/` | FRB bridge crate — wraps the shared client with `#[frb]` annotations |
 | `link/sdks/dart/link/lib/src/generated/` | Auto-generated Dart bindings (do not edit manually) |
 | `link/sdks/dart/link/lib/src/` | Hand-written Dart API layer (`kalam_client.dart`, `auth.dart`, `models.dart`) |
+
+## iPhone Saved Messages regression test
+
+Swift Package Manager and CocoaPods share the static XCFramework under
+`ios/kalam_link/`. The Swift product is `kalam-link`. After changing the
+package layout, run `flutter clean` in existing apps to clear Flutter's
+cached package copy.
+
+On an Apple Silicon Mac with Xcode, Flutter and Node.js 22+, boot one
+iPhone simulator and disconnect other Flutter mobile targets. From the
+KalamDB checkout root run
+
+```bash
+cargo build -p kalam-cli
+PATH="$PWD/target/debug:$PATH" node link/sdks/dart/sync/test/e2e/iphone_saved_messages.mjs
+```
+
+The test creates a temporary Dart + TypeScript starter and runs `kalam dev`.
+It stops only the project server, sends offline, terminates and relaunches
+the app, checks the pending row, restores the server and replays the same
+message ID. It also checks an online send and a server-initiated update.
+Failed runs retain the private project for diagnosis. Do not share its
+`.env` or unredacted logs.

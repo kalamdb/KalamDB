@@ -26,58 +26,33 @@ fn main() {
         build_ui_if_release(&repo_root);
     }
 
-    // Try to read from version.toml first (for Docker/CI builds)
+    // Commit identity stays on the server and API build scripts. Observability
+    // used to embed the same values, and every commit then rebuilt the crate
+    // graph above it. The date is the commit time, so a rerun with the same
+    // HEAD does not change rustc-env.
     let fallback = read_version_toml(&repo_root.join("version.toml"));
-
-    // Capture Git commit hash (short version)
-    let commit_hash = Command::new("git")
-        .args(["rev-parse", "--short", "HEAD"])
-        .output()
-        .ok()
-        .and_then(|output| {
-            if output.status.success() {
-                String::from_utf8(output.stdout).ok()
-            } else {
-                None
-            }
-        })
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    let commit_hash = git_stdout(&repo_root, &["rev-parse", "--short", "HEAD"])
         .unwrap_or_else(|| fallback.0.clone());
-
-    // Capture build date/time in ISO 8601 format
-    let build_date = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC").to_string();
-
-    // Capture Git branch name
-    let branch = Command::new("git")
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .output()
-        .ok()
-        .and_then(|output| {
-            if output.status.success() {
-                String::from_utf8(output.stdout).ok()
-            } else {
-                None
-            }
-        })
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    let branch = git_stdout(&repo_root, &["rev-parse", "--abbrev-ref", "HEAD"])
         .unwrap_or_else(|| fallback.1.clone());
+    let build_date = git_stdout(
+        &repo_root,
+        &[
+            "log",
+            "-1",
+            "--format=%cd",
+            "--date=format-local:%Y-%m-%d %H:%M:%S UTC",
+        ],
+    )
+    .unwrap_or_else(|| fallback.2.clone());
 
-    // Set environment variables for use in the binary
     println!("cargo:rustc-env=GIT_COMMIT_HASH={}", commit_hash);
     println!("cargo:rustc-env=BUILD_DATE={}", build_date);
     println!("cargo:rustc-env=GIT_BRANCH={}", branch);
 
-    // Re-run build script if .git/HEAD changes (new commits) or version.toml changes
-    let git_head = repo_root.join(".git").join("HEAD");
-    let git_heads_dir = repo_root.join(".git").join("refs").join("heads");
-    if git_head.exists() {
-        println!("cargo:rerun-if-changed={}", git_head.display());
-    }
-    if git_heads_dir.exists() {
-        println!("cargo:rerun-if-changed={}", git_heads_dir.display());
-    }
+    // Watch this checkout's HEAD only. Watching every ref under refs/heads
+    // rebuilds the binary when some other branch moves.
+    emit_git_rerun_paths(&repo_root);
     let version_toml = repo_root.join("version.toml");
     if version_toml.exists() {
         println!("cargo:rerun-if-changed={}", version_toml.display());
@@ -367,6 +342,65 @@ fn assert_ui_dist_is_real(index_file: &Path) {
             index_file.display()
         );
     }
+}
+
+fn git_stdout(repo_root: &Path, args: &[&str]) -> Option<String> {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(repo_root)
+        .env("TZ", "UTC")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(output.stdout).ok()?;
+    let text = text.trim();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text.to_string())
+    }
+}
+
+fn emit_git_rerun_paths(repo_root: &Path) {
+    let Some(git_dir) = resolve_git_dir(repo_root) else {
+        return;
+    };
+    let head = git_dir.join("HEAD");
+    if !head.is_file() {
+        return;
+    }
+    println!("cargo:rerun-if-changed={}", head.display());
+    let Ok(text) = fs::read_to_string(&head) else {
+        return;
+    };
+    let Some(refname) = text.trim().strip_prefix("ref: ") else {
+        return;
+    };
+    let ref_file = git_dir.join(refname);
+    if ref_file.is_file() {
+        println!("cargo:rerun-if-changed={}", ref_file.display());
+    }
+}
+
+fn resolve_git_dir(repo_root: &Path) -> Option<PathBuf> {
+    let git = repo_root.join(".git");
+    if git.is_dir() {
+        return Some(git);
+    }
+    if !git.is_file() {
+        return None;
+    }
+    let text = fs::read_to_string(&git).ok()?;
+    let spec = text.lines().find_map(|line| line.trim().strip_prefix("gitdir: "))?;
+    let path = PathBuf::from(spec.trim());
+    let path = if path.is_absolute() {
+        path
+    } else {
+        repo_root.join(path)
+    };
+    path.is_dir().then_some(path)
 }
 
 /// Read fallback values from version.toml

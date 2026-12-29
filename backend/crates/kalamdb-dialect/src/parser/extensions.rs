@@ -44,6 +44,8 @@ pub use crate::ddl::user_commands::{
     AlterUserStatement, CreateUserStatement, DropUserStatement, UserModification,
 };
 
+use crate::ddl::topic_commands::alter_topic_has_clause;
+
 /// Extension statement types that don't fit into standard SQL.
 ///
 /// This enum represents KalamDB-specific commands that extend SQL
@@ -149,7 +151,7 @@ impl ExtensionStatement {
     ///
     /// The parsed extension statement, or an error if the syntax is invalid
     pub fn parse(sql: &str) -> Result<Self, String> {
-        let sql_upper = sql.trim().to_uppercase();
+        let sql_upper = sql.trim().to_ascii_uppercase();
 
         if let Some(result) = Self::parse_with_prefix(
             sql,
@@ -282,12 +284,7 @@ impl ExtensionStatement {
             return result;
         }
         if sql_upper.starts_with("ALTER TOPIC") {
-            let words: Vec<&str> = sql_upper.split_whitespace().collect();
-            let has_set_retention = words.windows(2).any(|window| window == ["SET", "RETENTION"]);
-            let has_clear_retention =
-                words.windows(2).any(|window| window == ["CLEAR", "RETENTION"]);
-
-            if has_set_retention {
+            if alter_topic_has_clause(sql, "SET RETENTION") {
                 if let Some(result) = Self::parse_with_prefix(
                     sql,
                     &sql_upper,
@@ -298,7 +295,7 @@ impl ExtensionStatement {
                 ) {
                     return result;
                 }
-            } else if has_clear_retention {
+            } else if alter_topic_has_clause(sql, "CLEAR RETENTION") {
                 if let Some(result) = Self::parse_with_prefix(
                     sql,
                     &sql_upper,
@@ -580,6 +577,19 @@ mod tests {
                 assert_eq!(api_addr, "http://10.0.0.2:2900");
             },
             other => panic!("unexpected statement: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn alter_topic_ignores_retention_keywords_in_filters() {
+        for text in ["é SET RETENTION y", "é CLEAR RETENTION y"] {
+            let sql = format!("ALTER TOPIC app.t ADD SOURCE app.m ON INSERT WHERE body = '{text}'");
+            match ExtensionStatement::parse(&sql).unwrap() {
+                ExtensionStatement::AddTopicSource(stmt) => {
+                    assert_eq!(stmt.filter_expr, Some(format!("body = '{text}'")));
+                },
+                other => panic!("unexpected statement: {:?}", other),
+            }
         }
     }
 

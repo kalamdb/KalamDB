@@ -583,11 +583,12 @@ pub fn prompt_multi_select(
             },
             MenuKey::Toggle => {
                 selected[cursor_index] = !selected[cursor_index];
-                if !selected.iter().any(|value| *value) {
-                    selected[cursor_index] = true;
-                }
             },
             MenuKey::Confirm => {
+                // Allow clearing the default before selecting another language.
+                if !selected.iter().any(|value| *value) {
+                    return Ok(vec![cursor_index]);
+                }
                 return Ok(selected
                     .iter()
                     .enumerate()

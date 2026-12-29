@@ -1,12 +1,38 @@
 use std::{
     collections::HashMap,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    },
 };
 
 use kalamdb_backend::session::BackendAuth;
 use kalamdb_commons::models::{SchemaId, TransactionId, UserId};
 use kalamdb_core::sql::SessionConfigValues;
+use kalamdb_session::{session_settings::PreparedStatementSource, SessionSettings};
 use parking_lot::Mutex;
+use pgwire::api::DEFAULT_NAME;
+
+#[derive(Default)]
+struct PreparedStatements(Mutex<HashMap<String, WirePreparedStatement>>);
+
+impl std::fmt::Debug for PreparedStatements {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedStatements")
+            .field("count", &self.0.lock().len())
+            .finish()
+    }
+}
+
+impl PreparedStatementSource for PreparedStatements {
+    fn visit_named(&self, visit: &mut dyn FnMut(&str, &str)) {
+        for stmt in self.0.lock().values() {
+            if stmt.name != DEFAULT_NAME && !stmt.name.is_empty() {
+                visit(&stmt.name, &stmt.sql);
+            }
+        }
+    }
+}
 
 pub const DEFAULT_PREPARED_STATEMENT_LIMIT: usize = 1_024;
 pub const DEFAULT_PORTAL_LIMIT: usize = 1_024;
@@ -81,7 +107,7 @@ pub struct WireConnectionState {
     portal_limit: usize,
     statement_sql_bytes_limit: usize,
     prepared_statement_total_bytes_limit: usize,
-    prepared_statements: Mutex<HashMap<String, WirePreparedStatement>>,
+    prepared_statements: Arc<PreparedStatements>,
     portals: Mutex<HashMap<String, WirePortal>>,
     suspended_scopes: Mutex<HashMap<String, (TransactionId, UserId)>>,
     named_portal_count: AtomicUsize,
@@ -128,17 +154,20 @@ impl WireConnectionState {
     ) -> Self {
         let session_id = session_id.into();
         let wire_request_id = format!("wire:{session_id}");
+        let prepared_statements = Arc::new(PreparedStatements::default());
+        let config =
+            SessionSettings::default().with_prepared_statements(prepared_statements.clone());
         Self {
             session_id,
             wire_request_id,
             auth,
             current_schema: Mutex::new(current_schema),
-            config_values: SessionConfigValues::new(),
+            config_values: SessionConfigValues(config),
             prepared_statement_limit,
             portal_limit,
             statement_sql_bytes_limit,
             prepared_statement_total_bytes_limit,
-            prepared_statements: Mutex::new(HashMap::new()),
+            prepared_statements,
             portals: Mutex::new(HashMap::new()),
             suspended_scopes: Mutex::new(HashMap::new()),
             named_portal_count: AtomicUsize::new(0),
@@ -187,11 +216,12 @@ impl WireConnectionState {
     }
 
     pub fn prepared_statement_count(&self) -> usize {
-        self.prepared_statements.lock().len()
+        self.prepared_statements.0.lock().len()
     }
 
     pub fn prepared_statement_bytes(&self) -> usize {
         self.prepared_statements
+            .0
             .lock()
             .values()
             .map(|stmt| stmt.name.len().saturating_add(stmt.sql.len()))
@@ -234,7 +264,7 @@ impl WireConnectionState {
         &self,
         name: &str,
     ) -> Result<(), WireConnectionStateError> {
-        let prepared_statements = self.prepared_statements.lock();
+        let prepared_statements = self.prepared_statements.0.lock();
         if !prepared_statements.contains_key(name)
             && prepared_statements.len() >= self.prepared_statement_limit
         {
@@ -274,7 +304,7 @@ impl WireConnectionState {
         statement: WirePreparedStatement,
     ) -> Result<(), WireConnectionStateError> {
         self.ensure_statement_sql_bytes(statement.sql.as_str())?;
-        let mut prepared_statements = self.prepared_statements.lock();
+        let mut prepared_statements = self.prepared_statements.0.lock();
         if !prepared_statements.contains_key(statement.name.as_str())
             && prepared_statements.len() >= self.prepared_statement_limit
         {
@@ -351,7 +381,7 @@ impl WireConnectionState {
     }
 
     pub fn remove_prepared_statement(&self, name: &str) -> Option<WirePreparedStatement> {
-        self.prepared_statements.lock().remove(name)
+        self.prepared_statements.0.lock().remove(name)
     }
 
     pub fn remove_portal(&self, name: &str) -> Option<WirePortal> {

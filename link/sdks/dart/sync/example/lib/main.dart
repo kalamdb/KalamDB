@@ -1,4 +1,3 @@
-import 'dart:async';
 import 'dart:io';
 
 // ignore: deprecated_member_use
@@ -15,23 +14,32 @@ String _env(String key, String fallback) {
   return value;
 }
 
-final kalamUrl = _env('KALAMDB_URL', _env('KALAM_URL', 'http://localhost:2900'));
+final kalamUrl = _env(
+  'KALAMDB_URL',
+  _env('KALAM_URL', 'http://localhost:2900'),
+);
 final chatApiUrl = _env('KALAM_CHAT_URL', 'http://127.0.0.1:8787');
 final username = _env('KALAMDB_USER', _env('KALAM_USER', 'root'));
 final password = _env(
   'KALAMDB_PASSWORD',
-  _env('KALAM_PASS', 'kalamdb123'),
+  _env('KALAM_PASS', _env('KALAM_PASSWORD', '')),
 );
 const namespace = 'chat';
+final conversationsSpec = chatConversationsSpec('$namespace.conversations');
+final messagesSpec = chatMessagesSpec('$namespace.messages');
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  if (password.isEmpty) {
+    throw StateError('Set KALAMDB_PASSWORD for the local chat demo.');
+  }
   final api = ChatHttpApi(baseUrl: Uri.parse(chatApiUrl));
   final kalam = await Kalam.open(
     url: kalamUrl,
     subject: username,
     namespace: namespace,
     authProvider: () async => Auth.basic(username, password),
+    syncTables: [conversationsSpec, messagesSpec],
     actionDefinitions: chatActionsDefinitions(ChatActions(api)),
   );
   runApp(
@@ -53,43 +61,12 @@ final class ChatApp extends StatefulWidget {
 }
 
 final class _ChatAppState extends State<ChatApp> {
-  late final conversations = widget.kalam.table(
-    chatConversationsSpec('$namespace.conversations'),
-  );
-  late final messages = widget.kalam.table(
-    chatMessagesSpec('$namespace.messages'),
-  );
-  late final actions = ChatActionsQueue(widget.kalam.actions);
-  final subscriptions = <KalamSyncSubscription>[];
+  late final conversations = widget.kalam.table(conversationsSpec);
+  late final messages = widget.kalam.table(messagesSpec);
+  late final actions = ChatActionsQueue.forDatabase(widget.kalam);
+  late final failures = widget.kalam.outbox.watchFailed();
   String? openConversationId;
   var offline = false;
-
-  @override
-  void initState() {
-    super.initState();
-    _start();
-  }
-
-  Future<void> _start() async {
-    subscriptions.add(
-      await widget.kalam.subscribe(
-        conversations.consumer(sql: 'SELECT * FROM $namespace.conversations'),
-      ),
-    );
-    subscriptions.add(
-      await widget.kalam.subscribe(
-        messages.consumer(sql: 'SELECT * FROM $namespace.messages'),
-      ),
-    );
-  }
-
-  @override
-  void dispose() {
-    for (final subscription in subscriptions) {
-      unawaited(subscription.cancel());
-    }
-    super.dispose();
-  }
 
   Future<void> _toggleOffline() async {
     if (offline) {
@@ -97,7 +74,7 @@ final class _ChatAppState extends State<ChatApp> {
     } else {
       await widget.kalam.pause();
     }
-    setState(() => offline = !offline);
+    if (mounted) setState(() => offline = !offline);
   }
 
   Future<void> _createConversation() async {
@@ -108,8 +85,8 @@ final class _ChatAppState extends State<ChatApp> {
       createdAt: now,
       updatedAt: now,
     );
-    await conversations.insert(conversation, actionId: Kalam.id());
-    setState(() => openConversationId = conversation.id);
+    await conversations.insert(conversation);
+    if (mounted) setState(() => openConversationId = conversation.id);
   }
 
   Future<void> _send(String conversationId, String text) async {
@@ -131,7 +108,8 @@ final class _ChatAppState extends State<ChatApp> {
         createdAt: now,
         author: widget.author,
       ),
-      orderingKey: conversationId,
+      actionId: 'send:${message.id}',
+      orderingKey: '${conversations.spec.tableId}/$conversationId',
       optimistic: messages.optimisticInsert(message),
     );
   }
@@ -145,7 +123,7 @@ final class _ChatAppState extends State<ChatApp> {
         conversationId: message.conversationId,
         readAt: readAt,
       ),
-      orderingKey: message.conversationId,
+      orderingKey: '${conversations.spec.tableId}/${message.conversationId}',
       optimistic: messages.optimisticInsert(
         message.copyWith(status: ChatDeliveryStatus.read, readAt: readAt),
       ),
@@ -166,6 +144,28 @@ final class _ChatAppState extends State<ChatApp> {
               icon: Icon(offline ? Icons.cloud_off : Icons.cloud_queue),
             ),
           ],
+        ),
+        bottomNavigationBar: StreamBuilder<List<KalamActionRecord>>(
+          stream: failures,
+          builder: (context, snapshot) {
+            final rows = snapshot.data;
+            if (rows == null || rows.isEmpty) return const SizedBox.shrink();
+            final first = rows.first;
+            return SafeArea(
+              child: ListTile(
+                title: Text('${rows.length} failed · ${first.actionKey}'),
+                subtitle: Text(
+                  'Check delivery before retrying attempt ${first.attemptCount}.',
+                ),
+                trailing: TextButton(
+                  onPressed: () async {
+                    await widget.kalam.outbox.retry(first.id);
+                  },
+                  child: const Text('Retry'),
+                ),
+              ),
+            );
+          },
         ),
         body: openConversationId == null
             ? _ConversationList(
@@ -191,10 +191,7 @@ final class _ChatAppState extends State<ChatApp> {
 }
 
 final class _ConversationList extends StatelessWidget {
-  const _ConversationList({
-    required this.conversations,
-    required this.onOpen,
-  });
+  const _ConversationList({required this.conversations, required this.onOpen});
 
   final KalamTableBinding<Conversation> conversations;
   final ValueChanged<String> onOpen;
@@ -204,8 +201,9 @@ final class _ConversationList extends StatelessWidget {
     return StreamBuilder<List<KalamSyncedRow<Conversation>>>(
       stream: conversations.watchWithSyncState(),
       builder: (context, snapshot) {
-        final rows = [...snapshot.data ?? const <KalamSyncedRow<Conversation>>[]]
-          ..sort((a, b) => b.value.updatedAt.compareTo(a.value.updatedAt));
+        final rows = [
+          ...snapshot.data ?? const <KalamSyncedRow<Conversation>>[],
+        ]..sort((a, b) => b.value.updatedAt.compareTo(a.value.updatedAt));
         if (rows.isEmpty) {
           return const Center(child: Text('Create a conversation to start.'));
         }
@@ -272,9 +270,12 @@ final class _ConversationViewState extends State<_ConversationView> {
             stream: widget.messages.watchWithSyncState(),
             builder: (context, snapshot) {
               final rows =
-                  [
-                    ...snapshot.data ?? const <KalamSyncedRow<ChatMessage>>[],
-                  ].where((row) => row.value.conversationId == widget.conversationId).toList()
+                  [...snapshot.data ?? const <KalamSyncedRow<ChatMessage>>[]]
+                      .where(
+                        (row) =>
+                            row.value.conversationId == widget.conversationId,
+                      )
+                      .toList()
                     ..sort(
                       (a, b) => a.value.createdAt.compareTo(b.value.createdAt),
                     );

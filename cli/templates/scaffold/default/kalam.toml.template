@@ -25,6 +25,10 @@ output = "src/generated/kalam.ts"
 [schema.targets.dart]
 output = "lib/generated/kalam.dart"
 {{/if}}
+{{#if python}}
+[schema.targets.python]
+output = "generated/kalam.py"
+{{/if}}
 
 [migrations]
 auto_create = true

@@ -35,7 +35,8 @@ pub fn storage_data_type_from_kalam(data_type: &KalamDataType) -> Result<Storage
         KalamDataType::Text | KalamDataType::Json | KalamDataType::File => {
             Ok(StorageDataType::Utf8)
         },
-        KalamDataType::Bytes | KalamDataType::Uuid => Ok(StorageDataType::Binary),
+        KalamDataType::Bytes => Ok(StorageDataType::Binary),
+        KalamDataType::Uuid => Ok(StorageDataType::Uuid),
         KalamDataType::Date => Ok(StorageDataType::Date32),
         KalamDataType::Time => Ok(StorageDataType::Time64Microsecond),
         KalamDataType::Timestamp | KalamDataType::DateTime => {
@@ -71,6 +72,7 @@ pub fn storage_data_type_from_arrow(data_type: &DataType) -> Result<StorageDataT
         DataType::Float32 => Ok(StorageDataType::Float32),
         DataType::Float64 => Ok(StorageDataType::Float64),
         DataType::Utf8 | DataType::LargeUtf8 => Ok(StorageDataType::Utf8),
+        DataType::FixedSizeBinary(16) => Ok(StorageDataType::Uuid),
         DataType::Binary | DataType::LargeBinary | DataType::FixedSizeBinary(_) => {
             Ok(StorageDataType::Binary)
         },

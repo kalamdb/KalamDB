@@ -72,11 +72,14 @@ pub(crate) use cold_pk::{
     ensure_pk_absent_in_cold, find_row_by_pk, find_rows_by_pks, validate_pk_update,
 };
 pub use cold_pk::{pk_exists_batch_in_cold, pk_exists_in_cold};
+pub(crate) use deferred::{
+    cached_manifest_is_hot_only, coerce_pk_scalar, scan_diagnostics_enabled,
+    storage_ordinals_for_point_get, DeferredMvccScanProvider,
+};
 pub use deferred::{
     extract_pk_equality_literal, filter_uses_deleted_column, is_count_only_projection,
     typed_pk_literal_from_filter, MvccScanResult,
 };
-pub(crate) use deferred::{scan_diagnostics_enabled, DeferredMvccScanProvider};
 pub use hot_scan::{
     apply_limit, build_count_only_batch, calculate_scan_limit, compute_cold_columns,
     compute_metadata_only_cold_columns, reject_truncated_count_scan,

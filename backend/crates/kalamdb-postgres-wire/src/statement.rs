@@ -13,7 +13,9 @@ use kalamdb_core::{
         ExecutionContext,
     },
 };
-use kalamdb_sql::classifier::SqlStatementKind;
+use kalamdb_sql::{
+    classifier::SqlStatementKind, rewrite_explain_for_datafusion, PostgresExplainFormat,
+};
 use pgwire::{
     api::{
         portal::Format,
@@ -26,7 +28,7 @@ use pgwire::{
 
 use crate::{
     connection::WireConnectionState,
-    pg_types::{pg_type_for_arrow, pg_type_for_field},
+    pg_types::{pg_parameter_type, pg_type_for_field},
     row_encoder::{build_cached_result_layout, CachedWireResultLayout},
     sql_exec::{pg_error, WireSqlExecutor},
 };
@@ -144,6 +146,28 @@ impl KalamQueryParser {
             }
         }
 
+        // Parenthesized EXPLAIN returns a single reshaped column. Describe
+        // must agree with the execution result, including the JSON wire OID.
+        if sql.trim_start().get(..7).is_some_and(|s| s.eq_ignore_ascii_case("explain")) {
+            if let Ok(Some(explain)) = rewrite_explain_for_datafusion(sql) {
+                let datatype = match explain.format {
+                    PostgresExplainFormat::Json => Type::JSON,
+                    PostgresExplainFormat::Text => Type::TEXT,
+                };
+                let params = (0..count)
+                    .map(|i| hinted_types.get(i).cloned().flatten().unwrap_or(Type::TEXT))
+                    .collect();
+                return (
+                    params,
+                    vec![WireResultColumn {
+                        name: "QUERY PLAN".into(),
+                        datatype,
+                    }],
+                    None,
+                );
+            }
+        }
+
         if let Some(describe) = metadata
             .parsed_dml
             .as_deref()
@@ -190,7 +214,7 @@ impl KalamQueryParser {
         let parameter_types = if count == 0 {
             Vec::new()
         } else {
-            let mapped = plan.get_parameter_types().ok();
+            let mapped = plan.get_parameter_fields().ok();
             let mut types = Vec::with_capacity(count);
             for index in 1..=count {
                 let hinted = hinted_types.get(index - 1).and_then(|ty| ty.clone());
@@ -199,8 +223,8 @@ impl KalamQueryParser {
                     mapped
                         .as_ref()
                         .and_then(|parameter_types| parameter_types.get(&parameter_id))
-                        .and_then(|data_type| data_type.as_ref())
-                        .map(pg_type_for_arrow)
+                        .and_then(|field| field.as_deref())
+                        .map(pg_parameter_type)
                         .transpose()
                         .ok()
                         .flatten()
@@ -246,5 +270,47 @@ impl KalamQueryParser {
             (columns, layout)
         };
         (parameter_types, columns, layout)
+    }
+}
+
+#[cfg(test)]
+mod catalog_regression {
+    use std::sync::Arc;
+
+    use arrow::{
+        datatypes::{DataType, Field, Schema},
+        record_batch::RecordBatch,
+    };
+    use datafusion::{prelude::SessionContext, sql::parser::Statement};
+    use kalamdb_commons::constants::{
+        PG_CATALOG_WIRE_TYPE, PG_CATALOG_WIRE_TYPE_CHAR, PG_CATALOG_WIRE_TYPE_OID,
+    };
+    use pgwire::api::Type;
+
+    use super::{pg_parameter_type, pg_type_for_field};
+
+    #[tokio::test]
+    async fn driver_oid_lookup_preserves_parameter_and_result_types() {
+        let mut oid = Field::new("oid", DataType::Int64, false);
+        oid.metadata_mut().insert(PG_CATALOG_WIRE_TYPE, PG_CATALOG_WIRE_TYPE_OID);
+        let mut kind = Field::new("typtype", DataType::Utf8, false);
+        kind.metadata_mut().insert(PG_CATALOG_WIRE_TYPE, PG_CATALOG_WIRE_TYPE_CHAR);
+        let schema = Schema::new(vec![oid, kind, Field::new("ordinary", DataType::Int64, false)]);
+        let ctx = SessionContext::new();
+        ctx.register_batch("types", RecordBatch::new_empty(Arc::new(schema))).unwrap();
+        let query = kalamdb_sql::parse_statement_for_datafusion(
+            "SELECT t.oid, t.typtype, t.ordinary FROM types t WHERE t.oid OPERATOR(pg_catalog.=) $1",
+        ).unwrap();
+        let plan = ctx
+            .state()
+            .statement_to_plan(Statement::Statement(Box::new(query)))
+            .await
+            .unwrap();
+        let params = plan.get_parameter_fields().unwrap();
+        assert_eq!(pg_parameter_type(params["$1"].as_deref().unwrap()).unwrap(), Type::OID);
+        let fields = plan.schema().fields();
+        assert_eq!(pg_type_for_field(&fields[0]).unwrap(), Type::OID);
+        assert_eq!(pg_type_for_field(&fields[1]).unwrap(), Type::CHAR);
+        assert_eq!(pg_type_for_field(&fields[2]).unwrap(), Type::INT8);
     }
 }

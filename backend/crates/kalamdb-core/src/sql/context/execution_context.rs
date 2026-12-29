@@ -276,6 +276,7 @@ impl ExecutionContext {
             self.auth_session.read_context(),
         );
 
+        session_user_context.authenticated_role = self.authenticated_role;
         session_user_context.missing_partition_user = self.missing_partition_user;
         install_extension(&mut session_state, session_user_context);
         if self.hide_storage_star {

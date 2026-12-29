@@ -1,0 +1,58 @@
+"""Run with kalam dev. Edit schema.sql to change the generated task model."""
+
+import asyncio
+import os
+from uuid import uuid4
+
+try:
+    from kalamdb import Auth, KalamClient
+except ModuleNotFoundError as error:
+    if error.name != "kalamdb":
+        raise
+    raise SystemExit(
+        "Activate .venv, run python -m pip install -r requirements.txt, then restart kalam dev."
+    ) from error
+
+from generated.kalam import tasks
+
+
+async def main() -> None:
+    # kalam dev supplies the server URL and reads credentials from .env.
+    if not all(os.getenv(key) for key in ("KALAM_URL", "KALAM_USER", "KALAM_PASSWORD")):
+        raise SystemExit("Check KALAM_USER and KALAM_PASSWORD in .env, then run kalam dev.")
+
+    auth = Auth.basic(os.environ["KALAM_USER"], os.environ["KALAM_PASSWORD"])
+    async with KalamClient(os.environ["KALAM_URL"], auth) as client:
+        async with await client.live_table(tasks.table_id, last_rows=20, limit=20) as live:
+            # Wait for the subscription to open before writing.
+            await live.next()
+            print(f"Watching {tasks.table_id}")
+
+            # Each run owns one task. Leave everyone else's tasks alone.
+            key = uuid4().hex
+            sql, params = tasks.insert_sql({"id": key, "title": "Try KalamDB", "done": False})
+            await client.query(sql, params)
+            try:
+                sql, params = tasks.update_sql(key, {"done": True})
+                await client.query(sql, params)
+                sql, params = tasks.select_by_key_sql(key)
+                rows = await client.query_rows(sql, params)
+                task = tasks.decode(rows[0])
+                print(f"Read back: {task.title}, done={task.done}")
+            finally:
+                sql, params = tasks.delete_sql(key)
+                await client.query(sql, params)
+
+            # Each snapshot includes the latest rows after a change.
+            async for rows in live:
+                print(f"Live tasks: {len(rows)}")
+                for row in rows:
+                    task = tasks.decode(row)
+                    print(f"  [{'x' if task.done else ' '}] {task.title}")
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        pass

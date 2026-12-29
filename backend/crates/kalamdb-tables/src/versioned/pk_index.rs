@@ -92,6 +92,24 @@ mod tests {
     }
 
     #[test]
+    fn uuid_suffix_distinguishes_both_primary_key_scopes() {
+        let table = TableId::from_strings("default", "messages");
+        let shared = new_shared_pk_index(&table, "id");
+        let user = new_user_pk_index(&table, "id");
+        let owner = UserId::new("reader");
+        let id = |n: u128| ScalarValue::FixedSizeBinary(16, Some(n.to_be_bytes().to_vec()));
+        assert_ne!(shared.build_shared_pk_prefix(&id(3)), shared.build_shared_pk_prefix(&id(6)));
+        assert_ne!(
+            user.build_user_pk_prefix(&owner, &id(3)),
+            user.build_user_pk_prefix(&owner, &id(6))
+        );
+        assert_ne!(
+            user.build_user_pk_prefix(&owner, &id(3)),
+            user.build_user_pk_prefix(&UserId::new("other"), &id(3))
+        );
+    }
+
+    #[test]
     fn user_pk_index_matches_the_user_row_prefix_index() {
         let table_id = kalamdb_commons::TableId::from_strings("default", "users");
         let index = new_user_pk_index(&table_id, "id");

@@ -52,7 +52,7 @@ fn connect_one(base: &str) -> anyhow::Result<DbConnection> {
         .on_connect(move |_conn, _identity, _token| {
             let _ = tx.send(Ok(()));
         })
-        .on_connect_error(move |_ctx, err| {
+        .on_connect_error(move |_ctx, err, _reconnect| {
             let _ = err_tx.send(Err(format!("{err:?}")));
         })
         .build()

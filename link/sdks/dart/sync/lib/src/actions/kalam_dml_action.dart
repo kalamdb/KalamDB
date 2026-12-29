@@ -56,14 +56,15 @@ Future<void> _executeDml(
   KalamActionContext context,
   KalamDmlPayload payload,
 ) async {
-  final table = _identifier(payload.tableId);
-  final keyColumn = _identifier(payload.keyColumn);
+  final table = quoteKalamTable(payload.tableId);
+  final keyColumn = quoteKalamIdent(payload.keyColumn);
   late String sql;
   late List<Object?> params;
 
   switch (payload.operation) {
     case KalamDmlOperation.insert:
-      final columns = payload.values.keys.map(_identifier).toList();
+    case KalamDmlOperation.upsert:
+      final columns = payload.values.keys.map(quoteKalamIdent).toList();
       if (columns.isEmpty) {
         throw const KalamPermanentActionException('Insert values are empty.');
       }
@@ -74,7 +75,20 @@ Future<void> _executeDml(
       sql =
           'INSERT INTO $table (${columns.join(', ')}) '
           'VALUES (${placeholders.join(', ')})';
-      params = [for (final key in payload.values.keys) payload.values[key]];
+      if (payload.operation == KalamDmlOperation.upsert) {
+        final assignments = [
+          for (final column in columns)
+            if (column != keyColumn) '$column = EXCLUDED.$column',
+        ];
+        if (!columns.contains(keyColumn) || assignments.isEmpty) {
+          throw const KalamPermanentActionException(
+            'Upsert needs a key and writable columns.',
+          );
+        }
+        sql =
+            '$sql ON CONFLICT ($keyColumn) DO UPDATE SET ${assignments.join(', ')}';
+      }
+      params = payload.values.values.toList(growable: false);
     case KalamDmlOperation.update:
       final entries = payload.values.entries
           .where((entry) => entry.key != payload.keyColumn)
@@ -84,7 +98,7 @@ Future<void> _executeDml(
       }
       final assignments = [
         for (var index = 0; index < entries.length; index++)
-          '${_identifier(entries[index].key)} = \$${index + 1}',
+          '${quoteKalamIdent(entries[index].key)} = \$${index + 1}',
       ];
       sql =
           'UPDATE $table SET ${assignments.join(', ')} '
@@ -100,15 +114,7 @@ Future<void> _executeDml(
     final error = response.error;
     throw KalamPermanentActionException(
       error == null ? 'KalamDB rejected the mutation.' : error.toString(),
+      code: error?.code,
     );
   }
-}
-
-String _identifier(String value) {
-  final parts = value.split('.');
-  final valid = RegExp(r'^[A-Za-z_][A-Za-z0-9_]*$');
-  if (parts.isEmpty || parts.any((part) => !valid.hasMatch(part))) {
-    throw KalamPermanentActionException('Unsafe SQL identifier "$value".');
-  }
-  return parts.join('.');
 }

@@ -54,6 +54,8 @@ macro_rules! empty_config_extension {
 pub struct SessionUserContext {
     pub user_id: UserId,
     pub role: Role,
+    /// Original caller for delegated USER table mutations.
+    pub authenticated_role: Role,
     pub read_context: ReadContext,
     pub missing_partition_user: bool,
 }
@@ -70,6 +72,7 @@ impl SessionUserContext {
         Self {
             user_id,
             role,
+            authenticated_role: role,
             read_context,
             missing_partition_user: false,
         }
@@ -86,6 +89,7 @@ impl From<UserContext> for SessionUserContext {
         Self {
             user_id: value.user_id,
             role: value.role,
+            authenticated_role: value.role,
             read_context: value.read_context,
             missing_partition_user: false,
         }
@@ -97,6 +101,7 @@ impl From<&UserContext> for SessionUserContext {
         Self {
             user_id: value.user_id.clone(),
             role: value.role,
+            authenticated_role: value.role,
             read_context: value.read_context,
             missing_partition_user: false,
         }

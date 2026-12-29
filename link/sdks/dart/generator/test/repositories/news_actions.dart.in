@@ -1,0 +1,44 @@
+import 'package:drift/drift.dart';
+import 'package:kalam_sync/kalam_sync.dart';
+import 'database.dart';
+import 'tables/news.repository.dart';
+
+part 'news_actions.g.dart';
+
+@KalamActionPayload()
+class NewsRef {
+  const NewsRef({required this.id, required this.posted});
+  final String id;
+  final DateTime posted;
+}
+
+abstract interface class NewsApi {
+  Future<void> send(String operation, String key, NewsRef ref);
+}
+
+class NewsInbox extends LocalNewsRepository {
+  NewsInbox(super.db, {super.outbox});
+
+  Future<NewsRow?> resolve(NewsRef ref) => resolveInstance(ref.id, ref.posted);
+  Future<void> label(NewsRow row, String value) async {
+    await (db.update(table)..where((t) => t.id.equals(row.id)))
+        .write(LocalNewsCompanion(searchText: Value(value)));
+  }
+
+  @KalamAction(name: 'news.copy', mode: KalamActionMode.localThenRemote)
+  KalamRowCommand<NewsRow, NewsRef, NewsApi> get _copy => KalamRowCommand(
+    row: action(resolve: resolve, local: (row) => label(row, 'copied'),
+        undo: (row) => label(row, row.title.toLowerCase())),
+    remote: (api, context, ref) => api.send('copy', context.idempotencyKey, ref),
+  );
+
+  @KalamAction()
+  KalamRowCommand<NewsRow, NewsRef, NewsApi> get _report => KalamRowCommand(
+    row: action(resolve: resolve),
+    remote: (api, context, ref) => api.send('report', context.idempotencyKey, ref),
+  );
+
+  @KalamAction(mode: KalamActionMode.localOnly)
+  KalamRowAction<NewsRow, NewsRef> get _hide =>
+      action(resolve: resolve, local: (row) => label(row, 'hidden'));
+}

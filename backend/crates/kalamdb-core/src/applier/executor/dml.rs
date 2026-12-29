@@ -658,14 +658,11 @@ impl DmlExecutor {
             Ok(deleted_count)
         } else if let Some(provider) = provider_arc.as_stream() {
             let mut deleted_count = 0;
-            for (pk_value, version) in pk_values.iter().zip(versions.iter().copied()) {
-                if provider
-                    .delete_by_id_field(user_id, pk_value, version)
+            for pk_value in pk_values {
+                deleted_count += provider
+                    .delete_events_by_pk_value(user_id, pk_value)
                     .await
-                    .map_err(|e| ApplierError::Execution(format!("Failed to delete row: {}", e)))?
-                {
-                    deleted_count += 1;
-                }
+                    .map_err(|e| ApplierError::Execution(format!("Failed to delete row: {}", e)))?;
             }
             log::debug!("DmlExecutor: Deleted {} stream rows from {}", deleted_count, table_id);
             Ok(deleted_count)
@@ -1200,9 +1197,6 @@ impl DmlExecutor {
             "Shared table provider"
         };
         let provider_arc = self.load_provider(&first.table_id, provider_label).await?;
-        if let Some(fence) = provider_arc.shared_commit_fence() {
-            prepared.membership_fences.insert(first.table_id.clone(), fence);
-        }
         let rows: Vec<Row> = mutations.iter().map(|mutation| mutation.payload.clone()).collect();
         if table_type == TableType::User {
             let user_id = first.user_id.clone().ok_or_else(|| {
@@ -1251,10 +1245,11 @@ impl DmlExecutor {
                     first.table_id
                 )));
             }
-            let planned = provider_arc
+            let (planned, fence) = provider_arc
                 .plan_shared_insert_batch(rows, versions)
                 .await
                 .map_err(|error| ApplierError::from_table(error, "Failed to insert batch rows"))?;
+            prepared.membership_fences.push(fence);
             if planned.applied.len() != mutations.len() {
                 return Err(ApplierError::Execution(format!(
                     "Shared transaction batch insert length mismatch: expected {}, got {}",
@@ -1443,11 +1438,6 @@ impl DmlExecutor {
                 Arc::clone(&cached_provider.as_ref().expect("cached provider").1)
             } else {
                 let provider_arc = self.load_provider(&mutation.table_id, provider_label).await?;
-                if !prepared.membership_fences.contains_key(&mutation.table_id) {
-                    if let Some(fence) = provider_arc.shared_commit_fence() {
-                        prepared.membership_fences.insert(mutation.table_id.clone(), fence);
-                    }
-                }
                 cached_provider = Some((mutation.table_id.clone(), Arc::clone(&provider_arc)));
                 provider_arc
             };
@@ -1702,7 +1692,7 @@ impl DmlExecutor {
                                 )));
                             },
                         };
-                        let (row_key, notification, fields) = provider_arc
+                        let (row_key, notification, fields, fence) = provider_arc
                             .plan_shared_insert(
                                 mutation.payload.clone(),
                                 version,
@@ -1713,6 +1703,7 @@ impl DmlExecutor {
                             .map_err(|error| {
                                 ApplierError::from_table(error, "Failed to insert batch row")
                             })?;
+                        prepared.membership_fences.push(fence);
                         let op = vector_upsert(provider_arc.as_ref(), version, &fields);
                         written.insert(
                             written_key,
@@ -1760,9 +1751,10 @@ impl DmlExecutor {
                             .map_err(|error| {
                                 ApplierError::Execution(format!("Failed to update row: {error}"))
                             })?;
-                        let Some((row_key, row, notification)) = updated else {
+                        let Some((row_key, row, notification, fence)) = updated else {
                             continue;
                         };
+                        prepared.membership_fences.push(fence);
                         let op = vector_upsert(provider_arc.as_ref(), version, &row.fields);
                         written.insert(
                             written_key,
@@ -1802,9 +1794,10 @@ impl DmlExecutor {
                             .map_err(|error| {
                                 ApplierError::Execution(format!("Failed to delete row: {error}"))
                             })?;
-                        let Some((row_key, row, notification)) = deleted else {
+                        let Some((row_key, row, notification, fence)) = deleted else {
                             continue;
                         };
+                        prepared.membership_fences.push(fence);
                         let op =
                             vector_delete(provider_arc.as_ref(), version, &mutation.primary_key);
                         written.insert(

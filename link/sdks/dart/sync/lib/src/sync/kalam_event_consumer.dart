@@ -17,6 +17,8 @@ final class KalamEventConsumer {
     required this.sql,
     this.apply,
     this.onReplace,
+    this.onReplaced,
+    this.onBatch,
     this.onEvent,
     this.batchSize,
     this.params,
@@ -50,6 +52,13 @@ final class KalamEventConsumer {
   /// Opt into current-result sync. Clear only this projection in the same
   /// database transaction, including when the replacement has zero rows.
   final FutureOr<void> Function()? onReplace;
+
+  /// Finish a full replacement after the last page, inside the same transaction.
+  final FutureOr<void> Function()? onReplaced;
+
+  /// Runs once after a nonempty batch inside the checkpoint transaction.
+  /// Use this to enqueue one aggregate action for a whole result.
+  final Future<void> Function(KalamConsumeContext context)? onBatch;
   final KalamChangeConsumer? onEvent;
   final int? batchSize;
   final List<Object?>? params;

@@ -68,6 +68,11 @@ pub trait LiveAuthorization: std::fmt::Debug + Send + Sync {
 /// Binds shared-table RLS once when a subscription is created.
 #[async_trait]
 pub trait LiveAuthorizationBinder: Send + Sync {
+    /// Storage sync projects current winners instead of replaying previous images.
+    fn requires_storage_sync(&self, _table_id: &TableId) -> bool {
+        false
+    }
+
     async fn bind(
         &self,
         table_id: &TableId,

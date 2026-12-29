@@ -437,3 +437,69 @@ async fn cached_point_get_projects_non_pk_columns_across_table_types() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn uuid_suffix_survives_scans_and_point_reads_across_flush() {
+    let (app_ctx, _test_db) = create_cluster_app_context().await;
+    let executor = create_executor(Arc::clone(&app_ctx));
+    let ctx = observer_exec_ctx(&app_ctx);
+    let namespace = unique_namespace("uuid_suffix");
+    execute_ok(&executor, &ctx, &format!("CREATE SCHEMA {namespace}")).await;
+    for kind in ["USER", "SHARED"] {
+        let table = format!("{namespace}.{}_messages", kind.to_lowercase());
+        execute_ok(
+            &executor,
+            &ctx,
+            &format!("CREATE TABLE {table} (id UUID PRIMARY KEY, name TEXT) WITH (TYPE='{kind}')"),
+        )
+        .await;
+        execute_ok(&executor, &ctx, &format!(
+            "INSERT INTO {table} (id, name) VALUES ('00000000-0000-4000-8000-000000000001','first'), ('00000000-0000-4000-8000-000000000002','second')"
+        )).await;
+        for cold in [false, true] {
+            if cold {
+                execute_ok(&executor, &ctx, &format!("STORAGE FLUSH TABLE {table}")).await;
+            }
+            let scan =
+                execute_ok(&executor, &ctx, &format!("SELECT name FROM {table} ORDER BY name"))
+                    .await;
+            let names: Vec<_> = result_rows(scan).iter().map(|r| cell_text(r, "name")).collect();
+            assert_eq!(names, ["first", "second"], "{kind} cold={cold}");
+            for (suffix, name) in [(1_u128, "first"), (2, "second")] {
+                repeat_name_lookup(
+                    &executor,
+                    &ctx,
+                    &format!("SELECT name FROM {table} WHERE id = $1"),
+                    vec![ScalarValue::FixedSizeBinary(
+                        16,
+                        Some(
+                            uuid::Uuid::parse_str(&format!("00000000-0000-4000-8000-{suffix:012}"))
+                                .unwrap()
+                                .as_bytes()
+                                .to_vec(),
+                        ),
+                    )],
+                    name,
+                    2,
+                )
+                .await;
+            }
+        }
+        let update = execute_ok(
+            &executor,
+            &ctx,
+            &format!("UPDATE {table} SET name = 'updated' WHERE id = '00000000-0000-4000-8000-000000000001' RETURNING name"),
+        )
+        .await;
+        let changed = result_rows(update);
+        assert_eq!(changed.len(), 1);
+        assert_eq!(cell_text(&changed[0], "name"), "updated");
+
+        let all =
+            execute_ok(&executor, &ctx, &format!("UPDATE {table} SET name = 'both' RETURNING id"))
+                .await;
+        let returned = result_rows(all);
+        assert_eq!(returned.len(), 2);
+        assert_ne!(returned[0]["id"], returned[1]["id"]);
+    }
+}

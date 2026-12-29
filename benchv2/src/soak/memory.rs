@@ -52,7 +52,13 @@ impl MemorySampler {
         let track_slot = Arc::clone(&track);
         let handle = thread::spawn(move || {
             let started = Instant::now();
-            let mut system = System::new();
+            let mut system = match System::new() {
+                Ok(system) => system,
+                Err(err) => {
+                    eprintln!("warning: soak memory sampler failed to initialize sysinfo: {err}");
+                    return;
+                },
+            };
             loop {
                 if stop_flag.lock().map(|flag| *flag).unwrap_or(true) {
                     break;

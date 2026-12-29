@@ -1,5 +1,7 @@
 //! Dart/Flutter schema generation from a contract snapshot.
 
+use std::path::Path;
+
 use kalamdb_sql::contracts::{ContractSnapshot, ContractTypeKind};
 use serde::Serialize;
 
@@ -16,6 +18,7 @@ use crate::{
 };
 
 mod functions;
+mod local;
 mod rows;
 mod table_column_context;
 mod tables;
@@ -35,6 +38,7 @@ struct DartContext {
     result_aliases: Vec<ResultAlias>,
     tables: Vec<TableSpecContext>,
     has_functions: bool,
+    has_queues: bool,
     namespaces: Vec<functions::NamespaceContext>,
     needs_helpers: bool,
 }
@@ -60,10 +64,19 @@ struct AliasContext {
 }
 
 pub fn write_dart_schema(input: &SchemaEmitInput<'_>) -> Result<()> {
-    write_text(
-        input.output_path,
-        &render_dart_source(input.snapshot, input.hash, input.names, input.procedures)?,
-    )
+    emit_dart_schema(input, None)
+}
+
+pub(super) fn emit_dart_schema(
+    input: &SchemaEmitInput<'_>,
+    check_output: Option<&Path>,
+) -> Result<()> {
+    let mut context = dart_context(input.snapshot, input.hash, input.names, input.procedures);
+    match check_output {
+        Some(path) => local::prepare(&mut context, path, local::Mode::Check)?,
+        None => local::prepare(&mut context, input.output_path, local::Mode::Write)?,
+    }
+    write_text(input.output_path, &render_schema_gen_file("dart", DART_TEMPLATE, &context)?)
 }
 
 pub fn generate_dart_source(
@@ -72,16 +85,9 @@ pub fn generate_dart_source(
     names: &AssignedNames,
 ) -> Result<String> {
     let procedures = ProcedureCatalog::from_snapshot(snapshot, names);
-    render_dart_source(snapshot, hash, names, &procedures)
-}
-
-fn render_dart_source(
-    snapshot: &ContractSnapshot,
-    hash: &str,
-    names: &AssignedNames,
-    procedures: &ProcedureCatalog<'_>,
-) -> Result<String> {
-    render_schema_gen_file("dart", DART_TEMPLATE, &dart_context(snapshot, hash, names, procedures))
+    let mut context = dart_context(snapshot, hash, names, &procedures);
+    local::prepare(&mut context, Path::new("lib/generated/kalam.dart"), local::Mode::Render)?;
+    render_schema_gen_file("dart", DART_TEMPLATE, &context)
 }
 
 fn dart_context(
@@ -175,6 +181,7 @@ fn dart_context(
         result_aliases,
         tables: table_specs(snapshot, names),
         has_functions: !procedures.is_empty(),
+        has_queues: functions.namespaces.iter().any(|ns| ns.has_queue),
         namespaces: functions.namespaces,
         needs_helpers: needs_dart_helpers(snapshot),
     }
@@ -409,6 +416,38 @@ CREATE TABLE chat.users (
     }
 
     #[test]
+    fn queue_version_tracks_only_the_routine_signature() {
+        fn version(sql: &str) -> String {
+            let schema = compile_contract_sql(sql, "public").unwrap();
+            let names = assign_names(
+                &schema,
+                NamingOptions {
+                    unqualified_names: false,
+                },
+            )
+            .unwrap();
+            let source = generate_dart_source(&schema, "test", &names).unwrap();
+            source
+                .split("_sendAction = ")
+                .nth(1)
+                .unwrap()
+                .split("version: ")
+                .nth(1)
+                .unwrap()
+                .split(',')
+                .next()
+                .unwrap()
+                .to_owned()
+        }
+        let sql = "CREATE SCHEMA chat; CREATE PROCEDURE chat.send(body TEXT);";
+        assert_eq!(
+            version(sql),
+            version(&format!("{sql} CREATE TABLE chat.extra (id TEXT PRIMARY KEY);"))
+        );
+        assert_ne!(version(sql), version(&sql.replace("TEXT", "BIGINT")));
+    }
+
+    #[test]
     fn generates_typed_procedure_client() {
         let snapshot = compile_contract_sql(
             r#"
@@ -466,6 +505,14 @@ CREATE FUNCTION app.send_message(body JSON NOT NULL) RETURNS JSON;
         assert!(source.contains("ChatUser.fromJson(_asJsonMap(result))"), "{source}");
         assert!(source.contains("Future<ChatPingResult> ping() async"), "{source}");
         assert!(source.contains("name: 'ping'"), "{source}");
+        assert!(source.contains("final kalamSchema = KalamSchema(["));
+        assert!(source.contains("ChatFunctionsQueue._createMessageAction,"));
+        assert!(source.contains("extension KalamGeneratedQueue on Kalam"));
+        assert!(source.contains("KalamActionDefinition<Null>.function("));
+        assert!(source.contains("await ChatFunctions(client).ping();"));
+        assert!(source.contains("_db.enqueue(_pingAction, null,"));
+        assert!(source.contains("optimistic: optimistic"));
+        assert!(!source.contains("PgCatalogFunctionsQueue"));
         assert!(!source.contains("CALL chat."), "{source}");
         assert!(!source.contains("SELECT chat.create_message"), "{source}");
         assert!(source.contains("Future<AppSendMessageResult> sendMessage"), "{source}");

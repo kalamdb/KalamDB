@@ -54,8 +54,8 @@ pub use query_metrics::{
 };
 pub use rate_window::AtomicRateWindow;
 pub use runtime_metrics::{
-    collect_runtime_metrics, RuntimeMetrics, BUILD_DATE, GIT_BRANCH, GIT_COMMIT_HASH,
-    SERVER_VERSION,
+    build_date, collect_runtime_metrics, git_branch, git_commit_hash, install_build_stamp,
+    BuildStamp, RuntimeMetrics, SERVER_VERSION,
 };
 pub use storage_metrics::{
     decrement_manifest_cache_rocksdb_entries, increment_manifest_cache_rocksdb_entries,

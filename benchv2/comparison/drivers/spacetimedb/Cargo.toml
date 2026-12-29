@@ -12,5 +12,5 @@ path = "src/main.rs"
 anyhow = { workspace = true }
 comparison_common = { workspace = true }
 serde_json = { workspace = true }
-spacetimedb-sdk = "=2.16.1"
+spacetimedb-sdk = "=2.19.0"
 tokio = { workspace = true }

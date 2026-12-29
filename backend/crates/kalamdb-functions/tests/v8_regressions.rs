@@ -4,6 +4,60 @@ use kalamdb_functions::{ModuleRevision, RoutineValue, RuntimeLimits, V8Session};
 use tokio_util::sync::CancellationToken;
 
 #[test]
+fn malformed_nested_json_sql_argument_fails_cleanly() {
+    // Regression coverage for CVE-2026-143945-style JSON.parse edge cases:
+    // deeply nested / truncated JSON must not crash the embedded V8 isolate.
+    let mut nested = String::from("{");
+    for i in 0..2_048 {
+        nested.push_str(&format!("\"k{i}\":{{"));
+    }
+    nested.push_str("\"leaf\":1");
+    // Leave most objects unclosed so the document is malformed.
+    nested.push_str("}}");
+
+    let mut session = V8Session::load(
+        ModuleRevision::typescript_fixture(kalamdb_functions::wrap_procedure_source(
+            "return typeof input === 'object' ? 1 : 0;",
+        )),
+        RuntimeLimits::default(),
+    )
+    .unwrap();
+    let arg = RoutineValue::json(ScalarValue::Utf8(Some(nested)));
+    let err = session
+        .invoke(&RoutineId::new("parse_json"), &[arg], &CancellationToken::new())
+        .expect_err("malformed nested JSON must not parse successfully");
+    let message = err.to_string().to_ascii_lowercase();
+    assert!(
+        message.contains("json") || message.contains("invalid") || message.contains("parse"),
+        "unexpected error: {message}"
+    );
+}
+
+#[test]
+fn json_parse_of_malformed_nested_literal_inside_function_fails_cleanly() {
+    let mut session = V8Session::load(
+        ModuleRevision::typescript_fixture(
+            "function kalamInvoke() {\
+               try {\
+                 const parts = [];\
+                 for (let i = 0; i < 2048; i++) parts.push('{\"a\":');\
+                 parts.push('1');\
+                 return JSON.parse(parts.join(''));\
+               } catch (e) {\
+                 return 'caught';\
+               }\
+             }",
+        ),
+        RuntimeLimits::default(),
+    )
+    .unwrap();
+    let result = session
+        .invoke(&RoutineId::new("nested_json"), &[], &CancellationToken::new())
+        .expect("JSON.parse failures must be catchable without crashing V8");
+    assert_eq!(result.value, ScalarValue::Utf8(Some("caught".to_string())));
+}
+
+#[test]
 fn settled_promise_returns_its_value() {
     let mut session = V8Session::load(
         ModuleRevision::typescript_fixture(

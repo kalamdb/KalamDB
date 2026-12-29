@@ -7,14 +7,13 @@ use pgwire::{
     api::{
         portal::{Portal, PortalExecutionState},
         query::{send_describe_response, ExtendedQueryHandler, SimpleQueryHandler},
-        results::Response,
+        results::{DescribeResponse, DescribeStatementResponse, FieldInfo, Response},
         stmt::StoredStatement,
         store::{Entry, PortalStore},
-        ClientInfo, ClientPortalStore, DEFAULT_NAME,
+        ClientInfo, ClientPortalStore, Type, DEFAULT_NAME,
     },
     error::{ErrorInfo, PgWireError, PgWireResult},
     messages::{
-        data::{NoData, ParameterDescription},
         extendedquery::{
             Bind, BindComplete, Close, CloseComplete, Describe, Execute, Parse, ParseComplete,
             Sync as PgSync, TARGET_TYPE_BYTE_PORTAL, TARGET_TYPE_BYTE_STATEMENT,
@@ -228,6 +227,7 @@ impl SimpleQueryHandler for KalamQueryHandler {
         C: ClientInfo + ClientPortalStore + Unpin + Send + Sync,
         C::PortalStore: pgwire::api::store::PortalStore,
     {
+        client.set_cancel_on_disconnect(true);
         let state = client
             .session_extensions()
             .get::<WireConnectionState>()
@@ -237,6 +237,46 @@ impl SimpleQueryHandler for KalamQueryHandler {
             kalamdb_observability::dml_stage::eprint_and_reset(&query_label(query));
         }
         result
+    }
+}
+
+/// Statement describe adapter that treats an empty column list as NoData.
+///
+/// pgwire 0.44 reports NoData only when a statement has neither parameters nor
+/// columns. PostgreSQL clients still expect ParameterDescription followed by
+/// NoData when a statement returns no columns.
+struct StatementDescribe {
+    parameters: Vec<Type>,
+    fields: Vec<FieldInfo>,
+}
+
+impl From<DescribeStatementResponse> for StatementDescribe {
+    fn from(response: DescribeStatementResponse) -> Self {
+        Self {
+            parameters: response.parameters,
+            fields: response.fields,
+        }
+    }
+}
+
+impl DescribeResponse for StatementDescribe {
+    fn parameters(&self) -> Option<&[Type]> {
+        Some(&self.parameters)
+    }
+
+    fn fields(&self) -> &[FieldInfo] {
+        &self.fields
+    }
+
+    fn no_data() -> Self {
+        Self {
+            parameters: Vec::new(),
+            fields: Vec::new(),
+        }
+    }
+
+    fn is_no_data(&self) -> bool {
+        self.fields.is_empty()
     }
 }
 
@@ -372,19 +412,8 @@ impl ExtendedQueryHandler for KalamQueryHandler {
         if message.target_type == TARGET_TYPE_BYTE_STATEMENT {
             let name = message.name.as_deref().unwrap_or(DEFAULT_NAME);
             if let Some(Entry::Value(statement)) = client.portal_store().get_statement(name) {
-                let response = self.do_describe_statement(client, &statement).await?;
-                // pgwire 0.42 emits an empty RowDescription for statements with
-                // parameters but no columns. These statements require NoData.
-                if response.fields.is_empty() {
-                    let types = response.parameters.iter().map(|ty| ty.oid()).collect();
-                    client
-                        .feed(PgWireBackendMessage::ParameterDescription(
-                            ParameterDescription::new(types),
-                        ))
-                        .await?;
-                    client.send(PgWireBackendMessage::NoData(NoData::new())).await?;
-                    return Ok(());
-                }
+                let response =
+                    StatementDescribe::from(self.do_describe_statement(client, &statement).await?);
                 return send_describe_response(client, &response).await;
             }
         }
@@ -477,6 +506,7 @@ impl ExtendedQueryHandler for KalamQueryHandler {
         C: ClientInfo + ClientPortalStore + Unpin + Send + Sync,
         C::PortalStore: pgwire::api::store::PortalStore<Statement = Self::Statement>,
     {
+        client.set_cancel_on_disconnect(true);
         let state = client
             .session_extensions()
             .get::<WireConnectionState>()

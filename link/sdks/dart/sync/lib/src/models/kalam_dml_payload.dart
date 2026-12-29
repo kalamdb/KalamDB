@@ -1,4 +1,4 @@
-enum KalamDmlOperation { insert, update, delete }
+enum KalamDmlOperation { insert, update, delete, upsert }
 
 /// One generic direct-DML action; Drift continues to own the row types.
 final class KalamDmlPayload {

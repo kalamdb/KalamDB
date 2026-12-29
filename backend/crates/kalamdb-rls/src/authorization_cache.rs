@@ -1,7 +1,8 @@
 use std::{
     collections::{HashMap, VecDeque},
+    hash::Hash,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
 };
@@ -10,9 +11,144 @@ use dashmap::DashMap;
 
 use crate::{AuthorizationCacheKey, AuthorizationSet};
 
+const MAX_CACHED_SCOPES: usize = 16_384;
+const MAX_CACHED_KEYS: usize = 512_000;
+
+#[derive(Debug)]
+struct ClockEntry<V> {
+    value: V,
+    referenced: AtomicBool,
+}
+
+#[derive(Debug)]
+struct ClockIndex<S, K> {
+    latest: HashMap<S, (K, usize)>,
+    order: VecDeque<S>,
+    total_weight: usize,
+}
+
+/// Generation-scoped CLOCK (second-chance LRU) cache bounded by both scope count
+/// and total entry weight (e.g., total membership keys).
+///
+/// Reads take a shard read lock. Only inserts lock the eviction index.
+#[derive(Debug)]
+pub struct ClockScopedCache<S, K, V>
+where
+    S: Eq + Hash + Clone,
+    K: Eq + Hash + Clone,
+{
+    entries: DashMap<K, ClockEntry<V>>,
+    index: Mutex<ClockIndex<S, K>>,
+    max_scopes: usize,
+    max_weight: usize,
+}
+
+impl<S, K, V> Default for ClockScopedCache<S, K, V>
+where
+    S: Eq + Hash + Clone,
+    K: Eq + Hash + Clone,
+    V: Clone,
+{
+    fn default() -> Self {
+        Self::with_limits(MAX_CACHED_SCOPES, MAX_CACHED_KEYS)
+    }
+}
+
+impl<S, K, V> ClockScopedCache<S, K, V>
+where
+    S: Eq + Hash + Clone,
+    K: Eq + Hash + Clone,
+    V: Clone,
+{
+    pub fn with_limits(max_scopes: usize, max_weight: usize) -> Self {
+        Self {
+            entries: DashMap::new(),
+            index: Mutex::new(ClockIndex {
+                latest: HashMap::new(),
+                order: VecDeque::new(),
+                total_weight: 0,
+            }),
+            max_scopes: max_scopes.max(1),
+            max_weight: max_weight.max(1),
+        }
+    }
+
+    pub fn peek(&self, key: &K) -> Option<V> {
+        self.entries.get(key).map(|entry| entry.value().value.clone())
+    }
+
+    pub fn get(&self, key: &K) -> Option<V> {
+        self.entries.get(key).map(|entry| {
+            entry.value().referenced.store(true, Ordering::Relaxed);
+            entry.value().value.clone()
+        })
+    }
+
+    pub fn insert(&self, scope: S, key: K, value: V, weight: usize) {
+        // The caller still owns the result. One oversized principal must not
+        // evict the entire working set or exceed the retained key budget.
+        if weight > self.max_weight {
+            return;
+        }
+        let mut index = self.index.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((stale_key, old_weight)) =
+            index.latest.insert(scope.clone(), (key.clone(), weight))
+        {
+            index.total_weight =
+                index.total_weight.saturating_sub(old_weight).saturating_add(weight);
+            if stale_key != key {
+                self.entries.remove(&stale_key);
+            }
+        } else {
+            index.total_weight = index.total_weight.saturating_add(weight);
+            index.order.push_back(scope.clone());
+        }
+
+        self.entries.insert(
+            key,
+            ClockEntry {
+                value,
+                referenced: AtomicBool::new(false),
+            },
+        );
+
+        // Give each entry one second chance. Concurrent hits cannot keep
+        // refreshing all entries indefinitely or leave the cache over budget.
+        let first_pass = index.order.len();
+        for scanned in 0..first_pass.saturating_mul(2) {
+            if index.latest.len() <= self.max_scopes && index.total_weight <= self.max_weight {
+                break;
+            }
+            let Some(candidate) = index.order.pop_front() else {
+                break;
+            };
+            if candidate == scope && index.latest.len() > 1 {
+                index.order.push_back(candidate);
+                continue;
+            }
+            let Some((candidate_key, _)) = index.latest.get(&candidate) else {
+                continue;
+            };
+            let second_chance = self
+                .entries
+                .get(candidate_key)
+                .is_some_and(|e| e.value().referenced.swap(false, Ordering::Relaxed));
+            if scanned < first_pass && second_chance {
+                index.order.push_back(candidate);
+                continue;
+            }
+            if let Some((evicted_key, evicted_weight)) = index.latest.remove(&candidate) {
+                index.total_weight = index.total_weight.saturating_sub(evicted_weight);
+                self.entries.remove(&evicted_key);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct AuthorizationCacheScope {
     policy_id: kalamdb_commons::PolicyId,
+    check: bool,
     principal_id: kalamdb_commons::UserId,
     relation_table: kalamdb_commons::TableId,
 }
@@ -21,6 +157,7 @@ impl From<&AuthorizationCacheKey> for AuthorizationCacheScope {
     fn from(key: &AuthorizationCacheKey) -> Self {
         Self {
             policy_id: key.policy_id.clone(),
+            check: key.check,
             principal_id: key.principal_id.clone(),
             relation_table: key.relation_table.clone(),
         }
@@ -33,32 +170,29 @@ pub struct AuthorizationCacheMetrics {
     pub misses: u64,
 }
 
-// Eviction only drops the cache reference. Active subscriptions keep their
-// immutable sets. Do not retain every account that has ever connected.
-const MAX_CACHED_SCOPES: usize = 4096;
-
-#[derive(Debug, Default)]
-struct CacheIndex {
-    latest: HashMap<AuthorizationCacheScope, AuthorizationCacheKey>,
-    order: VecDeque<AuthorizationCacheScope>,
-}
-
 /// Principal- and generation-scoped cache of immutable authorization sets.
 #[derive(Debug, Default)]
 pub struct AuthorizationCache {
-    sets: DashMap<AuthorizationCacheKey, Arc<AuthorizationSet>>,
-    latest_keys: Mutex<CacheIndex>,
+    inner: ClockScopedCache<AuthorizationCacheScope, AuthorizationCacheKey, Arc<AuthorizationSet>>,
     hits: AtomicU64,
     misses: AtomicU64,
 }
 
 impl AuthorizationCache {
+    pub fn with_limits(max_scopes: usize, max_keys: usize) -> Self {
+        Self {
+            inner: ClockScopedCache::with_limits(max_scopes, max_keys),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+        }
+    }
+
     pub fn peek(&self, key: &AuthorizationCacheKey) -> Option<Arc<AuthorizationSet>> {
-        self.sets.get(key).map(|entry| Arc::clone(entry.value()))
+        self.inner.peek(key)
     }
 
     pub fn get(&self, key: &AuthorizationCacheKey) -> Option<Arc<AuthorizationSet>> {
-        let value = self.sets.get(key).map(|entry| Arc::clone(entry.value()));
+        let value = self.inner.get(key);
         if value.is_some() {
             self.hits.fetch_add(1, Ordering::Relaxed);
         } else {
@@ -69,23 +203,8 @@ impl AuthorizationCache {
 
     pub fn insert(&self, key: AuthorizationCacheKey, set: Arc<AuthorizationSet>) {
         let scope = AuthorizationCacheScope::from(&key);
-        let mut latest_keys =
-            self.latest_keys.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(stale_key) = latest_keys.latest.insert(scope.clone(), key.clone()) {
-            if stale_key != key {
-                self.sets.remove(&stale_key);
-            }
-        } else {
-            latest_keys.order.push_back(scope);
-            if latest_keys.order.len() > MAX_CACHED_SCOPES {
-                if let Some(expired) = latest_keys.order.pop_front() {
-                    if let Some(key) = latest_keys.latest.remove(&expired) {
-                        self.sets.remove(&key);
-                    }
-                }
-            }
-        }
-        self.sets.insert(key, set);
+        let weight = set.key_count();
+        self.inner.insert(scope, key, set, weight);
     }
 
     pub fn metrics(&self) -> AuthorizationCacheMetrics {
@@ -110,6 +229,7 @@ mod tests {
         AuthorizationCacheKey {
             policy_id: PolicyId::new(protected_table, "member_read").unwrap(),
             policy_generation: 1,
+            check: false,
             principal_id: UserId::new("alice"),
             relation_table: TableId::from_strings("app", "members"),
             relation_generation,
@@ -137,19 +257,57 @@ mod tests {
     }
 
     #[test]
-    fn principal_churn_is_bounded_and_does_not_destroy_live_sets() {
-        let cache = AuthorizationCache::default();
-        let first = cache_key(0);
-        cache.insert(first.clone(), authorization_set());
-        let live = cache.get(&first).unwrap();
-        for i in 0..MAX_CACHED_SCOPES {
+    fn principal_churn_is_bounded_and_retains_hot_entries() {
+        let cache = AuthorizationCache::with_limits(8, 1024);
+        let hot = cache_key(0);
+        cache.insert(hot.clone(), authorization_set());
+        let live = cache.get(&hot).unwrap();
+        for i in 0..8 {
             let mut key = cache_key(0);
-            key.principal_id = UserId::new(format!("other-{i}"));
+            key.principal_id = UserId::new(format!("cold-{i}"));
             cache.insert(key, Arc::clone(&live));
         }
-        assert!(cache.peek(&first).is_none());
-        assert_eq!(cache.sets.len(), MAX_CACHED_SCOPES);
-        assert_eq!(cache.latest_keys.lock().unwrap().order.len(), MAX_CACHED_SCOPES);
+        assert!(cache.peek(&hot).is_some());
+        assert_eq!(cache.inner.entries.len(), 8);
+        for i in 8..24 {
+            let mut key = cache_key(0);
+            key.principal_id = UserId::new(format!("cold-{i}"));
+            cache.insert(key, Arc::clone(&live));
+        }
+        assert!(cache.peek(&hot).is_none());
+        assert_eq!(cache.inner.entries.len(), 8);
+    }
+
+    #[test]
+    fn key_budget_bounds_total_cached_keys() {
+        let cache = AuthorizationCache::with_limits(64, 3);
+        let live = authorization_set();
+        for i in 0..10 {
+            let mut key = cache_key(0);
+            key.principal_id = UserId::new(format!("user-{i}"));
+            cache.insert(key, Arc::clone(&live));
+        }
+        assert!(cache.inner.entries.len() <= 3);
+        assert!(cache.inner.index.lock().unwrap().total_weight <= 3);
+    }
+
+    #[test]
+    fn membership_check_and_using_have_independent_generations() {
+        let cache = AuthorizationCache::default();
+        let read = cache_key(1);
+        let check = AuthorizationCacheKey {
+            check: true,
+            ..read.clone()
+        };
+        let read_set = authorization_set();
+        let check_set = authorization_set();
+        cache.insert(read.clone(), Arc::clone(&read_set));
+        cache.insert(check.clone(), Arc::clone(&check_set));
+        assert!(Arc::ptr_eq(&cache.get(&read).unwrap(), &read_set));
+        assert!(Arc::ptr_eq(&cache.get(&check).unwrap(), &check_set));
+        cache.insert(cache_key(2), authorization_set());
+        assert!(cache.peek(&read).is_none());
+        assert!(Arc::ptr_eq(&cache.get(&check).unwrap(), &check_set));
     }
 
     #[test]
@@ -157,10 +315,8 @@ mod tests {
         let cache = AuthorizationCache::default();
         let stale = cache_key(1);
         let current = cache_key(2);
-
         cache.insert(stale.clone(), authorization_set());
         cache.insert(current.clone(), authorization_set());
-
         assert!(cache.peek(&stale).is_none());
         assert!(cache.peek(&current).is_some());
     }

@@ -32,4 +32,5 @@ for groups in 16 64; do
   done
 done
 run_trial rooms 1024 32 100 index 0 wide rooms
+run_trial slow 64 16 200 index 0 wide slow
 exit "$failed"

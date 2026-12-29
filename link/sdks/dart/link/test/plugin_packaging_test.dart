@@ -90,12 +90,15 @@ void main() {
 
   test('iOS XCFramework includes device and simulator libraries', () {
     final root =
-        '${Directory.current.path}/ios/Frameworks/kalam_link_dart.xcframework';
+        '${Directory.current.path}/ios/kalam_link/kalam_link_dart.xcframework';
+    final manifest = File('ios/kalam_link/Package.swift').readAsStringSync();
+    expect(manifest, contains('name: "kalam-link"'));
+    expect(manifest, contains('path: "kalam_link_dart.xcframework"'));
     final podspec = File('${Directory.current.path}/ios/kalam_link.podspec');
     expect(
         podspec.readAsStringSync(),
         contains(
-            "vendored_frameworks = 'Frameworks/kalam_link_dart.xcframework'"));
+            "vendored_frameworks = 'kalam_link/kalam_link_dart.xcframework'"));
     expect(File('$root/Info.plist').existsSync(), isTrue);
     for (final variant in ['ios-arm64', 'ios-arm64-simulator']) {
       final lib = File('$root/$variant/libkalam_link_dart.a');

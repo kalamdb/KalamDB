@@ -24,6 +24,7 @@ base64 = { workspace = true }
 # JWT validation
 jsonwebtoken = { workspace = true }
 openidconnect = { workspace = true }
+oauth2-reqwest = { workspace = true }
 
 # Web framework (optional — gated behind "http" feature)
 actix-web = { workspace = true, optional = true }
@@ -50,7 +51,7 @@ tracing = { workspace = true }
 # Async runtime
 tokio = { workspace = true }
 reqwest = { workspace = true }
-# Process CryptoProvider for reqwest rustls-tls-*-no-provider (OIDC/JWKS HTTPS).
+# Process CryptoProvider for reqwest rustls-no-provider (OIDC/JWKS HTTPS).
 rustls = { workspace = true, features = ["aws_lc_rs"] }
 ctor = { workspace = true }
 ipnet = { workspace = true }

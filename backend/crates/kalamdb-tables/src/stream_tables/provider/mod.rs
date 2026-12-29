@@ -7,18 +7,19 @@
 //! - Direct fields (no wrapper layer)
 //! - Shared core via Arc<TableProviderCore>
 //! - No handlers - all DML logic inline
-//! - RLS via user_id parameter in DML methods
+//! - Partition isolation and SQL row policies
 //! - Commit log-backed storage (append-only, no Parquet)
 //! - TTL-based eviction in scan operations
 
 use std::{
+    collections::HashSet,
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use async_trait::async_trait;
 use datafusion::{
-    arrow::{datatypes::SchemaRef, record_batch::RecordBatch},
+    arrow::{array::Int64Array, datatypes::SchemaRef, record_batch::RecordBatch},
     catalog::Session,
     datasource::TableProvider,
     error::{DataFusionError, Result as DataFusionResult},
@@ -30,9 +31,12 @@ use datafusion::{
 // Arrow <-> JSON helpers
 use kalamdb_commons::models::rows::Row;
 use kalamdb_commons::{
+    constants::SystemColumnNames,
+    conversions::{arrow_json_conversion::coerce_scalar_for_arrow_field, scalar_to_pk_string},
     ids::{StreamTableRowId, VersionId},
     models::UserId,
     websocket::ChangeNotification,
+    PolicyCommand, Role, TableType,
 };
 use kalamdb_datafusion_sources::{
     exec::{
@@ -44,12 +48,17 @@ use kalamdb_datafusion_sources::{
         FilterCapability, ScanDescriptor, SourceProvider,
     },
 };
+use kalamdb_rls::BoundAuthorization;
 use kalamdb_session_datafusion::{check_user_table_write_access, session_error_to_datafusion};
+use kalamdb_store::StorageError;
+use kalamdb_system::{live_notify_scope, publish_live_table_change};
 use tracing::Instrument;
 
 use crate::{
     error::KalamDbError,
     error_extensions::KalamDbResultExt,
+    rls::{policy_role, scan_command, session_state_with_rls_command},
+    shared_tables::shared_table_authorization::TableAuthorization,
     stream_tables::{StreamTableRow, StreamTableStore},
     utils::{
         base::{
@@ -67,13 +76,14 @@ use crate::{
 /// - Direct fields (no wrapper layer)
 /// - Shared core via Arc<TableProviderCore> (holds schema, pk_name, column_defaults,
 ///   non_null_columns)
-/// - RLS enforced via user_id parameter
+/// - Owner partition plus command-specific row policies
 /// - HOT-ONLY storage (ephemeral data, no Parquet)
 /// - TTL-based eviction
 #[derive(Clone)]
 pub struct StreamTableEngine {
     /// Shared core (services, schema, pk_name, column_defaults, non_null_columns)
-    core: Arc<TableProviderCore>,
+    pub(crate) core: Arc<TableProviderCore>,
+    pub(crate) authorization: TableAuthorization,
 
     /// StreamTableStore for DML operations (commit log-backed)
     store: Arc<StreamTableStore>,

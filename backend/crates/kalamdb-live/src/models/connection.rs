@@ -428,6 +428,7 @@ pub struct ConnectionState {
     // === Authentication (set-once) ===
     is_authenticated: AtomicBool,
     auth_started: AtomicBool,
+    bearer_lease: OnceLock<(Arc<AtomicU64>, u64, usize)>,
     user_id: OnceLock<UserId>,
     user_role: OnceLock<Role>,
 
@@ -459,6 +460,7 @@ impl ConnectionState {
             connected_at: Instant::now(),
             is_authenticated: AtomicBool::new(false),
             auth_started: AtomicBool::new(false),
+            bearer_lease: OnceLock::new(),
             user_id: OnceLock::new(),
             user_role: OnceLock::new(),
             protocol: OnceLock::new(),
@@ -498,6 +500,20 @@ impl ConnectionState {
     #[inline]
     pub fn auth_started(&self) -> bool {
         self.auth_started.load(Ordering::Acquire)
+    }
+
+    pub fn set_bearer_lease(&self, lease: (Arc<AtomicU64>, u64, usize)) {
+        let _ = self.bearer_lease.set(lease);
+    }
+
+    pub fn has_bearer_lease(&self) -> bool {
+        self.bearer_lease.get().is_some()
+    }
+
+    pub fn bearer_revoked(&self) -> bool {
+        self.bearer_lease.get().is_some_and(|(slot, epoch, exp)| {
+            slot.load(Ordering::Acquire) != *epoch || epoch_millis() / 1000 >= *exp as u64
+        })
     }
 
     /// Mark connection as authenticated with user identity. Lock-free (set-once).

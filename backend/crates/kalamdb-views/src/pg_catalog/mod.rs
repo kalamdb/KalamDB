@@ -3,6 +3,7 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use async_trait::async_trait;
+use datafusion::arrow::{compute::concat_batches, datatypes::Schema};
 use datafusion::{
     arrow::{datatypes::SchemaRef, record_batch::RecordBatch},
     catalog::{SchemaProvider, Session},
@@ -11,7 +12,11 @@ use datafusion::{
     logical_expr::{Expr, TableProviderFilterPushDown},
     physical_plan::ExecutionPlan,
 };
-use kalamdb_commons::{constants::LOGICAL_DATABASE_NAME, Role, SystemTable};
+use kalamdb_commons::constants::{
+    LOGICAL_DATABASE_NAME, PG_CATALOG_WIRE_TYPE, PG_CATALOG_WIRE_TYPE_CHAR,
+    PG_CATALOG_WIRE_TYPE_OID,
+};
+use kalamdb_commons::{Role, SystemTable};
 use kalamdb_session_datafusion::SessionConfigValues;
 use kalamdb_system::SystemTablesRegistry;
 
@@ -20,6 +25,28 @@ use crate::{
     error::RegistryError,
     system::sessions::SessionsSnapshotCallback,
 };
+
+/// Retain catalog semantics through projections and placeholder inference without
+/// changing DataFusion's integer and string storage types.
+fn catalog_schema(schema: SchemaRef, oids: &[&str], chars: &[&str]) -> SchemaRef {
+    let fields = schema
+        .fields()
+        .iter()
+        .map(|field| {
+            let kind = if oids.contains(&field.name().as_str()) {
+                PG_CATALOG_WIRE_TYPE_OID
+            } else if chars.contains(&field.name().as_str()) {
+                PG_CATALOG_WIRE_TYPE_CHAR
+            } else {
+                return Arc::clone(field);
+            };
+            let mut metadata = field.metadata().clone();
+            metadata.insert(PG_CATALOG_WIRE_TYPE, kind);
+            Arc::new(field.as_ref().clone().with_metadata(metadata))
+        })
+        .collect::<Vec<_>>();
+    Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
+}
 
 pub mod attrdef;
 pub mod attribute;
@@ -36,6 +63,7 @@ pub mod language;
 pub mod namespace;
 pub mod proc;
 pub use proc::{function_definition, function_result, identity_arguments};
+pub mod prepared_statements;
 pub mod roles;
 pub mod settings;
 pub mod stat_activity;
@@ -49,9 +77,9 @@ mod relations;
 
 pub use oid::proc_oid;
 pub(crate) use oid::{
-    catalog_type_oid, class_oid, named_column_attnums, namespace_oid, oid_for_qualified_type_id,
-    primary_constraint_oid, primary_index_oid, primary_index_relname, primary_key_attnums,
-    scalar_index_attnums, scalar_index_oid, stable_oid,
+    catalog_type_oid, class_oid, named_column_attnums, namespace_oid, primary_constraint_oid,
+    primary_index_oid, primary_index_relname, primary_key_attnums, scalar_index_attnums,
+    scalar_index_oid, stable_oid,
 };
 pub(crate) use relations::{
     include_explicit_namespaces, pg_relkind, relation_is_view, supplemental_catalog_definitions,
@@ -98,14 +126,34 @@ impl<V: PgCatalogView + 'static> CatalogSource for PgCatalogViewSource<V> {
         self.view.required_system_table()
     }
 
+    fn needs_session_state(&self) -> bool {
+        matches!(self.view.name(), "pg_class" | "pg_views" | "pg_attribute")
+    }
+
     async fn batch(&self, ctx: &CatalogScanCtx<'_>) -> DataFusionResult<RecordBatch> {
-        self.view.compute_session_batch(ctx.role, ctx.settings).map_err(|error| {
+        let batch = self.view.compute_session_batch(ctx.role, ctx.settings).map_err(|error| {
             DataFusionError::Execution(format!(
                 "failed to compute pg_catalog.{}: {}",
                 self.view.name(),
                 error
             ))
-        })
+        })?;
+        // CREATE VIEW registers a DataFusion provider, outside the persisted table registry.
+        if let Some(catalog) =
+            ctx.state.and_then(|s| s.catalog_list().catalog(LOGICAL_DATABASE_NAME))
+        {
+            let live = views::sql_views(catalog.as_ref(), ctx.role).await?;
+            if !live.is_empty() {
+                let extra = match self.view.name() {
+                    "pg_class" => class::view_rows(&live),
+                    "pg_attribute" => attribute::view_rows(&live),
+                    "pg_views" => views::view_rows(&live, ctx.role),
+                    _ => return Ok(batch),
+                };
+                return Ok(concat_batches(&batch.schema(), [&batch, &extra])?);
+            }
+        }
+        Ok(batch)
     }
 }
 
@@ -248,6 +296,12 @@ impl PgCatalogSchemaProvider {
             Arc::new(PgCatalogViewTableProvider::new(Arc::new(proc::PgProcView::new(Arc::clone(
                 &system_registry,
             ))))),
+        );
+        providers.insert(
+            "pg_prepared_statements".to_string(),
+            Arc::new(PgCatalogViewTableProvider::new(Arc::new(
+                prepared_statements::PreparedStatementsView,
+            ))),
         );
         providers.insert(
             "pg_settings".to_string(),

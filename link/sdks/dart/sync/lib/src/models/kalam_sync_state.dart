@@ -1,3 +1,5 @@
+import 'kalam_sync_error_source.dart';
+
 /// High-level state of the local-first synchronization engine.
 enum KalamSyncPhase { offline, catchingUp, flushing, live, paused, error }
 
@@ -10,6 +12,7 @@ final class KalamSyncState {
     this.lastSuccessfulSync,
     this.error,
     this.errorCode,
+    this.errorSource,
   });
 
   final KalamSyncPhase phase;
@@ -18,6 +21,7 @@ final class KalamSyncState {
   final DateTime? lastSuccessfulSync;
   final String? error;
   final String? errorCode;
+  final KalamSyncErrorSource? errorSource;
 
   bool get hasPendingWork => pendingActions > 0;
 
@@ -31,6 +35,7 @@ final class KalamSyncState {
     DateTime? lastSuccessfulSync,
     String? error,
     String? errorCode,
+    KalamSyncErrorSource? errorSource,
     bool clearError = false,
   }) {
     return KalamSyncState(
@@ -40,6 +45,7 @@ final class KalamSyncState {
       lastSuccessfulSync: lastSuccessfulSync ?? this.lastSuccessfulSync,
       error: clearError ? null : error ?? this.error,
       errorCode: clearError ? null : errorCode ?? this.errorCode,
+      errorSource: clearError ? null : errorSource ?? this.errorSource,
     );
   }
 
@@ -51,7 +57,8 @@ final class KalamSyncState {
         other.failedActions == failedActions &&
         other.lastSuccessfulSync == lastSuccessfulSync &&
         other.error == error &&
-        other.errorCode == errorCode;
+        other.errorCode == errorCode &&
+        other.errorSource == errorSource;
   }
 
   @override
@@ -62,5 +69,6 @@ final class KalamSyncState {
     lastSuccessfulSync,
     error,
     errorCode,
+    errorSource,
   );
 }

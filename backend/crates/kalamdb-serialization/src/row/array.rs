@@ -49,6 +49,14 @@ pub(crate) fn encode_array_value(
         StorageDataType::Float64 => encode_f64(buf, array, row_index),
         StorageDataType::Utf8 => encode_utf8(buf, array, row_index),
         StorageDataType::Binary => encode_binary(buf, array, row_index),
+        StorageDataType::Uuid => {
+            let values = downcast::<FixedSizeBinaryArray>(array, "uuid")?;
+            if values.value_length() != 16 {
+                return Err(SerializationError::Encode("expected 16 UUID bytes".into()));
+            }
+            write_u8(buf, TAG_BYTES);
+            write_bytes(buf, values.value(row_index))
+        },
         StorageDataType::Date32 => encode_date32(buf, array, row_index),
         StorageDataType::Time64Microsecond => encode_time64(buf, array, row_index),
         StorageDataType::TimestampMillisecond => encode_ts_ms(buf, array, row_index),

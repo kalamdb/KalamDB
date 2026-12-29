@@ -1,4 +1,11 @@
-use std::sync::Arc;
+use std::{
+    collections::VecDeque,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 use kalam_client::{
     client::NetworkNotifier, query::models::query_param::from_json_value, AuthProvider,
@@ -8,14 +15,16 @@ use kalam_client::{
 };
 use pyo3::{
     create_exception,
-    exceptions::{PyException, PyRuntimeError},
+    exceptions::{PyException, PyRuntimeError, PyStopAsyncIteration},
     prelude::*,
-    types::PyAny,
+    types::{PyAny, PyBytes, PyDict, PyList, PyTuple},
 };
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
 
 mod sync_events;
 use sync_events::SyncEvents;
+
+static SUBSCRIPTION_SEQ: AtomicU64 = AtomicU64::new(1);
 
 create_exception!(kalamdb, KalamError, PyException, "Base class for all KalamDB SDK errors.");
 create_exception!(
@@ -64,14 +73,30 @@ async fn ensure_authenticated_locked(state: &mut ClientState) -> PyResult<()> {
         },
     }
     state.authenticated = true;
+    state.auth_generation = state.auth_generation.wrapping_add(1);
     Ok(())
 }
 
-/// Run an `execute_query` with auto-refresh on TOKEN_EXPIRED.
-///
-/// On the first attempt, ensures the client is authenticated. If the call
-/// returns TOKEN_EXPIRED, marks the client as needing re-auth, re-logins,
-/// and retries exactly once. All other errors propagate immediately.
+/// Obtain a cloned, authenticated [`KalamLinkClient`] and its auth generation
+/// without holding the mutex across subsequent network I/O.
+async fn authenticated_client(state: &Arc<Mutex<ClientState>>) -> PyResult<(KalamLinkClient, u64)> {
+    let mut guard = state.lock().await;
+    ensure_authenticated_locked(&mut guard).await?;
+    Ok((guard.client.clone(), guard.auth_generation))
+}
+
+/// Mark the client unauthenticated only if no other task has already refreshed
+/// the session since `observed_generation`, preventing thundering-herd re-logins.
+async fn invalidate_auth_if_stale(state: &Arc<Mutex<ClientState>>, observed_generation: u64) {
+    let mut guard = state.lock().await;
+    if guard.auth_generation == observed_generation {
+        guard.authenticated = false;
+        guard.jwt = None;
+    }
+}
+
+/// Run an `execute_query` concurrently (without holding `state` during HTTP I/O)
+/// with automatic single-retry re-authentication on `TOKEN_EXPIRED`.
 async fn execute_with_auth_retry(
     state: &Arc<Mutex<ClientState>>,
     sql: &str,
@@ -79,16 +104,13 @@ async fn execute_with_auth_retry(
     params: Option<Vec<QueryParam>>,
 ) -> PyResult<kalam_client::QueryResponse> {
     for attempt in 0..2u32 {
-        let mut guard = state.lock().await;
-        ensure_authenticated_locked(&mut guard).await?;
-
-        let result = guard.client.execute_query(sql, files.clone(), params.clone(), None).await;
+        let (client, auth_generation) = authenticated_client(state).await?;
+        let result = client.execute_query(sql, files.clone(), params.clone(), None).await;
 
         match result {
             Ok(response) => return Ok(response),
             Err(e) if attempt == 0 && is_token_expired_error(&e) => {
-                guard.authenticated = false;
-                guard.jwt = None;
+                invalidate_auth_if_stale(state, auth_generation).await;
                 continue;
             },
             Err(e) => return Err(to_py_err(e)),
@@ -102,7 +124,53 @@ fn new_subscription_id(prefix: &str) -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    format!("{prefix}_{nanos}")
+    let seq = SUBSCRIPTION_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{prefix}_{nanos}_{seq}")
+}
+
+fn parse_positive_duration(name: &str, secs: f64) -> PyResult<Duration> {
+    if !secs.is_finite() || secs <= 0.0 {
+        return Err(KalamConfigError::new_err(format!(
+            "{name} must be a finite positive number, got {secs}"
+        )));
+    }
+    Duration::try_from_secs_f64(secs)
+        .map_err(|_| KalamConfigError::new_err(format!("{name} is out of range, got {secs}")))
+}
+
+/// Render one SQL identifier. Plain identifiers stay unquoted so the server
+/// keeps folding their case; anything else is quoted so it cannot alter the
+/// statement.
+fn quote_sql_ident(ident: &str) -> PyResult<String> {
+    if ident.is_empty() || ident.contains('\0') {
+        return Err(KalamConfigError::new_err(format!("invalid SQL identifier: '{ident}'")));
+    }
+    let mut chars = ident.chars();
+    let starts_plain = chars.next().is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_');
+    if starts_plain && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_') {
+        return Ok(ident.to_string());
+    }
+    Ok(format!("\"{}\"", ident.replace('"', "\"\"")))
+}
+
+fn quote_sql_table(table: &str) -> PyResult<String> {
+    let invalid = || {
+        KalamConfigError::new_err(format!(
+            "invalid table name '{table}'; expected namespace.table identifiers"
+        ))
+    };
+    if table.is_empty() || table.contains('\0') {
+        return Err(invalid());
+    }
+    match table.split_once('.') {
+        Some((namespace, name)) => {
+            if namespace.is_empty() || name.is_empty() || name.contains('.') {
+                return Err(invalid());
+            }
+            Ok(format!("{}.{}", quote_sql_ident(namespace)?, quote_sql_ident(name)?))
+        },
+        None => quote_sql_ident(table),
+    }
 }
 
 fn py_version_id(value: Option<Bound<'_, PyAny>>) -> PyResult<Option<VersionId>> {
@@ -151,14 +219,20 @@ fn live_subscription_config(
 }
 
 fn table_live_sql(table: &str) -> PyResult<String> {
-    for part in table.split('.') {
+    let parts: Vec<&str> = table.split('.').collect();
+    if parts.is_empty() || parts.len() > 2 {
+        return Err(KalamConfigError::new_err(format!(
+            "invalid table name '{table}'; expected namespace.table identifiers"
+        )));
+    }
+    for part in &parts {
         if part.is_empty() || !part.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_') {
             return Err(KalamConfigError::new_err(format!(
                 "invalid table name '{table}'; expected namespace.table identifiers"
             )));
         }
     }
-    Ok(format!("SELECT * FROM {table}"))
+    Ok(format!("SELECT * FROM {}", quote_sql_table(table)?))
 }
 
 fn checkpoint_dict(
@@ -424,12 +498,23 @@ impl PyFileUpload {
 /// Bytes and HTTP metadata from a file download response.
 #[pyclass]
 struct PyFileDownload {
-    #[pyo3(get)]
     bytes: Vec<u8>,
     #[pyo3(get)]
     content_type: Option<String>,
     #[pyo3(get)]
     content_disposition: Option<String>,
+}
+
+#[pymethods]
+impl PyFileDownload {
+    #[getter]
+    fn bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        PyBytes::new(py, &self.bytes)
+    }
+
+    fn __repr__(&self) -> String {
+        format!("FileDownload(bytes={}, content_type={:?})", self.bytes.len(), self.content_type)
+    }
 }
 
 impl From<FileDownload> for PyFileDownload {
@@ -453,14 +538,12 @@ impl Auth {
     /// Example:
     ///     auth = Auth.basic("admin", "password")
     #[staticmethod]
-    fn basic(username: &str, password: &str) -> Py<PyAny> {
-        Python::attach(|py| {
-            let dict = pyo3::types::PyDict::new(py);
-            dict.set_item("type", "basic").unwrap();
-            dict.set_item("username", username).unwrap();
-            dict.set_item("password", password).unwrap();
-            dict.into_any().unbind()
-        })
+    fn basic<'py>(py: Python<'py>, username: &str, password: &str) -> PyResult<Bound<'py, PyDict>> {
+        let dict = PyDict::new(py);
+        dict.set_item("type", "basic")?;
+        dict.set_item("username", username)?;
+        dict.set_item("password", password)?;
+        Ok(dict)
     }
 
     /// Create JWT auth credentials.
@@ -468,13 +551,11 @@ impl Auth {
     /// Example:
     ///     auth = Auth.jwt("eyJhbG...")
     #[staticmethod]
-    fn jwt(token: &str) -> Py<PyAny> {
-        Python::attach(|py| {
-            let dict = pyo3::types::PyDict::new(py);
-            dict.set_item("type", "jwt").unwrap();
-            dict.set_item("token", token).unwrap();
-            dict.into_any().unbind()
-        })
+    fn jwt<'py>(py: Python<'py>, token: &str) -> PyResult<Bound<'py, PyDict>> {
+        let dict = PyDict::new(py);
+        dict.set_item("type", "jwt")?;
+        dict.set_item("token", token)?;
+        Ok(dict)
     }
 }
 
@@ -483,12 +564,16 @@ impl Auth {
 struct ClientState {
     client: KalamLinkClient,
     /// The auth credentials the user provided. Kept so we can re-run login()
-    /// when the JWT expires.
+    /// when the JWT expires and hand them to long-lived topic consumers.
     original_auth: AuthProvider,
     /// Current JWT (None if not yet authenticated or anonymous).
     jwt: Option<String>,
     /// True once we've successfully authenticated the underlying client.
     authenticated: bool,
+    /// Monotonic counter incremented on every successful authentication.
+    auth_generation: u64,
+    /// Optional request timeout propagated to topic consumers.
+    request_timeout: Option<Duration>,
 }
 
 /// KalamDB Python client.
@@ -563,24 +648,32 @@ impl KalamClient {
         let url_owned = url.to_string();
 
         // Optional settings
-        let mut timeout_seconds: Option<f64> = None;
+        let mut timeout: Option<Duration> = None;
         let mut max_retries: Option<u32> = None;
+        let mut http_pool_max_idle_per_host: Option<usize> = None;
         if let Some(opts) = options {
             if let Some(v) = opts.get_item("timeout_seconds")? {
-                timeout_seconds = Some(v.extract()?);
+                let secs: f64 = v.extract()?;
+                timeout = Some(parse_positive_duration("timeout_seconds", secs)?);
             }
             if let Some(v) = opts.get_item("max_retries")? {
                 max_retries = Some(v.extract()?);
+            }
+            if let Some(v) = opts.get_item("http_pool_max_idle_per_host")? {
+                http_pool_max_idle_per_host = Some(v.extract()?);
             }
         }
 
         // Build the Rust client synchronously — this does NOT touch the network.
         let mut builder = KalamLinkClient::builder().base_url(&url_owned).auth(provider.clone());
-        if let Some(secs) = timeout_seconds {
-            builder = builder.timeout(std::time::Duration::from_secs_f64(secs));
+        if let Some(dur) = timeout {
+            builder = builder.timeout(dur);
         }
         if let Some(retries) = max_retries {
             builder = builder.max_retries(retries);
+        }
+        if let Some(max_idle) = http_pool_max_idle_per_host {
+            builder = builder.http_pool_max_idle_per_host(max_idle);
         }
         let client = builder.build().map_err(to_py_err)?;
 
@@ -600,6 +693,8 @@ impl KalamClient {
                 original_auth: provider,
                 jwt,
                 authenticated,
+                auth_generation: 0,
+                request_timeout: timeout,
             })),
             url: url_owned,
         })
@@ -809,15 +904,25 @@ impl KalamClient {
         let file_ref = file_ref.inner.clone();
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let download = {
-                let mut guard = state.lock().await;
-                ensure_authenticated_locked(&mut guard).await?;
-                guard
-                    .client
+            let mut download = None;
+            for attempt in 0..2u32 {
+                let (client, auth_generation) = authenticated_client(&state).await?;
+                match client
                     .download_file(&file_ref, &namespace, &table, target_user_id.as_deref())
                     .await
-                    .map_err(to_py_err)?
-            };
+                {
+                    Ok(result) => {
+                        download = Some(result);
+                        break;
+                    },
+                    Err(e) if attempt == 0 && is_token_expired_error(&e) => {
+                        invalidate_auth_if_stale(&state, auth_generation).await;
+                        continue;
+                    },
+                    Err(e) => return Err(to_py_err(e)),
+                }
+            }
+            let download = download.expect("retry loop either returns or sets download");
             Python::attach(|py| {
                 Py::new(py, PyFileDownload::from(download))
                     .map(|obj| obj.into_any())
@@ -844,25 +949,32 @@ impl KalamClient {
         &self,
         py: Python<'py>,
         table: String,
-        data: Bound<'py, pyo3::types::PyDict>,
+        data: Bound<'py, PyDict>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let state = self.state.clone();
+        if data.is_empty() {
+            return Err(KalamConfigError::new_err(format!(
+                "insert into '{table}' requires at least one column value"
+            )));
+        }
 
-        // Build a parameterized INSERT: INSERT INTO t (c1, c2) VALUES ($1, $2)
-        let mut columns: Vec<String> = Vec::new();
-        let mut placeholders: Vec<String> = Vec::new();
-        let mut params: Vec<QueryParam> = Vec::new();
+        let state = self.state.clone();
+        let quoted_table = quote_sql_table(&table)?;
+
+        // Build a parameterized INSERT: INSERT INTO "ns"."t" ("c1", "c2") VALUES ($1, $2)
+        let mut columns: Vec<String> = Vec::with_capacity(data.len());
+        let mut placeholders: Vec<String> = Vec::with_capacity(data.len());
+        let mut params: Vec<QueryParam> = Vec::with_capacity(data.len());
 
         for (key, val) in data.iter() {
             let col: String = key.extract()?;
-            columns.push(col);
+            columns.push(quote_sql_ident(&col)?);
             params.push(py_to_query_param(&val)?);
             placeholders.push(format!("${}", params.len()));
         }
 
         let sql = format!(
             "INSERT INTO {} ({}) VALUES ({})",
-            table,
+            quoted_table,
             columns.join(", "),
             placeholders.join(", ")
         );
@@ -894,10 +1006,11 @@ impl KalamClient {
         pk_column: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
         let state = self.state.clone();
+        let quoted_table = quote_sql_table(&table)?;
+        let quoted_pk = quote_sql_ident(pk_column)?;
         let id_value = py_to_query_param(&row_id)?;
-        let pk_column = pk_column.to_string();
 
-        let sql = format!("DELETE FROM {} WHERE {} = $1", table, pk_column);
+        let sql = format!("DELETE FROM {quoted_table} WHERE {quoted_pk} = $1");
         let params = vec![id_value];
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
@@ -921,8 +1034,8 @@ impl KalamClient {
         let state = self.state.clone();
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let guard = state.lock().await;
-            guard.client.disconnect().await;
+            let client = state.lock().await.client.clone();
+            client.disconnect().await;
             Ok(Python::attach(|py| py.None()))
         })
     }
@@ -942,13 +1055,7 @@ impl KalamClient {
         _exc_value: Bound<'py, PyAny>,
         _traceback: Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let state = self.state.clone();
-
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let guard = state.lock().await;
-            guard.client.disconnect().await;
-            Ok(Python::attach(|py| py.None()))
-        })
+        self.disconnect(py)
     }
 
     /// Create a topic consumer (Kafka-style pub/sub).
@@ -957,6 +1064,8 @@ impl KalamClient {
     ///     topic: Topic name to consume from
     ///     group_id: Consumer group identifier (tracks per-group offsets)
     ///     start: Where to start reading: "earliest" or "latest" (default "latest")
+    ///     partition_id: Optional partition index (default 0)
+    ///     max_records: Optional maximum records returned per poll
     ///
     /// Example:
     ///     consumer = await client.consume("blog.posts", "summarizer-v1", start="earliest")
@@ -964,13 +1073,15 @@ impl KalamClient {
     ///     for record in records:
     ///         print(record["payload"])
     ///     await consumer.commit()
-    #[pyo3(signature = (topic, group_id, start="latest"))]
+    #[pyo3(signature = (topic, group_id, start="latest", *, partition_id=None, max_records=None))]
     fn consume<'py>(
         &self,
         py: Python<'py>,
         topic: String,
         group_id: String,
         start: &str,
+        partition_id: Option<u32>,
+        max_records: Option<u32>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let url = self.url.clone();
         let state = self.state.clone();
@@ -984,37 +1095,54 @@ impl KalamClient {
                 )));
             },
         };
+        if let Some(0) = max_records {
+            return Err(KalamConfigError::new_err("max_records must be >= 1"));
+        }
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            // Make sure we're authenticated so a JWT is available.
-            let jwt = {
+            // Verify credentials up front, then preserve BasicAuth credentials
+            // so `TopicConsumer`'s poller can transparently refresh expired JWTs
+            // during long-running consumption loops.
+            let (consumer_auth, request_timeout) = {
                 let mut guard = state.lock().await;
                 ensure_authenticated_locked(&mut guard).await?;
-                guard.jwt.clone().ok_or_else(|| {
-                    KalamAuthError::new_err("Cannot consume without authentication")
-                })?
+                if matches!(guard.original_auth, AuthProvider::None) {
+                    return Err(KalamAuthError::new_err("Cannot consume without authentication"));
+                }
+                (guard.original_auth.clone(), guard.request_timeout)
             };
 
-            let consumer = TopicConsumer::builder()
+            let mut builder = TopicConsumer::builder()
                 .base_url(&url)
-                .jwt_token(jwt)
+                .auth(consumer_auth)
                 .topic(&topic)
                 .group_id(&group_id)
                 .auto_offset_reset(offset_reset)
-                .enable_auto_commit(false)
-                .build()
-                .map_err(to_py_err)?;
+                .enable_auto_commit(false);
+            if let Some(pid) = partition_id {
+                builder = builder.partition_id(pid);
+            }
+            if let Some(limit) = max_records {
+                builder = builder.max_poll_records(limit);
+            }
+            if let Some(dur) = request_timeout {
+                builder = builder.request_timeout(dur);
+            }
+            let consumer = builder.build().map_err(to_py_err)?;
+            let expected_partition = partition_id.unwrap_or(0);
 
-            Ok(Python::attach(|py| {
+            Python::attach(|py| {
                 Py::new(
                     py,
                     Consumer {
                         inner: Arc::new(Mutex::new(Some(consumer))),
+                        buffer: Arc::new(Mutex::new(VecDeque::new())),
+                        closed: watch::channel(false).0,
+                        partition_id: expected_partition,
                     },
                 )
-                .unwrap()
-                .into_any()
-            }))
+                .map(|obj| obj.into_any())
+            })
         })
     }
 
@@ -1046,11 +1174,7 @@ impl KalamClient {
             .transpose()
             .map_err(|e| KalamConfigError::new_err(e.to_string()))?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let client = {
-                let mut guard = state.lock().await;
-                ensure_authenticated_locked(&mut guard).await?;
-                guard.client.clone()
-            };
+            let (client, _) = authenticated_client(&state).await?;
             let id = subscription_id.unwrap_or_else(|| new_subscription_id("sync"));
             let stream = client.sync(&id, &sql, batch_size, checkpoint).await.map_err(to_py_err)?;
             Ok(SyncEvents::new(stream))
@@ -1083,22 +1207,21 @@ impl KalamClient {
         );
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let mut guard = state.lock().await;
-            ensure_authenticated_locked(&mut guard).await?;
-            let manager = guard.client.live_events_with_config(config).await.map_err(to_py_err)?;
+            let (client, _) = authenticated_client(&state).await?;
+            let manager = client.live_events_with_config(config).await.map_err(to_py_err)?;
 
-            Ok(Python::attach(|py| {
+            Python::attach(|py| {
                 Py::new(
                     py,
                     LiveEvents {
                         inner: Arc::new(Mutex::new(Some(manager))),
+                        closed: watch::channel(false).0,
                         on_checkpoint,
                         on_error,
                     },
                 )
-                .unwrap()
-                .into_any()
-            }))
+                .map(|obj| obj.into_any())
+            })
         })
     }
 
@@ -1124,22 +1247,20 @@ impl KalamClient {
         let live_config = LiveRowsConfig { limit, key_columns };
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let mut guard = state.lock().await;
-            ensure_authenticated_locked(&mut guard).await?;
-            let manager =
-                guard.client.live_with_config(config, live_config).await.map_err(to_py_err)?;
+            let (client, _) = authenticated_client(&state).await?;
+            let manager = client.live_with_config(config, live_config).await.map_err(to_py_err)?;
 
-            Ok(Python::attach(|py| {
+            Python::attach(|py| {
                 Py::new(
                     py,
                     LiveRows {
                         inner: Arc::new(Mutex::new(Some(manager))),
+                        closed: watch::channel(false).0,
                         on_checkpoint,
                     },
                 )
-                .unwrap()
-                .into_any()
-            }))
+                .map(|obj| obj.into_any())
+            })
         })
     }
 
@@ -1175,11 +1296,15 @@ impl KalamClient {
 
 /// A topic consumer for Kafka-style pub/sub.
 ///
-/// Use `async for record in consumer` to receive records, or call `await consumer.poll()`
-/// for batch polling. Call `await consumer.commit()` to acknowledge processed records.
+/// Use `async for record in consumer` to receive records one by one, or call
+/// `await consumer.poll()` for batch polling. Call `await consumer.commit()`
+/// to acknowledge processed records.
 #[pyclass]
 struct Consumer {
     inner: Arc<Mutex<Option<TopicConsumer>>>,
+    buffer: Arc<Mutex<VecDeque<serde_json::Value>>>,
+    closed: watch::Sender<bool>,
+    partition_id: u32,
 }
 
 #[pymethods]
@@ -1192,13 +1317,28 @@ impl Consumer {
     /// `commit()`. This prevents data loss if your handler fails mid-batch.
     fn poll<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
+        let buffer = self.buffer.clone();
+        let mut closed = self.closed.subscribe();
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let mut guard = inner.lock().await;
             let consumer =
                 guard.as_mut().ok_or_else(|| KalamError::new_err("Consumer is closed"))?;
 
-            let records = consumer.poll().await.map_err(to_py_err)?;
+            // Hand back records an earlier `async for` fetched but did not yield.
+            let buffered: Vec<serde_json::Value> = buffer.lock().await.drain(..).collect();
+            if !buffered.is_empty() {
+                return Python::attach(|py| {
+                    serde_json_value_to_py(py, &serde_json::Value::Array(buffered))
+                });
+            }
+
+            let records = tokio::select! {
+                _ = closed.wait_for(|&is_closed| is_closed) => {
+                    return Err(KalamError::new_err("Consumer is closed"));
+                },
+                res = consumer.poll() => res.map_err(to_py_err)?,
+            };
 
             Python::attach(|py| serialize_to_py(py, &records))
         })
@@ -1212,7 +1352,7 @@ impl Consumer {
     fn mark_processed<'py>(
         &self,
         py: Python<'py>,
-        record: Bound<'py, pyo3::types::PyDict>,
+        record: Bound<'py, PyDict>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
 
@@ -1220,6 +1360,20 @@ impl Consumer {
             .get_item("offset")?
             .ok_or_else(|| KalamError::new_err("record dict missing 'offset' field"))?
             .extract()?;
+
+        let partition_id = match record.get_item("partition_id")? {
+            Some(val) => {
+                let pid: u32 = val.extract()?;
+                if pid != self.partition_id {
+                    return Err(KalamConfigError::new_err(format!(
+                        "record partition_id {pid} does not match consumer partition_id {}",
+                        self.partition_id
+                    )));
+                }
+                pid
+            },
+            None => self.partition_id,
+        };
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let mut guard = inner.lock().await;
@@ -1231,7 +1385,7 @@ impl Consumer {
             let record = kalam_client::ConsumerRecord {
                 topic_id: String::new(),
                 topic_name: String::new(),
-                partition_id: 0,
+                partition_id,
                 offset,
                 message_id: None,
                 source_table: String::new(),
@@ -1259,13 +1413,86 @@ impl Consumer {
         })
     }
 
-    /// Close the consumer.
-    fn close<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    /// Return the next offset reported by the most recent poll.
+    fn position<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let guard = inner.lock().await;
+            let consumer =
+                guard.as_ref().ok_or_else(|| KalamError::new_err("Consumer is closed"))?;
+            Ok(consumer.position())
+        })
+    }
+
+    /// Close the consumer, interrupting any in-flight `poll()` or `async for`.
+    fn close<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.closed.send_replace(true);
+        let inner = self.inner.clone();
+        let buffer = self.buffer.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            buffer.lock().await.clear();
             let mut guard = inner.lock().await;
-            *guard = None;
+            if let Some(mut consumer) = guard.take() {
+                let _ = consumer.close().await;
+            }
             Ok(Python::attach(|py| py.None()))
+        })
+    }
+
+    /// Async iterator support: `async for record in consumer`.
+    fn __aiter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __anext__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let inner = self.inner.clone();
+        let buffer = self.buffer.clone();
+        let mut closed = self.closed.subscribe();
+
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            loop {
+                if *closed.borrow() {
+                    return Err(PyStopAsyncIteration::new_err(""));
+                }
+                if let Some(next_value) = buffer.lock().await.pop_front() {
+                    return Python::attach(|py| serde_json_value_to_py(py, &next_value));
+                }
+
+                let records = {
+                    let mut guard = inner.lock().await;
+                    let consumer =
+                        guard.as_mut().ok_or_else(|| PyStopAsyncIteration::new_err(""))?;
+                    tokio::select! {
+                        _ = closed.wait_for(|&is_closed| is_closed) => {
+                            return Err(PyStopAsyncIteration::new_err(""));
+                        },
+                        res = consumer.poll() => res.map_err(to_py_err)?,
+                    }
+                };
+
+                if records.is_empty() {
+                    tokio::select! {
+                        _ = closed.wait_for(|&is_closed| is_closed) => {
+                            return Err(PyStopAsyncIteration::new_err(""));
+                        },
+                        _ = tokio::time::sleep(Duration::from_millis(250)) => continue,
+                    }
+                }
+
+                let mut serialized = VecDeque::with_capacity(records.len());
+                for record in records {
+                    let value = serde_json::to_value(&record).map_err(|e| {
+                        PyRuntimeError::new_err(format!("JSON serialization error: {e}"))
+                    })?;
+                    serialized.push_back(value);
+                }
+                if let Some(first) = serialized.pop_front() {
+                    if !serialized.is_empty() {
+                        buffer.lock().await.extend(serialized);
+                    }
+                    return Python::attach(|py| serde_json_value_to_py(py, &first));
+                }
+            }
         })
     }
 
@@ -1284,16 +1511,11 @@ impl Consumer {
         _exc_value: Bound<'py, PyAny>,
         _traceback: Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let mut guard = inner.lock().await;
-            *guard = None;
-            Ok(Python::attach(|py| py.None()))
-        })
+        self.close(py)
     }
 
     fn __repr__(&self) -> String {
-        // Non-blocking peek at the state; "unknown" if the mutex is busy
+        // Non-blocking peek at the state; "busy" if the mutex is held
         let state = match self.inner.try_lock() {
             Ok(guard) if guard.is_some() => "open",
             Ok(_) => "closed",
@@ -1310,6 +1532,7 @@ impl Consumer {
 #[pyclass]
 struct LiveEvents {
     inner: Arc<Mutex<Option<SubscriptionManager>>>,
+    closed: watch::Sender<bool>,
     on_checkpoint: Option<Py<PyAny>>,
     on_error: Option<Py<PyAny>>,
 }
@@ -1324,16 +1547,24 @@ impl LiveEvents {
     /// and get consistent behaviour either way.
     fn next<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
+        let mut closed = self.closed.subscribe();
         let on_checkpoint = self.on_checkpoint.as_ref().map(|callback| callback.clone_ref(py));
         let on_error = self.on_error.as_ref().map(|callback| callback.clone_ref(py));
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let mut guard = inner.lock().await;
-            let manager = guard.as_mut().ok_or_else(|| {
-                pyo3::exceptions::PyStopAsyncIteration::new_err("LiveEvents stream is closed")
-            })?;
+            let manager = guard
+                .as_mut()
+                .ok_or_else(|| PyStopAsyncIteration::new_err("LiveEvents stream is closed"))?;
 
-            match manager.next().await {
+            let next_event = tokio::select! {
+                _ = closed.wait_for(|&is_closed| is_closed) => {
+                    return Err(PyStopAsyncIteration::new_err("LiveEvents stream is closed"));
+                },
+                event = manager.next() => event,
+            };
+
+            match next_event {
                 Some(Ok(event)) => {
                     let checkpoint = change_event_checkpoint(&event);
                     let msg = event.to_server_message();
@@ -1352,15 +1583,14 @@ impl LiveEvents {
                     Python::attach(|py| serde_json_value_to_py(py, &json_msg))
                 },
                 Some(Err(e)) => Err(to_py_err(e)),
-                None => {
-                    Err(pyo3::exceptions::PyStopAsyncIteration::new_err("LiveEvents stream ended"))
-                },
+                None => Err(PyStopAsyncIteration::new_err("LiveEvents stream ended")),
             }
         })
     }
 
-    /// Close the live event stream.
+    /// Close the live event stream, interrupting any in-flight `next()`.
     fn close<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.closed.send_replace(true);
         let inner = self.inner.clone();
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
@@ -1387,14 +1617,7 @@ impl LiveEvents {
         _exc_value: Bound<'py, PyAny>,
         _traceback: Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let mut guard = inner.lock().await;
-            if let Some(mut manager) = guard.take() {
-                let _ = manager.close().await;
-            }
-            Ok(Python::attach(|py| py.None()))
-        })
+        self.close(py)
     }
 
     fn __repr__(&self) -> String {
@@ -1412,38 +1635,7 @@ impl LiveEvents {
     }
 
     fn __anext__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let inner = self.inner.clone();
-        let on_checkpoint = self.on_checkpoint.as_ref().map(|callback| callback.clone_ref(py));
-        let on_error = self.on_error.as_ref().map(|callback| callback.clone_ref(py));
-
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let mut guard = inner.lock().await;
-            let manager = guard
-                .as_mut()
-                .ok_or_else(|| pyo3::exceptions::PyStopAsyncIteration::new_err(""))?;
-
-            match manager.next().await {
-                Some(Ok(event)) => {
-                    let checkpoint = change_event_checkpoint(&event);
-                    let msg = event.to_server_message();
-                    let json_msg = serde_json::to_value(&msg).map_err(|e| {
-                        PyRuntimeError::new_err(format!("JSON serialization error: {e}"))
-                    })?;
-                    if let Some((subscription_id, seq_id)) = checkpoint {
-                        call_checkpoint(on_checkpoint.as_ref(), subscription_id, Some(seq_id))?;
-                    }
-                    if matches!(
-                        json_msg.get("type").and_then(serde_json::Value::as_str),
-                        Some("error")
-                    ) {
-                        call_error(on_error.as_ref(), &json_msg)?;
-                    }
-                    Python::attach(|py| serde_json_value_to_py(py, &json_msg))
-                },
-                Some(Err(e)) => Err(to_py_err(e)),
-                None => Err(pyo3::exceptions::PyStopAsyncIteration::new_err("")),
-            }
-        })
+        self.next(py)
     }
 }
 
@@ -1451,6 +1643,7 @@ impl LiveEvents {
 #[pyclass]
 struct LiveRows {
     inner: Arc<Mutex<Option<LiveRowsSubscription>>>,
+    closed: watch::Sender<bool>,
     on_checkpoint: Option<Py<PyAny>>,
 }
 
@@ -1459,15 +1652,23 @@ impl LiveRows {
     /// Get the next materialized row snapshot.
     fn next<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
+        let mut closed = self.closed.subscribe();
         let on_checkpoint = self.on_checkpoint.as_ref().map(|callback| callback.clone_ref(py));
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let mut guard = inner.lock().await;
-            let manager = guard.as_mut().ok_or_else(|| {
-                pyo3::exceptions::PyStopAsyncIteration::new_err("LiveRows stream is closed")
-            })?;
+            let manager = guard
+                .as_mut()
+                .ok_or_else(|| PyStopAsyncIteration::new_err("LiveRows stream is closed"))?;
 
-            match manager.next().await {
+            let next_event = tokio::select! {
+                _ = closed.wait_for(|&is_closed| is_closed) => {
+                    return Err(PyStopAsyncIteration::new_err("LiveRows stream is closed"));
+                },
+                event = manager.next() => event,
+            };
+
+            match next_event {
                 Some(Ok(LiveRowsEvent::Rows {
                     subscription_id,
                     rows,
@@ -1480,15 +1681,14 @@ impl LiveRows {
                     Err(KalamServerError::new_err(format!("{code}: {message}")))
                 },
                 Some(Err(e)) => Err(to_py_err(e)),
-                None => {
-                    Err(pyo3::exceptions::PyStopAsyncIteration::new_err("LiveRows stream ended"))
-                },
+                None => Err(PyStopAsyncIteration::new_err("LiveRows stream ended")),
             }
         })
     }
 
-    /// Close the live row stream.
+    /// Close the live row stream, interrupting any in-flight `next()`.
     fn close<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.closed.send_replace(true);
         let inner = self.inner.clone();
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
@@ -1579,6 +1779,9 @@ fn py_to_json_value(value: &Bound<'_, PyAny>) -> PyResult<serde_json::Value> {
     if let Ok(i) = value.extract::<i64>() {
         return Ok(serde_json::Value::Number(i.into()));
     }
+    if let Ok(u) = value.extract::<u64>() {
+        return Ok(serde_json::Value::Number(u.into()));
+    }
     if let Ok(f) = value.extract::<f64>() {
         return serde_json::Number::from_f64(f)
             .map(serde_json::Value::Number)
@@ -1587,15 +1790,22 @@ fn py_to_json_value(value: &Bound<'_, PyAny>) -> PyResult<serde_json::Value> {
     if let Ok(s) = value.extract::<String>() {
         return Ok(serde_json::Value::String(s));
     }
-    if let Ok(list) = value.cast::<pyo3::types::PyList>() {
+    if let Ok(list) = value.cast::<PyList>() {
         let mut arr = Vec::with_capacity(list.len());
         for item in list.iter() {
             arr.push(py_to_json_value(&item)?);
         }
         return Ok(serde_json::Value::Array(arr));
     }
-    if let Ok(dict) = value.cast::<pyo3::types::PyDict>() {
-        let mut map = serde_json::Map::new();
+    if let Ok(tuple) = value.cast::<PyTuple>() {
+        let mut arr = Vec::with_capacity(tuple.len());
+        for item in tuple.iter() {
+            arr.push(py_to_json_value(&item)?);
+        }
+        return Ok(serde_json::Value::Array(arr));
+    }
+    if let Ok(dict) = value.cast::<PyDict>() {
+        let mut map = serde_json::Map::with_capacity(dict.len());
         for (k, v) in dict.iter() {
             let key: String = k.extract()?;
             map.insert(key, py_to_json_value(&v)?);
@@ -1609,10 +1819,29 @@ fn py_to_json_value(value: &Bound<'_, PyAny>) -> PyResult<serde_json::Value> {
     )))
 }
 
+/// Fast pre-filter before calling [`FileRef::from_json_value`], which would
+/// otherwise deep-clone every JSON object (including entire query responses and
+/// row dicts) and run `serde_json::from_str` on every string cell.
+#[inline]
+fn looks_like_file_ref(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Object(map) => {
+            (map.len() == 6 || map.len() == 7)
+                && map.contains_key("sha256")
+                && map.contains_key("sub")
+                && map.contains_key("mime")
+        },
+        serde_json::Value::String(s) => s.trim_start().starts_with('{') && s.contains("\"sha256\""),
+        _ => false,
+    }
+}
+
 /// Convert a serde_json::Value to a Python object.
 fn serde_json_value_to_py(py: Python<'_>, value: &serde_json::Value) -> PyResult<Py<PyAny>> {
-    if let Some(file_ref) = FileRef::from_json_value(value) {
-        return Ok(Py::new(py, PyFileRef::from(file_ref))?.into());
+    if looks_like_file_ref(value) {
+        if let Some(file_ref) = FileRef::from_json_value(value) {
+            return Ok(Py::new(py, PyFileRef::from(file_ref))?.into());
+        }
     }
 
     match value {
@@ -1621,6 +1850,8 @@ fn serde_json_value_to_py(py: Python<'_>, value: &serde_json::Value) -> PyResult
         serde_json::Value::Number(n) => {
             if let Some(i) = n.as_i64() {
                 Ok(i.into_pyobject(py)?.unbind().into())
+            } else if let Some(u) = n.as_u64() {
+                Ok(u.into_pyobject(py)?.unbind().into())
             } else if let Some(f) = n.as_f64() {
                 Ok(f.into_pyobject(py)?.unbind().into())
             } else {
@@ -1629,14 +1860,14 @@ fn serde_json_value_to_py(py: Python<'_>, value: &serde_json::Value) -> PyResult
         },
         serde_json::Value::String(s) => Ok(s.into_pyobject(py)?.unbind().into()),
         serde_json::Value::Array(arr) => {
-            let list = pyo3::types::PyList::empty(py);
+            let list = PyList::empty(py);
             for item in arr {
                 list.append(serde_json_value_to_py(py, item)?)?;
             }
             Ok(list.unbind().into())
         },
         serde_json::Value::Object(map) => {
-            let dict = pyo3::types::PyDict::new(py);
+            let dict = PyDict::new(py);
             for (k, v) in map {
                 dict.set_item(k, serde_json_value_to_py(py, v)?)?;
             }

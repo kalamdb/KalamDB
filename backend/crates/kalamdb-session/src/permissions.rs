@@ -11,6 +11,10 @@ use kalamdb_commons::{
 
 use crate::error::SessionError;
 
+pub const SYSTEM_ROLE_REQUIRED: &str = "System tables require 'dba' or 'system' role.";
+pub const PARTITION_USER_REQUIRED: &str =
+    "permission denied: USER and STREAM table access requires a selected user on PGWire";
+
 /// Check if a role can access system tables.
 ///
 /// # Access Rules

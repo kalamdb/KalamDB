@@ -11,6 +11,7 @@ pub mod params;
 mod pg_types;
 pub mod ports;
 pub mod query;
+mod read_only;
 pub mod row_encoder;
 pub mod server;
 pub mod sql_exec;

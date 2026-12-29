@@ -23,11 +23,12 @@
  * references this symbol to pull the member in. */
 __attribute__((constructor(100))) void kalamdb_early_memory_policy(void) {
     (void)setenv("MIMALLOC_ALLOW_THP", "0", 0);
-    (void)setenv("MIMALLOC_PURGE_DELAY", "0", 0);
+    /* mimalloc 3.x defaults to purge_delay=1000ms; 0ms causes severe hot-loop
+     * madvise churn (25-40% slower writes/reads), while 10ms matches mimalloc
+     * 2.x reclaim latency without stalling steady-state throughput. */
+    (void)setenv("MIMALLOC_PURGE_DELAY", "10", 0);
     (void)setenv("MIMALLOC_PURGE_DECOMMITS", "1", 0);
-    (void)setenv("MIMALLOC_EAGER_COMMIT", "0", 0);
     (void)setenv("MIMALLOC_ARENA_EAGER_COMMIT", "0", 0);
-    (void)setenv("MIMALLOC_ABANDONED_PAGE_PURGE", "1", 0);
 #if defined(__linux__) || defined(__ANDROID__)
     (void)prctl(PR_SET_THP_DISABLE, 1L, 0L, 0L, 0L);
 #endif

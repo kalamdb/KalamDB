@@ -5,7 +5,7 @@
 
 use kalamdb_commons::models::{ConnectionId, LiveQueryId, UserId};
 
-use crate::ddl::DdlResult;
+use crate::ddl::{parsing::strip_keyword_ci, DdlResult};
 
 /// KILL LIVE QUERY statement
 #[derive(Debug, Clone, PartialEq)]
@@ -22,22 +22,12 @@ impl KillLiveQueryStatement {
     /// - KILL LIVE QUERY "live_id"
     /// - KILL LIVE QUERY live_id
     pub fn parse(sql: &str) -> DdlResult<Self> {
-        let sql_upper = sql.trim().to_uppercase();
-
-        if !sql_upper.starts_with("KILL LIVE QUERY") {
-            return Err("Expected KILL LIVE QUERY statement".to_string());
-        }
-
-        // Extract live_id (everything after "KILL LIVE QUERY")
-        let live_id_str = sql
-            .trim()
-            .strip_prefix("KILL LIVE QUERY")
-            .or_else(|| sql.trim().strip_prefix("kill live query"))
-            .map(|s| s.trim())
-            .ok_or_else(|| "Live query ID is required".to_string())?;
+        let live_id_str = strip_keyword_ci(sql, "KILL LIVE QUERY")
+            .ok_or_else(|| "Expected KILL LIVE QUERY statement".to_string())?;
 
         // Remove quotes if present
-        let live_id_str = live_id_str.trim_matches(|c| c == '\'' || c == '"' || c == '`').trim();
+        let live_id_str =
+            live_id_str.trim().trim_matches(|c| c == '\'' || c == '"' || c == '`').trim();
 
         if live_id_str.is_empty() {
             return Err("Live query ID cannot be empty".to_string());

@@ -11,7 +11,7 @@ use kalamdb_commons::{
     schemas::TableType,
 };
 
-use crate::ddl::DdlResult;
+use crate::ddl::{parsing, DdlResult};
 
 /// Table categories supported by DROP TABLE statements.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,9 +57,7 @@ impl DropTableStatement {
     /// - DROP TABLE IF EXISTS name (defaults to USER TABLE)
     /// - DROP USER TABLE IF EXISTS name
     pub fn parse(sql: &str, current_namespace: &SchemaId) -> DdlResult<Self> {
-        use crate::ddl::parsing;
-
-        let sql_upper = sql.trim().to_uppercase();
+        let sql_upper = sql.trim().to_ascii_uppercase();
 
         if !sql_upper.starts_with("DROP") {
             return Err("Expected DROP TABLE statement".to_string());

@@ -96,6 +96,9 @@ portal_limit = 1024
 # Set false when a PostgreSQL client should see only declared columns.
 # An explicit SELECT _version still works either way.
 show_system_columns = true
+# Require HAProxy PROXY protocol headers. Direct clients cannot connect while this is on.
+# proxy_protocol = false
+# trusted_proxy_ranges = ["10.0.0.0/8"]
 
 [pg_extension]
 # FDW/extension gRPC bridge on the cluster RPC port. cli/run-tests.sh dials it
@@ -393,6 +396,11 @@ display_name = "Dex"
 issuer = "http://127.0.0.1:5556"
 client_id = "client"
 scopes = ["openid", "email", "profile"]
+# Set mapped_user_ids = true with auto_provision = false for explicit
+# CREATE USER bindings to independent application IDs (ROLE user).
+mapped_user_ids = false
+# For mapped bearer logins, add each URL to auth.jwt_trusted_issuers too.
+# additional_issuers = { "https://issuer.example" = "client-id" }
 auto_provision = true
 default_role = "user"
 broker_device_flow_enabled = false

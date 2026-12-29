@@ -110,6 +110,10 @@ impl SharedConnection {
         let (connected_tx, connected) = watch::channel(false);
         let resume_cache_for_task = Arc::clone(&resume_cache);
         let auto_reconnect = connection_options.auto_reconnect;
+        // A caller waiting for verified admission must see the first dial's
+        // outcome, so it can distinguish denial from a refreshable rejection.
+        let verify_first = matches!(&*resolved_auth.read().unwrap(),
+            ResolvedAuth::Dynamic(provider) if provider.request_binding());
         let (ready_tx, ready_rx) = oneshot::channel::<Result<()>>();
 
         let task = tokio::spawn(async move {
@@ -131,7 +135,7 @@ impl SharedConnection {
         match ready_rx.await {
             Ok(Ok(())) => {},
             Ok(Err(error)) => {
-                if !auto_reconnect {
+                if !auto_reconnect || verify_first {
                     task.abort();
                     return Err(error);
                 }

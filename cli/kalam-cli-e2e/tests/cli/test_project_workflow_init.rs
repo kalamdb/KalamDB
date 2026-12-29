@@ -1,4 +1,4 @@
-use std::fs;
+use std::{fs, process::Command};
 
 use kalam_cli::workflow::project::config::KalamProjectConfig;
 use tempfile::TempDir;
@@ -16,7 +16,7 @@ fn assert_kalam_toml_scaffolds_dev_process(kalam_toml: &str, config_path: &std::
 
 #[test]
 fn test_project_workflow_init_help_surface() {
-    let mut cmd = create_cli_command();
+    let mut cmd = Command::new(kalam_bin());
     cmd.args(["init", "--help"]);
 
     let output = cmd.output().expect("run init help");
@@ -36,6 +36,7 @@ fn test_project_workflow_init_help_surface() {
     assert!(stdout.contains("--name"));
     assert!(stdout.contains("--schema-mode"));
     assert!(stdout.contains("--languages"));
+    assert!(stdout.contains("python/py"));
     assert!(stdout.contains("--server-mode"));
     assert!(stdout.contains("--server-url"));
     assert!(stdout.contains("--yes"));
@@ -44,7 +45,7 @@ fn test_project_workflow_init_help_surface() {
 
 #[test]
 fn test_project_workflow_init_lists_templates_json() {
-    let mut cmd = create_cli_command();
+    let mut cmd = Command::new(kalam_bin());
     cmd.args(["init", "--list-templates", "--json"]);
 
     let output = cmd.output().expect("run init --list-templates");
@@ -67,6 +68,9 @@ fn test_project_workflow_init_lists_templates_json() {
     let templates = payload["templates"].as_array().expect("templates array");
     let ids: Vec<&str> = templates.iter().filter_map(|template| template["id"].as_str()).collect();
     assert!(ids.contains(&"simple-live"));
+    assert!(templates
+        .iter()
+        .any(|template| { template["id"] == "simple-live" && template["language"] == "python" }));
     assert!(ids.contains(&"chat-with-ai"));
     assert!(ids.contains(&"react-ai-chat"));
 }
@@ -115,7 +119,7 @@ fn test_project_workflow_init_scaffolds_project() {
     assert!(project_dir.join("lib/main.dart").is_file(), "flutter main missing");
     let generated_dart = fs::read_to_string(project_dir.join("lib/generated/kalam.dart"))
         .expect("read generated dart");
-    assert!(generated_dart.contains("KalamTableSpec<Users>"));
+    assert!(generated_dart.contains("KalamTableSpec<Messages>"));
     assert!(!generated_dart.to_lowercase().contains("placeholder"));
     assert!(project_dir.join(".env.example").is_file(), ".env.example missing");
 
@@ -130,7 +134,13 @@ fn test_project_workflow_init_scaffolds_project() {
     );
     assert!(kalam_toml.contains("[schema.targets.typescript]"));
     assert!(kalam_toml.contains("[schema.targets.dart]"));
-    assert_kalam_toml_scaffolds_dev_process(&kalam_toml, &project_dir.join("kalam.toml"));
+    let config = KalamProjectConfig::load_from_path(&project_dir.join("kalam.toml"))
+        .expect("load kalam.toml");
+    assert_eq!(
+        config.dev.processes.get("app").map(String::as_str),
+        Some("flutter run"),
+        "mixed init should launch the Flutter app\n{kalam_toml}"
+    );
     assert!(kalam_toml.contains("kalam dev"));
     assert!(!kalam_toml.contains("&quot;"));
     assert!(!kalam_toml.contains("path = \".kalam/logs/kalam.log\""));
@@ -274,7 +284,7 @@ fn test_project_workflow_init_scaffolds_dart_flutter_project() {
     assert!(pubspec.contains("name: demo_flutter"));
 
     let main_dart = fs::read_to_string(project_dir.join("lib/main.dart")).expect("read main");
-    assert!(main_dart.contains("Kalam.open"));
+    assert!(main_dart.contains("kalamSchema.open"));
     assert!(main_dart.contains("KalamTables.users"));
 
     let generated =

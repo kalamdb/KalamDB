@@ -1,7 +1,9 @@
-//! Shared FILE downloads follow SELECT row visibility.
+//! FILE downloads follow SELECT row visibility.
 //!
 //! A caller receives the bytes only when a current row they can select stores that
 //! FileRef. Hidden and missing paths use the same not-found body.
+
+use std::time::Duration;
 
 use kalam_client::models::ResponseStatus as LinkResponseStatus;
 use kalamdb_api::http::sql::models::{ResponseStatus, SqlResponse};
@@ -13,7 +15,9 @@ use serial_test::serial;
 use uuid::Uuid;
 
 use super::test_support::{
-    auth_helper::create_user_auth_header_with_id, http_server::start_http_test_server,
+    auth_helper::create_user_auth_header_with_id,
+    flush::{flush_table_and_wait, wait_for_parquet_files_for_table},
+    http_server::{acquire_test_lock, get_global_server, start_http_test_server},
 };
 
 fn unique_suffix() -> String {
@@ -519,4 +523,66 @@ async fn test_shared_file_download_conversation_membership() -> anyhow::Result<(
     .await;
     server.shutdown().await;
     result
+}
+
+#[tokio::test]
+#[ntest::timeout(120000)]
+async fn user_rls_file_download_before_and_after_flush() -> anyhow::Result<()> {
+    let _guard = acquire_test_lock().await;
+    let server = get_global_server().await;
+    let ns = format!("file_rls_{}", unique_suffix());
+    let (owner, _) =
+        create_user_auth_header_with_id(server, "file_owner", "test123", &Role::User).await?;
+    let (other, _) =
+        create_user_auth_header_with_id(server, "file_other", "test123", &Role::User).await?;
+    must_sql(server, &format!("CREATE SCHEMA {ns}")).await?;
+    must_sql(
+        server,
+        &format!(
+        "CREATE TABLE {ns}.docs (id BIGINT PRIMARY KEY, audience TEXT, doc FILE) WITH (TYPE='USER')"
+    ),
+    )
+    .await?;
+    // Save valid direct download URLs before narrowing SELECT visibility.
+    let mut urls = Vec::new();
+    for (id, audience) in [(1, "public"), (2, "private")] {
+        let upload = execute_sql_multipart(
+            server, &owner,
+            &format!(r#"INSERT INTO {ns}.docs (id, audience, doc) VALUES ({id}, '{audience}', FILE("doc"))"#),
+            vec![("doc", "note.txt", audience.as_bytes(), "text/plain")],
+        ).await?;
+        assert_eq!(upload.status, ResponseStatus::Success, "{:?}", upload.error);
+        let file = file_ref_at(
+            server,
+            &owner,
+            &format!("SELECT doc FROM {ns}.docs WHERE id = {id}"),
+            "doc",
+        )
+        .await?;
+        let url = file_url(server, &ns, "docs", &file);
+        let response = get_with_auth(&url, Some(&owner)).await?;
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert_eq!(response.bytes().await?, audience.as_bytes());
+        urls.push(url);
+    }
+    must_sql(
+        server,
+        &format!(
+            "CREATE POLICY published ON {ns}.docs FOR SELECT TO user USING (audience = 'public')"
+        ),
+    )
+    .await?;
+    for cold in [false, true] {
+        if cold {
+            flush_table_and_wait(server, &ns, "docs").await?;
+            wait_for_parquet_files_for_table(server, &ns, "docs", 1, Duration::from_secs(15))
+                .await?;
+        }
+        let response = get_with_auth(&urls[0], Some(&owner)).await?;
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert_eq!(response.bytes().await?, b"public".as_slice());
+        assert_missing_file(&urls[1], &owner).await?;
+        assert_missing_file(&urls[0], &other).await?;
+    }
+    Ok(())
 }

@@ -42,6 +42,7 @@ pub(crate) struct KdbColumnMetadata {
     pub character_maximum_length: Option<u32>,
     /// Builtin modifier such as `geometry`, when the payload type is not enough.
     pub logical_modifier: Option<String>,
+    pub named_type: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -134,6 +135,7 @@ pub(crate) fn kdb_column_metadata_from_definition(
         data_type: column.data_type(),
         character_maximum_length: column.character_maximum_length,
         logical_modifier: column.logical_type.modifier_label().map(str::to_string),
+        named_type: column.logical_type.named_type_id().map(|id| id.as_str().to_owned()),
     }
 }
 
@@ -166,7 +168,10 @@ pub(crate) struct NormalizedColumnTypes {
     pub datetime_precision: Option<u64>,
 }
 
-pub(crate) fn normalize_column_types(kalam_type: &KalamDataType) -> NormalizedColumnTypes {
+pub(crate) fn normalize_column_types(
+    kalam_type: &KalamDataType,
+    modifier: Option<&str>,
+) -> NormalizedColumnTypes {
     let (numeric_precision, _radix, numeric_scale) = info_schema_numeric_metadata(kalam_type);
 
     let datetime_precision = match kalam_type {
@@ -175,12 +180,51 @@ pub(crate) fn normalize_column_types(kalam_type: &KalamDataType) -> NormalizedCo
         _ => None,
     };
 
+    // TIMESTAMPTZ shares the physical Timestamp tag with plain TIMESTAMP.
+    let (data_type, udt_name, kdb_data_type) = if modifier == Some("timestamptz") {
+        ("timestamp with time zone", "timestamptz", "TIMESTAMPTZ".to_string())
+    } else {
+        (
+            info_schema_data_type(kalam_type),
+            pg_type_name(kalam_type),
+            kalam_type.sql_name(),
+        )
+    };
     NormalizedColumnTypes {
-        data_type: info_schema_data_type(kalam_type),
-        udt_name: pg_type_name(kalam_type),
-        kdb_data_type: kalam_type.sql_name(),
+        data_type,
+        udt_name,
+        kdb_data_type,
         numeric_precision,
         numeric_scale,
         datetime_precision,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pg_catalog::type_mapping::{pg_attribute_type, pg_format_type};
+
+    #[test]
+    fn timestamptz_preserves_modifier_across_catalogs() {
+        for (modifier, oid, udt, sql_name, display) in [
+            (
+                Some("timestamptz"),
+                1184,
+                "timestamptz",
+                "TIMESTAMPTZ",
+                "timestamp with time zone",
+            ),
+            (None, 1114, "timestamp", "TIMESTAMP", "timestamp without time zone"),
+        ] {
+            let ty = KalamDataType::Timestamp;
+            let info = normalize_column_types(&ty, modifier);
+            assert_eq!(info.udt_name, udt);
+            assert_eq!(info.kdb_data_type, sql_name);
+            assert_eq!(info.data_type, display);
+            assert_eq!(info.datetime_precision, Some(6));
+            assert_eq!(pg_attribute_type(&ty, None, modifier), (oid, -1));
+            assert_eq!(pg_format_type(oid), display);
+        }
     }
 }

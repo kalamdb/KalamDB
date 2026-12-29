@@ -32,7 +32,7 @@ PG_EXTENSION_FLAVOR="${PG_EXTENSION_FLAVOR:-pg${PG_MAJOR}}"
 BUILDER_IMAGE="pg-kalam-builder-pg${PG_MAJOR}"
 RUST_BASE_IMAGE="${RUST_BASE_IMAGE:-public.ecr.aws/docker/library/rust:1.99.1-bookworm}"
 POSTGRES_BASE_IMAGE="${POSTGRES_BASE_IMAGE:-public.ecr.aws/docker/library/postgres:${PG_MAJOR}-bookworm}"
-PGRX_VERSION="${PGRX_VERSION:-0.18.0}"
+PGRX_VERSION="${PGRX_VERSION:-0.20.1}"
 
 DO_COMPILE=true
 DO_RUNTIME=true

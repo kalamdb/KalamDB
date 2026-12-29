@@ -7,23 +7,31 @@ fn main() {
     let manifest_dir = env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR");
     let fallback = read_version_toml(&format!("{manifest_dir}/../../version.toml"));
 
-    let commit_hash =
-        git_output(&["rev-parse", "--short", "HEAD"]).unwrap_or_else(|| fallback.0.clone());
-    let branch =
-        git_output(&["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_else(|| fallback.1.clone());
-    let build_date = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC").to_string();
+    let commit_hash = git_output(&["rev-parse", "--short", "HEAD"]).unwrap_or(fallback.0);
+    let branch = git_output(&["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or(fallback.1);
+    let build_date = git_output(&[
+        "log",
+        "-1",
+        "--format=%cd",
+        "--date=format-local:%Y-%m-%d %H:%M:%S UTC",
+    ])
+    .unwrap_or(fallback.2);
 
     println!("cargo:rustc-env=GIT_COMMIT_HASH={commit_hash}");
     println!("cargo:rustc-env=GIT_BRANCH={branch}");
     println!("cargo:rustc-env=BUILD_DATE={build_date}");
     println!("cargo:rerun-if-changed=../../.git/HEAD");
-    println!("cargo:rerun-if-changed=../../.git/refs/heads/");
+    if let Ok(head) = fs::read_to_string("../../.git/HEAD") {
+        if let Some(refname) = head.trim().strip_prefix("ref: ") {
+            println!("cargo:rerun-if-changed=../../.git/{refname}");
+        }
+    }
     println!("cargo:rerun-if-changed=../../version.toml");
     println!("cargo:rerun-if-changed=../src/args.rs");
 }
 
 fn git_output(args: &[&str]) -> Option<String> {
-    let output = Command::new("git").args(args).output().ok()?;
+    let output = Command::new("git").args(args).env("TZ", "UTC").output().ok()?;
     if !output.status.success() {
         return None;
     }

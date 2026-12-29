@@ -82,7 +82,7 @@ impl CachedBearerIdentity {
         &self,
         connection_info: &ConnectionInfo,
     ) -> AuthenticatedUser {
-        AuthenticatedUser::with_auth_type(
+        let mut user = AuthenticatedUser::with_auth_type(
             self.user_id.clone(),
             self.role,
             self.auth_type,
@@ -91,7 +91,13 @@ impl CachedBearerIdentity {
             self.created_at,
             self.updated_at,
             connection_info.clone(),
-        )
+        );
+        if self.auth_type == AuthType::Oidc
+            && crate::providers::jwt_config::get_jwt_config().oidc_mapped_user_ids
+        {
+            user.bearer_lease = Some((self.epoch_slot.clone(), self.seen_epoch, self.exp));
+        }
+        user
     }
 }
 
@@ -230,12 +236,18 @@ pub(super) fn store_cached_bearer_session_at_generation(
     SESSION_CACHE.insert(token.to_string(), identity);
 }
 
-#[cfg(test)]
+/// Fence in-flight verifications and retire hot entries on every worker.
 pub(super) fn clear_bearer_session_cache() {
+    let _publication = PUBLICATION.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+    CACHE_GENERATION.fetch_add(1, Ordering::AcqRel);
+    let mut epochs = USER_EPOCHS.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+    for slot in epochs.values() {
+        slot.fetch_add(1, Ordering::AcqRel);
+    }
+    epochs.clear();
     HOT.with_borrow_mut(VecDeque::clear);
     SESSION_CACHE.invalidate_all();
     SESSION_CACHE.run_pending_tasks();
-    USER_EPOCHS.write().unwrap_or_else(|poisoned| poisoned.into_inner()).clear();
 }
 
 #[cfg(test)]
@@ -271,6 +283,18 @@ mod tests {
             generation,
         );
         assert!(lookup_cached_bearer_principal("publication-race-token").is_none());
+    }
+
+    #[test]
+    fn configuration_change_invalidates_worker_cache_and_pending_publication() {
+        let user = test_user("previous-issuer", Role::User);
+        let generation = cache_generation();
+        store_cached_bearer_session("previous-token", &user, future_exp());
+        assert!(lookup_cached_bearer_principal("previous-token").is_some());
+        std::thread::spawn(clear_bearer_session_cache).join().unwrap();
+        assert!(lookup_cached_bearer_principal("previous-token").is_none());
+        store_cached_bearer_session_at_generation("pending", &user, future_exp(), generation);
+        assert!(lookup_cached_bearer_session("pending", &user.connection_info).is_none());
     }
 
     #[test]

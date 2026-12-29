@@ -103,6 +103,8 @@ pub struct BackendSession {
     auth: BackendAuth,
     current_schema: Option<String>,
     block_state: BackendSessionState,
+    // Preserve the original access mode while the block is in the failed state.
+    failed_read_only: bool,
     pinned_transaction_id: Option<TransactionId>,
     transaction_has_writes: bool,
     client_addr: Option<String>,
@@ -126,6 +128,7 @@ impl BackendSession {
             auth,
             current_schema,
             block_state: BackendSessionState::Idle,
+            failed_read_only: false,
             pinned_transaction_id: None,
             transaction_has_writes: false,
             client_addr,
@@ -168,18 +171,22 @@ impl BackendSession {
     pub fn clear_block(&mut self) {
         self.pinned_transaction_id = None;
         self.transaction_has_writes = false;
+        self.failed_read_only = false;
         self.block_state = BackendSessionState::Idle;
     }
 
     pub fn mark_statement_failed(&mut self) {
-        if matches!(self.block_state, BackendSessionState::InTransaction { .. }) {
+        if let BackendSessionState::InTransaction { read_only } = self.block_state {
+            self.failed_read_only = read_only;
             self.block_state = BackendSessionState::InFailedTransaction;
         }
     }
 
     pub fn recover_failed_transaction(&mut self) {
         if matches!(self.block_state, BackendSessionState::InFailedTransaction) {
-            self.block_state = BackendSessionState::InTransaction { read_only: false };
+            self.block_state = BackendSessionState::InTransaction {
+                read_only: self.failed_read_only,
+            };
         }
     }
 

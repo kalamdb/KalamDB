@@ -1,4 +1,7 @@
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, LazyLock},
+};
 
 use datafusion::arrow::{
     array::{ArrayRef, BooleanBuilder, Int64Builder, StringBuilder},
@@ -12,7 +15,7 @@ use kalamdb_system::SystemTablesRegistry;
 use crate::{
     error::RegistryError,
     pg_catalog::{
-        catalog_type_oid, namespace_oid, oid_for_qualified_type_id,
+        catalog_type_oid, namespace_oid,
         type_mapping::{builtin_typlen, pg_type_name, pg_type_oid, BUILTIN_PG_TYPES},
         visible_table_definitions, PgCatalogView,
     },
@@ -42,12 +45,21 @@ struct PgTypeRow {
     typtypmod: i64,
     /// Base type oid
     typbasetype: i64,
+    /// Element OID, zero for non-array types
+    typelem: i64,
     /// Type length
     typlen: i64,
 }
 
 fn schema() -> SchemaRef {
-    PgTypeRow::arrow_schema()
+    static SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
+        super::catalog_schema(
+            PgTypeRow::arrow_schema(),
+            &["oid", "typnamespace", "typrelid", "typbasetype", "typelem"],
+            &["typtype"],
+        )
+    });
+    Arc::clone(&SCHEMA)
 }
 
 #[derive(Debug)]
@@ -70,6 +82,7 @@ struct TypeRowBuilders {
     typnotnulls: BooleanBuilder,
     typtypmods: Int64Builder,
     typbasetypes: Int64Builder,
+    typelems: Int64Builder,
     typlens: Int64Builder,
 }
 
@@ -84,6 +97,7 @@ impl TypeRowBuilders {
             typnotnulls: BooleanBuilder::new(),
             typtypmods: Int64Builder::new(),
             typbasetypes: Int64Builder::new(),
+            typelems: Int64Builder::new(),
             typlens: Int64Builder::new(),
         }
     }
@@ -109,6 +123,7 @@ impl TypeRowBuilders {
         self.typnotnulls.append_value(false);
         self.typtypmods.append_value(-1);
         self.typbasetypes.append_value(typbasetype);
+        self.typelems.append_value(0);
         self.typlens.append_value(typlen);
     }
 
@@ -124,6 +139,7 @@ impl TypeRowBuilders {
                 Arc::new(self.typnotnulls.finish()) as ArrayRef,
                 Arc::new(self.typtypmods.finish()) as ArrayRef,
                 Arc::new(self.typbasetypes.finish()) as ArrayRef,
+                Arc::new(self.typelems.finish()) as ArrayRef,
                 Arc::new(self.typlens.finish()) as ArrayRef,
             ],
         )
@@ -188,9 +204,7 @@ impl PgCatalogView for PgTypeView {
                     .and_then(|fields| {
                         fields.into_iter().find_map(|field| {
                             field.data_type.as_ref().map(pg_type_oid).or_else(|| {
-                                field.field_type_id.as_ref().and_then(|source_id| {
-                                    oid_for_qualified_type_id(source_id.as_str())
-                                })
+                                field.field_type_id.as_ref().map(|id| i64::from(id.pg_oid()))
                             })
                         })
                     })
@@ -199,7 +213,7 @@ impl PgCatalogView for PgTypeView {
                 0
             };
             builders.push_full(
-                catalog_type_oid(namespace, &catalog_type.name),
+                i64::from(catalog_type.type_id.pg_oid()),
                 &catalog_type.name,
                 namespace_oid(namespace),
                 typtype,

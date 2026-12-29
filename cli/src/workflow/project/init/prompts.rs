@@ -18,6 +18,7 @@ use crate::{
             echo_prompt_selection, interactive_available, prompt_multi_select, prompt_select,
             prompt_text, prompt_text_with_default,
         },
+        schema::model::LanguageTarget,
     },
 };
 
@@ -75,15 +76,24 @@ pub(super) fn resolve_languages(options: &InitOptions, color: bool) -> Result<Ve
             "Dart / Flutter",
             "Generate lib/generated/kalam.dart and scaffold a Flutter starter",
         ),
+        SelectOption::described(
+            "Python",
+            "Asyncio starter and generated/kalam.py (bindings only with other languages)",
+        ),
     ];
-    let selected =
-        prompt_multi_select("Generated language targets", &options_list, &[true, false], color)?;
+    let selected = prompt_multi_select(
+        "Generated language targets",
+        &options_list,
+        &[true, false, false],
+        color,
+    )?;
 
     let mut languages = Vec::new();
     for idx in selected {
         match idx {
             0 => languages.push("typescript".into()),
             1 => languages.push("dart".into()),
+            2 => languages.push("python".into()),
             _ => {},
         }
     }
@@ -149,12 +159,11 @@ fn normalize_languages(languages: &[String]) -> Result<Vec<String>> {
 
     let mut normalized = Vec::new();
     for language in languages {
-        match language.trim().to_ascii_lowercase().as_str() {
-            "typescript" | "ts" => normalized.push("typescript".into()),
-            "dart" | "flutter" => normalized.push("dart".into()),
-            other => {
-                return Err(CLIError::ConfigurationError(init_unsupported_language(other)));
+        match LanguageTarget::parse(language) {
+            Some(target) if target != LanguageTarget::Rust => {
+                normalized.push(target.as_str().into())
             },
+            _ => return Err(CLIError::ConfigurationError(init_unsupported_language(language))),
         }
     }
     normalized.sort();

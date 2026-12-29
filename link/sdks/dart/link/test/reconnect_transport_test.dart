@@ -43,6 +43,12 @@ void main() {
     var requestCount = 0;
 
     server.listen((request) async {
+      if (!WebSocketTransformer.isUpgradeRequest(request)) {
+        expect(request.uri.path, '/v1/api/capabilities');
+        request.response.statusCode = HttpStatus.notFound;
+        await request.response.close();
+        return;
+      }
       tokens.add(request.headers.value(HttpHeaders.authorizationHeader));
       final socket = await WebSocketTransformer.upgrade(request);
       sockets.add(socket);
@@ -100,7 +106,12 @@ void main() {
     final second = await requests[1].future.timeout(_deadline);
     expect(second['id'], id);
     expect(second['options']['from'], '42');
-    expect(tokens, ['Bearer fixture-token-1', 'Bearer fixture-token-2']);
+    // Capability discovery also consults the provider. Verify that the
+    // second handshake used a newly minted credential.
+    expect(tokens, hasLength(2));
+    expect(tokens.first, 'Bearer fixture-token-1');
+    expect(tokens.last, matches(r'^Bearer fixture-token-[0-9]+$'));
+    expect(tokens.last, isNot(tokens.first));
     expect(await client.isConnected, isFalse);
 
     final ready = client.reconnectWebSocket();
@@ -124,18 +135,33 @@ void main() {
     sockets.last.add(jsonEncode({
       'type': 'error',
       'subscription_id': id,
-      'code': 'UNSUPPORTED',
+      'code': 'CURSOR_EXPIRED',
       'message': 'complete-event history expired; resynchronize',
     }));
+    expect(await events.moveNext().timeout(_deadline), isTrue);
+    final expired = events.current.event as SubscriptionError;
+    expect(expired.code, 'CURSOR_EXPIRED');
+    expect(expired.subscriptionId, id);
+    expect(requestCount, 2);
+    await events.cancel();
+
+    // Expired history requires explicit application reconciliation.
+    // The old subscription retains its acknowledged cursor. Use a new
+    // identity for the explicitly requested snapshot.
+    const freshId = 'fixture-repaired';
+    final fresh = StreamIterator(client
+        .liveEventsWithAck('SELECT id FROM fixture', subscriptionId: freshId));
+    addTearDown(fresh.cancel);
+    final freshAck = fresh.moveNext();
     final snapshot = await requests[2].future.timeout(_deadline);
-    expect(snapshot['id'], id);
-    expect(snapshot['options']['from'], isNull);
-    _ack(sockets.last, id);
-    expect(await events.moveNext().timeout(_deadline), isTrue);
-    expect(events.current.event, isA<AckEvent>());
-    _insert(sockets.last, id, [7]);
-    expect(await events.moveNext().timeout(_deadline), isTrue);
-    expect((events.current.event as InsertEvent).row['id']?.asString(), '7');
+    expect(snapshot['id'], freshId);
+    expect(snapshot['options']?['from'], isNull);
+    _ack(sockets.last, freshId);
+    expect(await freshAck.timeout(_deadline), isTrue);
+    expect(fresh.current.event, isA<AckEvent>());
+    _insert(sockets.last, freshId, [7]);
+    expect(await fresh.moveNext().timeout(_deadline), isTrue);
+    expect((fresh.current.event as InsertEvent).row['id']?.asString(), '7');
   },
       skip: libraryPath == null
           ? 'Set KALAM_LINK_TEST_LIBRARY to a built FFI library'

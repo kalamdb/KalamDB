@@ -38,9 +38,16 @@ impl CreatePolicyHandler {
         .ok_or_else(|| {
             KalamDbError::InvalidOperation(format!("Table {} does not exist", statement.table_id))
         })?;
-        if table.table_type != TableType::Shared {
+        if table.table_type == TableType::System {
             return Err(KalamDbError::InvalidOperation(
-                "Row-level security policies are supported only on shared tables".to_string(),
+                "Row-level security policies are supported only on USER, STREAM and SHARED tables"
+                    .to_string(),
+            ));
+        }
+
+        if table.table_type == TableType::Stream && statement.command == PolicyCommand::Update {
+            return Err(KalamDbError::InvalidOperation(
+                "UPDATE is not supported for STREAM tables".into(),
             ));
         }
 

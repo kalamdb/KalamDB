@@ -55,7 +55,7 @@ publish() {
 }
 
 build_trailbase() {
-  local ref="v0.34.4" commit="12d3343d7d78c8e4dd65af264a3244f472de450d"
+  local ref="v0.38.0" commit="ae92e5f96edb0b5ccab34bff64890ff493dc2f79"
   local source="$WORK/trailbase" target="$WORK/trailbase-target" host
   checkout trailbaseio/trailbase "$ref" "$commit" "$source"
   replace_once "$source/crates/extension/src/lib.rs" \
@@ -73,7 +73,7 @@ build_trailbase() {
 }
 
 build_pocketbase() {
-  local ref="v0.40.5" commit="6f370ea741f33adf889eef02e3c1b884a47aa522"
+  local ref="v0.40.6" commit="9d281ccaba65f2686eb7b0b614ccda72d1116a1b"
   local source="$WORK/pocketbase" artifact="$WORK/pocketbase-build"
   checkout pocketbase/pocketbase "$ref" "$commit" "$source"
   replace_once "$source/core/db_connect.go" \
@@ -88,7 +88,7 @@ build_pocketbase() {
 }
 
 build_convex() {
-  local ref="precompiled-2026-11-19-9fde7cb" commit="9fde7cb10083b101c27cd99a83553ce59d7b2034"
+  local ref="precompiled-2026-12-27-afddf6d" commit="afddf6dcacc4417949e89b9611e6e92bc6ee3f07"
   local source="$WORK/convex" target="$WORK/convex-target" host
   checkout convex/convex-backend "$ref" "$commit" "$source"
   replace_once "$source/crates/sqlite/src/lib.rs" \

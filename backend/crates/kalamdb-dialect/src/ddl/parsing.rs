@@ -5,7 +5,11 @@
 
 use sqlparser::{parser::Parser, tokenizer::Token};
 
-use crate::{ddl::DdlResult, dialect::KalamDbDialect};
+use crate::{
+    ddl::DdlResult,
+    dialect::KalamDbDialect,
+    parser::utils::sql_tokens::{string_literal, SqlTokens},
+};
 
 /// True when `input` begins with ASCII `prefix`, compared without allocating.
 #[inline]
@@ -269,6 +273,20 @@ pub(crate) fn parse_sql_string(input: &str) -> DdlResult<String> {
     }
 }
 
+/// Parse a single- or double-quoted value that must consume the entire input.
+pub(crate) fn parse_quoted_value(input: &str) -> DdlResult<String> {
+    let tokens = SqlTokens::tokenize(input)?;
+    let quoted = match tokens.token(0) {
+        Some(Token::Word(word)) => word.quote_style.is_some(),
+        Some(token) => string_literal(token).is_some(),
+        None => false,
+    };
+    if !quoted || tokens.len() != 1 {
+        return Err(format!("Expected quoted value, got '{input}'"));
+    }
+    tokens.value(0).ok_or_else(|| "Expected quoted value".to_string())
+}
+
 /// Normalize SQL and convert to uppercase for pattern matching (optimized)
 ///
 /// Removes extra whitespace, trailing semicolons, and converts to uppercase.
@@ -307,7 +325,7 @@ pub fn normalize_and_upper(sql: &str) -> String {
 /// ```
 pub fn parse_simple_statement(sql: &str, expected: &str) -> DdlResult<()> {
     let normalized = normalize_and_upper(sql);
-    if normalized == expected.to_uppercase() {
+    if normalized == expected.to_ascii_uppercase() {
         Ok(())
     } else {
         Err(format!("Expected {} statement", expected))
@@ -328,46 +346,20 @@ pub fn parse_simple_statement(sql: &str, expected: &str) -> DdlResult<()> {
 /// let namespace = parse_optional_in_clause(sql, "SHOW TABLES")?;
 /// ```
 pub fn parse_optional_in_clause(sql: &str, command: &str) -> DdlResult<Option<String>> {
-    let sql_trimmed = sql.trim().trim_end_matches(';');
-    let sql_upper = sql_trimmed.to_uppercase();
-    let command_upper = command.to_uppercase();
+    let tokens = SqlTokens::tokenize(sql)?;
+    let rest = tokens
+        .strip_prefix(command)
+        .ok_or_else(|| format!("Expected {} statement", command))?;
+    let Some(in_clause) = tokens.find("IN", rest) else {
+        return Ok(None);
+    };
 
-    if !sql_upper.starts_with(&command_upper) {
-        return Err(format!("Expected {} statement", command));
-    }
-
-    // Check for IN clause
-    if sql_upper.contains(" IN ") {
-        let in_pos = sql_upper.find(" IN ").unwrap();
-        let after_in_orig = sql_trimmed[in_pos + 4..].trim();
-        let after_in_upper = sql_upper[in_pos + 4..].trim();
-
-        if after_in_upper.is_empty() {
-            return Err("Namespace name required after IN".to_string());
-        }
-
-        // Support optional "NAMESPACE" keyword: "IN NAMESPACE <ns>"
-        // We operate on the original-cased slice to preserve identifier case
-        let mut parts_orig = after_in_orig.split_whitespace();
-        let first_token_orig = parts_orig
-            .next()
-            .ok_or_else(|| "Namespace name required after IN".to_string())?;
-
-        if first_token_orig.eq_ignore_ascii_case("NAMESPACE") {
-            // Expect a namespace name after the NAMESPACE keyword
-            let ns = parts_orig
-                .next()
-                .ok_or_else(|| "Namespace name required after IN NAMESPACE".to_string())?;
-            Ok(Some(parse_one_identifier(ns)?))
-        } else {
-            // Classic form: IN <namespace>
-            Ok(Some(parse_one_identifier(first_token_orig)?))
-        }
-    } else if sql_upper.ends_with(" IN") {
-        Err("Namespace name required after IN".to_string())
-    } else {
-        Ok(None)
-    }
+    // Support optional "NAMESPACE" keyword: "IN NAMESPACE <ns>"
+    let name_at = tokens.match_phrase("NAMESPACE", in_clause.end).unwrap_or(in_clause.end);
+    let (name, _) = tokens
+        .object_name(name_at)
+        .ok_or_else(|| "Namespace name required after IN".to_string())?;
+    Ok(Some(parse_one_identifier(&name)?))
 }
 
 /// Parse CREATE/DROP statement with optional IF [NOT] EXISTS clause (optimized)
@@ -387,90 +379,39 @@ pub fn parse_create_drop_statement(
     command: &str,
     if_clause: &str,
 ) -> DdlResult<(String, bool)> {
-    let trimmed = sql.trim().trim_end_matches(';');
-    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    let tokens = SqlTokens::tokenize(sql)?;
+    let mut at = tokens
+        .strip_prefix(command)
+        .ok_or_else(|| format!("Expected {} statement", command))?;
 
-    // Pre-compute counts to avoid multiple iterations
-    let command_token_count = command.split_whitespace().count();
-    let if_clause_tokens: Vec<&str> = if_clause.split_whitespace().collect();
-    let if_clause_token_count = if_clause_tokens.len();
-
-    // Check if command matches (case-insensitive)
-    if tokens.len() < command_token_count {
-        return Err(format!("Expected {} statement", command));
-    }
-
-    let command_parts: Vec<&str> = command.split_whitespace().collect();
-    for (i, expected) in command_parts.iter().enumerate() {
-        if !tokens[i].eq_ignore_ascii_case(expected) {
-            return Err(format!("Expected {} statement", command));
+    let has_if_clause = if let Some(after_if) = tokens.match_phrase(if_clause, at) {
+        if after_if < tokens.len() {
+            at = after_if;
+            true
+        } else {
+            return Err(format!("Entity name is required after {}", command));
         }
-    }
-
-    // Check for IF clause
-    let has_if_clause = if tokens.len() > command_token_count + if_clause_token_count {
-        tokens[command_token_count..command_token_count + if_clause_token_count]
-            .iter()
-            .zip(if_clause_tokens.iter())
-            .all(|(actual, expected)| actual.eq_ignore_ascii_case(expected))
     } else {
         false
     };
 
-    // Extract entity name
-    let skip_tokens = command_token_count
-        + if has_if_clause {
-            if_clause_token_count
-        } else {
-            0
+    let Some(Token::Word(first)) = tokens.token(at) else {
+        return Err(format!("Entity name is required after {}", command));
+    };
+
+    let mut name = first.value.clone();
+    at += 1;
+    while tokens.token(at) == Some(&Token::Period) {
+        at += 1;
+        let Some(Token::Word(part)) = tokens.token(at) else {
+            return Err(format!("Invalid qualified identifier after {}", command));
         };
-    let raw_name = tokens
-        .get(skip_tokens)
-        .ok_or_else(|| format!("Entity name is required after {}", command))?;
-    let name = unquote_qualified_ident(raw_name);
+        name.push('.');
+        name.push_str(&part.value);
+        at += 1;
+    }
 
     Ok((name, has_if_clause))
-}
-
-/// Strip PostgreSQL double quotes from an identifier, including `"schema"."table"`.
-fn unquote_qualified_ident(name: &str) -> String {
-    split_qualified_ident(name)
-        .into_iter()
-        .map(unquote_sql_ident)
-        .collect::<Vec<_>>()
-        .join(".")
-}
-
-fn split_qualified_ident(name: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut start = 0;
-    let mut in_quotes = false;
-    let bytes = name.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'"' {
-            if in_quotes && i + 1 < bytes.len() && bytes[i + 1] == b'"' {
-                i += 2;
-                continue;
-            }
-            in_quotes = !in_quotes;
-        } else if bytes[i] == b'.' && !in_quotes {
-            parts.push(&name[start..i]);
-            start = i + 1;
-        }
-        i += 1;
-    }
-    parts.push(&name[start..]);
-    parts
-}
-
-fn unquote_sql_ident(name: &str) -> String {
-    let bytes = name.as_bytes();
-    if bytes.len() >= 2 && bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"' {
-        name[1..name.len() - 1].replace("\"\"", "\"")
-    } else {
-        name.to_string()
-    }
 }
 
 /// Extract an identifier from a specific token position
@@ -576,29 +517,15 @@ fn parse_one_identifier(value: &str) -> DdlResult<String> {
 /// let table_ref = extract_after_prefix(sql, "SHOW STATS FOR TABLE")?;
 /// ```
 pub fn extract_after_prefix(sql: &str, prefix: &str) -> DdlResult<String> {
-    let sql_trimmed = sql.trim().trim_end_matches(';');
-    let sql_upper = sql_trimmed.to_uppercase();
-    let prefix_upper = prefix.to_uppercase();
+    let tokens = SqlTokens::tokenize(sql)?;
+    let argument_at = tokens
+        .strip_prefix(prefix)
+        .ok_or_else(|| format!("Expected {} statement", prefix))?;
 
-    if !sql_upper.starts_with(&prefix_upper) {
-        return Err(format!("Expected {} statement", prefix));
-    }
-
-    // Find where the prefix ends in the original (case-preserved) SQL
-    let prefix_len = prefix.len();
-    let remainder = sql_trimmed[prefix_len..].trim();
-
-    if remainder.is_empty() {
-        return Err(format!("Missing argument after {}", prefix));
-    }
-
-    // Extract first token (may contain dots for qualified names)
-    let first_token = remainder
-        .split_whitespace()
-        .next()
-        .ok_or_else(|| format!("Missing argument after {}", prefix))?;
-
-    Ok(first_token.to_string())
+    tokens
+        .object_name(argument_at)
+        .map(|(argument, _)| argument)
+        .ok_or_else(|| format!("Missing argument after {}", prefix))
 }
 
 #[cfg(test)]

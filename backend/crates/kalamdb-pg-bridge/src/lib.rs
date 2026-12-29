@@ -14,4 +14,5 @@ mod scan;
 mod service;
 
 pub use host::{connect, install};
+pub use kalamdb_pg::OperationExecutor;
 pub use service::OperationService;

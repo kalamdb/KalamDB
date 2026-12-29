@@ -1,26 +1,19 @@
 use std::sync::Arc;
 
 use actix_web::{web, HttpRequest, HttpResponse};
-use kalamdb_auth::{
-    auth_cookie_config, authenticate, create_auth_cookie, create_refresh_cookie,
-    extract_client_ip_secure, issue_auth_tokens, AuthRequest, UserRepository,
-};
-use kalamdb_commons::{AuthType as KalamAuthType, Role};
+use kalamdb_auth::{extract_client_ip_secure, UserRepository};
 use kalamdb_configs::{AuthOidcSettings, AuthSettings};
 use kalamdb_core::app_context::AppContext;
+use oauth2_reqwest::ReqwestClient as OidcHttpClient;
 use openidconnect::{
     core::{CoreClient, CoreProviderMetadata},
-    reqwest::Client as OidcHttpClient,
     AuthType, AuthorizationCode, ClientId, ClientSecret, IssuerUrl, PkceCodeVerifier, RedirectUrl,
     TokenResponse as OidcTokenResponse,
 };
 
 use super::{
-    audit, map_auth_error_to_response,
-    models::{
-        AuthErrorResponse, LoginResponse, OidcCodeExchangeRequest, OidcTokenExchangeRequest,
-        UserInfo,
-    },
+    models::{AuthErrorResponse, LoginResponse, OidcCodeExchangeRequest, OidcTokenExchangeRequest},
+    oidc_session::{issue_oidc_session, oidc_broker_login_disabled},
 };
 use crate::limiter::RateLimiter;
 
@@ -41,7 +34,7 @@ pub async fn oidc_code_exchange_handler(
     }
 
     let oidc = &app_context.config().auth.oidc;
-    if !oidc.enabled {
+    if oidc_broker_login_disabled(oidc) {
         return HttpResponse::NotImplemented()
             .json(AuthErrorResponse::new("oidc_unavailable", "OIDC login is not configured"));
     }
@@ -86,12 +79,13 @@ async fn exchange_authorization_code(
         .client_id_str()
         .ok_or_else(|| "auth.oidc.client_id is required".to_string())?;
     let issuer = IssuerUrl::new(issuer.to_string()).map_err(|error| error.to_string())?;
-    // Workspace reqwest is rustls-tls-*-no-provider; process provider comes from
+    // Workspace reqwest uses rustls-no-provider; process provider comes from
     // server/cli main (or install_default here for library/test call sites).
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let http_client = OidcHttpClient::builder()
-        .redirect(openidconnect::reqwest::redirect::Policy::none())
+    let http_client = reqwest::ClientBuilder::new()
+        .redirect(reqwest::redirect::Policy::none())
         .build()
+        .map(OidcHttpClient::from)
         .map_err(|error| error.to_string())?;
     let metadata = CoreProviderMetadata::discover_async(issuer, &http_client)
         .await
@@ -132,76 +126,29 @@ async fn complete_oidc_login(
     id_token: String,
     connection_info: kalamdb_commons::models::ConnectionInfo,
 ) -> HttpResponse {
-    let auth_result = match authenticate(
-        AuthRequest::Jwt { token: id_token },
-        &connection_info,
+    let session = match issue_oidc_session(
+        app_context.get_ref(),
         user_repo.get_ref(),
+        config.get_ref(),
+        id_token,
+        &connection_info,
+        "login",
     )
     .await
     {
-        Ok(result) => result,
-        Err(error) => {
-            log::warn!("OIDC login authentication failed: {}", error);
-            return map_auth_error_to_response(error);
-        },
+        Ok(session) => session,
+        Err(response) => return response,
     };
-
-    let user = auth_result.user;
-    let admin_ui_access = matches!(user.role, Role::Dba | Role::System);
-    let issued_tokens = match issue_auth_tokens(
-        &user.user_id,
-        &user.role,
-        user.email.as_deref(),
-        KalamAuthType::Oidc,
-        config.get_ref(),
-    ) {
-        Ok(tokens) => tokens,
-        Err(error) => {
-            log::error!("Error generating tokens after OIDC login: {}", error);
-            return HttpResponse::InternalServerError()
-                .json(AuthErrorResponse::new("internal_error", "Failed to generate token"));
-        },
-    };
-
-    let cookie_config = auth_cookie_config(config.get_ref());
-    let auth_cookie = create_auth_cookie(
-        &issued_tokens.access_token,
-        issued_tokens.access_expires_in,
-        &cookie_config,
-    );
-    let refresh_cookie = create_refresh_cookie(
-        &issued_tokens.refresh_token,
-        issued_tokens.refresh_expires_in,
-        &cookie_config,
-    );
-
-    let created_at = chrono::DateTime::from_timestamp_millis(user.created_at)
-        .unwrap_or_else(chrono::Utc::now)
-        .to_rfc3339();
-    let updated_at = chrono::DateTime::from_timestamp_millis(user.updated_at)
-        .unwrap_or_else(chrono::Utc::now)
-        .to_rfc3339();
-
-    if admin_ui_access {
-        audit::record_admin_login(app_context.get_ref(), &user.user_id, &connection_info).await;
-    }
 
     HttpResponse::Ok()
-        .cookie(auth_cookie)
-        .cookie(refresh_cookie)
+        .cookie(session.auth_cookie)
+        .cookie(session.refresh_cookie)
         .json(LoginResponse {
-            user: UserInfo {
-                id: user.user_id,
-                role: user.role,
-                name: user.name,
-                email: user.email,
-                created_at,
-                updated_at,
-            },
-            admin_ui_access,
-            expires_at: issued_tokens.expires_at.to_rfc3339(),
-            access_token: issued_tokens.access_token,
-            refresh_token: issued_tokens.refresh_token,
-            refresh_expires_at: issued_tokens.refresh_expires_at.to_rfc3339(),
+            user: session.user,
+            admin_ui_access: session.admin_ui_access,
+            expires_at: session.tokens.expires_at.to_rfc3339(),
+            access_token: session.tokens.access_token,
+            refresh_token: session.tokens.refresh_token,
+            refresh_expires_at: session.tokens.refresh_expires_at.to_rfc3339(),
         })
 }

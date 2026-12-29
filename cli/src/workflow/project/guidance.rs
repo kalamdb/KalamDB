@@ -76,8 +76,8 @@ pub fn init_unsupported_language(language: &str) -> String {
         "unsupported language target '{language}'.\n\nHow to fix:\n{}\n\nExample:\nkalam init \
          --yes --languages typescript\nkalam init --yes --languages typescript,dart",
         bullet_list(&[
-            "Use typescript and/or dart (flutter is accepted as an alias for dart)",
-            "Aliases: ts is accepted for typescript",
+            "Use typescript, dart, python, or a comma-separated combination",
+            "Aliases: ts for typescript, flutter for dart, py for python",
         ])
     )
 }
@@ -86,7 +86,7 @@ pub fn init_missing_language_targets() -> String {
     format!(
         "at least one generated language target is required.\n\nHow to fix:\n{}",
         bullet_list(&[
-            "Pass --languages typescript or --languages typescript,dart",
+            "Pass --languages python, --languages typescript or --languages typescript,dart",
             "In interactive mode, select at least one language in the prompt",
         ])
     )

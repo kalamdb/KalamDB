@@ -183,7 +183,7 @@ build_ios() {
   build_ios_staticlib aarch64-apple-ios || return 1
   build_ios_staticlib aarch64-apple-ios-sim || return 1
 
-  local ios_lib_dir="$SCRIPT_DIR/ios/Frameworks"
+  local ios_lib_dir="$SCRIPT_DIR/ios/kalam_link"
   local staging_dir xcframework
   mkdir -p "$ios_lib_dir"
   staging_dir="$(mktemp -d "${TMPDIR:-/tmp}/kalam-ios.XXXXXX")" || return 1

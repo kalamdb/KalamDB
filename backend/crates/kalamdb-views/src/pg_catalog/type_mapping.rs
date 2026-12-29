@@ -111,6 +111,12 @@ pub(crate) const BUILTIN_PG_TYPES: &[BuiltinPgType] = &[
         format_type: "timestamp without time zone",
     },
     BuiltinPgType {
+        typname: "timestamptz",
+        oid: 1184,
+        typlen: 8,
+        format_type: "timestamp with time zone",
+    },
+    BuiltinPgType {
         typname: "numeric",
         oid: 1700,
         typlen: -1,
@@ -285,6 +291,9 @@ pub(crate) fn pg_attribute_type(
     character_maximum_length: Option<u32>,
     modifier: Option<&str>,
 ) -> (i64, i64) {
+    if modifier == Some("timestamptz") {
+        return (builtin_oid("timestamptz"), -1);
+    }
     if modifier == Some("geometry") {
         return (extension_type_oid("geometry"), -1);
     }

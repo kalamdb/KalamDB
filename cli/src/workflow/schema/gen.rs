@@ -58,7 +58,7 @@ pub fn check_languages(
             std::fs::copy(&src_schema, &dst_schema).ok();
         }
     }
-    generate_languages(staged_root, config, languages, None)?;
+    emit_languages(staged_root, config, languages, None, Some(project_root))?;
     for language in languages {
         let key = language.as_str();
         let Some(target) = config.schema.targets.get(key) else {
@@ -93,6 +93,16 @@ pub fn generate_languages(
     config: &KalamProjectConfig,
     languages: &[LanguageTarget],
     output: Option<&WorkflowOutput>,
+) -> Result<()> {
+    emit_languages(project_root, config, languages, output, None)
+}
+
+fn emit_languages(
+    project_root: &Path,
+    config: &KalamProjectConfig,
+    languages: &[LanguageTarget],
+    output: Option<&WorkflowOutput>,
+    check_root: Option<&Path>,
 ) -> Result<()> {
     if languages.is_empty() {
         return Err(CLIError::ConfigurationError(
@@ -135,7 +145,12 @@ pub fn generate_languages(
         {
             let _spinner = output
                 .map(|out| out.status_spinner(format!("generating {} -> {}", key, target.output)));
-            write_language(*language, &input)?;
+            if let (LanguageTarget::Dart, Some(root)) = (*language, check_root) {
+                // Verify the presence of developer-owned handlers without comparing their content.
+                dart::emit_dart_schema(&input, Some(&root.join(&target.output)))?;
+            } else {
+                write_language(*language, &input)?;
+            }
         }
         if let Some(out) = output {
             out.status(format!("generated {} -> {}", key, target.output));

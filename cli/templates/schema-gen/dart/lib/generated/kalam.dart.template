@@ -3,9 +3,17 @@
 // ignore_for_file: unused_element
 // Row codecs and KalamTableSpec values for kalam_sync.
 // Typed procedure clients call KalamClient.invokeRoutine. Raw SQL stays on query.
-// Action queues stay with kalam_sync_generator / build_runner.
+// Open with kalamSchema.open for durable commands. Custom workflows can use build_runner.
 // {{contract_hash_line}}
 import 'package:kalam_sync/kalam_sync.dart';
+
+{{#each namespaces}}
+{{#each procedures}}
+{{#if queue_version}}
+import '{{{local_path}}}' as {{local_alias}};
+{{/if}}
+{{/each}}
+{{/each}}
 
 {{#each enums}}
 {{{doc}}}enum {{ident}} {
@@ -68,6 +76,17 @@ abstract final class KalamTables {
 {{/each}}
 {{/if}}
 }
+/// Registers all application routines before restoring the outbox.
+final kalamSchema = KalamSchema([
+{{#each namespaces}}
+{{#each procedures}}
+{{#if queue_version}}
+  {{../class_name}}Queue._{{method_ident}}Action,
+{{/if}}
+{{/each}}
+{{/each}}
+]);
+
 {{#if has_functions}}
 
 const int kalamContractEpoch = 1;
@@ -92,26 +111,26 @@ final class {{class_name}} {
 {{#each procedures}}
 {{{doc}}}  Future<{{result_ident}}> {{method_ident}}({{#if has_params}}{{request_ident}} input{{/if}}) async {
 {{#if has_result}}{{#if has_params}}    final result = await _client.invokeRoutine(
-      schema: '{{schema}}',
-      name: '{{name}}',
+      schema: '{{{schema}}}',
+      name: '{{{name}}}',
       epoch: kalamContractEpoch,
       arguments: input.toJson(),
     );
 {{else}}    final result = await _client.invokeRoutine(
-      schema: '{{schema}}',
-      name: '{{name}}',
+      schema: '{{{schema}}}',
+      name: '{{{name}}}',
       epoch: kalamContractEpoch,
     );
 {{/if}}
 {{{return_block}}}{{else}}{{#if has_params}}    await _client.invokeRoutine(
-      schema: '{{schema}}',
-      name: '{{name}}',
+      schema: '{{{schema}}}',
+      name: '{{{name}}}',
       epoch: kalamContractEpoch,
       arguments: input.toJson(),
     );
 {{else}}    await _client.invokeRoutine(
-      schema: '{{schema}}',
-      name: '{{name}}',
+      schema: '{{{schema}}}',
+      name: '{{{name}}}',
       epoch: kalamContractEpoch,
     );
 {{/if}}
@@ -119,6 +138,126 @@ final class {{class_name}} {
 
 {{/each}}
 }
+{{/each}}
+{{/if}}
+{{#if has_queues}}
+/// Queued calls return a local receipt. Use KalamFunctions for remote results.
+extension KalamGeneratedQueue on Kalam {
+  KalamQueuedFunctions get queue => KalamQueuedFunctions(this);
+  KalamLocalFunctions get local => KalamLocalFunctions(this);
+}
+
+/// Build one optimistic row without exposing a second remote write path.
+final class KalamLocalContext {
+{{#if tables}}
+  KalamLocalContext._(this._db);
+
+  final Kalam _db;
+{{#each tables}}
+  late final {{const_name}} = KalamLocalTable<{{class_name}}>._(_db.table(KalamTables.{{const_name}}));
+{{/each}}
+{{else}}
+  KalamLocalContext._(Kalam db);
+{{/if}}
+}
+
+{{#if tables}}
+final class KalamLocalTable<T> {
+  KalamLocalTable._(this._table);
+
+  final KalamTableBinding<T> _table;
+
+  KalamOptimisticMutation insert(T row) => _table.optimisticInsert(row);
+  KalamOptimisticMutation delete(String key) => _table.optimisticDelete(key);
+}
+
+{{/if}}
+final class KalamLocalFunctions {
+  KalamLocalFunctions(this._db);
+
+  final Kalam _db;
+{{#each namespaces}}
+{{#if has_queue}}
+  late final {{object_ident}} = {{class_name}}Local(_db);
+{{/if}}
+{{/each}}
+}
+
+{{#each namespaces}}
+{{#if has_queue}}
+final class {{class_name}}Local {
+  {{class_name}}Local(this._db);
+
+  final Kalam _db;
+
+{{#each procedures}}
+{{#if queue_version}}
+  /// Build the local mutation before queuing one durable backend call.
+  Future<KalamActionRecord> {{method_ident}}({{#if has_params}}{{request_ident}} input, {{/if}}{
+    String? actionId,
+    String? orderingKey,
+  }) async {
+    final change = {{local_alias}}.applyLocal(KalamLocalContext._(_db){{#if has_params}}, input{{/if}});
+    return _db.queue.{{../object_ident}}.{{method_ident}}({{#if has_params}}input,{{/if}}
+      actionId: actionId, orderingKey: orderingKey, optimistic: change,
+    );
+  }
+
+{{/if}}
+{{/each}}
+}
+
+{{/if}}
+{{/each}}
+
+final class KalamQueuedFunctions {
+  KalamQueuedFunctions(this._db);
+
+  final Kalam _db;
+{{#each namespaces}}
+{{#if has_queue}}
+  late final {{object_ident}} = {{class_name}}Queue(_db);
+{{/if}}
+{{/each}}
+}
+
+{{#each namespaces}}
+{{#if has_queue}}
+final class {{class_name}}Queue {
+  {{class_name}}Queue(this._db);
+
+  final Kalam _db;
+
+{{#each procedures}}
+{{#if queue_version}}
+  static final _{{method_ident}}Action = KalamActionDefinition<{{#if has_params}}{{request_ident}}{{else}}Null{{/if}}>.function(
+    key: 'kalam.routine.{{{schema}}}.{{{name}}}',
+    version: {{queue_version}},
+{{#if has_params}}
+    encode: (input) => input.toJson(),
+    decode: {{request_ident}}.fromJson,
+{{else}}
+    encode: (_) => const <String, Object?>{},
+    decode: (_) => null,
+{{/if}}
+    invoke: (client, {{#if has_params}}input{{else}}_{{/if}}) async {
+      await {{../class_name}}(client).{{method_ident}}({{#if has_params}}input{{/if}});
+    },
+  );
+
+  /// Only enqueue operations safe to repeat after a lost response.
+  Future<KalamActionRecord> {{method_ident}}({{#if has_params}}{{request_ident}} input, {{/if}}{
+    String? actionId,
+    String? orderingKey,
+    KalamOptimisticMutation? optimistic,
+  }) => _db.enqueue(_{{method_ident}}Action, {{#if has_params}}input{{else}}null{{/if}},
+      actionId: actionId, orderingKey: orderingKey, optimistic: optimistic);
+
+{{/if}}
+{{/each}}
+}
+
+{{/if}}
 {{/each}}
 {{/if}}
 {{#if needs_helpers}}

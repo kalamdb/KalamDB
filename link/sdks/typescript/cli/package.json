@@ -24,7 +24,7 @@
   },
   "dependencies": {
     "adm-zip": "^0.6.1",
-    "tar": "^8.0.2"
+    "tar": "^8.2.3"
   },
   "engines": {
     "node": ">=22"

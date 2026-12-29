@@ -148,9 +148,17 @@ impl SchemaId {
     /// Panics if the ID fails security validation. Use `try_new` for fallible creation.
     #[inline]
     pub fn new(id: impl Into<String>) -> Self {
+        Self::try_from_raw(id).expect("Invalid namespace ID")
+    }
+
+    /// Fallible form of [`SchemaId::new`].
+    ///
+    /// Applies the security checks only, so catalog names and quoted names that `try_new` rejects
+    /// are accepted.
+    pub fn try_from_raw(id: impl Into<String>) -> Result<Self, NamespaceIdValidationError> {
         let id = id.into();
-        Self::validate(&id).expect("Invalid namespace ID");
-        Self(Arc::<str>::from(id.to_lowercase()))
+        Self::validate(&id)?;
+        Ok(Self(Arc::<str>::from(id.to_lowercase())))
     }
 
     /// Returns the namespace ID as a string slice.

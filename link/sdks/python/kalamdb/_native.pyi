@@ -59,10 +59,15 @@ class KalamClient:
             options: Optional client settings:
                 - timeout_seconds (float): per-request timeout (default 30)
                 - max_retries (int): max HTTP retry attempts (default 3)
+                - http_pool_max_idle_per_host (int): max idle HTTP keep-alive connections
         """
         ...
 
     def __repr__(self) -> str: ...
+
+    async def connect(self) -> None:
+        """Explicitly connect and authenticate now rather than lazily on first query."""
+        ...
 
     async def query(
         self, sql: str, params: list[Any] | None = None
@@ -101,6 +106,16 @@ class KalamClient:
         """
         ...
 
+    async def download_file(
+        self,
+        file_ref: FileRef,
+        namespace: str,
+        table: str,
+        target_user_id: str | None = None,
+    ) -> FileDownload:
+        """Download bytes and HTTP metadata for a FileRef returned from a query row."""
+        ...
+
     async def insert(self, table: str, data: dict[str, Any]) -> None:
         """Insert a row into a table."""
         ...
@@ -133,6 +148,9 @@ class KalamClient:
         topic: str,
         group_id: str,
         start: str = "latest",
+        *,
+        partition_id: int | None = None,
+        max_records: int | None = None,
     ) -> "Consumer":
         """Create a topic consumer (Kafka-style pub/sub).
 
@@ -140,6 +158,8 @@ class KalamClient:
             topic: Topic to consume from.
             group_id: Consumer group identifier (tracks per-group offsets).
             start: Where to start: "earliest" or "latest" (default "latest").
+            partition_id: Optional partition index (default 0).
+            max_records: Optional maximum records per poll batch.
         """
         ...
 
@@ -201,6 +221,9 @@ class SyncEvents:
     async def __anext__(self) -> dict[str, Any]: ...
     async def next(self) -> dict[str, Any]: ...
     async def close(self) -> None: ...
+    async def __aenter__(self) -> "SyncEvents": ...
+    async def __aexit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None: ...
+    def __repr__(self) -> str: ...
 
 class LiveEvents:
     """Low-level live event stream. Iterate with `async for event in events`."""
@@ -261,10 +284,16 @@ class Consumer:
         """Commit offsets of all records that have been marked as processed."""
         ...
 
+    async def position(self) -> int:
+        """Return the next offset reported by the most recent poll."""
+        ...
+
     async def close(self) -> None:
         """Close the consumer."""
         ...
 
+    def __aiter__(self) -> "Consumer": ...
+    async def __anext__(self) -> dict[str, Any]: ...
     async def __aenter__(self) -> "Consumer": ...
     async def __aexit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None: ...
     def __repr__(self) -> str: ...
@@ -340,3 +369,4 @@ class FileDownload:
     def content_type(self) -> Optional[str]: ...
     @property
     def content_disposition(self) -> Optional[str]: ...
+    def __repr__(self) -> str: ...

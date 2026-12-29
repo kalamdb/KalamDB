@@ -43,7 +43,7 @@ async fn login(http: &Client, base: &str) -> anyhow::Result<String> {
 async fn create_message(http: &Client, base: &str, token: &str, i: i64) -> anyhow::Result<String> {
     let url = format!("{base}/api/records/v1/message_api");
     let body = json!({
-        "_owner": TRAILBASE_USER_ID,
+        "owner": TRAILBASE_USER_ID,
         "data": message_data(i),
         "room": TRAILBASE_ROOM,
     });
@@ -78,7 +78,7 @@ async fn read_message(
         .error_for_status()?
         .json()
         .await?;
-    expect_message(&row, json!(id), "_owner", TRAILBASE_USER_ID, TRAILBASE_ROOM, sequence)
+    expect_message(&row, json!(id), "owner", TRAILBASE_USER_ID, TRAILBASE_ROOM, sequence)
 }
 
 #[tokio::main]

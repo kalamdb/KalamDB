@@ -17,12 +17,11 @@ test = false
 
 [features]
 default = ["pg16"]
-pg13 = ["pgrx/pg13"]
-pg14 = ["pgrx/pg14"]
 pg15 = ["pgrx/pg15"]
 pg16 = ["pgrx/pg16"]
 pg17 = ["pgrx/pg17"]
 pg18 = ["pgrx/pg18"]
+pg19 = ["pgrx/pg19"]
 pg_bench = ["dep:pgrx-bench"]
 pg_test = []
 e2e = []

@@ -52,8 +52,8 @@
   },
   "devDependencies": {
     "@kalamdb/client": "file:../client",
-    "@types/node": "^26.6.5",
-    "typescript": "^6.0.3"
+    "@types/node": "^26.6.12",
+    "typescript": "^7.1.2"
   },
   "keywords": [
     "kalamdb",

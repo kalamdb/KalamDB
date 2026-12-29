@@ -1,6 +1,8 @@
 use std::time::Duration;
 
-pub(crate) type OidcHttpClient = openidconnect::reqwest::Client;
+use oauth2_reqwest::ReqwestClient;
+
+pub(crate) type OidcHttpClient = ReqwestClient;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct OidcHttpClientConfig {
@@ -18,19 +20,20 @@ impl Default for OidcHttpClientConfig {
 
 pub(crate) fn redirect_disabled_reqwest_client(
     config: OidcHttpClientConfig,
-) -> Result<OidcHttpClient, openidconnect::reqwest::Error> {
-    // Workspace reqwest uses rustls-tls-native-roots-no-provider. Library tests
+) -> Result<OidcHttpClient, reqwest::Error> {
+    // Workspace reqwest uses rustls-no-provider. Library tests
     // and callers that never enter kalamdb-server/kalam main still need a
     // process CryptoProvider before Client::build().
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
-    openidconnect::reqwest::ClientBuilder::new()
+    reqwest::ClientBuilder::new()
         .timeout(config.timeout)
         .connect_timeout(Duration::from_secs(1))
-        .redirect(openidconnect::reqwest::redirect::Policy::none())
+        .redirect(reqwest::redirect::Policy::none())
         .build()
+        .map(ReqwestClient::from)
 }
 
-pub(crate) fn default_oidc_http_client() -> Result<OidcHttpClient, openidconnect::reqwest::Error> {
+pub(crate) fn default_oidc_http_client() -> Result<OidcHttpClient, reqwest::Error> {
     redirect_disabled_reqwest_client(OidcHttpClientConfig::default())
 }

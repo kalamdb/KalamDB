@@ -139,6 +139,86 @@ void main() {
     expect(subscription.isCancelled, isTrue);
   });
 
+  test(
+    'native capability timeout retries only the affected event stream',
+    () async {
+      for (final id in ['messages', 'healthy']) {
+        await coordinator.subscribe(
+          KalamEventConsumer(
+            id: id,
+            sql: 'SELECT * FROM app.$id',
+            apply: (_) {},
+          ),
+        );
+      }
+      transport.connections.add(KalamTransportConnection.connected);
+      final committed = Completer<void>();
+      transport.streams['messages']!.add(
+        _batch([41], acknowledge: () async => committed.complete()),
+      );
+      await committed.future;
+      final failed = coordinator.states.firstWhere(
+        (s) => s.phase == KalamSyncPhase.error,
+      );
+      transport.streams['messages']!.addError(
+        'AnyhowException(Network error: Timeout: Capability discovery timed out '
+        'before credentials or the probe completed)',
+      );
+      await failed;
+      await _eventually(() => transport.calls.length == 3);
+      expect(transport.calls.last.id, 'messages');
+      expect(transport.calls.last.from, const VersionId(41));
+      expect(coordinator.state.phase, isNot(KalamSyncPhase.live));
+      transport.streams['messages']!.add(_batch([42]));
+      await _eventually(() => coordinator.state.phase == KalamSyncPhase.live);
+      expect(coordinator.state.error, isNull);
+    },
+  );
+
+  test(
+    'local apply timeouts and authorization failures stay terminal',
+    () async {
+      for (final id in ['local', 'denied']) {
+        await coordinator.subscribe(
+          KalamEventConsumer(
+            id: id,
+            sql: 'SELECT * FROM app.$id',
+            apply: (_) => throw TimeoutException('local storage'),
+          ),
+        );
+      }
+      final failed = coordinator.states.firstWhere(
+        (s) => s.phase == KalamSyncPhase.error,
+      );
+      transport.streams['local']!.add(_batch([1]));
+      transport.streams['denied']!.addError(
+        const KalamSubscriptionException('UNAUTHORIZED', 'access denied'),
+      );
+      await failed;
+      await Future<void>.delayed(const Duration(milliseconds: 350));
+      expect(transport.calls, hasLength(2));
+      expect(coordinator.state.phase, KalamSyncPhase.error);
+    },
+  );
+
+  test('a paused session cancels a pending subscription retry', () async {
+    await coordinator.subscribe(
+      KalamEventConsumer(
+        id: 'messages',
+        sql: 'SELECT * FROM app.messages',
+        apply: (_) {},
+      ),
+    );
+    final failed = coordinator.states.firstWhere(
+      (s) => s.phase == KalamSyncPhase.error,
+    );
+    transport.streams['messages']!.addError(TimeoutException('opening'));
+    await failed;
+    await coordinator.pause();
+    await Future<void>.delayed(const Duration(milliseconds: 350));
+    expect(transport.calls, hasLength(1));
+  });
+
   test('resumes a consumer from its committed local checkpoint', () async {
     await store.applyAndCheckpoint(
       accountKey: 'server/user-a',

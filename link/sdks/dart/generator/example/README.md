@@ -1,6 +1,6 @@
 # Chat action module
 
-Codegen for durable chat actions. **New Flutter app?** Use `kalam init --languages dart` instead of this example.
+Use this generator for multi-step HTTP actions. If a SQL procedure owns the send, [the CLI generates its queue directly from schema.sql](../../sync/example/example.md).
 
 This package is the source of truth for the offline-first chat actions used by
 `kalam_sync` and `kalam_link`.
@@ -32,11 +32,14 @@ import as `package:kalam_sync_generator_example/chat_actions.dart`.
 final kalam = await Kalam.open(
   url: kalamUrl,
   subject: userId,
+  namespace: namespace,
+  authProvider: loadAuth,
+  syncTables: [chatMessagesSpec('$namespace.messages')],
   actionDefinitions: chatActionsDefinitions(ChatActions(api)),
 );
 
 final messages = kalam.table(chatMessagesSpec('$namespace.messages'));
-final actions = ChatActionsQueue(kalam.actions);
+final actions = ChatActionsQueue.forDatabase(kalam);
 
 await actions.sendMessage(
   SendMessageArgs(

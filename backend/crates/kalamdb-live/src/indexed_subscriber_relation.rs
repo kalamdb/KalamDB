@@ -3,10 +3,14 @@ use std::{collections::HashSet, sync::Arc};
 use dashmap::DashMap;
 use datafusion_common::ScalarValue;
 use kalamdb_commons::models::{rows::Row, LiveQueryId, TableId};
+use parking_lot::RwLock;
 
 use crate::models::{LiveRoute, SubscriptionHandle};
 
-type SubscriptionBucket = Arc<DashMap<LiveQueryId, ()>>;
+/// Compact per-key subscriber bucket. Most conversation buckets hold a handful
+/// of sessions and are read-mostly during fan-out, so a single `RwLock<HashSet>`
+/// uses ~5× less memory than a sharded `DashMap` per conversation key.
+type SubscriptionBucket = Arc<RwLock<HashSet<LiveQueryId>>>;
 type ValueBuckets = DashMap<ScalarValue, SubscriptionBucket>;
 type ColumnBuckets = DashMap<Arc<str>, Arc<ValueBuckets>>;
 
@@ -50,20 +54,16 @@ impl IndexedSubscriberRelation {
         );
         match route {
             LiveRoute::Broadcast => {
-                self.broadcast.entry(table_id).or_default().insert(live_id, ());
+                self.broadcast.entry(table_id).or_default().write().insert(live_id);
             },
             LiveRoute::Deny => {},
             LiveRoute::Keyed(keys) => {
                 let columns = self.keyed.entry(table_id).or_default();
                 for (column, value) in keys.iter() {
                     let values = columns.entry(Arc::clone(column)).or_default();
-                    // Most chat buckets contain only a few sessions. Avoid the default
-                    // per-CPU shard array for every conversation and hold the entry
-                    // through insertion so concurrent unindex cannot detach it.
-                    let subscriptions = values
-                        .entry(value.clone())
-                        .or_insert_with(|| Arc::new(DashMap::with_shard_amount(4)));
-                    subscriptions.insert(live_id.clone(), ());
+                    // Hold the entry through insertion so concurrent unindex cannot detach it.
+                    let subscriptions = values.entry(value.clone()).or_default();
+                    subscriptions.write().insert(live_id.clone());
                 }
             },
         }
@@ -98,11 +98,15 @@ impl IndexedSubscriberRelation {
         match &subscriber.route {
             LiveRoute::Broadcast => {
                 if let Some(bucket) = self.broadcast.get(&subscriber.table_id) {
-                    bucket.remove(live_id);
-                    let is_empty = bucket.is_empty();
+                    let is_empty = {
+                        let mut guard = bucket.write();
+                        guard.remove(live_id);
+                        guard.is_empty()
+                    };
                     drop(bucket);
                     if is_empty {
-                        self.broadcast.remove_if(&subscriber.table_id, |_, value| value.is_empty());
+                        self.broadcast
+                            .remove_if(&subscriber.table_id, |_, value| value.read().is_empty());
                     }
                 }
             },
@@ -118,11 +122,14 @@ impl IndexedSubscriberRelation {
                             continue;
                         };
                         if let Some(subscriptions) = values.get(value) {
-                            subscriptions.remove(live_id);
-                            let is_empty = subscriptions.is_empty();
+                            let is_empty = {
+                                let mut guard = subscriptions.write();
+                                guard.remove(live_id);
+                                guard.is_empty()
+                            };
                             drop(subscriptions);
                             if is_empty {
-                                values.remove_if(value, |_, bucket| bucket.is_empty());
+                                values.remove_if(value, |_, bucket| bucket.read().is_empty());
                             }
                         }
                         if values.is_empty() {
@@ -160,10 +167,11 @@ impl IndexedSubscriberRelation {
                             .is_none_or(|old| old.values.get(column.key().as_ref()) == Some(value))
                     {
                         if let Some(bucket) = column.value().get(value) {
-                            return bucket
+                            let guard = bucket.read();
+                            return guard
                                 .iter()
                                 .filter_map(|id| {
-                                    self.subscribers.get(id.key()).map(|entry| entry.handle.clone())
+                                    self.subscribers.get(id).map(|entry| entry.handle.clone())
                                 })
                                 .collect();
                         }
@@ -210,9 +218,10 @@ impl IndexedSubscriberRelation {
         let Some(bucket) = self.broadcast.get(table_id) else {
             return Vec::new();
         };
-        let mut handles = Vec::with_capacity(bucket.len());
-        for entry in bucket.iter() {
-            if let Some(subscriber) = self.subscribers.get(entry.key()) {
+        let guard = bucket.read();
+        let mut handles = Vec::with_capacity(guard.len());
+        for id in guard.iter() {
+            if let Some(subscriber) = self.subscribers.get(id) {
                 handles.push(subscriber.handle.clone());
             }
         }
@@ -244,7 +253,7 @@ impl IndexedSubscriberRelation {
         self.keyed
             .get(table_id)
             .and_then(|columns| columns.get(column).map(|entry| Arc::clone(entry.value())))
-            .and_then(|values| values.get(value).map(|bucket| bucket.len()))
+            .and_then(|values| values.get(value).map(|bucket| bucket.read().len()))
             .unwrap_or(0)
     }
 }
@@ -278,8 +287,8 @@ fn extend_row_candidates(
     }
 }
 
-fn extend_candidates(candidates: &mut HashSet<LiveQueryId>, bucket: &DashMap<LiveQueryId, ()>) {
-    candidates.extend(bucket.iter().map(|entry| entry.key().clone()));
+fn extend_candidates(candidates: &mut HashSet<LiveQueryId>, bucket: &RwLock<HashSet<LiveQueryId>>) {
+    candidates.extend(bucket.read().iter().cloned());
 }
 
 #[cfg(test)]

@@ -1,0 +1,15 @@
+[project]
+name = "chat"
+default_env = "dev"
+
+[connection.dev]
+url = "http://localhost:2900"
+namespace = "chat"
+
+[schema]
+mode = "sql"
+path = "schema.sql"
+languages = ["dart"]
+
+[schema.targets.dart]
+output = "kalam.dart"

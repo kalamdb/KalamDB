@@ -8,6 +8,7 @@ final class KalamActionDraft {
     this.version = 1,
     this.kind = 'custom',
     this.orderingKey,
+    this.notBefore,
   });
 
   final String id;
@@ -17,4 +18,7 @@ final class KalamActionDraft {
   final int version;
   final String kind;
   final String? orderingKey;
+
+  /// Earliest first delivery. The local transaction always runs immediately.
+  final DateTime? notBefore;
 }

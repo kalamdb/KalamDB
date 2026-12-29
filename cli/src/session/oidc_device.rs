@@ -1,10 +1,11 @@
 use std::time::{Duration, Instant};
 
 use indicatif::ProgressBar;
+use oauth2_reqwest::ReqwestClient as OidcHttpClient;
 use openidconnect::{
-    core::CoreDeviceAuthorizationResponse, reqwest::Client as OidcHttpClient,
-    DeviceAuthorizationUrl, DeviceCodeErrorResponse, DeviceCodeErrorResponseType, HttpClientError,
-    RequestTokenError, Scope, TokenResponse as OidcTokenResponse,
+    core::CoreDeviceAuthorizationResponse, DeviceAuthorizationUrl, DeviceCodeErrorResponse,
+    DeviceCodeErrorResponseType, HttpClientError, RequestTokenError, Scope,
+    TokenResponse as OidcTokenResponse,
 };
 
 use crate::{
@@ -242,10 +243,7 @@ fn accept_optional_nonce(_nonce: Option<&openidconnect::Nonce>) -> std::result::
 }
 
 fn map_device_token_error(
-    error: RequestTokenError<
-        HttpClientError<openidconnect::reqwest::Error>,
-        DeviceCodeErrorResponse,
-    >,
+    error: RequestTokenError<HttpClientError<reqwest::Error>, DeviceCodeErrorResponse>,
 ) -> CLIError {
     match error {
         RequestTokenError::ServerResponse(response) => match response.error() {

@@ -3,6 +3,7 @@ pub mod chat_runtime;
 pub mod client;
 pub mod comparison;
 pub mod config;
+pub mod managed_server_memory;
 pub mod metrics;
 pub mod preflight;
 pub mod reporter;

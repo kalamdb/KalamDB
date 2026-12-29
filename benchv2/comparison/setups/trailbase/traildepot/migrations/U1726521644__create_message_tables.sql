@@ -5,12 +5,12 @@ CREATE TABLE IF NOT EXISTS room (
 
 CREATE TABLE IF NOT EXISTS message (
   id           BLOB PRIMARY KEY NOT NULL CHECK(is_uuid_v7(id)) DEFAULT (uuid_v7()),
-  _owner       BLOB NOT NULL,
+  owner        BLOB NOT NULL,
   room         BLOB NOT NULL,
   data         TEXT NOT NULL DEFAULT 'empty',
 
-  -- on user delete, tombstone it.
-  FOREIGN KEY(_owner) REFERENCES _user(id) ON DELETE SET NULL,
+  -- On user delete, delete their messages (owner is NOT NULL).
+  FOREIGN KEY(owner) REFERENCES _user(id) ON DELETE CASCADE,
   -- On chat `room` delete, delete message
   FOREIGN KEY(room) REFERENCES room(id) ON DELETE CASCADE
 ) STRICT;

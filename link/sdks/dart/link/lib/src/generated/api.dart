@@ -5,50 +5,61 @@
 
 import 'frb_generated.dart';
 import 'models.dart';
+
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
+
 import 'sync_subscription.dart';
 
 // These functions are ignored because they are not marked as `pub`: `build_dart_connection_options`, `build_event_handlers`, `create_client_inner`, `parse_dart_file_ref`, `parse_dart_query_params`, `push_connection_event`, `push_debug_connection_event`
 
 /// Encode a function call with the shared Rust domain codec.
-Uint8List dartEncodeRoutineRequest(
-        {required String argumentsJson, required String paramsJson}) =>
-    RustLib.instance.api.crateApiDartEncodeRoutineRequest(
-        argumentsJson: argumentsJson, paramsJson: paramsJson);
+Uint8List dartEncodeRoutineRequest({
+  required String argumentsJson,
+  required String paramsJson,
+}) => RustLib.instance.api.crateApiDartEncodeRoutineRequest(
+  argumentsJson: argumentsJson,
+  paramsJson: paramsJson,
+);
 
 /// Decode a function result frame with the shared Rust domain codec.
 String dartDecodeRoutineResult({required List<int> frame}) =>
     RustLib.instance.api.crateApiDartDecodeRoutineResult(frame: frame);
 
 /// Build a FILE download URL using the canonical `link-common` FileRef model.
-String dartFileRefDownloadUrl(
-        {required String fileRefJson,
-        required String baseUrl,
-        required String namespace,
-        required String table}) =>
-    RustLib.instance.api.crateApiDartFileRefDownloadUrl(
-        fileRefJson: fileRefJson,
-        baseUrl: baseUrl,
-        namespace: namespace,
-        table: table);
+String dartFileRefDownloadUrl({
+  required String fileRefJson,
+  required String baseUrl,
+  required String namespace,
+  required String table,
+}) => RustLib.instance.api.crateApiDartFileRefDownloadUrl(
+  fileRefJson: fileRefJson,
+  baseUrl: baseUrl,
+  namespace: namespace,
+  table: table,
+);
 
 /// Build a FILE download path using the canonical `link-common` FileRef model.
-String dartFileRefRelativeUrl(
-        {required String fileRefJson,
-        required String namespace,
-        required String table}) =>
-    RustLib.instance.api.crateApiDartFileRefRelativeUrl(
-        fileRefJson: fileRefJson, namespace: namespace, table: table);
+String dartFileRefRelativeUrl({
+  required String fileRefJson,
+  required String namespace,
+  required String table,
+}) => RustLib.instance.api.crateApiDartFileRefRelativeUrl(
+  fileRefJson: fileRefJson,
+  namespace: namespace,
+  table: table,
+);
 
 /// Return the stored filename using the canonical `link-common` FileRef model.
-String dartFileRefStoredName({required String fileRefJson}) =>
-    RustLib.instance.api
-        .crateApiDartFileRefStoredName(fileRefJson: fileRefJson);
+String dartFileRefStoredName({required String fileRefJson}) => RustLib
+    .instance
+    .api
+    .crateApiDartFileRefStoredName(fileRefJson: fileRefJson);
 
 /// Return the storage-relative path using the canonical `link-common` FileRef model.
-String dartFileRefRelativePath({required String fileRefJson}) =>
-    RustLib.instance.api
-        .crateApiDartFileRefRelativePath(fileRefJson: fileRefJson);
+String dartFileRefRelativePath({required String fileRefJson}) => RustLib
+    .instance
+    .api
+    .crateApiDartFileRefRelativePath(fileRefJson: fileRefJson);
 
 /// Parse a FILE column JSON value into a typed [`DartFileRef`].
 DartFileRef dartParseFileRef({required String fileRefJson}) =>
@@ -81,24 +92,25 @@ DartFileRef? dartTryParseFileRef({required String fileRefJson}) =>
 /// dispatches it to a worker thread via `executeNormal`. The client
 /// builder may perform TLS initialisation, certificate loading, or other
 /// CPU-bound work that would otherwise freeze the Flutter UI thread.
-Future<DartKalamClient> dartCreateClient(
-        {required String baseUrl,
-        required DartAuthProvider auth,
-        PlatformInt64? timeoutMs,
-        int? maxRetries,
-        bool? enableConnectionEvents,
-        bool? disableCompression,
-        PlatformInt64? keepaliveIntervalMs,
-        bool? wsLazyConnect}) =>
-    RustLib.instance.api.crateApiDartCreateClient(
-        baseUrl: baseUrl,
-        auth: auth,
-        timeoutMs: timeoutMs,
-        maxRetries: maxRetries,
-        enableConnectionEvents: enableConnectionEvents,
-        disableCompression: disableCompression,
-        keepaliveIntervalMs: keepaliveIntervalMs,
-        wsLazyConnect: wsLazyConnect);
+Future<DartKalamClient> dartCreateClient({
+  required String baseUrl,
+  required DartAuthProvider auth,
+  PlatformInt64? timeoutMs,
+  int? maxRetries,
+  bool? enableConnectionEvents,
+  bool? disableCompression,
+  PlatformInt64? keepaliveIntervalMs,
+  bool? wsLazyConnect,
+}) => RustLib.instance.api.crateApiDartCreateClient(
+  baseUrl: baseUrl,
+  auth: auth,
+  timeoutMs: timeoutMs,
+  maxRetries: maxRetries,
+  enableConnectionEvents: enableConnectionEvents,
+  disableCompression: disableCompression,
+  keepaliveIntervalMs: keepaliveIntervalMs,
+  wsLazyConnect: wsLazyConnect,
+);
 
 /// Update the authentication credentials on a live client.
 ///
@@ -115,80 +127,110 @@ Future<DartKalamClient> dartCreateClient(
 ///
 /// **Note:** `#[frb(sync)]` is intentionally removed so the lock acquisition
 /// runs on a worker thread instead of the Flutter UI thread.
-Future<void> dartUpdateAuth(
-        {required DartKalamClient client, required DartAuthProvider auth}) =>
-    RustLib.instance.api.crateApiDartUpdateAuth(client: client, auth: auth);
+Future<void> dartUpdateAuth({
+  required DartKalamClient client,
+  required DartAuthProvider auth,
+}) => RustLib.instance.api.crateApiDartUpdateAuth(client: client, auth: auth);
+
+/// Install before the first WebSocket dial. A rejection precedes all restore work.
+Future<void> dartSetSocketVerifier({
+  required DartKalamClient client,
+  required FutureOr<bool> Function(String, String, String?) verify,
+  required FutureOr<bool> Function(int, bool) reject,
+}) => RustLib.instance.api.crateApiDartSetSocketVerifier(
+  client: client,
+  verify: verify,
+  reject: reject,
+);
 
 /// Supply fresh credentials when the native WebSocket connection dials.
-Future<void> dartSetWebsocketAuthProvider(
-        {required DartKalamClient client,
-        required DartAuthProvider initialAuth,
-        required FutureOr<DartAuthProvider?> Function() provider}) =>
-    RustLib.instance.api.crateApiDartSetWebsocketAuthProvider(
-        client: client, initialAuth: initialAuth, provider: provider);
+Future<void> dartSetWebsocketAuthProvider({
+  required DartKalamClient client,
+  required DartAuthProvider initialAuth,
+  required FutureOr<DartAuthProvider?> Function() provider,
+}) => RustLib.instance.api.crateApiDartSetWebsocketAuthProvider(
+  client: client,
+  initialAuth: initialAuth,
+  provider: provider,
+);
 
 /// Execute a SQL query, optionally with parameters and namespace.
 ///
 /// * `params_json` — JSON-encoded array of parameter values, e.g. `'["val1", 42]'`. Pass `null` for
 ///   no parameters.
 /// * `namespace` — optional namespace context for unqualified table names.
-Future<DartQueryResponse> dartExecuteQuery(
-        {required DartKalamClient client,
-        required String sql,
-        String? paramsJson,
-        String? namespace}) =>
-    RustLib.instance.api.crateApiDartExecuteQuery(
-        client: client, sql: sql, paramsJson: paramsJson, namespace: namespace);
+Future<DartQueryResponse> dartExecuteQuery({
+  required DartKalamClient client,
+  required String sql,
+  String? paramsJson,
+  String? namespace,
+}) => RustLib.instance.api.crateApiDartExecuteQuery(
+  client: client,
+  sql: sql,
+  paramsJson: paramsJson,
+  namespace: namespace,
+);
 
 /// Execute a SQL query with multipart file uploads.
 ///
 /// Use `FILE("placeholder")` in SQL and pass matching [`DartFileUpload`] items.
-Future<DartQueryResponse> dartExecuteQueryWithFiles(
-        {required DartKalamClient client,
-        required String sql,
-        required List<DartFileUpload> files,
-        String? paramsJson,
-        String? namespace}) =>
-    RustLib.instance.api.crateApiDartExecuteQueryWithFiles(
-        client: client,
-        sql: sql,
-        files: files,
-        paramsJson: paramsJson,
-        namespace: namespace);
+Future<DartQueryResponse> dartExecuteQueryWithFiles({
+  required DartKalamClient client,
+  required String sql,
+  required List<DartFileUpload> files,
+  String? paramsJson,
+  String? namespace,
+}) => RustLib.instance.api.crateApiDartExecuteQueryWithFiles(
+  client: client,
+  sql: sql,
+  files: files,
+  paramsJson: paramsJson,
+  namespace: namespace,
+);
 
 /// Download file bytes for a [`DartFileRef`] returned from a query row.
-Future<DartFileDownload> dartDownloadFile(
-        {required DartKalamClient client,
-        required DartFileRef fileRef,
-        required String namespace,
-        required String table,
-        String? targetUserId}) =>
-    RustLib.instance.api.crateApiDartDownloadFile(
-        client: client,
-        fileRef: fileRef,
-        namespace: namespace,
-        table: table,
-        targetUserId: targetUserId);
+Future<DartFileDownload> dartDownloadFile({
+  required DartKalamClient client,
+  required DartFileRef fileRef,
+  required String namespace,
+  required String table,
+  String? targetUserId,
+}) => RustLib.instance.api.crateApiDartDownloadFile(
+  client: client,
+  fileRef: fileRef,
+  namespace: namespace,
+  table: table,
+  targetUserId: targetUserId,
+);
 
 /// Log in with user and password. Returns tokens and user info.
-Future<DartLoginResponse> dartLogin(
-        {required DartKalamClient client,
-        required String user,
-        required String password}) =>
-    RustLib.instance.api
-        .crateApiDartLogin(client: client, user: user, password: password);
+Future<DartLoginResponse> dartLogin({
+  required DartKalamClient client,
+  required String user,
+  required String password,
+}) => RustLib.instance.api.crateApiDartLogin(
+  client: client,
+  user: user,
+  password: password,
+);
 
 /// Refresh an access token using a refresh token.
-Future<DartLoginResponse> dartRefreshToken(
-        {required DartKalamClient client, required String refreshToken}) =>
-    RustLib.instance.api
-        .crateApiDartRefreshToken(client: client, refreshToken: refreshToken);
+Future<DartLoginResponse> dartRefreshToken({
+  required DartKalamClient client,
+  required String refreshToken,
+}) => RustLib.instance.api.crateApiDartRefreshToken(
+  client: client,
+  refreshToken: refreshToken,
+);
 
 /// Exchange an OIDC ID token for KalamDB access and refresh tokens.
-Future<DartLoginResponse> dartExchangeOidcToken(
-        {required DartKalamClient client, required String token}) =>
-    RustLib.instance.api
-        .crateApiDartExchangeOidcToken(client: client, token: token);
+Future<DartLoginResponse> dartExchangeOidcToken({
+  required DartKalamClient client,
+  required String token,
+}) => RustLib.instance.api.crateApiDartExchangeOidcToken(
+  client: client,
+  token: token,
+);
 
 /// Pull the next connection lifecycle event.
 ///
@@ -202,9 +244,9 @@ Future<DartLoginResponse> dartExchangeOidcToken(
 ///   // handle event ...
 /// }
 /// ```
-Future<DartConnectionEvent?> dartNextConnectionEvent(
-        {required DartKalamClient client}) =>
-    RustLib.instance.api.crateApiDartNextConnectionEvent(client: client);
+Future<DartConnectionEvent?> dartNextConnectionEvent({
+  required DartKalamClient client,
+}) => RustLib.instance.api.crateApiDartNextConnectionEvent(client: client);
 
 /// Signal the event pump to stop.
 ///
@@ -229,10 +271,13 @@ Future<void> dartConnect({required DartKalamClient client}) =>
     RustLib.instance.api.crateApiDartConnect(client: client);
 
 /// Forward OS network observations to the shared Link recovery loop.
-Future<bool> dartNotifyNetworkChange(
-        {required DartKalamClient client, List<String>? interfaces}) =>
-    RustLib.instance.api.crateApiDartNotifyNetworkChange(
-        client: client, interfaces: interfaces);
+Future<bool> dartNotifyNetworkChange({
+  required DartKalamClient client,
+  List<String>? interfaces,
+}) => RustLib.instance.api.crateApiDartNotifyNetworkChange(
+  client: client,
+  interfaces: interfaces,
+);
 
 /// Disconnect the shared WebSocket connection.
 ///
@@ -258,10 +303,13 @@ Future<bool> dartIsConnected({required DartKalamClient client}) =>
 /// [`dart_live_events_next`] is blocked.  Use this from Dart's
 /// `StreamController.onCancel` to immediately release server-side
 /// resources.
-Future<void> dartCancelSubscription(
-        {required DartKalamClient client, required String subscriptionId}) =>
-    RustLib.instance.api.crateApiDartCancelSubscription(
-        client: client, subscriptionId: subscriptionId);
+Future<void> dartCancelSubscription({
+  required DartKalamClient client,
+  required String subscriptionId,
+}) => RustLib.instance.api.crateApiDartCancelSubscription(
+  client: client,
+  subscriptionId: subscriptionId,
+);
 
 /// Create a low-level live event stream.
 ///
@@ -271,51 +319,59 @@ Future<void> dartCancelSubscription(
 /// Returns an opaque [`DartLiveEventsSubscription`] handle. Use
 /// [`dart_live_events_next`] to pull events and
 /// [`dart_live_events_close`] to tear down.
-Future<DartLiveEventsSubscription> dartLiveEventsSubscribe(
-        {required DartKalamClient client,
-        required String sql,
-        DartSubscriptionConfig? config}) =>
-    RustLib.instance.api.crateApiDartLiveEventsSubscribe(
-        client: client, sql: sql, config: config);
+Future<DartLiveEventsSubscription> dartLiveEventsSubscribe({
+  required DartKalamClient client,
+  required String sql,
+  DartSubscriptionConfig? config,
+}) => RustLib.instance.api.crateApiDartLiveEventsSubscribe(
+  client: client,
+  sql: sql,
+  config: config,
+);
 
 /// Pull the next change event from a subscription.
 ///
 /// Returns `None` when the subscription has ended (server closed or
 /// [`dart_live_events_close`] was called).
-Future<DartChangeEvent?> dartLiveEventsNext(
-        {required DartLiveEventsSubscription subscription}) =>
+Future<DartChangeEvent?> dartLiveEventsNext({
+  required DartLiveEventsSubscription subscription,
+}) =>
     RustLib.instance.api.crateApiDartLiveEventsNext(subscription: subscription);
 
 /// Acknowledge progress after the consumer durably commits an event.
-Future<void> dartLiveEventsAck(
-        {required DartLiveEventsSubscription subscription,
-        required PlatformInt64 seqId}) =>
-    RustLib.instance.api
-        .crateApiDartLiveEventsAck(subscription: subscription, seqId: seqId);
+Future<void> dartLiveEventsAck({
+  required DartLiveEventsSubscription subscription,
+  required PlatformInt64 seqId,
+}) => RustLib.instance.api.crateApiDartLiveEventsAck(
+  subscription: subscription,
+  seqId: seqId,
+);
 
 /// Close a subscription and release server-side resources.
-Future<void> dartLiveEventsClose(
-        {required DartLiveEventsSubscription subscription}) =>
-    RustLib.instance.api
-        .crateApiDartLiveEventsClose(subscription: subscription);
+Future<void> dartLiveEventsClose({
+  required DartLiveEventsSubscription subscription,
+}) => RustLib.instance.api.crateApiDartLiveEventsClose(
+  subscription: subscription,
+);
 
 /// Get the server-assigned subscription ID.
 String dartLiveEventsId({required DartLiveEventsSubscription subscription}) =>
     RustLib.instance.api.crateApiDartLiveEventsId(subscription: subscription);
 
 /// Register a current-result query on the shared native client.
-Future<DartSyncSubscription> dartSyncSubscribe(
-        {required DartKalamClient client,
-        required String id,
-        required String sql,
-        required int batchSize,
-        String? checkpoint}) =>
-    RustLib.instance.api.crateApiDartSyncSubscribe(
-        client: client,
-        id: id,
-        sql: sql,
-        batchSize: batchSize,
-        checkpoint: checkpoint);
+Future<DartSyncSubscription> dartSyncSubscribe({
+  required DartKalamClient client,
+  required String id,
+  required String sql,
+  required int batchSize,
+  String? checkpoint,
+}) => RustLib.instance.api.crateApiDartSyncSubscribe(
+  client: client,
+  id: id,
+  sql: sql,
+  batchSize: batchSize,
+  checkpoint: checkpoint,
+);
 
 /// Pull one page or live change. The native reader validates each boundary.
 Future<String?> dartSyncNext({required DartSyncSubscription subscription}) =>
@@ -326,18 +382,22 @@ Future<void> dartSyncClose({required DartSyncSubscription subscription}) =>
     RustLib.instance.api.crateApiDartSyncClose(subscription: subscription);
 
 /// Create a materialized live-query subscription.
-Future<DartLiveRowsSubscription> dartLiveSubscribe(
-        {required DartKalamClient client,
-        required String sql,
-        DartSubscriptionConfig? config,
-        DartLiveRowsConfig? liveConfig}) =>
-    RustLib.instance.api.crateApiDartLiveSubscribe(
-        client: client, sql: sql, config: config, liveConfig: liveConfig);
+Future<DartLiveRowsSubscription> dartLiveSubscribe({
+  required DartKalamClient client,
+  required String sql,
+  DartSubscriptionConfig? config,
+  DartLiveRowsConfig? liveConfig,
+}) => RustLib.instance.api.crateApiDartLiveSubscribe(
+  client: client,
+  sql: sql,
+  config: config,
+  liveConfig: liveConfig,
+);
 
 /// Pull the next materialized live-row event from a subscription.
-Future<DartLiveRowsEvent?> dartLiveNext(
-        {required DartLiveRowsSubscription subscription}) =>
-    RustLib.instance.api.crateApiDartLiveNext(subscription: subscription);
+Future<DartLiveRowsEvent?> dartLiveNext({
+  required DartLiveRowsSubscription subscription,
+}) => RustLib.instance.api.crateApiDartLiveNext(subscription: subscription);
 
 /// Close a materialized live-row subscription.
 Future<void> dartLiveClose({required DartLiveRowsSubscription subscription}) =>
@@ -351,9 +411,9 @@ String dartLiveId({required DartLiveRowsSubscription subscription}) =>
 ///
 /// Returns a snapshot of each subscription's metadata including the
 /// subscription ID, SQL query, last received sequence ID, and timestamps.
-Future<List<DartSubscriptionInfo>> dartListSubscriptions(
-        {required DartKalamClient client}) =>
-    RustLib.instance.api.crateApiDartListSubscriptions(client: client);
+Future<List<DartSubscriptionInfo>> dartListSubscriptions({
+  required DartKalamClient client,
+}) => RustLib.instance.api.crateApiDartListSubscriptions(client: client);
 
 // Rust type: RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<DartKalamClient>>
 abstract class DartKalamClient implements RustOpaqueInterface {}

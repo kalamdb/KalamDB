@@ -26,6 +26,10 @@ pub const ORDER_PRESERVING_INT_LEN: usize = 16;
 /// # String Types
 /// UTF-8 strings are converted directly to bytes.
 ///
+/// # UUID
+/// Encode all 16 bytes. DataFusion's Display truncates after ten bytes.
+/// Existing indexes built with the display encoding must be rebuilt.
+///
 /// # Other Types
 /// All other types are converted to their string representation then bytes.
 ///
@@ -54,6 +58,7 @@ pub fn scalar_value_to_bytes(value: &ScalarValue) -> Vec<u8> {
         ScalarValue::Utf8(Some(s))
         | ScalarValue::LargeUtf8(Some(s))
         | ScalarValue::Utf8View(Some(s)) => s.as_bytes().to_vec(),
+        ScalarValue::FixedSizeBinary(16, Some(bytes)) => bytes.clone(),
         _ => value.to_string().into_bytes(),
     }
 }
@@ -87,6 +92,18 @@ pub fn decode_order_preserving_i128(bytes: &[u8]) -> Option<i128> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uuid_index_key_preserves_all_sixteen_bytes() {
+        let encode = |id: u128| {
+            scalar_value_to_bytes(&ScalarValue::FixedSizeBinary(
+                16,
+                Some(id.to_be_bytes().to_vec()),
+            ))
+        };
+        assert_eq!(encode(3), 3_u128.to_be_bytes());
+        assert!(encode(3) < encode(6));
+    }
 
     #[test]
     fn test_encode_int64() {

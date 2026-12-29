@@ -11,7 +11,7 @@ use std::{
 };
 
 use kalamdb_commons::{
-    ids::StreamTableRowId,
+    ids::{StreamTableRowId, VersionId},
     models::{StreamTableRow, TableId, UserId},
 };
 
@@ -106,6 +106,36 @@ impl MemoryStreamLogStore {
                 },
             );
             self.evict_excess(rows);
+        })
+    }
+
+    /// Remove the live events in `versions` and push each removed event to `removed`.
+    ///
+    /// The user's shard stays locked for the whole call, so a concurrent delete,
+    /// insert, or cleanup sees either none or all of it. Events older than
+    /// `not_before` are left for TTL cleanup.
+    pub fn remove_events(
+        &self,
+        table_id: &TableId,
+        user_id: &UserId,
+        versions: &HashSet<VersionId>,
+        not_before: u64,
+        removed: &mut Vec<(StreamTableRowId, StreamTableRow)>,
+    ) -> Result<()> {
+        self.ensure_table(table_id)?;
+        if versions.is_empty() {
+            return Ok(());
+        }
+        self.write_user(user_id, |rows| {
+            rows.retain(|(timestamp, _), record| match record {
+                StreamLogRecord::Put { row_id, row }
+                    if *timestamp >= not_before && versions.contains(&row_id.version()) =>
+                {
+                    removed.push((row_id.clone(), row.clone()));
+                    false
+                },
+                _ => true,
+            });
         })
     }
 

@@ -43,7 +43,7 @@ pub(super) async fn parse_incoming_payload(
 
     if is_multipart {
         let multipart = Multipart::new(http_req.headers(), payload.into_inner());
-        parse_sql_payload(Either::Right(multipart), &app_context.config().files)
+        Box::pin(parse_sql_payload(Either::Right(multipart), &app_context.config().files))
             .await
             .map_err(|err| payload_error_response(err, start_time))
     } else {
@@ -66,9 +66,13 @@ pub(super) async fn parse_incoming_payload(
                     took_ms(start_time),
                 ))
             })?;
-        parse_sql_payload(Either::Left(web::Json(json)), &app_context.config().files)
-            .await
-            .map_err(|err| payload_error_response(err, start_time))
+        Ok(ParsedSqlPayload {
+            sql: json.sql,
+            params: json.params,
+            namespace_id: json.namespace_id,
+            files: None,
+            is_multipart: false,
+        })
     }
 }
 

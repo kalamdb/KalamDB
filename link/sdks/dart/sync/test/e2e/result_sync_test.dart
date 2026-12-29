@@ -91,7 +91,16 @@ void main() {
       await writer.query(
         "UPDATE masky.notes SET body='edited' WHERE message_id='a'",
       );
-      expect((await sync()).appliedCount, 1);
+      // A server can invalidate the result token after an UPDATE and
+      // return a full replacement. Check the count for the negotiated mode.
+      final updatePage = await writer
+          .sync(consumer.sql, checkpoint: resumed, batchSize: 1)
+          .first;
+      expect(updatePage.mode, anyOf(SyncMode.merge, SyncMode.replace));
+      expect(
+        (await sync()).appliedCount,
+        updatePage.mode == SyncMode.replace ? 2 : 1,
+      );
       await expectRows(['edited', 'two']);
       final before = (await checkpoint())!.result!;
       final subscription = await kalam.subscribe(consumer);

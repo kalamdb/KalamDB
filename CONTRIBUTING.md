@@ -112,7 +112,7 @@ The PostgreSQL extension lives in `pg/` and is built with `pgrx`.
 Install `cargo-pgrx` once:
 
 ```bash
-cargo install cargo-pgrx --version "=0.18.0" --locked
+cargo install cargo-pgrx --version "=0.20.1" --locked
 ```
 
 Initialize `pgrx` for your local PostgreSQL toolchain:

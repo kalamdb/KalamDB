@@ -9,7 +9,10 @@ use std::collections::HashMap;
 use kalamdb_commons::models::SchemaId;
 use serde_json::Value as JsonValue;
 
-use crate::ddl::DdlResult;
+use crate::{
+    ddl::{create_type::split_top_level, parsing::parse_sql_string, DdlResult},
+    parser::utils::{normalize_sql, sql_tokens::SqlTokens},
+};
 
 /// ALTER NAMESPACE statement
 #[derive(Debug, Clone, PartialEq)]
@@ -21,19 +24,6 @@ pub struct AlterSchemaStatement {
     pub options: HashMap<String, JsonValue>,
 }
 
-fn strip_alter_schema_prefix(sql: &str) -> Result<&str, String> {
-    let trimmed = sql.trim();
-    let upper = trimmed.to_ascii_uppercase();
-    let prefix_len = if upper.starts_with("ALTER SCHEMA") {
-        "ALTER SCHEMA".len()
-    } else if upper.starts_with("ALTER NAMESPACE") {
-        "ALTER NAMESPACE".len()
-    } else {
-        return Err("Invalid ALTER SCHEMA syntax".to_string());
-    };
-    Ok(trimmed[prefix_len..].trim_start())
-}
-
 impl AlterSchemaStatement {
     /// Parse an ALTER NAMESPACE statement from SQL
     ///
@@ -41,83 +31,29 @@ impl AlterSchemaStatement {
     /// - ALTER NAMESPACE name SET OPTIONS (key1 = 'value1', key2 = 42, key3 = true)
     /// - ALTER NAMESPACE name SET DESCRIPTION 'text'
     pub fn parse(sql: &str) -> DdlResult<Self> {
-        let sql_trim = sql.trim();
-        let sql_upper = sql_trim.to_uppercase();
+        let tokens = SqlTokens::tokenize(sql)?;
+        let name_at = tokens
+            .strip_prefix("ALTER SCHEMA")
+            .or_else(|| tokens.strip_prefix("ALTER NAMESPACE"))
+            .ok_or_else(|| "Expected ALTER SCHEMA statement".to_string())?;
 
-        if !sql_upper.starts_with("ALTER SCHEMA") && !sql_upper.starts_with("ALTER NAMESPACE") {
-            return Err("Expected ALTER SCHEMA statement".to_string());
-        }
+        let (name_end, options) = if let Some(clause) = tokens.find("SET OPTIONS", name_at) {
+            let options = Self::parse_options(&normalize_sql(tokens.text_from(clause.end)))?;
+            (clause.start, options)
+        } else if let Some(clause) = tokens.find("SET DESCRIPTION", name_at) {
+            let description = parse_sql_string(tokens.text_from(clause.end))
+                .map_err(|_| "SET DESCRIPTION value must be single-quoted".to_string())?;
+            let options =
+                HashMap::from([("description".to_string(), JsonValue::String(description))]);
+            (clause.start, options)
+        } else {
+            return Err("Expected SET OPTIONS or SET DESCRIPTION clause".to_string());
+        };
 
-        if sql_upper.contains("SET OPTIONS") {
-            return Self::parse_set_options(sql_trim);
-        }
-
-        if sql_upper.contains("SET DESCRIPTION") {
-            return Self::parse_set_description(sql_trim);
-        }
-
-        Err("Expected SET OPTIONS or SET DESCRIPTION clause".to_string())
-    }
-
-    fn parse_set_options(sql: &str) -> DdlResult<Self> {
-        // Extract namespace name (between ALTER NAMESPACE and SET OPTIONS)
-        let name_part = strip_alter_schema_prefix(sql)?;
-
-        let set_options_pos = name_part
-            .to_uppercase()
-            .find("SET OPTIONS")
-            .ok_or_else(|| "SET OPTIONS clause not found".to_string())?;
-
-        let name = name_part[..set_options_pos].trim();
-
+        let name = tokens.text(name_at..name_end);
         if name.is_empty() {
             return Err("Namespace name is required".to_string());
         }
-
-        // Extract options from parentheses
-        let options_part = name_part[set_options_pos..]
-            .strip_prefix("SET OPTIONS")
-            .or_else(|| name_part[set_options_pos..].strip_prefix("set options"))
-            .ok_or_else(|| "Invalid SET OPTIONS syntax".to_string())?
-            .trim();
-
-        let options = Self::parse_options(options_part)?;
-
-        Ok(Self {
-            name: SchemaId::new(name),
-            options,
-        })
-    }
-
-    fn parse_set_description(sql: &str) -> DdlResult<Self> {
-        // Extract namespace name and description value.
-        let name_part = strip_alter_schema_prefix(sql)?;
-
-        let set_desc_pos = name_part
-            .to_uppercase()
-            .find("SET DESCRIPTION")
-            .ok_or_else(|| "SET DESCRIPTION clause not found".to_string())?;
-
-        let name = name_part[..set_desc_pos].trim();
-        if name.is_empty() {
-            return Err("Namespace name is required".to_string());
-        }
-
-        let desc_part = name_part[set_desc_pos..]
-            .strip_prefix("SET DESCRIPTION")
-            .or_else(|| name_part[set_desc_pos..].strip_prefix("set description"))
-            .ok_or_else(|| "Invalid SET DESCRIPTION syntax".to_string())?
-            .trim();
-
-        if !(desc_part.len() >= 2 && desc_part.starts_with('\'') && desc_part.ends_with('\'')) {
-            return Err("SET DESCRIPTION value must be single-quoted".to_string());
-        }
-
-        let mut options = HashMap::new();
-        options.insert(
-            "description".to_string(),
-            JsonValue::String(desc_part[1..desc_part.len() - 1].to_string()),
-        );
 
         Ok(Self {
             name: SchemaId::new(name),
@@ -141,9 +77,7 @@ impl AlterSchemaStatement {
 
         let mut options = HashMap::new();
 
-        // Simple parsing: split by comma (doesn't handle commas in strings, but good enough for
-        // now)
-        for pair in inner.split(',') {
+        for pair in split_top_level(inner, ',') {
             let mut parts = pair.splitn(2, '=').map(|s| s.trim());
             let key = parts.next();
             let value_str = parts.next();
@@ -155,13 +89,10 @@ impl AlterSchemaStatement {
             let key = key.unwrap().to_string();
             let value_str = value_str.unwrap();
 
-            let is_quoted =
-                value_str.len() >= 2 && value_str.starts_with('\'') && value_str.ends_with('\'');
-
             // Parse value as JSON
-            let value = if is_quoted {
+            let value = if value_str.starts_with('\'') {
                 // String value
-                JsonValue::String(value_str[1..value_str.len() - 1].to_string())
+                JsonValue::String(parse_sql_string(value_str)?)
             } else if value_str == "true" || value_str == "false" {
                 // Boolean value
                 JsonValue::Bool(value_str == "true")

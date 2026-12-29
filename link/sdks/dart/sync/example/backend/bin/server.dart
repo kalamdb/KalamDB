@@ -14,7 +14,10 @@ Future<void> main(List<String> args) async {
   final password =
       Platform.environment['KALAMDB_PASSWORD'] ??
       Platform.environment['KALAM_PASS'] ??
-      'kalamdb123';
+      Platform.environment['KALAM_PASSWORD'];
+  if (password == null || password.isEmpty) {
+    throw StateError('Set KALAMDB_PASSWORD for the local chat demo.');
+  }
   final namespace = Platform.environment['KALAM_CHAT_NAMESPACE'] ?? 'chat';
   final port = int.parse(Platform.environment['KALAM_CHAT_PORT'] ?? '8787');
   final backend = ChatBackend(

@@ -18,7 +18,7 @@ use super::{
     },
     fixed_value_encoding::FixedValueEncoding,
     schema::{StorageDataType, StorageSchema},
-    value::{decode_value, null_for_type, skip_value, Reader},
+    value::{decode_uuid, decode_value, null_for_type, skip_value, Reader},
 };
 use crate::{
     error::{Result, SerializationError},
@@ -399,6 +399,7 @@ fn decode_variable_value_v2(slice: &[u8], expected: &StorageDataType) -> Result<
             Ok(ScalarValue::Utf8(Some(s.to_owned())))
         },
         StorageDataType::Binary => Ok(ScalarValue::Binary(Some(slice.to_vec()))),
+        StorageDataType::Uuid => decode_uuid(slice),
         StorageDataType::Embedding { .. }
         | StorageDataType::Struct(_)
         | StorageDataType::List(_) => {

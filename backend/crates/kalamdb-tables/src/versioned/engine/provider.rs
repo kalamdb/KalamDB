@@ -4,7 +4,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use datafusion::{error::DataFusionError, scalar::ScalarValue};
 use kalamdb_commons::{
-    conversions::scalar_value_to_bytes,
+    conversions::{scalar_to_pk_string, scalar_value_to_bytes},
     ids::{SeqId, VersionId},
     models::{rows::Row, UserId},
 };
@@ -14,6 +14,7 @@ use kalamdb_vector::VectorHotOp;
 use crate::{
     error::KalamDbError,
     manifest::manifest_helpers::ensure_manifest_ready,
+    shared_tables::shared_table_authorization::TableAuthorization,
     utils::{
         base::{self, BaseTableProvider, TableProviderCore},
         row_utils::ScanRow,
@@ -30,7 +31,7 @@ pub(crate) struct VersionedTable<S: TableScope> {
     pub(super) pk_index: VersionedPkIndex,
     pub(super) vector_columns: Vec<(String, u32)>,
     vector_stores: HashMap<String, Arc<IndexedEntityStore<S::VectorOpId, VectorHotOp>>>,
-    pub(crate) authorization: S::Auth,
+    pub(crate) authorization: TableAuthorization,
 }
 
 pub(crate) type UserTableProvider = VersionedTable<UserScope>;
@@ -43,6 +44,7 @@ impl MutationGuard for VersionedTable<UserScope> {
 
     fn begin_ordinal_guard(&self, _rows: &[Vec<ScalarValue>]) {}
 
+    fn begin_update_guard<'a>(&self, _pairs: impl IntoIterator<Item = (&'a Row, &'a Row)>) {}
     fn begin_guard<'a>(&self, _rows: impl IntoIterator<Item = &'a Row>) {}
 }
 
@@ -54,6 +56,13 @@ impl MutationGuard for VersionedTable<SharedScope> {
         self.authorization.begin_ordinal_mutation(rows, |column| {
             storage.fields.iter().position(|field| field.name == column)
         })
+    }
+
+    fn begin_update_guard<'a>(
+        &self,
+        pairs: impl IntoIterator<Item = (&'a Row, &'a Row)>,
+    ) -> Self::Guard {
+        self.authorization.begin_update(pairs)
     }
 
     fn begin_guard<'a>(&self, rows: impl IntoIterator<Item = &'a Row>) -> Self::Guard {
@@ -93,7 +102,7 @@ where
             pk_index,
             vector_columns,
             vector_stores,
-            authorization: S::new_auth(),
+            authorization: TableAuthorization::new(),
         }
     }
 
@@ -395,7 +404,8 @@ where
         if hot.is_some() {
             return Ok(crate::versioned::live_indexed_row(hot, S::row_deleted));
         }
-        base::find_row_by_pk(self, self.storage_user(actor)?, &pk_value.to_string()).await
+        let key = scalar_to_pk_string(pk_value).map_err(KalamDbError::InvalidOperation)?;
+        base::find_row_by_pk(self, self.storage_user(actor)?, &key).await
     }
 
     pub(super) async fn insert_predecessor(

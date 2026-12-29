@@ -26,6 +26,8 @@
 pub mod events;
 pub mod models;
 
+#[cfg(unix)]
+mod binding;
 mod compression;
 mod context;
 mod handler;

@@ -1,1 +1,9 @@
+# wasm-pack writes this directory. Keep generated junk out, but publish the
+# prebuilt web package that is already committed.
 *
+!.gitignore
+!README.md
+!kalam_link_dart.d.ts
+!kalam_link_dart.js
+!kalam_link_dart_bg.wasm
+!kalam_link_dart_bg.wasm.d.ts

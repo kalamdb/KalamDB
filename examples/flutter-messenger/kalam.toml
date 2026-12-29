@@ -1,0 +1,42 @@
+[project]
+name = "chat"
+default_env = "dev"
+server_version = "0.9.2"
+
+[connection.dev]
+url = "http://localhost:2900"
+namespace = "chat"
+purpose = "development"
+
+[schema]
+mode = "sql"
+path = "kalam/schema.sql"
+watch = true
+languages = ["dart"]
+
+[schema.targets.dart]
+output = "lib/generated/kalam.dart"
+
+[migrations]
+auto_create = true
+
+[dev]
+auto_start_db = true
+apply_schema = true
+generate_types = true
+watch = true
+
+# Commands under [dev.processes] start automatically with `kalam dev` alongside the
+# KalamDB server and schema pipeline. Logs are prefixed with the process name (for example
+# `[app]`) so they stay distinct from `[cli]` workflow output and `[server]` database logs.
+[dev.processes]
+app = "flutter run"
+
+[logging]
+file = true
+capture_process_output = true
+
+[functions]
+path = "functions"
+runtime = "typescript"
+module = "backend"

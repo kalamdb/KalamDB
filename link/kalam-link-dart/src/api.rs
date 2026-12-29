@@ -296,6 +296,22 @@ pub fn dart_update_auth(client: &DartKalamClient, auth: DartAuthProvider) -> any
     Ok(())
 }
 
+/// Install before the first WebSocket dial. A rejection precedes all restore work.
+pub fn dart_set_socket_verifier(
+    client: &DartKalamClient,
+    verify: impl Fn(String, String, Option<String>) -> DartFnFuture<bool> + Send + Sync + 'static,
+    reject: impl Fn(u16, bool) -> DartFnFuture<bool> + Send + Sync + 'static,
+) -> anyhow::Result<()> {
+    let provider = client.websocket_auth.lock().unwrap();
+    anyhow::ensure!(
+        provider
+            .as_ref()
+            .is_some_and(|p| p.install_verifier(Box::new(verify), Box::new(reject))),
+        "Socket verifier requires a fresh dynamic provider"
+    );
+    Ok(())
+}
+
 /// Supply fresh credentials when the native WebSocket connection dials.
 pub fn dart_set_websocket_auth_provider(
     client: &DartKalamClient,

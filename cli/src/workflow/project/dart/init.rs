@@ -1,6 +1,6 @@
 //! Dart/Flutter-specific `kalam init` helpers: templates and Flutter bootstrap.
 
-use std::{env, path::Path, process::Command};
+use std::{env, fs, path::Path, process::Command};
 
 use crate::{
     error::{CLIError, Result},
@@ -9,6 +9,8 @@ use crate::{
     workflow::{
         project::{
             dart::templates::{self, DEFAULT_TEMPLATE},
+            repository_examples::discover_dart_sdk_root,
+            scaffold,
             templates::EmbeddedTemplate,
             ts::{apply_scaffold, SKIP_PACKAGE_INSTALL_ENV},
         },
@@ -74,7 +76,31 @@ pub async fn apply_dart_scaffold(
     namespace: &str,
     output: &WorkflowOutput,
 ) -> Result<()> {
-    apply_scaffold(root, template, project_name, server_url, namespace, output).await
+    let existing_app = root.join("pubspec.yaml").exists();
+    apply_scaffold(root, template, project_name, server_url, namespace, output).await?;
+    if existing_app {
+        output.detail("kept pubspec.yaml; run flutter pub add kalam_sync if needed");
+        return Ok(());
+    }
+    // Keep machine-local paths out of the app manifest. Pub ignores overrides
+    // in transitive dependencies, so the starter must select both SDKs here.
+    if let Some(sdk) = discover_dart_sdk_root() {
+        let overrides = root.join("pubspec_overrides.yaml");
+        if sdk.join("link/pubspec.yaml").is_file() && !overrides.exists() {
+            let sync = serde_json::Value::String(sdk.join("sync").display().to_string());
+            let link = serde_json::Value::String(sdk.join("link").display().to_string());
+            let contents = format!(
+                "dependency_overrides:\n  kalam_sync:\n    path: {sync}\n  kalam_link:\n    path: {link}\n"
+            );
+            scaffold::io_with_guidance(
+                "write Flutter workspace dependency overrides",
+                &overrides,
+                fs::write(&overrides, contents),
+            )?;
+            output.detail("paired local kalam_sync and kalam_link in pubspec_overrides.yaml");
+        }
+    }
+    Ok(())
 }
 
 pub fn maybe_bootstrap_flutter_project(
@@ -92,31 +118,41 @@ pub fn maybe_bootstrap_flutter_project(
         return Ok(());
     }
 
-    let create = {
-        let _spinner = output.status_spinner("creating Flutter platform files");
-        Command::new("flutter")
-            .current_dir(root)
-            .args([
-                "create",
-                ".",
-                "--project-name",
-                package_name,
-                "--platforms",
-                "macos,web",
-            ])
-            .output()
-            .map_err(|error| {
-                CLIError::ConfigurationError(format!("failed to run flutter create: {error}"))
-            })?
-    };
-    if !create.status.success() {
-        output.warn(
-            "flutter create failed, but project files are on disk — add platforms with `flutter \
-             create .`",
-        );
-        return Ok(());
+    // Never add a new platform to an existing Flutter application.
+    if ![
+        "android",
+        "ios",
+        "web",
+        "macos",
+        "windows",
+        "linux",
+        ".metadata",
+    ]
+    .iter()
+    .any(|entry| root.join(entry).exists())
+    {
+        let create = {
+            let _spinner = output.status_spinner("creating Flutter platform files");
+            Command::new("flutter")
+                .current_dir(root)
+                .args([
+                    "create",
+                    ".",
+                    "--project-name",
+                    package_name,
+                    "--platforms",
+                    "android,ios",
+                ])
+                .output()
+                .map_err(|error| {
+                    CLIError::ConfigurationError(format!("failed to run flutter create: {error}"))
+                })?
+        };
+        if !create.status.success() {
+            output.warn("Flutter setup failed. Run flutter create . --platforms android,ios");
+            return Ok(());
+        }
     }
-
     let pub_get = {
         let _spinner = output.status_spinner("installing Flutter packages");
         Command::new("flutter").current_dir(root).args(["pub", "get"]).output()
@@ -204,6 +240,8 @@ mod tests {
         assert!(rendered_main.contains("http://localhost:2900"));
         assert!(rendered_main.contains("demo_app"));
         assert!(rendered_main.contains("KalamTables.users"));
-        assert!(rendered_main.contains("Kalam.open"));
+        assert!(rendered_main.contains("kalamSchema.open"));
+        assert!(rendered_main.contains("syncTables: [KalamTables.users]"));
+        assert!(!rendered_main.contains(".subscribe("));
     }
 }

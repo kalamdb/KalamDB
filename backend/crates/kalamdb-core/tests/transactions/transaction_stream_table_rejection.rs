@@ -1,15 +1,15 @@
 use std::sync::Arc;
 
 use crate::support::{
-    create_cluster_app_context, create_executor, execute_ok, request_exec_ctx, row, select_names,
-    unique_namespace,
+    create_cluster_app_context, create_executor, execute_ok, grant_public_all_policy,
+    request_exec_ctx, row, select_names, unique_namespace,
 };
 use kalamdb_commons::{
     models::{
         datatypes::KalamDataType,
         pg_operations::InsertRequest,
         schemas::{ColumnDefinition, TableDefinition, TableOptions},
-        TableId, TableName,
+        TableId, TableName, UserId,
     },
     schemas::ColumnDefault,
     TableType,
@@ -65,7 +65,9 @@ async fn explicit_transaction_rejects_stream_table_writes() {
     let (app_ctx, _test_db) = create_cluster_app_context().await;
     let service = OperationService::new(Arc::clone(&app_ctx));
     let session_id = "pg-3101-feedbeef";
-    let table_id = TableId::new(unique_namespace("tx_stream"), TableName::new("events"));
+    let namespace = unique_namespace("tx_stream");
+    let table_id = create_stream_table(&app_ctx, &namespace, "events").await;
+    grant_public_all_policy(&app_ctx, &table_id).await;
 
     let transaction_id = service
         .begin_transaction(session_id)
@@ -78,17 +80,12 @@ async fn explicit_transaction_rejects_stream_table_writes() {
             table_id,
             table_type: TableType::Stream,
             session_id: Some(session_id.to_string()),
-            user_id: None,
+            user_id: Some(UserId::new("stream-writer")),
             rows: vec![row(1, "event")],
         })
         .await
         .expect_err("stream-table write should be rejected");
-    assert!(
-        error
-            .message()
-            .contains("stream tables are not supported inside explicit transactions"),
-        "{error}"
-    );
+    assert!(error.message().contains("STREAM requires autocommit"), "{error}");
 
     service
         .rollback_transaction(session_id, &transaction_id)

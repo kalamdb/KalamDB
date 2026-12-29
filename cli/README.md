@@ -600,9 +600,9 @@ kalam -c "<SQL>" --json
 
 `kalam dev --agent` runs the local development loop in deterministic, non-interactive mode. Use `kalam up`/`down`/`status`/`logs` for the database itself. `kalam dev start|status|logs|stop` remains the advanced control for a detached development session.
 
-When `kalam up` or `kalam dev` starts a local server, `server.toml` uses
-`root` / `kalamdb123` by default. Application processes receive `KALAM_URL` and
-`KALAM_NAMESPACE` only — not the CLI root password.
+For local projects, `kalam init` writes a generated development password to
+`.env` and `kalam/server/server.toml`. Keep both files private. `kalam dev`
+passes project `.env` values, `KALAM_URL` and `KALAM_NAMESPACE` to app processes.
 
 Access the running server at **http://localhost:2900** (UI at **http://localhost:2900/ui**).
 
@@ -615,6 +615,33 @@ Use that guide for:
 - `kalam.toml` structure and environment resolution
 - the day-to-day development loop
 - production-like environment linking and deploy guardrails
+
+## Start a Python project
+
+Check that `kalam init --list-templates` includes a Python row for `simple-live`.
+Use CPython 3.9 or newer. From a macOS or Linux shell, run
+
+```sh
+mkdir my-tasks && cd my-tasks
+kalam init --yes --languages python
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install -r requirements.txt
+kalam dev
+```
+
+On Windows, create the environment with `py -m venv .venv` and activate it in
+PowerShell with `.venv\Scripts\Activate.ps1`. The generated
+`requirements.txt` pins the [Python SDK on PyPI](https://pypi.org/project/kalamdb/).
+For an existing project, run `python -m pip install kalamdb` in its virtual
+environment. A Rust toolchain is only needed when pip builds from source.
+
+When prompted, review the new table and choose **Apply changes**.
+The CLI applies `schema.sql`, generates `generated/kalam.py` and starts
+`main.py`. Look for `Read back: Try KalamDB, done=True`. The live query
+shows a new task, its completion and its removal. The app keeps watching
+until Ctrl+C. Reactivate the environment before running `kalam dev` in a
+new terminal.
 
 ## License
 

@@ -30,7 +30,7 @@ pub(super) async fn write_project_scaffold(
     schema_mode: SchemaMode,
     server_mode: ServerMode,
     server_url: &str,
-    typescript_template: Option<&EmbeddedTemplate>,
+    primary_template: Option<&EmbeddedTemplate>,
     dart_template: Option<&EmbeddedTemplate>,
     output: &WorkflowOutput,
 ) -> Result<()> {
@@ -45,7 +45,7 @@ pub(super) async fn write_project_scaffold(
     let cli_log_dir = config.ensure_cli_log_dir(root)?;
     output.detail(format!("created {}/", display_project_path(root, &cli_log_dir)));
 
-    if let Some(template) = typescript_template {
+    if let Some(template) = primary_template {
         let namespace = config
             .connection
             .get("dev")
@@ -69,7 +69,7 @@ pub(super) async fn write_project_scaffold(
         )
         .await?;
     }
-    if typescript_template.is_none()
+    if primary_template.is_none()
         && dart_template.is_none()
         && matches!(schema_mode, SchemaMode::Sql)
     {
@@ -159,6 +159,12 @@ pub(super) async fn write_project_scaffold(
                     }
                 }
             },
+            Err(error)
+                if primary_template.is_some_and(|t| t.language == "mixed")
+                    || config.schema.languages.iter().any(|language| language == "python") =>
+            {
+                return Err(error)
+            },
             Err(error) => {
                 output.detail(format!("skipped schema generation during init: {error}"));
             },
@@ -233,6 +239,7 @@ fn write_default_gitignore(
         ".gitignore",
         &json!({
             "typescript": languages.iter().any(|language| language == "typescript"),
+            "python": languages.iter().any(|language| language == "python"),
             "dart": languages.iter().any(|language| language == "dart"),
         }),
     )?;

@@ -227,6 +227,8 @@ void main() {
       const Message(id: 'message-1', text: 'original'),
       actionId: 'insert-1',
     );
+    expect((await store.claimNextAction(now))?.id, 'insert-1');
+    await store.completeAction('insert-1', now);
     await messages.applyServerChange(
       const KalamChange(
         kind: KalamChangeKind.insert,
@@ -252,6 +254,8 @@ void main() {
     );
     expect(await messages.watch().first, isEmpty);
 
+    expect((await store.claimNextAction(now))?.id, 'delete-1');
+    await store.completeAction('delete-1', now);
     await messages.applyServerChange(
       const KalamChange(
         kind: KalamChangeKind.delete,
@@ -309,6 +313,8 @@ void main() {
         ),
       );
 
+      expect((await store.claimNextAction(now))?.id, 'action-1');
+      await store.completeAction('action-1', now);
       await messages.applyServerChange(
         const KalamChange(
           kind: KalamChangeKind.insert,

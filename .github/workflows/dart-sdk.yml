@@ -109,7 +109,7 @@ jobs:
           echo "Using SDK test server release ${{ needs.resolve_versions.outputs.latest_server_release_tag }} (${{ needs.resolve_versions.outputs.selected_server_version }}, ${{ needs.resolve_versions.outputs.selected_server_selection_reason }}) for requested version ${{ needs.resolve_versions.outputs.root_version }}"
 
       - name: Upload SDK test server binary
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: sdk-test-server-linux-x86_64
           path: release-server/kalamdb-server
@@ -312,7 +312,7 @@ jobs:
 
       - name: Upload server log
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: dart-sdk-server-log
           path: dart-sdk-server.log
@@ -320,7 +320,7 @@ jobs:
 
       - name: Upload Dart SDK test output
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: dart-sdk-test-output
           path: |
@@ -442,12 +442,20 @@ jobs:
           chmod +x ./publish.sh
           ./publish.sh
 
+      - name: Publish kalam_sync_generator
+        shell: bash
+        working-directory: link/sdks/dart/generator
+        run: |
+          set -euo pipefail
+          chmod +x ./publish.sh
+          ./publish.sh
+
       - name: Record published Dart SDK versions
         if: github.ref == 'refs/heads/main'
         shell: bash
         run: |
           set -euo pipefail
-          python3 scripts/versions.py mark-published --group dart --package kalam_link --package kalam_sync --write
+          python3 scripts/versions.py mark-published --group dart --package kalam_link --package kalam_sync --package kalam_sync_generator --write
           if git diff --quiet -- versions.json; then
             echo "published versions already recorded"
             exit 0

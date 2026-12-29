@@ -1,6 +1,8 @@
 """Full pub/sub loop tests — producer table feeds a topic, consumer reads it."""
 
 import asyncio
+import json
+
 import pytest
 
 
@@ -14,7 +16,8 @@ async def _setup_topic_with_source(client, namespace, table_name="src", topic_na
     """)
     await client.query(f"CREATE TOPIC {namespace}.{topic_name}")
     await client.query(
-        f"ALTER TOPIC {namespace}.{topic_name} ADD SOURCE {namespace}.{table_name} ON INSERT"
+        f"ALTER TOPIC {namespace}.{topic_name} ADD SOURCE {namespace}.{table_name} ON INSERT "
+        "WITH (payload = 'full')"
     )
     return f"{namespace}.{table_name}", f"{namespace}.{topic_name}"
 
@@ -44,8 +47,10 @@ async def test_consumer_receives_record_from_topic(client, temp_namespace):
 
         assert seen is not None, "consumer never received the produced record"
         assert "offset" in seen
-        # The message_id payload carries the row as JSON — verify our msg made it through.
-        assert "hello subscribers" in seen.get("message_id", "")
+        # message_id identifies the record. The full row is JSON in the payload bytes.
+        row = json.loads(bytes(seen["payload"]))
+        assert row["msg"] == "hello subscribers"
+        assert row["_table"] == f"{temp_namespace}:src"
 
 
 @pytest.mark.asyncio

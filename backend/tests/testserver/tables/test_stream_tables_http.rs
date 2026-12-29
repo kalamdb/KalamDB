@@ -73,3 +73,41 @@ async fn test_stream_tables_over_http() -> anyhow::Result<()> {
     assert_eq!(response.status, ResponseStatus::Success);
     Ok(())
 }
+
+#[tokio::test]
+async fn test_stream_delete_over_http_removes_exact_events() -> anyhow::Result<()> {
+    let server = super::test_support::http_server::get_global_server().await;
+    let ns = unique_namespace("test_st_delete");
+    let response = server.execute_sql(&format!("CREATE SCHEMA {}", ns)).await?;
+    assert_eq!(response.status, ResponseStatus::Success);
+    create_stream_table(server, &ns, "events").await?;
+
+    for data in ["drop", "keep", "drop"] {
+        let response = server
+            .execute_sql(&format!(
+                "INSERT INTO {}.events (id, event_type, data) VALUES (1, 'click', '{}')",
+                ns, data
+            ))
+            .await?;
+        assert_eq!(response.status, ResponseStatus::Success);
+    }
+    let select = format!("SELECT id, data FROM {}.events", ns);
+
+    // RETURNING could report rows that the delete did not remove, so it is refused.
+    let response = server
+        .execute_sql(&format!("DELETE FROM {}.events WHERE data = 'drop' RETURNING id", ns))
+        .await?;
+    assert_eq!(response.status, ResponseStatus::Error);
+    assert_eq!(server.execute_sql(&select).await?.rows_as_maps().len(), 3);
+
+    let response = server
+        .execute_sql(&format!("DELETE FROM {}.events WHERE data = 'drop'", ns))
+        .await?;
+    assert_eq!(response.status, ResponseStatus::Success, "{:?}", response.error);
+    assert_eq!(response.row_count(), 2);
+
+    let rows = server.execute_sql(&select).await?.rows_as_maps();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get("data").and_then(|value| value.as_str()), Some("keep"));
+    Ok(())
+}
