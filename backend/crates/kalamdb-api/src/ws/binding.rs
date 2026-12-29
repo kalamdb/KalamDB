@@ -1,5 +1,7 @@
 //! Optional deployment-owned binding proof. The private authority receives
 //! only a verified effective owner. No bearer leaves the authentication path.
+#![expect(clippy::result_large_err)] // actix HttpResponse as Err
+
 use std::{env, sync::LazyLock, time::Duration};
 
 use actix_web::{http::header::HeaderValue, HttpRequest, HttpResponse};
