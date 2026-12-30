@@ -31,7 +31,12 @@ void _insert(WebSocket socket, String id, List<int> versions) {
 }
 
 void main() {
-  final libraryPath = Platform.environment['KALAM_LINK_TEST_LIBRARY'];
+  // Exercise the distributed bridge by default on macOS. Stale native
+  // packages must fail the generated binding check before release.
+  final libraryPath = Platform.environment['KALAM_LINK_TEST_LIBRARY'] ??
+      (Platform.isMacOS
+          ? File('macos/Libs/libkalam_link_dart.dylib').absolute.path
+          : null);
 
   test('native bridge reauthenticates and resumes from the acknowledged cursor',
       () async {
