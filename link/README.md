@@ -47,6 +47,25 @@ Older constructor-based examples, manual `connect()` walkthroughs, and raw WASM 
 - The SDK exposes low-level events via `liveEvents(...)` and materialized row helpers via `live(...)` / `liveTable(...)`
 - Topic worker APIs are intentionally not part of the Dart SDK yet
 
+## Live INNER JOIN subscriptions
+
+Use `client.live(sql)` on Rust, Python and Dart, or `client.live(sql, callback)` on TypeScript. The server and SDK must both support `client_join_v1`. Link uses the same Rust JOIN implementation for native clients and WebAssembly.
+
+```sql
+SELECT c.title, m.body, u.display_name
+FROM chat.conversations c
+INNER JOIN chat.messages m ON c.id = m.conversation_id
+INNER JOIN chat.users u ON m.sender_id = u.id
+WHERE c.id = 42
+```
+
+- Join 2–8 distinct, schema-qualified USER or SHARED tables. Each requires a single-column primary key. Connect each new source with one equality using matching INT, BIGINT or TEXT columns and a primary key on at least one side. Filter one join key by a literal. Qualify the projected columns and give them unique output names.
+- Each source has its own authorization checks and subscription slot. Client-side evaluation transfers authorized source rows and hidden keys, which may include rows with no matching output. Allow one temporary slot per simultaneous lookup replacement. Link fetches newly referenced keys and patches only affected results.
+- Keep each dependent filter within 1,024 keys and 64 KiB of encoded keys. The row limit is 10,000 per source and 10,000 for the joined result. Link budgets 16 MiB of encoded data for all source rows and buffered changes together, and another 16 MiB for the result. Exceeding a limit returns an error. Reducing the page size only changes how rows arrive.
+- Use the default materialization options. You can specify a page size. Custom resume cursors, per-row keys, row limits, raw events and sync receipts do not apply to a joined view. After a delivery gap or reconnect, Link refreshes all sources and publishes a replacement, which may be empty. Updates across tables can arrive independently.
+- The normal API sends complete snapshots. Rust also offers `next_join_delta()` with subscription-local row IDs. Clear the old view on `reset`, remove `removed` IDs, then apply `upserts`.
+- Close or cancel the public handle to release the entire group. See the [cross-SDK test](tests/join/README.md) for a restart and cancellation example.
+
 ## Current SQL results over WebSocket
 
 Include the primary key in the SELECT list. Each client multiplexes `sync` and `subscribe` on one authenticated WebSocket. Both use `subscription_ack`, `initial_data_batch`, `next_batch` and live `change` frames. Cancelling a query affects only its subscription ID.

@@ -361,14 +361,21 @@ echo " Platforms: ${PLATFORMS[*]}"
 echo "════════════════════════════════════════════════════════════════"
 echo ""
 
+# Native clients also do TLS, binary decoding and fan-out on the device.
+# Keep distribution LTO and stripping, but favor speed in these hot paths.
+# The web build retains the workspace's size-optimized profile.
+build_native() {
+  CARGO_PROFILE_RELEASE_DIST_OPT_LEVEL="${CARGO_PROFILE_RELEASE_DIST_OPT_LEVEL:-3}" "$@"
+}
+
 FAILED=()
 for PLATFORM in "${PLATFORMS[@]}"; do
   case "$PLATFORM" in
-    android) build_android || FAILED+=("android") ;;
-    ios) build_ios || FAILED+=("ios") ;;
-    macos) build_macos || FAILED+=("macos") ;;
-    linux) build_linux || FAILED+=("linux") ;;
-    windows) build_windows || FAILED+=("windows") ;;
+    android) build_native build_android || FAILED+=("android") ;;
+    ios) build_native build_ios || FAILED+=("ios") ;;
+    macos) build_native build_macos || FAILED+=("macos") ;;
+    linux) build_native build_linux || FAILED+=("linux") ;;
+    windows) build_native build_windows || FAILED+=("windows") ;;
     web) build_web || FAILED+=("web") ;;
   esac
   echo ""

@@ -161,6 +161,30 @@ packages:
       url: "https://pub.dev"
     source: hosted
     version: "3.1.14"
+  dio:
+    dependency: "direct main"
+    description:
+      name: dio
+      sha256: "3db13cc43fac8a1c83bab6e6a66772115f9c764395e83bf034df5f84913deecd"
+      url: "https://pub.dev"
+    source: hosted
+    version: "5.12.0"
+  dio_http2_adapter:
+    dependency: "direct main"
+    description:
+      name: dio_http2_adapter
+      sha256: "8dd1787e8fcf65d956cf1a0033751acef01b759613dee17d56fce1a9121e411c"
+      url: "https://pub.dev"
+    source: hosted
+    version: "2.9.1"
+  dio_web_adapter:
+    dependency: transitive
+    description:
+      name: dio_web_adapter
+      sha256: "979202d0c1d83c52cbe46fbde2b170152836fc25a7cfc52f74535e7a2c1f71dc"
+      url: "https://pub.dev"
+    source: hosted
+    version: "2.2.3"
   fake_async:
     dependency: transitive
     description:
@@ -243,6 +267,14 @@ packages:
       url: "https://pub.dev"
     source: hosted
     version: "2.3.2"
+  http2:
+    dependency: transitive
+    description:
+      name: http2
+      sha256: "382d3aefc5bd6dc68c6b892d7664f29b5beb3251611ae946a98d35158a82bbfa"
+      url: "https://pub.dev"
+    source: hosted
+    version: "2.3.1"
   http_multi_server:
     dependency: transitive
     description:

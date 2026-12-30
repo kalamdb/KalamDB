@@ -117,6 +117,9 @@ pub struct SubscriptionRuntimeMetadata {
     changes: AtomicI64,
     delivery_gapped: AtomicBool,
     pub(crate) storage_sync: bool,
+    /// Keep the existing authorization guard even for an empty route. A new
+    /// membership cannot generate a notification through an old key index.
+    pub(crate) shared_authorization: Option<Arc<dyn crate::traits::LiveAuthorization>>,
 }
 
 impl SubscriptionRuntimeMetadata {
@@ -129,6 +132,7 @@ impl SubscriptionRuntimeMetadata {
             changes: AtomicI64::new(0),
             delivery_gapped: AtomicBool::new(false),
             storage_sync: false,
+            shared_authorization: None,
         }
     }
 
@@ -586,6 +590,21 @@ impl ConnectionState {
     }
 
     // === Subscription management ===
+
+    /// Check guard generations off the row delivery path. A membership or
+    /// policy change can make a previously empty SHARED feed visible, or
+    /// invalidate cached rows without a write to the subscribed table.
+    pub fn collect_authorization_gaps(&self, pending: &mut Vec<Arc<str>>) {
+        let subscriptions = self.subscriptions.read();
+        for (id, state) in subscriptions.iter() {
+            let metadata = &state.runtime_metadata;
+            if metadata.shared_authorization.as_ref().is_some_and(|auth| !auth.is_current())
+                && metadata.claim_gap()
+            {
+                pending.push(Arc::clone(id));
+            }
+        }
+    }
 
     /// Number of active subscriptions.
     pub fn subscription_count(&self) -> usize {

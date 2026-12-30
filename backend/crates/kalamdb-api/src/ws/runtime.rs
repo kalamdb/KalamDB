@@ -11,7 +11,7 @@ use super::{
     context::{PendingUpgradeAuth, WsHandlerContext},
     events::{
         auth::apply_pending_upgrade_auth, cleanup::cleanup_connection, send_error, send_json,
-        send_wire_notification,
+        send_wire_prefix,
     },
     messages::{handle_binary_message, handle_text_message},
     models::WsErrorCode,
@@ -31,6 +31,7 @@ pub(super) async fn run_websocket(
 
     let mut event_rx = registration.event_rx;
     let mut notification_rx = registration.notification_rx;
+    let mut outbound = Vec::new();
     let connection_state = registration.state;
     let connection_id = connection_state.connection_id().clone();
 
@@ -109,7 +110,10 @@ pub(super) async fn run_websocket(
             // sustained Ping/message flood cannot starve live delivery.
             tokio::select! {
                 biased;
-                _ = lease_check.tick(), if connection_state.has_bearer_lease() => continue,
+                _ = lease_check.tick(), if connection_state.is_authenticated() || connection_state.has_bearer_lease() => {
+                    connection_state.collect_authorization_gaps(&mut pending_gaps);
+                    continue;
+                },
 
                 event = event_rx.recv() => {
                     match event {
@@ -148,40 +152,29 @@ pub(super) async fn run_websocket(
                     }
                 }
 
-                notification = notification_rx.recv() => {
-                    if connection_state.bearer_revoked() { continue; }
-                    let Some(first) = notification else {
-                        break;
-                    };
+                // recv_many returns on the first ready item. Limit the drain to
+                // one turn's previous budget so pings and leases still progress.
+                count = notification_rx.recv_many(&mut outbound, 128) => {
+                    if count == 0 { break; }
                     let ser = connection_state.serialization_type();
-                    if send_wire_notification(&mut session, first.as_ref(), ser, handler_context.compression_enabled).await.is_err() {
-                        break;
-                    }
-                    // A burst of changes for this connection is already queued.
-                    // Write them before returning to select so a pending ping
-                    // does not sit between every notification.
+                    let mut queued = outbound.as_slice();
                     let mut disconnected = false;
-                    // Drain a short burst, then return to select so heartbeats
-                    // still run when the buffer is large.
-                    for _ in 1..128 {
+                    while let Some((first, following)) = queued.split_first() {
                         if connection_state.bearer_revoked() { break; }
-                        match notification_rx.try_recv() {
-                            Ok(next) => {
-                                if send_wire_notification(&mut session, next.as_ref(), ser, handler_context.compression_enabled).await.is_err() {
-                                    disconnected = true;
-                                    break;
-                                }
-                            }
-                            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
-                            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                        match send_wire_prefix(
+                            &mut session, first, following, ser,
+                            handler_context.compression_enabled,
+                            max_message_size.min(64 * 1024),
+                        ).await {
+                            Ok(used) => queued = &queued[used..],
+                            Err(_) => {
                                 disconnected = true;
                                 break;
                             }
                         }
                     }
-                    if disconnected {
-                        break;
-                    }
+                    outbound.clear();
+                    if disconnected { break; }
                 }
 
                 msg = msg_stream.next() => {

@@ -404,6 +404,8 @@ async for rows in live_rows:
 tasks = await client.live_table("app.tasks", last_rows=20, key_columns=["id"])
 ```
 
+For a live INNER JOIN, pass the SQL to `await client.live(sql)` with default options or a batch size. Each result replaces the previous view. A reconnect refreshes all joined sources. Close the stream with `await live_rows.close()` to cancel the group. See the [shared JOIN contract](../../README.md#live-inner-join-subscriptions).
+
 ### Network changes
 
 When your host reports a new network, call the synchronous

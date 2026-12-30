@@ -5,6 +5,7 @@
 use std::{env, sync::LazyLock, time::Duration};
 
 use actix_web::{http::header::HeaderValue, HttpRequest, HttpResponse};
+use kalamdb_auth::providers::jwt_config::get_jwt_config;
 use kalamdb_commons::{AuthType, Role};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -41,7 +42,10 @@ pub(super) async fn resolve(
     let Some((epoch, observed, expiry)) = &user.bearer_lease else {
         return Err(HttpResponse::Forbidden().finish());
     };
-    if user.auth_type != AuthType::Oidc || user.role != Role::User {
+    if !get_jwt_config().oidc_mapped_user_ids
+        || user.auth_type != AuthType::Oidc
+        || user.role != Role::User
+    {
         return Err(HttpResponse::Forbidden().finish());
     }
     let read = async {

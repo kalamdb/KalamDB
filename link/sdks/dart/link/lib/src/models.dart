@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:kalam_link/src/cell_value.dart';
+import 'package:kalam_link/src/decode_rows.dart';
 import 'package:kalam_link/src/version_id.dart';
 
 /// Column metadata from a query result.
@@ -271,28 +272,6 @@ class ConnectionHandlers {
 // Subscription / Change events
 // ---------------------------------------------------------------------------
 
-/// Parse raw JSON row strings into named maps.
-///
-/// Shared by all [ChangeEvent] subclasses that carry row data, avoiding
-/// duplicated parsing logic across [InitialDataBatch], [InsertEvent],
-/// [UpdateEvent], and [DeleteEvent].
-List<Map<String, dynamic>> _parseRowJsonList(List<String> rowsJson) {
-  return rowsJson
-      .map((json) => Map<String, dynamic>.from(jsonDecode(json) as Map))
-      .toList(growable: false);
-}
-
-/// Wrap parsed row maps with [KalamCellValue] for type-safe cell access.
-///
-/// Shared conversion used by the `rows` / `row` getters on
-/// [ChangeEvent] subclasses.
-List<Map<String, KalamCellValue>> _wrapRowMaps(
-    List<Map<String, dynamic>> rows) {
-  return rows
-      .map((row) => row.map((k, v) => MapEntry(k, KalamCellValue.from(v))))
-      .toList(growable: false);
-}
-
 /// A change event from a live subscription.
 sealed class ChangeEvent {
   const ChangeEvent._();
@@ -346,7 +325,7 @@ final class InitialDataBatch extends ChangeEvent {
   /// }
   /// ```
   late final List<Map<String, KalamCellValue>> rows =
-      _wrapRowMaps(_parseRowJsonList(_rowsJson));
+      decodeTypedRows(_rowsJson);
 }
 
 /// One or more rows were inserted.
@@ -361,7 +340,7 @@ final class InsertEvent extends ChangeEvent {
 
   /// Rows with every cell wrapped as [KalamCellValue] for type-safe access.
   late final List<Map<String, KalamCellValue>> rows =
-      _wrapRowMaps(_parseRowJsonList(_rowsJson));
+      decodeTypedRows(_rowsJson);
 
   /// Convenience: first inserted row with typed cell values.
   Map<String, KalamCellValue> get row => rows.first;
@@ -381,11 +360,11 @@ final class UpdateEvent extends ChangeEvent {
 
   /// Rows with every cell wrapped as [KalamCellValue] for type-safe access.
   late final List<Map<String, KalamCellValue>> rows =
-      _wrapRowMaps(_parseRowJsonList(_rowsJson));
+      decodeTypedRows(_rowsJson);
 
   /// Previous row values with typed cell values.
   late final List<Map<String, KalamCellValue>> oldRows =
-      _wrapRowMaps(_parseRowJsonList(_oldRowsJson));
+      decodeTypedRows(_oldRowsJson);
 
   /// Convenience: first updated row with typed cell values.
   Map<String, KalamCellValue> get row => rows.first;
@@ -407,7 +386,7 @@ final class DeleteEvent extends ChangeEvent {
 
   /// Deleted rows with typed cell values.
   late final List<Map<String, KalamCellValue>> oldRows =
-      _wrapRowMaps(_parseRowJsonList(_oldRowsJson));
+      decodeTypedRows(_oldRowsJson);
 
   /// Convenience: first deleted row with typed cell values.
   Map<String, KalamCellValue> get row => oldRows.first;

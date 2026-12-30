@@ -7,7 +7,7 @@ use kalamdb_commons::{SchemaId, TableId};
 use sqlparser::{
     ast::{
         Expr, FromTable, Ident, LimitClause, ObjectName, ObjectNamePart, Query, SetExpr, Statement,
-        TableFactor, TableObject, Value, Visit, VisitMut, Visitor, VisitorMut,
+        TableFactor, TableObject, UnaryOperator, Value, Visit, VisitMut, Visitor, VisitorMut,
     },
     dialect::Dialect,
     parser::{Parser, ParserError, ParserOptions},
@@ -203,14 +203,35 @@ fn aliases_match(left: &Ident, right: &Ident) -> bool {
     if left.quote_style.is_none() && right.quote_style.is_none() {
         return left.value.eq_ignore_ascii_case(&right.value);
     }
-    let normalized = |ident: &Ident| {
-        if ident.quote_style.is_some() {
-            ident.value.clone()
-        } else {
-            ident.value.to_ascii_lowercase()
-        }
+    normalized_ident(left) == normalized_ident(right)
+}
+
+/// Recognize exactly one signed integer literal. Apply the sign before
+/// narrowing so the magnitude of i64::MIN does not overflow an i64.
+pub fn signed_integer_literal(expr: &Expr) -> Option<i64> {
+    let Expr::UnaryOp { op, expr } = expr else {
+        return None;
     };
-    normalized(left) == normalized(right)
+    let Expr::Value(value) = expr.as_ref() else {
+        return None;
+    };
+    let Value::Number(digits, false) = &value.value else {
+        return None;
+    };
+    let magnitude = i128::from(digits.parse::<u64>().ok()?);
+    match op {
+        UnaryOperator::Minus => i64::try_from(-magnitude).ok(),
+        UnaryOperator::Plus => i64::try_from(magnitude).ok(),
+        _ => None,
+    }
+}
+
+pub(super) fn normalized_ident(ident: &Ident) -> String {
+    if ident.quote_style.is_some() {
+        ident.value.clone()
+    } else {
+        ident.value.to_ascii_lowercase()
+    }
 }
 
 /// Apply text-level compat rewrites needed only for complex JDBC/DBeaver/Tabularis catalog

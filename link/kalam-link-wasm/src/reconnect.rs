@@ -33,6 +33,7 @@ use crate::{
     },
 };
 
+mod join;
 mod socket;
 mod timer;
 
@@ -51,6 +52,7 @@ pub(crate) struct BrowserConnection {
     pub(crate) url: String,
     pub(crate) auth: RefCell<WasmAuthProvider>,
     pub(crate) subscriptions: Rc<RefCell<HashMap<String, SubscriptionState>>>,
+    pub(crate) join_routes: RefCell<HashMap<String, String>>,
     pub(crate) options: RefCell<ConnectionOptions>,
     pub(crate) learned_domains: RefCell<HashMap<String, VersionDomain>>,
     pub(crate) auth_provider: RefCell<Option<Function>>,
@@ -74,6 +76,7 @@ impl BrowserConnection {
             url,
             auth: RefCell::new(auth),
             subscriptions: Rc::default(),
+            join_routes: RefCell::default(),
             options: RefCell::new(ConnectionOptions::default()),
             learned_domains: RefCell::default(),
             auth_provider: RefCell::default(),
@@ -284,7 +287,7 @@ impl BrowserConnection {
         }
         for subscription in requests {
             if self.subscriptions.borrow().contains_key(&subscription.id) {
-                self.send(socket, &ClientMessage::Subscribe { subscription })?;
+                self.send_registration(socket, ClientMessage::Subscribe { subscription })?;
             }
         }
         within(
@@ -340,7 +343,7 @@ impl BrowserConnection {
         if !matches_socket(&self.session, socket) {
             return;
         }
-        let event = self.decode_message(event);
+        let event = self.decode_message(socket, event);
         if !matches_socket(&self.session, socket) {
             return;
         }
@@ -362,6 +365,17 @@ impl BrowserConnection {
             }
             return;
         }
+        let event = match self.dispatch_join(socket, event) {
+            Ok(Some(event)) => event,
+            Ok(None) => {
+                self.check_resumed();
+                return;
+            },
+            Err(error) => {
+                self.socket_failed(socket, &error, None, true);
+                return;
+            },
+        };
         if let Some(mut dispatch) =
             dispatch_subscription_server_message(&self.subscriptions, &self.learned_domains, &event)
         {
@@ -374,7 +388,7 @@ impl BrowserConnection {
                         subscription_id: subscription.id.clone(),
                     };
                     let result = self.send(socket, &unsubscribe).and_then(|()| {
-                        self.send(socket, &ClientMessage::Subscribe { subscription })
+                        self.send_registration(socket, ClientMessage::Subscribe { subscription })
                     });
                     if let Err(error) = result {
                         self.socket_failed(socket, &error, None, true);
@@ -396,7 +410,11 @@ impl BrowserConnection {
         self.check_resumed();
     }
 
-    fn decode_message(&self, event: &MessageEvent) -> Option<ServerMessage> {
+    fn decode_message(
+        self: &Rc<Self>,
+        socket: &WebSocket,
+        event: &MessageEvent,
+    ) -> Option<ServerMessage> {
         let data = event.data();
         if !data.is_string() && self.serialization.get() == SerializationType::Domain {
             return link_common::ws_domain::decode_server_message(&decode_ws_binary_payload(
@@ -409,7 +427,20 @@ impl BrowserConnection {
         if let Some(callback) = callback {
             let _ = callback.call1(&JsValue::NULL, &JsValue::from_str(&text));
         }
-        serde_json::from_str(&text).ok()
+        if !matches_socket(&self.session, socket) {
+            return None;
+        }
+        match serde_json::from_str(&text) {
+            Ok(message) => Some(message),
+            Err(_) => {
+                if let Ok(ack) = serde_json::from_str(&text) {
+                    if let Err(error) = self.register_join(socket, ack) {
+                        self.socket_failed(socket, &error, None, true);
+                    }
+                }
+                None
+            },
+        }
     }
 
     pub(crate) fn send(&self, socket: &WebSocket, message: &ClientMessage) -> Result<(), JsValue> {
@@ -487,6 +518,10 @@ impl BrowserConnection {
     }
 
     fn close_socket(&self, reason: &JsValue) {
+        self.join_routes.borrow_mut().clear();
+        for state in self.subscriptions.borrow_mut().values_mut() {
+            state.join = None;
+        }
         // Resume only live queries automatically. A sync reader has to
         // restart from a checkpoint its caller actually committed.
         let interrupted: Vec<_> = self

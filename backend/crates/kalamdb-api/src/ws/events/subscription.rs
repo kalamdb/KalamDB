@@ -9,12 +9,19 @@ use kalamdb_commons::{
     websocket::{
         BatchControl, BatchStatus, SubscriptionOptions, SubscriptionRequest, MAX_ROWS_PER_BATCH,
     },
+    websocket_messages::JoinLookup,
     ServerMessage,
 };
-use kalamdb_live::{InitialDataOptions, LiveQueryManager, SharedConnectionState};
+use kalamdb_core::app_context::AppContext;
+use kalamdb_live::{
+    error::LiveError, InitialDataOptions, LiveQueryManager, SharedConnectionState,
+    SubscriptionResult,
+};
+use kalamdb_sql::parser::inner_join::{lookup_query, plan_inner_join};
 use log::{debug, error, warn};
+use uuid::Uuid;
 
-use super::{batch::deliver_page, send_error, send_message};
+use super::{batch::deliver_page, inner_join::register_group, send_error, send_message};
 use crate::{
     limiter::RateLimiter,
     ws::{models::WsErrorCode, pending_sync::PendingSync},
@@ -26,13 +33,16 @@ use crate::{
 /// which handles all SQL parsing, permission checks, and registration.
 ///
 /// Uses connection_id from SharedConnectionState, no separate parameter needed.
+#[allow(clippy::too_many_arguments)]
 pub(in crate::ws) async fn handle_subscribe(
     connection_state: &SharedConnectionState,
-    subscription: SubscriptionRequest,
+    mut subscription: SubscriptionRequest,
     session: &mut Session,
     rate_limiter: &Arc<RateLimiter>,
     live_query_manager: &Arc<LiveQueryManager>,
     compression_enabled: bool,
+    join_context: Option<&Arc<AppContext>>,
+    lookup: Option<JoinLookup>,
     sync: Option<PendingSync>,
 ) -> Result<(), String> {
     let user_id = connection_state.user_id().cloned().ok_or("Not authenticated")?;
@@ -65,19 +75,6 @@ pub(in crate::ws) async fn handle_subscribe(
         return Ok(());
     }
 
-    // Rate limit check
-    if !rate_limiter.check_subscription_limit(&user_id) {
-        let _ = send_error(
-            session,
-            &subscription.id,
-            WsErrorCode::SubscriptionLimitExceeded,
-            "Maximum subscriptions reached",
-            compression_enabled,
-        )
-        .await;
-        return Ok(());
-    }
-
     let subscription_id = subscription.id.clone();
     let subscription_options = subscription.options.as_ref();
 
@@ -89,6 +86,45 @@ pub(in crate::ws) async fn handle_subscribe(
             &subscription_id,
             WsErrorCode::Unsupported,
             &message,
+            compression_enabled,
+        )
+        .await;
+        return Ok(());
+    }
+
+    if let Some(keys) = lookup.as_ref() {
+        let bound = join_context
+            .filter(|_| sync.is_none())
+            .ok_or_else(|| "Invalid JOIN lookup".to_owned())
+            .and_then(|ctx| {
+                lookup_query(&subscription.sql, keys, |id| {
+                    ctx.schema_registry().get(id).map(|cached| Arc::clone(&cached.table))
+                })
+            });
+        match bound {
+            Ok(sql) if sql.len() <= kalamdb_commons::constants::MAX_SQL_QUERY_LENGTH => {
+                subscription.sql = sql
+            },
+            _ => {
+                return send_error(
+                    session,
+                    &subscription.id,
+                    WsErrorCode::InvalidSql,
+                    "Invalid or oversized JOIN lookup",
+                    compression_enabled,
+                )
+                .await
+                .map_err(|_| "Failed to deliver JOIN error".to_string())
+            },
+        }
+    }
+    // Rate limit check
+    if !rate_limiter.reserve_subscriptions(&user_id, 1) {
+        let _ = send_error(
+            session,
+            &subscription.id,
+            WsErrorCode::SubscriptionLimitExceeded,
+            "Maximum subscriptions reached",
             compression_enabled,
         )
         .await;
@@ -120,62 +156,58 @@ pub(in crate::ws) async fn handle_subscribe(
                 debug!("Initial data: {} rows, has_more={}", initial.rows.len(), initial.has_more);
             }
 
-            // Update rate limiter
-            rate_limiter.increment_subscription(&user_id);
-
-            // Send response
-            // Use BatchControl::new() which handles status based on batch_num and has_more
-            let mut batch_control = if let Some(ref initial) = result.initial_data {
-                BatchControl::new(
-                    0, // batch_num
-                    initial.has_more,
-                    initial.last_seq,
-                )
-            } else {
-                // No initial data - empty result, ready immediately
-                BatchControl::new(0, false, None)
-            };
-
-            batch_control.version_domain = result.version_domain;
-            if result
-                .initial_data
-                .as_ref()
-                .is_some_and(|initial| initial.replay_notifications.is_some())
-            {
-                batch_control.status = BatchStatus::ReplayLoading;
-            }
-            // A legacy JSON sync on a domain socket needs a text ack. Binary
-            // frames on that connection are reserved for the negotiated codec.
-            let codec = connection_state.serialization_type();
-            let ack_codec = sync.as_ref().map_or(codec, |pending| pending.encoding);
-            let ack = ServerMessage::SubscriptionAck {
-                subscription_id: subscription_id.clone(),
-                total_rows: 0,
-                batch_control: batch_control.clone(),
-                schema: result.schema,
-                sync: sync.map(|pending| pending.acknowledge(result.replace)),
-            };
-            send_message(session, &ack, ack_codec, compression_enabled && ack_codec == codec)
-                .await
-                .map_err(|_| "Failed to send subscription acknowledgement".to_string())?;
-
-            if let Some(initial) = result.initial_data {
-                deliver_page(
-                    connection_state,
-                    &subscription_id,
-                    initial,
-                    batch_control,
-                    session,
-                    rate_limiter,
-                    live_query_manager,
-                    compression_enabled,
-                )
-                .await?;
-            }
-
-            Ok(())
+            send_registered(
+                connection_state,
+                &subscription_id,
+                result,
+                session,
+                rate_limiter,
+                live_query_manager,
+                compression_enabled,
+                sync,
+            )
+            .await
         },
         Err(e) => {
+            rate_limiter.decrement_subscription(&user_id);
+            // Ordinary subscriptions keep the existing single parse and registration.
+            if let Some(ctx) = join_context.filter(|_| {
+                lookup.is_none() && sync.is_none() && matches!(e, LiveError::InvalidSql(_))
+            }) {
+                match plan_inner_join(
+                    &subscription.sql,
+                    &subscription_id,
+                    || Uuid::new_v4().to_string(),
+                    |id| ctx.schema_registry().get(id).map(|cached| Arc::clone(&cached.table)),
+                ) {
+                    Ok(Some((plan, sources))) => {
+                        return register_group(
+                            connection_state,
+                            &subscription,
+                            plan,
+                            sources,
+                            session,
+                            rate_limiter,
+                            live_query_manager,
+                            compression_enabled,
+                            batch_size,
+                        )
+                        .await
+                    },
+                    Err(reason) => {
+                        return send_error(
+                            session,
+                            &subscription_id,
+                            WsErrorCode::InvalidSql,
+                            &reason,
+                            compression_enabled,
+                        )
+                        .await
+                        .map_err(|_| "Failed to deliver JOIN error".to_string())
+                    },
+                    Ok(None) => {},
+                }
+            }
             // Map error types to appropriate WebSocket error codes
             let code = match &e {
                 kalamdb_live::error::LiveError::PermissionDenied(_) => WsErrorCode::Unauthorized,
@@ -212,6 +244,70 @@ pub(in crate::ws) async fn handle_subscribe(
             Ok(())
         },
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn send_registered(
+    connection_state: &SharedConnectionState,
+    subscription_id: &str,
+    result: SubscriptionResult,
+    session: &mut Session,
+    rate_limiter: &Arc<RateLimiter>,
+    live_query_manager: &Arc<LiveQueryManager>,
+    compression_enabled: bool,
+    sync: Option<PendingSync>,
+) -> Result<(), String> {
+    // Send response
+    // Use BatchControl::new() which handles status based on batch_num and has_more
+    let mut batch_control = if let Some(ref initial) = result.initial_data {
+        BatchControl::new(
+            0, // batch_num
+            initial.has_more,
+            initial.last_seq,
+        )
+    } else {
+        // No initial data - empty result, ready immediately
+        BatchControl::new(0, false, None)
+    };
+
+    batch_control.version_domain = result.version_domain;
+    if result
+        .initial_data
+        .as_ref()
+        .is_some_and(|initial| initial.replay_notifications.is_some())
+    {
+        batch_control.status = BatchStatus::ReplayLoading;
+    }
+    // A legacy JSON sync on a domain socket needs a text ack. Binary
+    // frames on that connection are reserved for the negotiated codec.
+    let codec = connection_state.serialization_type();
+    let ack_codec = sync.as_ref().map_or(codec, |pending| pending.encoding);
+    let ack = ServerMessage::SubscriptionAck {
+        subscription_id: subscription_id.to_owned(),
+        total_rows: 0,
+        batch_control: batch_control.clone(),
+        schema: result.schema,
+        sync: sync.map(|pending| pending.acknowledge(result.replace)),
+    };
+    send_message(session, &ack, ack_codec, compression_enabled && ack_codec == codec)
+        .await
+        .map_err(|_| "Failed to send subscription acknowledgement".to_string())?;
+
+    if let Some(initial) = result.initial_data {
+        deliver_page(
+            connection_state,
+            subscription_id,
+            initial,
+            batch_control,
+            session,
+            rate_limiter,
+            live_query_manager,
+            compression_enabled,
+        )
+        .await?;
+    }
+
+    Ok(())
 }
 
 fn subscription_batch_size(options: Option<&SubscriptionOptions>) -> usize {

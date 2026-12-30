@@ -6,6 +6,7 @@ use kalamdb_auth::UserRepository;
 use kalamdb_commons::{
     models::ConnectionInfo,
     websocket::{ClientMessage, SerializationType},
+    websocket_messages::MaterializedRequest,
 };
 use kalamdb_live::{LiveQueryManager, SharedConnectionState};
 
@@ -35,7 +36,7 @@ pub(super) async fn handle_text_message(
     user_repo: &Arc<dyn UserRepository>,
     compression_enabled: bool,
 ) -> Result<(), String> {
-    let msg = kalamdb_serialization::decode_bounded_json_as(
+    let msg: MaterializedRequest = kalamdb_serialization::decode_bounded_json_as(
         text.as_bytes(),
         kalamdb_serialization::DomainDecodeBudget::default(),
     )
@@ -83,7 +84,11 @@ pub(super) async fn handle_binary_message(
                 .map_err(|e| format!("Invalid domain frame: {e}"))?;
 
             handle_client_message(
-                client_msg,
+                MaterializedRequest {
+                    message: client_msg,
+                    client_join_v1: false,
+                    join_lookup: None,
+                },
                 SerializationType::Domain,
                 connection_state,
                 client_ip,
@@ -112,7 +117,7 @@ pub(super) async fn handle_binary_message(
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_client_message(
-    msg: ClientMessage,
+    msg: MaterializedRequest,
     encoding: SerializationType,
     connection_state: &SharedConnectionState,
     client_ip: &ConnectionInfo,
@@ -123,7 +128,7 @@ async fn handle_client_message(
     user_repo: &Arc<dyn UserRepository>,
     compression_enabled: bool,
 ) -> Result<(), String> {
-    let (subscription, sync) = match msg {
+    let (subscription, sync) = match msg.message {
         ClientMessage::Authenticate {
             credentials,
             protocol,
@@ -204,6 +209,8 @@ async fn handle_client_message(
         rate_limiter,
         live_query_manager,
         compression_enabled,
+        msg.client_join_v1.then_some(app_context),
+        msg.join_lookup,
         sync,
     )
     .await

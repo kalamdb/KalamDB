@@ -23,6 +23,7 @@
 pub mod dml;
 pub mod explain;
 pub mod extensions;
+pub mod inner_join;
 mod kalam;
 mod pg_unnest;
 pub mod query_parser;

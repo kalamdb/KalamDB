@@ -14,7 +14,7 @@ typedef BridgeSubscriptionDecode<THandle, TBridgeEvent, TEvent> = TEvent
   THandle handle,
   TBridgeEvent event,
 );
-typedef BridgeSubscriptionWait<TEvent> = Future<void> Function(TEvent event);
+typedef BridgeSubscriptionWait<TEvent> = Future<void>? Function(TEvent event);
 
 bool _isSubscriptionCancellation(Object error) {
   final text = error.toString().toLowerCase();
@@ -80,13 +80,13 @@ Stream<TEvent> runBridgeSubscriptionStream<THandle, TBridgeEvent, TEvent>({
         }
         // A pause can happen during the native read. Keep at most that one
         // in-flight event here instead of filling StreamController's buffer.
-        await waitUntilResumed();
+        if (controller.isPaused) await waitUntilResumed();
         if (closed || isDisposed()) break;
         final decoded = decode(openedHandle, event);
         controller.add(decoded);
-        if (waitBeforeNext != null) {
-          await waitOrCancel(waitBeforeNext(decoded));
-        }
+        // Control events with no checkpoint have no progress to commit.
+        final progress = waitBeforeNext?.call(decoded);
+        if (progress != null) await waitOrCancel(progress);
       }
     } catch (error, stackTrace) {
       if (!closed && !isDisposed()) {

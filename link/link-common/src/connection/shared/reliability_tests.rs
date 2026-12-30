@@ -9,7 +9,7 @@
 //! oneshots / delays, then assert the `from` cursor on the next subscribe.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     future::Future,
     pin::Pin,
     sync::{
@@ -38,7 +38,7 @@ use tokio_tungstenite::{
 use crate::{
     models::{ChangeEvent, ConnectionOptions, SubscriptionConfig},
     timeouts::KalamLinkTimeouts,
-    AuthProvider, DynamicAuthProvider, KalamLinkClient, VersionId,
+    AuthProvider, DynamicAuthProvider, KalamLinkClient, LiveRowsEvent, VersionId,
 };
 
 const DEADLINE: Duration = Duration::from_secs(5);
@@ -245,15 +245,18 @@ async fn network_handoff_preserves_subscribe_during_stalled_capability_discovery
         let mut buf = [0; 2048];
         assert!(stale.read(&mut buf).await.unwrap() > 0);
         host.update(Some(vec!["mobile".into()])).unwrap();
+        // Authenticate the replacement socket first. Only a server without
+        // the replay capability in its handshake needs another HTTP probe.
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut second = accept_async(socket).await.unwrap();
+        second.send(Message::Text(auth_message().to_string().into())).await.unwrap();
         let (mut fresh, _) = listener.accept().await.unwrap();
-        assert!(fresh.read(&mut buf).await.unwrap() > 0);
+        let n = fresh.read(&mut buf).await.unwrap();
+        assert!(buf[..n].starts_with(b"GET /v1/api/capabilities "));
         fresh
             .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
             .await
             .unwrap();
-        let (socket, _) = listener.accept().await.unwrap();
-        let mut second = accept_async(socket).await.unwrap();
-        second.send(Message::Text(auth_message().to_string().into())).await.unwrap();
         let request = second.next().await.unwrap().unwrap().into_text().unwrap();
         assert_eq!(subscribe_from(&request).as_deref(), Some("42"));
         second
@@ -682,4 +685,199 @@ async fn unacknowledged_live_change_is_redelivered_after_reconnect() {
     subscription.close().await.unwrap();
     client.disconnect().await;
     server.abort();
+}
+
+fn join_plan(id: &str, child: &str) -> Value {
+    json!({"inner_join_v1": {"sources":[
+        {"id":id, "primary_key":"id", "key":"id", "columns":{"title":"title"}},
+        {"id":child,"primary_key":"id","key":"parent","parent":{"source":0,"column":"id"},"columns":{"message":"id"}}
+    ]}})
+}
+
+fn join_batch(id: &str, rows: Value) -> Value {
+    json!({
+        "type":"initial_data_batch", "subscription_id":id, "rows":rows,
+        "batch_control":{"batch_num":0,"has_more":false,"status":"ready"}
+    })
+}
+
+#[tokio::test]
+async fn joined_live_stream_resets_both_sides_on_one_gap() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = build_client(format!("http://{}", listener.local_addr().unwrap())).await;
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut socket = accept_async(socket).await.unwrap();
+        socket.send(Message::Text(auth_message().to_string().into())).await.unwrap();
+        for generation in 1..=2 {
+            let request = socket.next().await.unwrap().unwrap().into_text().unwrap();
+            let registration: Value = serde_json::from_str(&request).unwrap();
+            assert_eq!(registration["type"], "subscribe");
+            assert_eq!(registration["client_join_v1"], true);
+            assert_eq!(subscribe_from(&request), None);
+            let id = registration["subscription"]["id"].as_str().unwrap();
+            let right = format!("right-{generation}");
+            let control = join_plan(id, &right);
+            for frame in [
+                control,
+                subscription_ack(id, true, false),
+                join_batch(id, json!([{"id":42,"title":generation}])),
+                subscription_ack(&right, true, false),
+                join_batch(&right, json!([{"id":generation,"parent":42}])),
+            ] {
+                socket.send(Message::Text(frame.to_string().into())).await.unwrap();
+            }
+            if generation == 1 {
+                let gap = json!({"type":"error","subscription_id":right,"code":"DELIVERY_GAP","message":"gap"});
+                socket.send(Message::Text(gap.to_string().into())).await.unwrap();
+            }
+            for source in [id, right.as_str()] {
+                let raw = socket.next().await.unwrap().unwrap().into_text().unwrap();
+                let stop: Value = serde_json::from_str(&raw).unwrap();
+                assert_eq!(stop["type"], "unsubscribe");
+                assert_eq!(stop["subscription_id"], source);
+            }
+        }
+    });
+    let mut sub = client
+        .live(
+            "SELECT a.title, b.id AS message FROM app.a a JOIN app.b b ON a.id = b.parent WHERE \
+             a.id = 42",
+        )
+        .await
+        .unwrap();
+    for expected in 1..=2 {
+        let event = timeout(DEADLINE, sub.next()).await.unwrap().unwrap().unwrap();
+        let LiveRowsEvent::Rows { rows, .. } = event else {
+            panic!("missing result")
+        };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["title"].as_i64(), Some(expected));
+        assert_eq!(rows[0]["message"].as_i64(), Some(expected));
+    }
+    sub.close().await.unwrap();
+    timeout(DEADLINE, server).await.unwrap().unwrap();
+    client.disconnect().await;
+}
+
+#[tokio::test]
+async fn abandoned_join_after_ack_releases_every_route() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = build_client(format!("http://{}", listener.local_addr().unwrap())).await;
+    let (requested, received) = oneshot::channel();
+    let (allow_ack, ready) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut socket = accept_async(socket).await.unwrap();
+        socket.send(Message::Text(auth_message().to_string().into())).await.unwrap();
+        let raw = socket.next().await.unwrap().unwrap().into_text().unwrap();
+        let registration: Value = serde_json::from_str(&raw).unwrap();
+        let id = registration["subscription"]["id"].as_str().unwrap();
+        requested.send(()).unwrap();
+        ready.await.unwrap();
+        let control = join_plan(id, "child");
+        socket.send(Message::Text(control.to_string().into())).await.unwrap();
+        for expected in [id, "child"] {
+            let raw = socket.next().await.unwrap().unwrap().into_text().unwrap();
+            let stop: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(stop["type"], "unsubscribe");
+            assert_eq!(stop["subscription_id"], expected);
+        }
+    });
+
+    // Stop polling the caller after its request is sent. The socket can
+    // deliver a successful plan before the caller drops the future.
+    let mut opening = Box::pin(client.live(
+        "SELECT a.title, b.id AS message FROM app.a a JOIN app.b b ON a.id=b.parent WHERE a.id=42",
+    ));
+    tokio::select! {
+        _ = &mut opening => panic!("unexpected early response"),
+        result = timeout(DEADLINE, received) => result.unwrap().unwrap(),
+    }
+    allow_ack.send(()).unwrap();
+    timeout(DEADLINE, async {
+        while client.subscriptions().await.len() != 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(opening);
+    timeout(Duration::from_secs(2), server)
+        .await
+        .expect("orphaned JOIN routes")
+        .unwrap();
+    client.disconnect().await;
+}
+
+#[tokio::test]
+async fn rejected_delta_snapshot_closes_the_group_without_partial_output() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = build_client(format!("http://{}", listener.local_addr().unwrap())).await;
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut socket = accept_async(socket).await.unwrap();
+        socket.send(Message::Text(auth_message().to_string().into())).await.unwrap();
+        let raw = socket.next().await.unwrap().unwrap().into_text().unwrap();
+        let registration: Value = serde_json::from_str(&raw).unwrap();
+        let id = registration["subscription"]["id"].as_str().unwrap();
+        let mut plan = join_plan(id, "messages");
+        plan["inner_join_v1"]["sources"].as_array_mut().unwrap().push(json!({
+            "id":"profiles","primary_key":"id","key":"id","parent":{"source":1,"column":"sender"},"columns":{"name":"name"}
+        }));
+        for frame in [
+            plan,
+            join_batch(id, json!([{"id":42,"title":"room"}])),
+            join_batch("messages", json!([{"id":1,"parent":42,"sender":7}])),
+            join_batch("profiles", json!([])),
+        ] {
+            socket.send(Message::Text(frame.to_string().into())).await.unwrap();
+        }
+        let read =
+            |frame: Message| serde_json::from_str::<Value>(&frame.into_text().unwrap()).unwrap();
+        let stop = read(socket.next().await.unwrap().unwrap());
+        assert_eq!(stop["subscription_id"], "profiles");
+        let initial = read(socket.next().await.unwrap().unwrap());
+        let original = initial["subscription"]["id"].as_str().unwrap();
+        assert_eq!(initial["join_lookup"]["keys"], json!([7]));
+        for frame in [
+            join_batch(original, json!([{"id":7,"name":"seven"}])),
+            json!({"type":"change","subscription_id":"messages","change_type":"insert",
+                "rows":[{"id":2,"parent":42,"sender":15}]}),
+        ] {
+            socket.send(Message::Text(frame.to_string().into())).await.unwrap();
+        }
+        let combined = read(socket.next().await.unwrap().unwrap());
+        assert!(combined["subscription"]["options"].is_null());
+        let stop = read(socket.next().await.unwrap().unwrap());
+        assert_eq!(stop["subscription_id"], original);
+        let snapshot = read(socket.next().await.unwrap().unwrap());
+        assert_eq!(snapshot["join_lookup"]["keys"], json!([15]));
+        let live = combined["subscription"]["id"].as_str().unwrap();
+        let delta = snapshot["subscription"]["id"].as_str().unwrap();
+        let error = json!({"type":"error","subscription_id":delta,"code":"SUBSCRIPTION_LIMIT_EXCEEDED","message":"no slot"});
+        for frame in [subscription_ack(live, true, false), error] {
+            socket.send(Message::Text(frame.to_string().into())).await.unwrap();
+        }
+        let mut expected = HashSet::from([id, "messages", live, delta]);
+        while !expected.is_empty() {
+            let stop = read(socket.next().await.unwrap().unwrap());
+            assert_eq!(stop["type"], "unsubscribe");
+            let retired = stop["subscription_id"].as_str().unwrap();
+            if retired != original {
+                assert!(expected.remove(retired), "{retired}");
+            }
+        }
+    });
+    let mut sub = timeout(DEADLINE, client.live(
+        "SELECT a.title, m.id AS message, p.name FROM app.a a JOIN app.messages m ON a.id=m.parent \
+         JOIN app.profiles p ON m.sender=p.id WHERE a.id=42",
+    )).await.unwrap().unwrap();
+    let first = timeout(DEADLINE, sub.next()).await.unwrap().unwrap().unwrap();
+    assert!(matches!(first,LiveRowsEvent::Rows {rows,..} if rows.len()==1));
+    let error = timeout(DEADLINE, sub.next()).await.unwrap().unwrap().unwrap_err();
+    assert!(error.to_string().contains("no slot"), "{error}");
+    assert!(sub.next().await.is_none());
+    timeout(DEADLINE, server).await.unwrap().unwrap();
+    client.disconnect().await;
 }

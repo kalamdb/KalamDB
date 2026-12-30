@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -9,6 +10,7 @@ use tokio::{
 };
 
 pub(super) use super::pending_next_batch::PendingNextBatch;
+use super::{JoinRebind, SubscriptionStart};
 
 use crate::{
     connection::FAR_FUTURE,
@@ -24,13 +26,13 @@ use crate::{
 };
 
 /// Sequence cursor plus the version domain required to resume a shared table.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct CachedResume {
     pub seq: Option<crate::VersionId>,
     pub version_domain: Option<kalamdb_commons::ids::VersionDomain>,
     /// Cursor stored for this subscription id. A different id for the same SQL
     /// is a new snapshot unless the caller passes `from`.
-    pub same_subscription: bool,
+    owner_sql: Option<Arc<str>>,
 }
 
 // Only a positive protocol capability, never a credential or admission
@@ -40,8 +42,8 @@ pub(super) type VerifiedBinding = (String, String, String);
 #[derive(Default)]
 struct ResumeMaps {
     replay_pages: Option<(VerifiedBinding, TokioInstant)>,
-    by_id: HashMap<String, CachedResume>,
-    by_sql: HashMap<String, CachedResume>,
+    by_id: HashMap<Arc<str>, CachedResume>,
+    by_sql: HashMap<Arc<str>, CachedResume>,
 }
 
 /// Resume cursors that outlive one socket. Capped so subscription churn cannot grow without bound.
@@ -75,7 +77,7 @@ impl ResumeCache {
         self.lock()
             .by_id
             .iter()
-            .filter_map(|(id, cursor)| cursor.seq.map(|seq| (id.clone(), seq)))
+            .filter_map(|(id, cursor)| cursor.seq.map(|seq| (id.to_string(), seq)))
             .collect()
     }
 
@@ -88,16 +90,9 @@ impl ResumeCache {
     /// domain so a later subscription of the same query can still resume.
     pub(super) fn take_for_subscribe(&self, id: &str, sql: &str) -> Option<CachedResume> {
         let mut maps = self.lock();
-        if maps.by_id.contains_key(id) {
-            let mut cursor = maps.by_id.remove(id).expect("id cursor");
-            if cursor.version_domain.is_none() {
-                cursor.version_domain =
-                    maps.by_sql.get(sql).and_then(|cached| cached.version_domain.clone());
-            }
-            cursor.same_subscription = true;
-            return Some(cursor);
-        }
-        maps.by_sql.get(sql).cloned()
+        let cursor = Self::lookup(&maps, id, sql);
+        maps.by_id.remove(id);
+        cursor
     }
 
     pub(super) fn forget(&self, id: &str, sql: &str) {
@@ -108,7 +103,7 @@ impl ResumeCache {
 
     pub(super) fn remember_domain(&self, sql: &str, domain: kalamdb_commons::ids::VersionDomain) {
         let mut maps = self.lock();
-        Self::upsert(&mut maps.by_sql, sql, None, Some(domain));
+        Self::upsert(&mut maps.by_sql, sql, None, Some(domain), None);
     }
 
     pub(super) fn remember_closed(
@@ -119,54 +114,54 @@ impl ResumeCache {
         domain: Option<kalamdb_commons::ids::VersionDomain>,
     ) {
         let mut maps = self.lock();
-        Self::upsert(&mut maps.by_id, id, Some(seq), domain.clone());
-        Self::upsert(&mut maps.by_sql, sql, Some(seq), domain);
+        let query = Self::upsert(&mut maps.by_sql, sql, Some(seq), domain.clone(), None);
+        Self::upsert(&mut maps.by_id, id, Some(seq), domain, Some(query));
     }
 
     fn lookup(maps: &ResumeMaps, id: &str, sql: &str) -> Option<CachedResume> {
-        if let Some(mut cursor) = maps.by_id.get(id).cloned() {
+        if let Some(mut cursor) =
+            maps.by_id.get(id).filter(|c| c.owner_sql.as_deref() == Some(sql)).cloned()
+        {
             if cursor.version_domain.is_none() {
                 cursor.version_domain =
                     maps.by_sql.get(sql).and_then(|cached| cached.version_domain.clone());
             }
-            cursor.same_subscription = true;
             return Some(cursor);
         }
         maps.by_sql.get(sql).cloned()
     }
 
     fn upsert(
-        map: &mut HashMap<String, CachedResume>,
+        map: &mut HashMap<Arc<str>, CachedResume>,
         key: &str,
         seq: Option<crate::VersionId>,
         domain: Option<kalamdb_commons::ids::VersionDomain>,
-    ) {
-        if let Some(existing) = map.get_mut(key) {
-            if seq.is_some() {
-                existing.seq = seq;
+        owner_sql: Option<Arc<str>>,
+    ) -> Arc<str> {
+        // Both indexes share one SQL allocation, even for many IDs.
+        let key = if let Some((stored, _)) = map.get_key_value(key) {
+            stored.clone()
+        } else {
+            if map.len() >= MAX_CACHED_SUBSCRIPTION_CURSORS {
+                if let Some(evicted) = map.keys().next().cloned() {
+                    map.remove(&evicted);
+                }
             }
-            if domain.is_some() {
-                existing.version_domain = domain;
-            }
-            return;
+            Arc::<str>::from(key)
+        };
+        let existing = map.entry(key.clone()).or_default();
+        if seq.is_some() {
+            existing.seq = seq;
         }
-        if map.len() >= MAX_CACHED_SUBSCRIPTION_CURSORS {
-            if let Some(evicted) = map.keys().next().cloned() {
-                map.remove(&evicted);
-            }
+        if domain.is_some() || owner_sql.is_some() {
+            existing.version_domain = domain;
         }
-        map.insert(
-            key.to_string(),
-            CachedResume {
-                seq,
-                version_domain: domain,
-                same_subscription: false,
-            },
-        );
+        existing.owner_sql = owner_sql;
+        key
     }
 }
 
-pub(super) type SubscriptionReady = Result<(u64, Option<crate::VersionId>)>;
+pub(super) type SubscriptionReady = Result<SubscriptionStart>;
 type SubscriptionReadySender = oneshot::Sender<SubscriptionReady>;
 
 /// Retain enough recently closed cursors for intentional ID reuse without allowing
@@ -240,7 +235,7 @@ pub(super) fn merge_resume_from(
         // the same SQL (or a previous in-memory session) can be further ahead
         // without having committed any work to this consumer's local store.
         Some(explicit) => Some(explicit),
-        None if inherited.is_some_and(|cursor| cursor.same_subscription) => inherited_seq,
+        None if inherited.is_some_and(|cursor| cursor.owner_sql.is_some()) => inherited_seq,
         None => None,
     };
     options.from = effective_from;
@@ -276,6 +271,7 @@ pub(super) fn register_subscription_entry(
     ack_mode: SubscriptionAckMode,
     event_tx: mpsc::Sender<SubscriptionDelivery>,
     result_tx: SubscriptionReadySender,
+    client_join: bool,
 ) -> (u64, Option<crate::VersionId>) {
     let inherited = resume_cache.take_for_subscribe(&id, &sql);
     let effective_from = merge_resume_from(&mut options, inherited.as_ref());
@@ -302,6 +298,7 @@ pub(super) fn register_subscription_entry(
             snapshot_reset_pending: false,
             created_at_ms: now_ms(),
             last_event_time_ms: None,
+            client_join,
             pending_result_tx: Some(result_tx),
             ready_deadline: startup_deadline(timeouts),
             reconnect_resubscribe_pending: false,
@@ -420,12 +417,18 @@ pub(super) enum ConnCmd {
         events: mpsc::Sender<ServerMessage>,
         started: oneshot::Sender<Result<u64>>,
     },
+    RebindJoin {
+        generation: u64,
+        change: Box<JoinRebind>,
+    },
     NextSyncPage {
         id: String,
         generation: u64,
         cursor: crate::VersionId,
     },
     Subscribe {
+        recovering: Option<u64>,
+        client_join: bool,
         id: String,
         sql: String,
         options: SubscriptionOptions,
@@ -435,6 +438,7 @@ pub(super) enum ConnCmd {
         result_tx: SubscriptionReadySender,
     },
     Unsubscribe {
+        acknowledged: Option<oneshot::Sender<()>>,
         id: String,
         generation: Option<u64>,
     },
@@ -471,6 +475,7 @@ pub(super) struct SubEntry {
     pub(super) snapshot_reset_pending: bool,
     pub(super) created_at_ms: u64,
     pub(super) last_event_time_ms: Option<u64>,
+    pub(super) client_join: bool,
     pub(super) pending_result_tx: Option<SubscriptionReadySender>,
     pub(super) ready_deadline: Option<TokioInstant>,
     pub(super) reconnect_resubscribe_pending: bool,

@@ -8,6 +8,20 @@ use crate::{
     websocket_protocol::ProtocolOptions,
 };
 
+mod inner_join_ack;
+mod inner_join_plan;
+mod join_lookup;
+mod join_parent;
+mod join_source;
+pub use join_lookup::JoinLookup;
+pub use join_parent::JoinParent;
+pub use join_source::JoinSource;
+#[cfg(feature = "websocket-auth")]
+mod materialized_request;
+pub use inner_join_ack::InnerJoinAck;
+pub use inner_join_plan::InnerJoinPlan;
+#[cfg(feature = "websocket-auth")]
+pub use materialized_request::MaterializedRequest;
 mod sync_ack;
 mod sync_mode;
 

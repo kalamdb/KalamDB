@@ -29,6 +29,7 @@ pub async fn handle_unsubscribe(
 
     let live_id = LiveQueryId::new(user_id.clone(), connection_id, subscription_id.to_string());
 
+    let before = connection_state.subscription_count();
     if let Err(e) = live_query_manager
         .unregister_subscription(connection_state, subscription_id, &live_id)
         .await
@@ -38,8 +39,10 @@ pub async fn handle_unsubscribe(
         debug!("Unsubscribe already handled for {}: {}", subscription_id, e);
     }
 
-    // Update rate limiter
-    rate_limiter.decrement_subscription(&user_id);
+    // Duplicate or already-retired routes must not free another subscription’s slot.
+    if connection_state.subscription_count() < before {
+        rate_limiter.decrement_subscription(&user_id);
+    }
 
     debug!("Unsubscribed: {}", subscription_id);
     Ok(())

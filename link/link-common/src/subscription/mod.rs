@@ -19,8 +19,36 @@ pub use models::{
 
 #[cfg(feature = "tokio-runtime")]
 mod delivery;
+mod indexed_join_row;
+mod join_delta;
+mod join_index;
+mod join_keys;
+mod join_output;
+mod join_rebind;
+mod join_row_id;
+mod join_session;
+mod join_step;
+mod join_walk;
+pub use {join_delta::JoinDelta, join_row_id::JoinRowId};
+#[doc(hidden)]
+pub use {
+    join_rebind::JoinRebind, join_session::JoinSession, join_step::JoinStep,
+    kalamdb_commons::websocket_messages::InnerJoinAck,
+};
+#[cfg(all(test, feature = "tokio-runtime"))]
+mod join_regression_tests;
+mod join_rows_materializer;
+#[cfg(feature = "tokio-runtime")]
+mod joined_subscription;
+#[cfg(feature = "tokio-runtime")]
+pub(crate) use joined_subscription::JoinedSubscription;
+mod join_handoff;
 #[cfg(feature = "tokio-runtime")]
 mod live_rows_subscription;
+#[cfg(feature = "tokio-runtime")]
+mod live_stream;
+#[cfg(feature = "tokio-runtime")]
+pub(crate) use live_stream::LiveStream;
 #[cfg(feature = "tokio-runtime")]
 mod manager;
 #[cfg(any(feature = "client-core", test))]

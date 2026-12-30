@@ -136,6 +136,16 @@ impl RateLimiter {
             .unwrap_or(true)
     }
 
+    /// Reserve all slots in one operation, including concurrent single-table requests.
+    pub(crate) fn reserve_subscriptions(&self, user_id: &UserId, slots: u32) -> bool {
+        self.user_subscription_counts
+            .get_with(user_id.clone(), || Arc::new(AtomicU32::new(0)))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                n.checked_add(slots).filter(|n| *n <= self.max_subscriptions_per_user)
+            })
+            .is_ok()
+    }
+
     /// Increment user subscription count
     #[inline]
     pub fn increment_subscription(&self, user_id: &UserId) {
@@ -267,6 +277,27 @@ mod tests {
 
         // 6th query should be denied
         assert!(!limiter.check_query_rate(&user_id));
+    }
+
+    #[test]
+    fn live_join_reserves_all_slots_or_none() {
+        let limiter = RateLimiter::with_config(&test_config(100, 3, 100));
+        let user = UserId::from("join-limit");
+        assert!(!limiter.reserve_subscriptions(&user, 4));
+        assert_eq!(limiter.get_user_stats(&user).1, 0);
+        assert!(limiter.reserve_subscriptions(&user, 3));
+        assert!(!limiter.reserve_subscriptions(&user, 1));
+        for _ in 0..3 {
+            limiter.decrement_subscription(&user);
+        }
+        assert!(limiter.reserve_subscriptions(&user, 2));
+        assert!(!limiter.reserve_subscriptions(&user, 2));
+        assert!(limiter.check_subscription_limit(&user));
+        limiter.increment_subscription(&user);
+        assert!(!limiter.check_subscription_limit(&user));
+        limiter.decrement_subscription(&user);
+        limiter.decrement_subscription(&user);
+        assert!(limiter.reserve_subscriptions(&user, 2));
     }
 
     #[test]

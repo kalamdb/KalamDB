@@ -1,3 +1,5 @@
+use super::SubscriptionOptions;
+
 /// Configuration for live-query row materialization.
 #[derive(Debug, Clone, Default)]
 pub struct LiveRowsConfig {
@@ -14,6 +16,13 @@ pub struct LiveRowsConfig {
 }
 
 impl LiveRowsConfig {
+    #[doc(hidden)]
+    pub fn supports_join(&self, options: Option<&SubscriptionOptions>) -> bool {
+        self.limit.is_none()
+            && self.key_columns.is_none()
+            && options.is_some_and(|o| o.auto_fetch_batches != Some(false))
+    }
+
     pub(crate) fn normalized_key_columns(&self) -> Vec<String> {
         let mut normalized =
             Vec::with_capacity(self.key_columns.as_ref().map_or(1, |columns| columns.len().max(1)));
@@ -40,5 +49,34 @@ impl LiveRowsConfig {
         }
 
         normalized
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LiveRowsConfig, SubscriptionOptions};
+
+    #[test]
+    fn join_requires_complete_automatically_paged_sources() {
+        let view = LiveRowsConfig::default();
+        let mut options = SubscriptionOptions::default();
+        assert!(view.supports_join(Some(&options)));
+        assert!(!view.supports_join(None));
+        options.auto_fetch_batches = Some(false);
+        assert!(!view.supports_join(Some(&options)));
+        options.auto_fetch_batches = Some(true);
+        assert!(view.supports_join(Some(&options)));
+        for custom in [
+            LiveRowsConfig {
+                limit: Some(10),
+                ..Default::default()
+            },
+            LiveRowsConfig {
+                key_columns: Some(vec!["id".into()]),
+                ..Default::default()
+            },
+        ] {
+            assert!(!custom.supports_join(Some(&options)));
+        }
     }
 }

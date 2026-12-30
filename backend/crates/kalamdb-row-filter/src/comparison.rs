@@ -1,5 +1,5 @@
 use datafusion_common::ScalarValue;
-use kalamdb_commons::as_f64;
+use kalamdb_commons::{as_f64, scalar_to_i64};
 use sqlparser::ast::BinaryOperator;
 
 use crate::{value::scalar_as_str, RowFilterError, RowFilterResult};
@@ -15,6 +15,17 @@ pub(crate) enum ComparisonOp {
 }
 
 impl ComparisonOp {
+    fn compare<T: PartialOrd>(self, lhs: T, rhs: T) -> bool {
+        match self {
+            Self::Eq => lhs == rhs,
+            Self::NotEq => lhs != rhs,
+            Self::Lt => lhs < rhs,
+            Self::Gt => lhs > rhs,
+            Self::LtEq => lhs <= rhs,
+            Self::GtEq => lhs >= rhs,
+        }
+    }
+
     pub(crate) fn from_binary_operator(operator: &BinaryOperator) -> RowFilterResult<Self> {
         match operator {
             BinaryOperator::Eq => Ok(Self::Eq),
@@ -40,25 +51,18 @@ pub(crate) fn compare_scalars(
     // Live rows carry Arrow timestamps, while bound filters carry ISO text
     // or KalamDB epoch microseconds. Compare only when one side is typed.
     if timestamp_ns(left).is_some() || timestamp_ns(right).is_some() {
-        let lhs = instant_ns(left)?;
-        let rhs = instant_ns(right)?;
-        return Ok(match operator {
-            ComparisonOp::Eq => lhs == rhs,
-            ComparisonOp::NotEq => lhs != rhs,
-            ComparisonOp::Lt => lhs < rhs,
-            ComparisonOp::Gt => lhs > rhs,
-            ComparisonOp::LtEq => lhs <= rhs,
-            ComparisonOp::GtEq => lhs >= rhs,
-        });
+        return Ok(operator.compare(instant_ns(left)?, instant_ns(right)?));
     }
 
     match operator {
         ComparisonOp::Eq => Ok(scalars_equal(left, right)),
         ComparisonOp::NotEq => Ok(!scalars_equal(left, right)),
-        ComparisonOp::Lt => compare_numeric(left, right, |lhs, rhs| lhs < rhs),
-        ComparisonOp::Gt => compare_numeric(left, right, |lhs, rhs| lhs > rhs),
-        ComparisonOp::LtEq => compare_numeric(left, right, |lhs, rhs| lhs <= rhs),
-        ComparisonOp::GtEq => compare_numeric(left, right, |lhs, rhs| lhs >= rhs),
+        _ => {
+            if let (Some(lhs), Some(rhs)) = (integer(left), integer(right)) {
+                return Ok(operator.compare(lhs, rhs));
+            }
+            Ok(operator.compare(number(left)?, number(right)?))
+        },
     }
 }
 
@@ -71,6 +75,10 @@ pub(crate) fn scalars_equal(left: &ScalarValue, right: &ScalarValue) -> bool {
         return lhs == rhs;
     }
 
+    if let (Some(lhs), Some(rhs)) = (integer(left), integer(right)) {
+        return lhs == rhs;
+    }
+
     if let (Some(lhs), Some(rhs)) = (as_f64(left), as_f64(right)) {
         return (lhs - rhs).abs() < f64::EPSILON;
     }
@@ -78,18 +86,19 @@ pub(crate) fn scalars_equal(left: &ScalarValue, right: &ScalarValue) -> bool {
     false
 }
 
-fn compare_numeric<F>(left: &ScalarValue, right: &ScalarValue, compare: F) -> RowFilterResult<bool>
-where
-    F: FnOnce(f64, f64) -> bool,
-{
-    let left_num = as_f64(left).ok_or_else(|| {
-        RowFilterError::InvalidOperation(format!("cannot convert {:?} to number", left))
-    })?;
-    let right_num = as_f64(right).ok_or_else(|| {
-        RowFilterError::InvalidOperation(format!("cannot convert {:?} to number", right))
-    })?;
+// Adjacent BIGINT keys above 2^53 can have the same f64 representation.
+// Widen UInt64 directly so large unsigned values never wrap to negative IDs.
+fn integer(value: &ScalarValue) -> Option<i128> {
+    match value {
+        ScalarValue::UInt64(Some(n)) => Some(i128::from(*n)),
+        _ => scalar_to_i64(value).map(i128::from),
+    }
+}
 
-    Ok(compare(left_num, right_num))
+fn number(value: &ScalarValue) -> RowFilterResult<f64> {
+    as_f64(value).ok_or_else(|| {
+        RowFilterError::InvalidOperation(format!("cannot convert {value:?} to number"))
+    })
 }
 
 fn timestamp_ns(value: &ScalarValue) -> Option<i128> {

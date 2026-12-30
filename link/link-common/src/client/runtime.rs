@@ -5,7 +5,7 @@ use super::{KalamLinkClient, KalamLinkClientBuilder, NetworkNotifier};
 use crate::consumer::ConsumerBuilder;
 use crate::{
     auth::{exchange_login_credentials, ArcDynAuthProvider, AuthProvider, ResolvedAuth},
-    connection::SharedResumeCache,
+    connection::{shared::SubscriptionStart, SharedResumeCache},
     error::{KalamLinkError, Result},
     event_handlers::EventHandlers,
     models::{
@@ -16,7 +16,10 @@ use crate::{
         models::{query_param::params_to_json, QueryParam},
         UploadProgressCallback,
     },
-    subscription::{LiveRowsConfig, LiveRowsSubscription, SubscriptionManager},
+    subscription::{
+        JoinedSubscription, LiveRowsConfig, LiveRowsSubscription, LiveStream, SubscriptionAckMode,
+        SubscriptionManager,
+    },
     timeouts::KalamLinkTimeouts,
 };
 
@@ -156,6 +159,19 @@ impl KalamLinkClient {
         &self,
         config: SubscriptionConfig,
     ) -> Result<SubscriptionManager> {
+        match self.open_subscription(config, false).await? {
+            LiveStream::Single(manager) => Ok(manager),
+            LiveStream::Joined(_) => {
+                Err(KalamLinkError::ConfigurationError("JOIN requires live()".into()))
+            },
+        }
+    }
+
+    async fn open_subscription(
+        &self,
+        config: SubscriptionConfig,
+        client_join: bool,
+    ) -> Result<LiveStream> {
         let conn = if self.connection_options.ws_lazy_connect {
             Some(self.ensure_connection().await?)
         } else {
@@ -168,27 +184,40 @@ impl KalamLinkClient {
             // backpressure, so awaiting it while locked would serialize or
             // stall unrelated connection operations.
             let (event_rx, result_rx) = conn
-                .subscribe_send(config.id.clone(), config.sql, config.options, config.ack_mode)
+                .subscribe_send(
+                    config.id.clone(),
+                    config.sql,
+                    config.options,
+                    config.ack_mode,
+                    client_join,
+                    None,
+                )
                 .await?;
-            let shared_control = conn.subscription_control();
 
             // Wait for the server ack without the lock held. Initial snapshot
             // batches continue through the returned subscription stream.
-            let (generation, resume_from) = result_rx.await.map_err(|_| {
+            let start = result_rx.await.map_err(|_| {
                 KalamLinkError::WebSocketError(
                     "Connection task died before confirming subscribe".to_string(),
                 )
             })??;
 
-            return Ok(SubscriptionManager::from_shared(
-                config.id,
-                event_rx,
-                shared_control,
-                generation,
-                resume_from,
-                config.ack_mode,
-                &self.timeouts,
-            ));
+            return Ok(match start {
+                SubscriptionStart::Joined(feeds) => {
+                    LiveStream::Joined(JoinedSubscription::new(conn, feeds, &self.timeouts))
+                },
+                SubscriptionStart::Single { generation, from } => {
+                    LiveStream::Single(SubscriptionManager::from_shared(
+                        config.id,
+                        event_rx,
+                        conn.subscription_control(),
+                        generation,
+                        from,
+                        config.ack_mode,
+                        &self.timeouts,
+                    ))
+                },
+            });
         }
 
         Err(KalamLinkError::WebSocketError(
@@ -197,6 +226,12 @@ impl KalamLinkClient {
     }
 
     /// Open a SQL query and receive materialized row snapshots.
+    ///
+    /// INNER JOINs of USER and SHARED tables keep one authorized stream per
+    /// source. Each equality needs a primary key and the query must filter
+    /// one join key to a literal. When dependent keys change, Link retains
+    /// matching rows and uses one temporary slot to load only new keys.
+    /// Joined snapshots converge across streams and have no common cursor.
     pub async fn live(&self, query: &str) -> Result<LiveRowsSubscription> {
         self.live_with_config(
             SubscriptionConfig::new(
@@ -220,7 +255,9 @@ impl KalamLinkClient {
         config: SubscriptionConfig,
         live_rows_config: LiveRowsConfig,
     ) -> Result<LiveRowsSubscription> {
-        let subscription = self.live_events_with_config(config).await?;
+        let client_join = config.ack_mode == SubscriptionAckMode::Automatic
+            && live_rows_config.supports_join(config.options.as_ref());
+        let subscription = self.open_subscription(config, client_join).await?;
         Ok(LiveRowsSubscription::new(subscription, live_rows_config))
     }
 

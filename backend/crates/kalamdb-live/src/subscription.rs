@@ -124,6 +124,10 @@ impl SubscriptionService {
             created_at_ms,
         );
         metadata.storage_sync = storage_sync;
+        let is_shared = table_type == TableType::Shared;
+        if is_shared && !storage_sync {
+            metadata.shared_authorization = authorization.clone();
+        }
         let runtime_metadata = Arc::new(metadata);
 
         let projections_arc = projections.map(Arc::new);
@@ -131,8 +135,6 @@ impl SubscriptionService {
 
         // Create SubscriptionState with all necessary data (stored in ConnectionState)
         let flow_control = enable_initial_load.then(|| Arc::new(SubscriptionFlowControl::new()));
-
-        let is_shared = table_type == TableType::Shared;
 
         let subscription_state = SubscriptionState {
             live_id: live_id.clone(),
