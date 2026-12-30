@@ -297,13 +297,13 @@
     "typescript": {
       "@kalamdb/client": {
         "version": "0.9.3",
-        "published": "0.9.0",
+        "published": "0.9.3",
         "compatible_core": "0.9.x",
         "protocol": "v1"
       },
       "@kalamdb/orm": {
         "version": "0.9.3",
-        "published": "0.9.0",
+        "published": "0.9.3",
         "compatible_core": "0.9.x",
         "protocol": "v1",
         "depends_on": {
@@ -312,7 +312,7 @@
       },
       "@kalamdb/consumer": {
         "version": "0.9.3",
-        "published": "0.9.0",
+        "published": "0.9.3",
         "compatible_core": "0.9.x",
         "protocol": "v1",
         "depends_on": {
@@ -321,7 +321,7 @@
       },
       "@kalamdb/react": {
         "version": "0.9.3",
-        "published": "0.9.0",
+        "published": "0.9.3",
         "compatible_core": "0.9.x",
         "protocol": "v1",
         "depends_on": {
@@ -341,7 +341,7 @@
     "npm": {
       "@kalamdb/cli": {
         "version": "0.9.3",
-        "published": "0.9.0",
+        "published": "0.9.3",
         "compatible_core": "0.9.3",
         "protocol": "v1"
       }
