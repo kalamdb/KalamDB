@@ -540,7 +540,14 @@ impl AppContext {
                 ));
 
             // Create the shared committed snapshot tracker used by the transaction coordinator
-            let commit_sequence_tracker = Arc::new(CommitSequenceTracker::new(0));
+            let commit_sequence_tracker = Arc::new(CommitSequenceTracker::with_router(
+                0,
+                config
+                    .cluster
+                    .as_ref()
+                    .map(ShardRouter::from_cluster_config)
+                    .unwrap_or_else(|| ShardRouter::new(1, 1)),
+            ));
 
             let app_ctx = Arc::new(AppContext {
                 node_id,
@@ -1020,7 +1027,14 @@ impl AppContext {
             ));
 
         // Create transaction snapshot tracker for tests
-        let commit_sequence_tracker = Arc::new(CommitSequenceTracker::new(0));
+        let commit_sequence_tracker = Arc::new(CommitSequenceTracker::with_router(
+            0,
+            config
+                .cluster
+                .as_ref()
+                .map(ShardRouter::from_cluster_config)
+                .unwrap_or_else(|| ShardRouter::new(1, 1)),
+        ));
 
         let app_ctx = Arc::new(AppContext {
             node_id,

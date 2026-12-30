@@ -156,6 +156,17 @@ where
             KalamDbError::InvalidOperation(format!("index equality scan failed: {error}"))
         })?;
 
+    // The live secondary index may no longer contain a matching old key.
+    if let Some(bound) = snapshot_commit_seq {
+        if !core
+            .commit_sequence_source()
+            .snapshot_rows(core.table_def(), index_user, bound)
+            .map_err(|e| KalamDbError::InvalidOperation(e.to_owned()))?
+            .is_empty()
+        {
+            return Ok(None);
+        }
+    }
     let mut newest: HashMap<String, (i64, Row, bool)> = HashMap::with_capacity(hits.len());
     for (_key, row) in hits {
         let version = row.version_value();

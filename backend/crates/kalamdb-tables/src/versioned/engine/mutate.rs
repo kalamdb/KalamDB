@@ -475,6 +475,11 @@ where
                 .map(|m| &m.prior)
                 .chain(items.iter().map(|(_, _, entity)| S::row_fields(entity))),
         );
+        for (previous, _, next) in &items {
+            if let Some((_, prior)) = previous {
+                self.remember_replacement(scope, prior, next);
+            }
+        }
         self.store.replace_batch_async(items).await.map_err(|error| {
             KalamDbError::InvalidOperation(format!(
                 "Failed to delete {} table rows: {}",
@@ -548,6 +553,11 @@ where
                 .map(|m| &m.prior)
                 .zip(items.iter().map(|(_, _, entity)| S::row_fields(entity))),
         );
+        for (previous, _, next) in &items {
+            if let Some((_, prior)) = previous {
+                self.remember_replacement(scope, prior, next);
+            }
+        }
         self.store.replace_batch_async(items).await.map_err(|error| {
             KalamDbError::InvalidOperation(format!(
                 "Failed to update {} table rows: {}",
@@ -573,6 +583,9 @@ where
             error_context,
             effect,
         } = params;
+        if let Some((_, prior)) = &previous {
+            self.remember_replacement(scope, prior, entity);
+        }
         if let Some(operations) = planned_ops {
             crate::versioned::append_replaced_row_ops(
                 &self.store,
@@ -690,6 +703,9 @@ where
             let entity = S::make_row(scope, version, false, row_data);
             let row_key = S::make_row_id(scope, version);
             let failed = format!("Failed to insert {} table row", S::LABEL);
+            if let Some((_, prior)) = &predecessor {
+                self.remember_replacement(scope, prior, &entity);
+            }
             self.write_replaced_row(
                 predecessor.as_ref().map(|(key, row)| (key, row)),
                 &row_key,
@@ -764,6 +780,9 @@ where
             let entity = S::make_row(scope, version, false, new_fields);
             let row_key = S::make_row_id(scope, version);
             let failed = format!("Failed to update {} table row", S::LABEL);
+            if hot_key.is_some() {
+                self.remember_replacement(scope, &row, &entity);
+            }
             self.write_replaced_row(
                 hot_key.as_ref().map(|key| (key, &row)),
                 &row_key,
@@ -834,6 +853,9 @@ where
                 version.as_i64()
             );
             let failed = format!("Failed to delete {} table row", S::LABEL);
+            if hot_key.is_some() {
+                self.remember_replacement(scope, &row, &entity);
+            }
             self.write_replaced_row(
                 hot_key.as_ref().map(|key| (key, &row)),
                 &row_key,
@@ -907,6 +929,11 @@ where
             return Ok(0);
         }
         let _guard = self.begin_guard(items.iter().map(|(_, _, entity)| S::row_fields(entity)));
+        for (previous, _, next) in &items {
+            if let Some((_, prior)) = previous {
+                self.remember_replacement(scope, prior, next);
+            }
+        }
         let deleted = self.store.replace_batch_returning_async(items).await.map_err(|error| {
             KalamDbError::InvalidOperation(format!(
                 "Failed to delete {} table rows: {error}",
@@ -1114,6 +1141,11 @@ where
                     })),
             )
         };
+        for (previous, _, next) in &items {
+            if let Some((_, prior)) = previous {
+                self.remember_replacement(scope, prior, next);
+            }
+        }
         let committed = self.store.replace_batch_returning_async(items).await.map_err(|error| {
             KalamDbError::InvalidOperation(format!(
                 "Failed to update {} table rows: {error}",

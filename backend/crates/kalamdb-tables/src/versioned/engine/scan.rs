@@ -406,6 +406,28 @@ where
                 ordinals,
             )
         };
+        // Read history after the physical scan: a concurrent writer registers
+        // the displaced row before removing its key. Resolution folds duplicates.
+        let hot_future = async {
+            let mut rows = hot_future.await?;
+            if let Some(bound) = snapshot_commit_seq {
+                for old in self
+                    .core
+                    .commit_sequence_source()
+                    .snapshot_rows(self.core.table_def(), scope, bound)
+                    .map_err(|e| KalamDbError::InvalidOperation(e.to_owned()))?
+                {
+                    if since_seq.is_some_and(|since| old.version <= since) {
+                        continue;
+                    }
+                    rows.push((
+                        S::make_row_id(scope, old.version),
+                        S::make_row(scope, old.version, old.deleted, old.fields.clone()),
+                    ));
+                }
+            }
+            Ok(rows)
+        };
         let cold_future = async {
             if include_diagnostics {
                 base::scan_provider_parquet_stats(&self.core, scope, filter, cold_columns).await
@@ -479,6 +501,24 @@ where
         let scope = self.storage_user(actor)?;
         let pk_name = self.primary_key_field_name().to_string();
         let hot_future = self.count_hot_future(scope, &pk_name);
+        let hot_future = async {
+            let mut rows = hot_future.await?;
+            if let Some(bound) = snapshot_commit_seq {
+                for old in self
+                    .core
+                    .commit_sequence_source()
+                    .snapshot_rows(self.core.table_def(), scope, bound)
+                    .map_err(|e| KalamDbError::InvalidOperation(e.to_owned()))?
+                {
+                    rows.push(RowMetadata {
+                        version: old.version,
+                        deleted: old.deleted,
+                        pk_bucket: pk_bucket_key_from_row(&old.fields, &pk_name, old.version),
+                    });
+                }
+            }
+            Ok(rows)
+        };
         let cold_columns = base::compute_metadata_only_cold_columns(&pk_name);
         let cold_future = base::scan_provider_parquet_result(
             &self.core,
@@ -1217,12 +1257,42 @@ where
         pk_value: &ScalarValue,
         storage_ordinals: Option<&[usize]>,
     ) -> Result<Option<(S::RowId, S::Row)>, KalamDbError> {
-        self.latest_hot_pk_entry_maybe_selected(
-            self.scan_actor(scan_context),
-            pk_value,
-            storage_ordinals,
-        )
-        .await
+        let latest = self
+            .latest_hot_pk_entry_maybe_selected(
+                self.scan_actor(scan_context),
+                pk_value,
+                storage_ordinals,
+            )
+            .await?;
+        let Some(bound) = self.snapshot_of(scan_context) else {
+            return Ok(latest);
+        };
+        if latest.as_ref().is_some_and(|(_, row)| S::row_version(row) <= bound) {
+            return Ok(latest);
+        }
+        let scope = self.storage_user(self.scan_actor(scan_context))?;
+        let pk = S::pk_prefix(&self.pk_index, scope, pk_value);
+        let history = self
+            .core
+            .commit_sequence_source()
+            .snapshot_rows(self.core.table_def(), scope, bound)
+            .map_err(|e| KalamDbError::InvalidOperation(e.to_owned()))?;
+        if let Some(old) = history
+            .iter()
+            .filter(|row| {
+                row.fields
+                    .values
+                    .get(self.primary_key_field_name())
+                    .is_some_and(|key| S::pk_prefix(&self.pk_index, scope, key) == pk)
+            })
+            .max_by_key(|row| row.version)
+        {
+            return Ok(Some((
+                S::make_row_id(scope, old.version),
+                S::make_row(scope, old.version, old.deleted, old.fields.clone()),
+            )));
+        }
+        Ok(latest)
     }
 
     async fn count_rows_with_context(
@@ -1248,7 +1318,7 @@ where
         if !self.allow_columnar(scan_context) {
             return Ok(None);
         }
-        crate::versioned::columnar::run_columnar_hot_scan(
+        let result = crate::versioned::columnar::run_columnar_hot_scan(
             crate::versioned::columnar::ColumnarHotScanParams {
                 core: &self.core,
                 store: &self.store,
@@ -1262,7 +1332,20 @@ where
                 decode_version: S::decode_version,
             },
         )
-        .await
+        .await?;
+        if let Some(bound) = self.snapshot_of(scan_context) {
+            let scope = self.storage_user(self.scan_actor(scan_context))?;
+            if !self
+                .core
+                .commit_sequence_source()
+                .snapshot_rows(self.core.table_def(), scope, bound)
+                .map_err(|e| KalamDbError::InvalidOperation(e.to_owned()))?
+                .is_empty()
+            {
+                return Ok(None);
+            }
+        }
+        Ok(result)
     }
 
     async fn authorized_pk_candidates(

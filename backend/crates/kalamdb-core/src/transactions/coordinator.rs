@@ -567,9 +567,12 @@ impl TransactionCoordinator {
 
         match result {
             Ok(()) => {
-                if let Some(group_id) = self.resolve_group_id(table_id, table_type, user_id)? {
-                    self.commit_sequence_tracker
-                        .pin_snapshot(group_id, handle.snapshot_log_index.as_ref());
+                if handle.snapshot_pin.is_none() {
+                    handle.snapshot_pin = Some(
+                        self.commit_sequence_tracker
+                            .pin_guard(group_id, handle.snapshot_log_index.as_ref())
+                            .into(),
+                    );
                 }
                 handle.touch();
                 Ok(())

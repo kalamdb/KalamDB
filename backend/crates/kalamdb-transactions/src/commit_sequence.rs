@@ -6,8 +6,14 @@ use std::{
     },
 };
 
-use kalamdb_commons::ids::{RaftVersionId, VersionId};
-use kalamdb_sharding::GroupId;
+use crate::snapshot_history::{SnapshotHistory, SnapshotRow};
+use kalamdb_commons::{
+    ids::{EntryVersionBound, RaftVersionId, VersionId, ORDINAL_BITS},
+    models::rows::Row,
+    schemas::TableDefinition,
+    UserId,
+};
+use kalamdb_sharding::{GroupId, ShardRouter};
 
 /// Sentinel: transaction snapshot has not been pinned to a group frontier yet.
 pub const SNAPSHOT_UNSET: u64 = u64::MAX;
@@ -22,6 +28,26 @@ pub trait CommitSequenceSource: std::fmt::Debug + Send + Sync {
 
     /// Local monotonic log-index allocator for non-Raft test / direct paths.
     fn allocate_next(&self) -> u64;
+
+    fn remember_replacement(
+        &self,
+        _table: &TableDefinition,
+        _owner: Option<&UserId>,
+        _version: VersionId,
+        _next: VersionId,
+        _deleted: bool,
+        _fields: &Row,
+    ) {
+    }
+
+    fn snapshot_rows(
+        &self,
+        _table: &TableDefinition,
+        _owner: Option<&UserId>,
+        _bound: VersionId,
+    ) -> Result<Vec<Arc<SnapshotRow>>, &'static str> {
+        Ok(Vec::new())
+    }
 }
 
 /// Per-group materialized frontier tracker.
@@ -33,6 +59,8 @@ pub struct CommitSequenceTracker {
     frontiers: RwLock<HashMap<GroupId, u64>>,
     /// Active snapshot log indexes per group, with a count of holders.
     pins: RwLock<HashMap<GroupId, HashMap<u64, usize>>>,
+    history: RwLock<SnapshotHistory>,
+    router: ShardRouter,
     local_alloc: AtomicU64,
     durable_high_watermark: u64,
 }
@@ -51,7 +79,13 @@ impl std::fmt::Debug for CommitSequenceTracker {
 impl CommitSequenceTracker {
     #[inline]
     pub fn new(durable_high_watermark: u64) -> Self {
+        Self::with_router(durable_high_watermark, ShardRouter::new(1, 1))
+    }
+
+    pub fn with_router(durable_high_watermark: u64, router: ShardRouter) -> Self {
         Self {
+            router,
+            history: RwLock::default(),
             frontiers: RwLock::new(HashMap::new()),
             pins: RwLock::new(HashMap::new()),
             local_alloc: AtomicU64::new(durable_high_watermark),
@@ -86,6 +120,35 @@ impl CommitSequenceTracker {
         let entry = frontiers.entry(group_id).or_insert(0);
         if log_index > *entry {
             *entry = log_index;
+            self.prune(group_id, log_index, &self.pins.read().unwrap_or_else(|p| p.into_inner()));
+        }
+    }
+
+    fn prune(&self, group: GroupId, frontier: u64, pins: &HashMap<GroupId, HashMap<u64, usize>>) {
+        let bound = |log| {
+            EntryVersionBound::try_from_log_index(log)
+                .ok()
+                .and_then(|b| VersionId::try_from_raw(b.as_u64()).ok())
+        };
+        let Some(current) = bound(frontier) else {
+            return;
+        };
+        let snapshots = pins.get(&group);
+        self.history.write().unwrap_or_else(|p| p.into_inner()).prune(
+            group,
+            current,
+            |old, new| {
+                snapshots.is_some_and(|pins| {
+                    pins.keys().any(|&index| bound(index).is_some_and(|v| old <= v && v < new))
+                })
+            },
+        );
+    }
+
+    fn group(&self, table: &TableDefinition, owner: Option<&UserId>) -> Option<GroupId> {
+        match owner {
+            Some(id) => Some(self.router.user_group_id(id)),
+            None => self.router.shared_group_id(table).ok(),
         }
     }
 
@@ -114,7 +177,14 @@ impl CommitSequenceTracker {
         group_id: GroupId,
         snapshot_cell: &AtomicU64,
     ) -> SnapshotPin {
-        let snapshot = self.pin_snapshot(group_id, snapshot_cell);
+        // Register under the frontier lock. A commit may not retire the
+        // before-image between choosing the frontier and protecting it.
+        let frontiers = self.frontiers.read().unwrap_or_else(|p| p.into_inner());
+        let current = frontiers.get(&group_id).copied().unwrap_or(0);
+        let snapshot = snapshot_cell
+            .compare_exchange(SNAPSHOT_UNSET, current, Ordering::AcqRel, Ordering::Acquire)
+            .err()
+            .unwrap_or(current);
         if snapshot != 0 {
             let mut pins = self.pins.write().unwrap_or_else(|poisoned| poisoned.into_inner());
             *pins.entry(group_id).or_default().entry(snapshot).or_insert(0) += 1;
@@ -137,6 +207,7 @@ impl CommitSequenceTracker {
         if snapshot == 0 {
             return;
         }
+        let frontiers = self.frontiers.read().unwrap_or_else(|p| p.into_inner());
         let mut pins = self.pins.write().unwrap_or_else(|poisoned| poisoned.into_inner());
         let Some(group_pins) = pins.get_mut(&group_id) else {
             return;
@@ -147,10 +218,13 @@ impl CommitSequenceTracker {
         *count = count.saturating_sub(1);
         if *count == 0 {
             group_pins.remove(&snapshot);
+        } else {
+            return;
         }
         if group_pins.is_empty() {
             pins.remove(&group_id);
         }
+        self.prune(group_id, frontiers.get(&group_id).copied().unwrap_or(0), &pins);
     }
 
     #[inline]
@@ -160,6 +234,51 @@ impl CommitSequenceTracker {
 }
 
 impl CommitSequenceSource for CommitSequenceTracker {
+    fn remember_replacement(
+        &self,
+        table: &TableDefinition,
+        owner: Option<&UserId>,
+        version: VersionId,
+        next: VersionId,
+        deleted: bool,
+        fields: &Row,
+    ) {
+        let Some(group) = self.group(table, owner) else {
+            return;
+        };
+        // Readers can still pin the old frontier until persistence finishes.
+        // Versions written inside the same entry were never externally visible.
+        if version.as_u64() >> ORDINAL_BITS == next.as_u64() >> ORDINAL_BITS {
+            return;
+        }
+        self.history.write().unwrap_or_else(|p| p.into_inner()).remember(
+            group,
+            &table.table_id(),
+            owner,
+            version,
+            next,
+            deleted,
+            fields,
+        );
+    }
+
+    fn snapshot_rows(
+        &self,
+        table: &TableDefinition,
+        owner: Option<&UserId>,
+        bound: VersionId,
+    ) -> Result<Vec<Arc<SnapshotRow>>, &'static str> {
+        let Some(group) = self.group(table, owner) else {
+            return Ok(Vec::new());
+        };
+        self.history.read().unwrap_or_else(|p| p.into_inner()).rows(
+            group,
+            &table.table_id(),
+            owner,
+            bound,
+        )
+    }
+
     fn frontier(&self, group_id: GroupId) -> u64 {
         self.frontier(group_id)
     }
@@ -174,6 +293,7 @@ impl CommitSequenceSource for CommitSequenceTracker {
 }
 
 /// Holds one group snapshot until commit, rollback, or timeout drops it.
+#[derive(Debug)]
 pub struct SnapshotPin {
     tracker: Arc<CommitSequenceTracker>,
     group_id: GroupId,

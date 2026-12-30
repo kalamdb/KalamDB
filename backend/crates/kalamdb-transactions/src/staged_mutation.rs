@@ -27,7 +27,7 @@ impl fmt::Display for StagedInsertBuildError {
 impl std::error::Error for StagedInsertBuildError {}
 
 #[inline]
-fn approximate_row_size_bytes(row: &Row) -> usize {
+pub(crate) fn approximate_row_size_bytes(row: &Row) -> usize {
     row.values
         .iter()
         .map(|(column_name, value)| column_name.len() + approximate_scalar_value_size_bytes(value))

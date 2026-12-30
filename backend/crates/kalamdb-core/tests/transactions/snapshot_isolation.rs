@@ -6,7 +6,7 @@ use crate::support::{
 use kalamdb_commons::{
     conversions::arrow_json_conversion::record_batch_to_json_rows,
     models::{
-        pg_operations::{InsertRequest, ScanRequest},
+        pg_operations::{DeleteRequest, InsertRequest, ScanRequest, UpdateRequest},
         TableId, UserId,
     },
     TableType,
@@ -90,4 +90,63 @@ async fn snapshot_isolation_hides_later_commits_from_open_transaction() {
         .rollback_transaction(session_b, &transaction_id)
         .await
         .expect("rollback succeeds");
+}
+
+#[tokio::test]
+#[ntest::timeout(15000)]
+async fn concurrent_update_and_delete_keep_hot_rows_visible_until_rollback() {
+    let (app_ctx, _test_db) = create_cluster_app_context().await;
+    let service = OperationService::new(Arc::clone(&app_ctx));
+    let table_id = create_shared_table_with_public_policy(
+        &app_ctx,
+        &unique_namespace("snapshot_replace"),
+        "items",
+    )
+    .await;
+    let user = UserId::new("snapshot-user");
+    let reader = "pg-5201-1a2b";
+    let writer = "pg-5202-1a2c";
+    service
+        .execute_insert(InsertRequest {
+            table_id: table_id.clone(),
+            table_type: TableType::Shared,
+            session_id: Some(writer.into()),
+            user_id: Some(user.clone()),
+            rows: vec![row(1, "old"), row(2, "other")],
+        })
+        .await
+        .unwrap();
+    let tx = service.begin_transaction(reader).await.unwrap().unwrap();
+    let mut before = scan_names(&service, &table_id, reader, &user).await;
+    before.sort();
+    assert_eq!(before, ["old", "other"]);
+    let mut change = row(1, "new");
+    change.values.remove("id");
+    service
+        .execute_update(UpdateRequest {
+            table_id: table_id.clone(),
+            table_type: TableType::Shared,
+            session_id: Some(writer.into()),
+            user_id: Some(user.clone()),
+            pk_value: "1".into(),
+            updates: vec![change],
+        })
+        .await
+        .unwrap();
+    service
+        .execute_delete(DeleteRequest {
+            table_id: table_id.clone(),
+            table_type: TableType::Shared,
+            session_id: Some(writer.into()),
+            user_id: Some(user.clone()),
+            pk_value: "2".into(),
+        })
+        .await
+        .unwrap();
+    let mut during = scan_names(&service, &table_id, reader, &user).await;
+    during.sort();
+    assert_eq!(during, before);
+    assert_eq!(scan_names(&service, &table_id, writer, &user).await, ["new"]);
+    service.rollback_transaction(reader, &tx).await.unwrap();
+    assert_eq!(scan_names(&service, &table_id, reader, &user).await, ["new"]);
 }

@@ -18,6 +18,7 @@ pub mod pk_claims;
 pub mod query_context;
 pub mod query_extension;
 pub mod request;
+pub mod snapshot_history;
 pub mod staged_mutation;
 pub mod write_set;
 

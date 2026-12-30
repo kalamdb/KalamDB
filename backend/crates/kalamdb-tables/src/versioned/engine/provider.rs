@@ -434,6 +434,22 @@ where
         }
     }
 
+    pub(super) fn remember_replacement(
+        &self,
+        scope: Option<&UserId>,
+        prior: &S::Row,
+        next: &S::Row,
+    ) {
+        self.core.commit_sequence_source().remember_replacement(
+            self.core.table_def(),
+            scope,
+            S::row_version(prior),
+            S::row_version(next),
+            S::row_deleted(prior),
+            S::row_fields(prior),
+        );
+    }
+
     pub(super) fn write_replaced_row(
         &self,
         previous: Option<(&S::RowId, &S::Row)>,
