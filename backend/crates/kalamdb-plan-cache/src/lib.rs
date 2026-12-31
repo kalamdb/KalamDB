@@ -580,6 +580,7 @@ pub enum FastInsertDefaultTemplate {
     SerialId,
     UuidV7,
     Ulid,
+    Random,
     Procedure(kalamdb_commons::RoutineCall),
 }
 

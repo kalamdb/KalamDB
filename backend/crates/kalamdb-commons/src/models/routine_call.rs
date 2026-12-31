@@ -22,6 +22,7 @@ pub enum BuiltinDefault {
     SerialId,
     UuidV7,
     Ulid,
+    Random,
 }
 
 impl BuiltinDefault {
@@ -39,6 +40,7 @@ impl BuiltinDefault {
             "serial_id" => Self::SerialId,
             "uuid_v7" => Self::UuidV7,
             "ulid" => Self::Ulid,
+            "random" => Self::Random,
             _ => return None,
         })
     }
@@ -55,6 +57,7 @@ impl BuiltinDefault {
             Self::SerialId => "serial_id",
             Self::UuidV7 => "uuid_v7",
             Self::Ulid => "ulid",
+            Self::Random => "random",
         }
     }
 
@@ -70,6 +73,7 @@ impl BuiltinDefault {
             Self::SerialId => "serial_id",
             Self::UuidV7 => "uuid_v7",
             Self::Ulid => "ulid",
+            Self::Random => "random",
         }
     }
 
@@ -80,7 +84,10 @@ impl BuiltinDefault {
 
     /// Each row needs its own value. Session functions stay fixed for the statement.
     pub fn is_volatile(self) -> bool {
-        matches!(self, Self::SnowflakeId | Self::SerialId | Self::UuidV7 | Self::Ulid)
+        matches!(
+            self,
+            Self::SnowflakeId | Self::SerialId | Self::UuidV7 | Self::Ulid | Self::Random
+        )
     }
 }
 
@@ -230,5 +237,6 @@ mod tests {
         assert!(RoutineCall::builtin("serial_id").is_id_generator_default());
         assert!(BuiltinDefault::SerialId.is_volatile());
         assert!(!BuiltinDefault::Now.is_volatile());
+        assert!(BuiltinDefault::parse("RANDOM").is_some_and(BuiltinDefault::is_volatile));
     }
 }

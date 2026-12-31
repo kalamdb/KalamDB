@@ -80,14 +80,9 @@ pub fn is_reserved_namespace_name(name: &str) -> bool {
 }
 
 pub fn is_reserved_sql_keyword(name: &str) -> bool {
-    if CRITICAL_RESERVED_SQL_KEYWORDS
+    CRITICAL_RESERVED_SQL_KEYWORDS
         .iter()
         .any(|keyword| name.eq_ignore_ascii_case(keyword))
-    {
-        return true;
-    }
-
-    false
 }
 
 pub fn validate_sql_identifier(name: &str) -> Result<(), SqlIdentifierError> {

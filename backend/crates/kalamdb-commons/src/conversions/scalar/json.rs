@@ -177,7 +177,7 @@ pub fn scalar_to_json_for_column(
     scalar: &ScalarValue,
     data_type: &KalamDataType,
 ) -> Result<Value, String> {
-    if matches!(scalar, ScalarValue::Null) {
+    if scalar.is_null() {
         return Ok(Value::Null);
     }
 
@@ -533,6 +533,21 @@ mod tests {
         let scalar =
             json_value_to_scalar_for_column(&time, &KalamDataType::Time).expect("time scalar");
         assert!(matches!(scalar, ScalarValue::Time64Microsecond(Some(45_296_123_456))));
+    }
+
+    #[test]
+    fn test_typed_null_scalar_becomes_json_null() {
+        for (scalar, data_type) in [
+            (ScalarValue::Boolean(None), KalamDataType::Boolean),
+            (ScalarValue::Int64(None), KalamDataType::BigInt),
+            (ScalarValue::Float64(None), KalamDataType::Double),
+            (ScalarValue::Utf8(None), KalamDataType::Text),
+            (ScalarValue::Date32(None), KalamDataType::Date),
+            (ScalarValue::TimestampMicrosecond(None, None), KalamDataType::Timestamp),
+        ] {
+            let value = scalar_to_json_for_column(&scalar, &data_type).expect("null to json");
+            assert_eq!(value, json!(null), "{data_type:?}");
+        }
     }
 
     #[test]

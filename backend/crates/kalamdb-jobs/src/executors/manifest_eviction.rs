@@ -88,11 +88,7 @@ impl JobExecutor for ManifestEvictionExecutor {
         params.validate()?;
 
         // Skip if TTL is 0 (disabled)
-        if params.ttl_days == 0 {
-            return Ok(false);
-        }
-
-        Ok(true)
+        Ok(params.ttl_days != 0)
     }
 
     async fn execute(&self, ctx: &JobContext<Self::Params>) -> Result<JobDecision, KalamDbError> {

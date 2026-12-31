@@ -29,7 +29,11 @@ pub fn expr_to_column_default(
             if identifier.value.eq_ignore_ascii_case("null") {
                 return Ok(ColumnDefault::literal(JsonValue::Null));
             }
-            if let Some(builtin) = BuiltinDefault::parse(&identifier.value) {
+            // A bare name is a builtin only for SQL keywords such as CURRENT_USER. `random` needs
+            // parentheses, so `DEFAULT "random"` stays the text 'random'.
+            if let Some(builtin) = BuiltinDefault::parse(&identifier.value)
+                .filter(|builtin| *builtin != BuiltinDefault::Random)
+            {
                 return Ok(ColumnDefault::function(builtin.canonical_name(), vec![]));
             }
             Ok(ColumnDefault::literal(JsonValue::String(identifier.value.clone())))

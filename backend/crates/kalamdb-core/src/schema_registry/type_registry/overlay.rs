@@ -42,7 +42,11 @@ impl TypeRegistry {
         Ok(schema)
     }
 
-    fn build_arrow_schema(
+    /// Same schema as [`Self::arrow_schema_for_table`], without interning it.
+    ///
+    /// For a definition that is not published yet: a rejected ALTER must not leave its schema
+    /// behind for the next statement that uses the same version.
+    pub fn build_arrow_schema(
         &self,
         stores: &CatalogStores,
         table: &TableDefinition,
