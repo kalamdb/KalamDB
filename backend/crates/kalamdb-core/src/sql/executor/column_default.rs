@@ -5,9 +5,12 @@ use std::sync::Arc;
 use datafusion::scalar::ScalarValue;
 use kalamdb_commons::{schemas::ColumnDefault, TableId};
 
-use super::transaction_batch_insert::{
-    materialize_prepared_default, prepare_default_template, prepare_statement_default,
-    PreparedDefaultValue,
+use super::{
+    handler_registry::SqlHandlerFuture,
+    transaction_batch_insert::{
+        materialize_prepared_default, prepare_default_template, prepare_statement_default,
+        PreparedDefaultValue,
+    },
 };
 use crate::{app_context::AppContext, error::KalamDbError, sql::ExecutionContext};
 
@@ -36,8 +39,14 @@ impl<'a> ColumnDefaultEvaluator<'a> {
     }
 
     /// Value for one row. Volatile functions run again on every call.
-    pub async fn next_value(&self) -> Result<ScalarValue, KalamDbError> {
-        materialize_prepared_default(&self.prepared, self.exec_ctx, self.app_context, self.table_id)
-            .await
+    ///
+    /// Boxed so callers do not hit the type recursion limit through the SQL executor.
+    pub fn next_value(&self) -> SqlHandlerFuture<'_, Result<ScalarValue, KalamDbError>> {
+        Box::pin(materialize_prepared_default(
+            &self.prepared,
+            self.exec_ctx,
+            self.app_context,
+            self.table_id,
+        ))
     }
 }
