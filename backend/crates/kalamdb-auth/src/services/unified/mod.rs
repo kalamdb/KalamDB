@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 pub use audit::extract_user_id_for_audit;
 use bearer::authenticate_bearer;
-pub use bearer_session_cache::invalidate_bearer_sessions;
+pub use bearer_session_cache::{invalidate_bearer_sessions, observed_session_epoch, session_epoch};
 #[cfg(feature = "http")]
 use kalamdb_commons::models::UserId;
 use kalamdb_commons::{models::ConnectionInfo, Role};

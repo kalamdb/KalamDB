@@ -14,9 +14,10 @@ use kalamdb_functions::{FunctionsError, RoutineValue};
 use kalamdb_serialization::{digest_to_hex, sha256_digest, DomainValue, DOMAIN_EPOCH};
 use kalamdb_sql::ddl::column_default::parse_call_argument_sql;
 use kalamdb_system::{CatalogRoutine, CatalogRoutineParameter, CatalogStores};
-use once_cell::sync::Lazy;
+use once_cell::sync::{Lazy, OnceCell};
 use serde_json::Value as JsonValue;
 
+use super::acl::ExecuteGrants;
 use super::convert::{
     bind_call_arguments, domain_value_to_routine_value, json_to_routine_value,
     routine_value_as_json,
@@ -38,13 +39,15 @@ pub struct PinnedRoutineDescriptor {
     pub revision_hex: String,
     /// [`CatalogStores::contract_generation`] observed when this descriptor was built.
     pub catalog_generation: u64,
+    pub(super) catalog_instance: u64,
+    pub(super) execute_grants: OnceCell<ExecuteGrants>,
     pub routine: CatalogRoutine,
     pub parameters: Arc<[CatalogRoutineParameter]>,
     pub input_parameters: Arc<[CatalogRoutineParameter]>,
     pub out_parameters: Arc<[CatalogRoutineParameter]>,
 }
 
-static PINNED_DESCRIPTOR_CACHE: Lazy<DashMap<RoutineId, Arc<PinnedRoutineDescriptor>>> =
+static PINNED_DESCRIPTOR_CACHE: Lazy<DashMap<(u64, RoutineId), Arc<PinnedRoutineDescriptor>>> =
     Lazy::new(DashMap::new);
 
 /// Resolve and cache an immutable [`PinnedRoutineDescriptor`] from authoritative catalog metadata
@@ -56,8 +59,9 @@ pub fn resolve_pinned_descriptor(
     stores: &CatalogStores,
     routine_id: &RoutineId,
 ) -> Result<Arc<PinnedRoutineDescriptor>, KalamDbError> {
+    let key = (stores.instance_id(), routine_id.clone());
     let generation = stores.contract_generation();
-    if let Some(cached) = PINNED_DESCRIPTOR_CACHE.get(routine_id) {
+    if let Some(cached) = PINNED_DESCRIPTOR_CACHE.get(&key) {
         if cached.catalog_generation == generation {
             return Ok(Arc::clone(cached.value()));
         }
@@ -66,7 +70,7 @@ pub fn resolve_pinned_descriptor(
         KalamDbError::CatalogError(format!("failed to load routine {routine_id}: {error}"))
     })?
     else {
-        PINNED_DESCRIPTOR_CACHE.remove(routine_id);
+        PINNED_DESCRIPTOR_CACHE.remove(&key);
         return Err(FunctionsError::UnknownProcedure(routine_id.to_string()).into());
     };
     let parameters = stores.list_parameters(routine_id).map_err(|error| {
@@ -83,6 +87,8 @@ pub fn resolve_pinned_descriptor(
         revision_hash: rev_hash,
         revision_hex: rev_hex,
         catalog_generation: generation,
+        catalog_instance: stores.instance_id(),
+        execute_grants: OnceCell::new(),
         routine,
         parameters: Arc::from(parameters),
         input_parameters: Arc::from(input_params),
@@ -91,7 +97,7 @@ pub fn resolve_pinned_descriptor(
     if PINNED_DESCRIPTOR_CACHE.len() >= MAX_PINNED_DESCRIPTOR_CACHE {
         PINNED_DESCRIPTOR_CACHE.clear();
     }
-    PINNED_DESCRIPTOR_CACHE.insert(routine_id.clone(), Arc::clone(&descriptor));
+    PINNED_DESCRIPTOR_CACHE.insert(key, Arc::clone(&descriptor));
     Ok(descriptor)
 }
 
@@ -1136,6 +1142,8 @@ mod tests {
             revision_hash: [0; 32],
             revision_hex: "00".repeat(32),
             catalog_generation: 0,
+            catalog_instance: 0,
+            execute_grants: Default::default(),
             routine: CatalogRoutine {
                 routine_id: RoutineId::from_parts(Some(&namespace), "echo"),
                 namespace_id: namespace,

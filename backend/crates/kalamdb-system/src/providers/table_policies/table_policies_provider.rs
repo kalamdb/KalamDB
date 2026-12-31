@@ -39,6 +39,7 @@ pub struct TablePoliciesTableProvider {
     runtime: Arc<DashMap<TableId, TablePolicyRuntime>>,
     reverse_dependencies: Arc<DashMap<TableId, HashSet<PolicyId>>>,
     mutation_lock: Arc<RwLock<()>>,
+    replay_generation: Arc<AtomicU64>,
 }
 
 #[derive(Clone)]
@@ -72,6 +73,7 @@ impl TablePoliciesTableProvider {
             runtime: Arc::new(DashMap::new()),
             reverse_dependencies: Arc::new(DashMap::new()),
             mutation_lock: Arc::new(RwLock::new(())),
+            replay_generation: Arc::default(),
         };
         provider.rebuild_reverse_dependencies();
         provider
@@ -236,6 +238,12 @@ impl TablePoliciesTableProvider {
         Ok(keys.len())
     }
 
+    /// A routine may read arbitrary tables. Serialize its snapshot with policy DDL.
+    pub fn replay_generation(&self) -> u64 {
+        let _guard = self.mutation_lock.read();
+        self.replay_generation.load(Ordering::Acquire)
+    }
+
     pub fn policy_generation(&self, table_id: &TableId) -> Result<u64, SystemError> {
         let _guard = self.mutation_lock.read();
         Ok(self.generation_atomic_locked(table_id)?.load(Ordering::Acquire))
@@ -286,6 +294,7 @@ impl TablePoliciesTableProvider {
         self.generations
             .insert(table_id, &PolicyGenerationRecord { generation })
             .into_system_error("write table policy generation")?;
+        self.replay_generation.fetch_add(1, Ordering::Release);
         atomic.store(generation, Ordering::Release);
         self.runtime.insert(
             table_id.clone(),

@@ -4,7 +4,10 @@ use kalamdb_commons::{models::ConnectionInfo, AuthType, UserId};
 use log::debug;
 use tracing::Instrument;
 
-use super::LOGIN_TRACKER;
+use super::{
+    bearer_session_cache::{observed_session_epoch, session_epoch},
+    LOGIN_TRACKER,
+};
 use crate::{
     errors::error::{AuthError, AuthResult},
     models::context::AuthenticatedUser,
@@ -31,6 +34,7 @@ pub(super) async fn authenticate_user_password(
 
         let user_id = UserId::try_new(user_id_str.to_string())
             .map_err(|_| AuthError::InvalidCredentials("Invalid credentials".to_string()))?;
+        let observed = observed_session_epoch(&user_id);
         let mut user = repo.get_user_by_id(&user_id).await?;
 
         if user.deleted_at.is_some() {
@@ -78,12 +82,19 @@ pub(super) async fn authenticate_user_password(
             return Err(AuthError::InvalidCredentials("Invalid credentials".to_string()));
         }
 
+        let (slot, seen) = session_epoch(&user_id);
+        if observed != seen {
+            return Err(AuthError::InvalidCredentials("Invalid credentials".into()));
+        }
         if let Err(e) = LOGIN_TRACKER.record_successful_login(&mut user, repo).await {
             log::error!("Failed to record successful login: {}", e);
         }
+        if observed_session_epoch(&user_id) != seen {
+            return Err(AuthError::InvalidCredentials("Invalid credentials".into()));
+        }
         tracing::debug!(user_id = %user.user_id, role = ?user.role, "Password authentication succeeded");
 
-        Ok(AuthenticatedUser::with_auth_type(
+        let mut authenticated = AuthenticatedUser::with_auth_type(
             user.user_id,
             user.role,
             user.auth_type,
@@ -92,7 +103,9 @@ pub(super) async fn authenticate_user_password(
             user.created_at,
             user.updated_at,
             connection_info.clone(),
-        ))
+        );
+        authenticated.bearer_lease = Some((slot, seen, usize::MAX));
+        Ok(authenticated)
     }
     .instrument(span)
     .await

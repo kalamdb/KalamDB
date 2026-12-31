@@ -92,11 +92,7 @@ impl CachedBearerIdentity {
             self.updated_at,
             connection_info.clone(),
         );
-        if self.auth_type == AuthType::Oidc
-            && crate::providers::jwt_config::get_jwt_config().oidc_mapped_user_ids
-        {
-            user.bearer_lease = Some((self.epoch_slot.clone(), self.seen_epoch, self.exp));
-        }
+        user.bearer_lease = Some((self.epoch_slot.clone(), self.seen_epoch, self.exp));
         user
     }
 }
@@ -127,6 +123,22 @@ thread_local! {
 
 fn unix_now() -> usize {
     usize::try_from(coarse_unix_secs()).unwrap_or(usize::MAX)
+}
+
+/// Untrusted names must not allocate long-lived revocation slots.
+pub fn observed_session_epoch(user_id: &UserId) -> u64 {
+    USER_EPOCHS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(user_id)
+        .map_or(0, |slot| slot.load(Ordering::Acquire))
+}
+
+/// Capture once at connection establishment. A warm command needs just an atomic load.
+pub fn session_epoch(user_id: &UserId) -> (Arc<AtomicU64>, u64) {
+    let slot = epoch_slot(user_id);
+    let seen = slot.load(Ordering::Acquire);
+    (slot, seen)
 }
 
 fn epoch_slot(user_id: &UserId) -> Arc<AtomicU64> {
@@ -223,17 +235,19 @@ pub(super) fn store_cached_bearer_session_at_generation(
     user: &AuthenticatedUser,
     exp: usize,
     generation: u64,
-) {
+) -> Option<(Arc<AtomicU64>, u64, usize)> {
     let _publication = PUBLICATION.read().unwrap_or_else(|poisoned| poisoned.into_inner());
     if unix_now() >= exp || generation != cache_generation() {
-        return;
+        return None;
     }
     let epoch_slot = epoch_slot(&user.user_id);
     let seen_epoch = epoch_slot.load(Ordering::Acquire);
     let identity =
         Arc::new(CachedBearerIdentity::from_authenticated_user(user, exp, epoch_slot, seen_epoch));
     install_hot(token, &identity);
+    let lease = (identity.epoch_slot.clone(), seen_epoch, exp);
     SESSION_CACHE.insert(token.to_string(), identity);
+    Some(lease)
 }
 
 /// Fence in-flight verifications and retire hot entries on every worker.

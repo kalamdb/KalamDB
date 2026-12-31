@@ -2,11 +2,14 @@ use std::{fmt::Debug, sync::Arc};
 
 use async_trait::async_trait;
 use futures_util::{Sink, SinkExt};
-use kalamdb_auth::{repository::user_repo::UserRepository, WirePasswordAuthRequest};
+use kalamdb_auth::{
+    repository::user_repo::UserRepository, services::unified::observed_session_epoch,
+    WirePasswordAuthRequest,
+};
 use kalamdb_backend::manager::BackendSessionManager;
 use kalamdb_commons::{
     constants::LOGICAL_DATABASE_NAME,
-    models::{Role, SchemaId, SessionOrigin},
+    models::{Role, SchemaId, SessionOrigin, UserId},
     unix_time_millis,
 };
 use pgwire::{
@@ -188,6 +191,9 @@ where
                     password,
                     client_addr: client_addr.clone(),
                 };
+                let requested_user = UserId::try_new(user.clone())
+                    .map_err(|_| pg_error("ERROR", INVALID_AUTH_CODE, "Invalid credentials"))?;
+                let observed = observed_session_epoch(&requested_user);
                 let auth =
                     authenticate_startup_password(request, &self.user_repo, current_timestamp_ms())
                         .await
@@ -198,6 +204,18 @@ where
                     client.metadata().get(METADATA_DATABASE).map(String::as_str),
                 );
 
+                let wire = WireConnectionState::with_limits(
+                    session_id.clone(),
+                    auth.clone(),
+                    current_schema.clone(),
+                    self.prepared_statement_limit,
+                    self.portal_limit,
+                );
+                if auth.user_id != requested_user
+                    || observed_session_epoch(&auth.user_id) != observed
+                {
+                    return Err(pg_error("ERROR", INVALID_AUTH_CODE, "Invalid credentials"));
+                }
                 self.session_manager
                     .open_session(
                         SessionOrigin::WireProtocol,
@@ -221,13 +239,7 @@ where
                     self.connection_manager.register(pid, secret_key);
                 client.session_extensions().insert(connection_handle);
                 client.session_extensions().insert(connection_guard);
-                client.session_extensions().insert(WireConnectionState::with_limits(
-                    session_id.clone(),
-                    auth,
-                    current_schema,
-                    self.prepared_statement_limit,
-                    self.portal_limit,
-                ));
+                client.session_extensions().insert(wire);
                 client
                     .session_extensions()
                     .insert(WireSessionGuard::new(self.session_manager.clone(), session_id));

@@ -35,6 +35,8 @@ use object_store::{path::Path as ObjectStorePath, prefix::PrefixStore};
 
 #[cfg(any(feature = "cloud-aws", feature = "cloud-gcp", feature = "cloud-azure"))]
 use crate::core::paths::parse_remote_url;
+#[cfg(feature = "cloud-aws")]
+use crate::core::s3_endpoint::validate_endpoint;
 use crate::error::{FilestoreError, Result};
 
 /// Build an `ObjectStore` instance from a Storage entity.
@@ -149,10 +151,17 @@ fn build_s3(
 
     // Always set region (even for S3-compatible)
     let region = cfg.region.as_deref().unwrap_or("us-east-1");
+    if region.is_empty()
+        || !region.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+    {
+        return Err(FilestoreError::Config("Invalid S3 region".into()));
+    }
     builder = builder.with_region(region);
 
     // Set endpoint for S3-compatible services
     if let Some(endpoint) = &cfg.endpoint {
+        // Applied to normal storage, connectivity checks and health probes alike.
+        validate_endpoint(endpoint, cfg.allow_http)?;
         builder = builder.with_endpoint(endpoint);
         // Ensure path-style requests for custom endpoints like MinIO
         builder = builder.with_virtual_hosted_style_request(false);

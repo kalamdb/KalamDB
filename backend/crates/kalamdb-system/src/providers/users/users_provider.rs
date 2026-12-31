@@ -11,7 +11,14 @@
 //!    - Key: `{role}:{user_id}`
 //!    - Enables: "All users with role 'admin'"
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    hash::{DefaultHasher, Hash, Hasher},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, OnceLock,
+    },
+};
 
 use datafusion::arrow::array::RecordBatch;
 use kalamdb_commons::{
@@ -85,6 +92,10 @@ pub struct UsersTableProvider {
     sql: KeyedTableProvider<UserId, SystemTableRow>,
     privileged_roles: Arc<RwLock<HashMap<UserId, Role>>>,
     user_write_lock: Arc<Mutex<()>>,
+    auth_invalidator: Arc<OnceLock<fn(&UserId)>>,
+    auth_generation: Arc<AtomicU64>,
+    // Fixed stripes bound memory even for lookups of nonexistent identities.
+    row_generations: Arc<[AtomicU64; 4096]>,
     // The durable authority is system.users. Build once on first mapped use.
     oidc_owners: Arc<RwLock<Option<OidcOwners>>>,
     direct_write_notifier: DirectWriteNotifier,
@@ -117,6 +128,9 @@ impl UsersTableProvider {
                 PRIVILEGED_ROLE_CACHE_INITIAL_CAPACITY,
             ))),
             user_write_lock: Arc::new(Mutex::new(())),
+            auth_invalidator: Arc::default(),
+            auth_generation: Arc::default(),
+            row_generations: Arc::new(std::array::from_fn(|_| AtomicU64::new(0))),
             oidc_owners: Arc::default(),
             direct_write_notifier: DirectWriteNotifier::new(),
         };
@@ -124,6 +138,34 @@ impl UsersTableProvider {
             .refresh_role_caches()
             .expect("failed to initialize system.users role caches from the role index");
         provider
+    }
+
+    /// Run beneath the user write lock, after the durable mutation, even if
+    /// the requesting task is cancelled while a blocking write is in progress.
+    pub fn install_auth_invalidator(&self, invalidate: fn(&UserId)) {
+        let _ = self.auth_invalidator.set(invalidate);
+    }
+
+    pub fn auth_generation(&self) -> u64 {
+        self.auth_generation.load(Ordering::Acquire)
+    }
+
+    pub fn row_generation(&self, user_id: &UserId) -> u64 {
+        self.row_epoch(user_id).load(Ordering::Acquire)
+    }
+
+    fn row_epoch(&self, user_id: &UserId) -> &AtomicU64 {
+        let mut hasher = DefaultHasher::new();
+        user_id.hash(&mut hasher);
+        &self.row_generations[hasher.finish() as usize % self.row_generations.len()]
+    }
+
+    fn authorization_changed(&self, user_id: &UserId) {
+        self.row_epoch(user_id).fetch_add(1, Ordering::Release);
+        self.auth_generation.fetch_add(1, Ordering::AcqRel);
+        if let Some(invalidate) = self.auth_invalidator.get() {
+            invalidate(user_id);
+        }
     }
 
     /// Install the process live-notification service for direct system.users writes.
@@ -162,8 +204,9 @@ impl UsersTableProvider {
                 .update_with_old(&user.user_id, Some(&existing_row), &row)
                 .into_system_error("reactivate user error")?;
             self.update_oidc_owner(Some(&existing_user), &user);
-            drop(write_guard);
+            self.authorization_changed(&user.user_id);
             self.update_role_caches_for_user(&user);
+            drop(write_guard);
             self.notify_persisted_user(ChangeNotification::update(
                 SystemTable::Users.table_id(),
                 existing_row.fields,
@@ -180,8 +223,9 @@ impl UsersTableProvider {
             .insert(&user.user_id, &row)
             .into_system_error("insert user error")?;
         self.update_oidc_owner(None, &user);
-        drop(write_guard);
+        self.authorization_changed(&user.user_id);
         self.update_role_caches_for_user(&user);
+        drop(write_guard);
         self.notify_persisted_user(ChangeNotification::insert(
             SystemTable::Users.table_id(),
             row.fields,
@@ -251,9 +295,11 @@ impl UsersTableProvider {
             ])
             .into_system_error("initial user setup error")?;
 
-        drop(write_guard);
+        self.authorization_changed(&root_user.user_id);
+        self.authorization_changed(&dba_user.user_id);
         self.update_role_caches_for_user(&root_user);
         self.update_role_caches_for_user(&dba_user);
+        drop(write_guard);
         self.notify_persisted_user(ChangeNotification::update(
             SystemTable::Users.table_id(),
             existing_root_row.fields,
@@ -278,15 +324,73 @@ impl UsersTableProvider {
     /// # Returns
     /// Result indicating success or failure
     pub fn update_user(&self, user: User) -> Result<(), SystemError> {
-        let write_guard = self.user_write_lock.lock();
-        // Check if user exists
-        let existing = self.sql.store().get(&user.user_id)?;
-        if existing.is_none() {
-            return Err(SystemError::NotFound(format!("User not found: {}", user.user_id)));
-        }
+        self.update_existing(&user.user_id.clone(), |_| Ok(user))
+    }
 
-        let existing_row = existing.unwrap();
+    /// Password verification runs outside the write lock. Never allow a stale
+    /// login snapshot to overwrite concurrent role, password or lock changes.
+    pub fn update_login_tracking(&self, attempted: &User) -> Result<(), SystemError> {
+        self.update_existing(&attempted.user_id, |current| {
+            if current.deleted_at.is_some()
+                || current.is_locked()
+                || current.auth_type != attempted.auth_type
+                || current.password_hash != attempted.password_hash
+                || current.role != attempted.role
+            {
+                return Err(SystemError::Conflict("Login state changed".into()));
+            }
+            let mut next = current.clone();
+            next.failed_login_attempts = attempted.failed_login_attempts;
+            next.locked_until = attempted.locked_until;
+            next.last_login_at = attempted.last_login_at;
+            next.updated_at = attempted.updated_at;
+            Ok(next)
+        })
+    }
+
+    /// Update only login metadata from the replicated command, under the same
+    /// lock as role and password changes.
+    pub fn record_login(&self, user_id: &UserId, at: i64) -> Result<bool, SystemError> {
+        self.update_tracking_field(user_id, |user| user.last_login_at = Some(at))
+    }
+
+    pub fn set_user_locked(
+        &self,
+        user_id: &UserId,
+        until: Option<i64>,
+    ) -> Result<bool, SystemError> {
+        self.update_tracking_field(user_id, |user| user.locked_until = until)
+    }
+
+    fn update_tracking_field(
+        &self,
+        user_id: &UserId,
+        update: impl FnOnce(&mut User),
+    ) -> Result<bool, SystemError> {
+        match self.update_existing(user_id, |current| {
+            let mut next = current.clone();
+            update(&mut next);
+            Ok(next)
+        }) {
+            Ok(()) => Ok(true),
+            Err(SystemError::NotFound(_)) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn update_existing(
+        &self,
+        user_id: &UserId,
+        change: impl FnOnce(&User) -> Result<User, SystemError>,
+    ) -> Result<(), SystemError> {
+        let write_guard = self.user_write_lock.lock();
+        let existing_row = self
+            .sql
+            .store()
+            .get(user_id)?
+            .ok_or_else(|| SystemError::NotFound(format!("User not found: {user_id}")))?;
         let existing_user = Self::decode_user_row(&existing_row)?;
+        let user = change(&existing_user)?;
 
         if existing_user.user_id.is_admin() && user.role != existing_user.role {
             return Err(SystemError::InvalidOperation(
@@ -318,8 +422,22 @@ impl UsersTableProvider {
             .update_with_old(&user.user_id, Some(&existing_row), &new_row)
             .into_system_error("update user error")?;
         self.update_oidc_owner(Some(&existing_user), &user);
-        drop(write_guard);
+        if user.role != existing_user.role
+            || user.auth_type != existing_user.auth_type
+            || user.auth_data != existing_user.auth_data
+            || user.password_hash != existing_user.password_hash
+            || user.deleted_at != existing_user.deleted_at
+            // Clearing an expired lock during successful login does not
+            // change effective access or retire the just-created session.
+            || (user.locked_until != existing_user.locked_until
+                && (user.locked_until.is_some() || existing_user.is_locked()))
+        {
+            self.authorization_changed(&user.user_id);
+        } else {
+            self.row_epoch(&user.user_id).fetch_add(1, Ordering::Release);
+        }
         self.update_role_caches_for_user(&user);
+        drop(write_guard);
         self.notify_persisted_user(ChangeNotification::update(
             SystemTable::Users.table_id(),
             existing_row.fields,
@@ -360,8 +478,9 @@ impl UsersTableProvider {
         let row = Self::encode_user_row(&user)?;
         self.sql.store().update(user_id, &row).into_system_error("update user error")?;
         self.update_oidc_owner(Some(&user), &user);
-        drop(write_guard);
+        self.authorization_changed(&user.user_id);
         self.update_role_caches_for_user(&user);
+        drop(write_guard);
         self.notify_persisted_user(ChangeNotification::delete_soft(
             SystemTable::Users.table_id(),
             row.fields,
@@ -824,6 +943,27 @@ mod tests {
             "system.users created_at should not serialize as JSON null"
         );
         assert_eq!(created_at.as_i64(), Some(1_000_000));
+    }
+
+    #[test]
+    fn authorization_generation_tracks_only_committed_security_changes() {
+        let provider = create_test_provider();
+        let mut user = create_test_user("epoch_user");
+        provider.create_user(user.clone()).unwrap();
+        let initial = provider.auth_generation();
+        assert!(provider.create_user(user.clone()).is_err());
+        user.last_login_at = Some(2000);
+        provider.update_user(user.clone()).unwrap();
+        assert_eq!(provider.auth_generation(), initial);
+        let stale = user.clone();
+        user.role = Role::Service;
+        provider.update_user(user.clone()).unwrap();
+        assert!(provider.update_login_tracking(&stale).is_err());
+        assert!(provider.record_login(&user.user_id, 3000).unwrap());
+        assert_eq!(provider.get_user_by_id(&user.user_id).unwrap().unwrap().role, Role::Service);
+        assert_eq!(provider.auth_generation(), initial + 1);
+        provider.delete_user(&user.user_id).unwrap();
+        assert_eq!(provider.auth_generation(), initial + 2);
     }
 
     #[test]

@@ -69,7 +69,7 @@ export CARGO_INCREMENTAL=0
 cd "$ROOT"
 cargo build --release -p comparison_spacetimedb
 if [[ "${COMPARISON_WORKLOAD:-operations}" == "realtime" ]]; then
-  COMPARISON_SERVER_BUILD="$(cat "$ROOT/bin/.spacetimedb-version") confirmed reads" \
+  COMPARISON_SERVER_BUILD="$(cat "$ROOT/bin/.spacetimedb-version") confirmed reads (release client)" \
     bash "$ROOT/scripts/run-realtime.sh" --client spacetimedb "$URL"
   exit 0
 fi

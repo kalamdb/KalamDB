@@ -9,7 +9,8 @@ use std::{
 use async_trait::async_trait;
 use chrono::Utc;
 use kalamdb_auth::{
-    repository::user_repo::UserRepository, security::password::hash_password, AuthError, AuthResult,
+    repository::user_repo::UserRepository, security::password::hash_password, AuthError,
+    AuthResult, CoreUsersRepo,
 };
 use kalamdb_backend::session::BackendAuth;
 use kalamdb_commons::{
@@ -62,6 +63,39 @@ async fn assert_application_name(client: &tokio_postgres::Client, expected: &str
             .collect();
         assert_eq!(values, vec![expected], "setting must agree for {sql}");
     }
+}
+
+#[tokio::test]
+#[ntest::timeout(20000)]
+async fn wire_retires_prepared_and_simple_queries_after_committed_account_change() {
+    let (url, listener, app, _test_db) = spawn_wire_test_server_with_config(
+        ServerConfig::default(),
+        &[("session_owner", Role::User)],
+    )
+    .await;
+    let users = app.system_tables().users();
+    // The server fixture authenticates from a mock. Register the same
+    // post-commit invalidator installed by the production user repository.
+    let _repository = CoreUsersRepo::new(users.clone());
+    let owner_url = url.replace("user=admin", "user=session_owner");
+    let simple = connect_settings_client(&owner_url).await;
+    let extended = connect_settings_client(&owner_url).await;
+    let unaffected = connect_settings_client(&url).await;
+    let sql = "SELECT 1";
+    let prepared = extended.prepare(sql).await.unwrap();
+    extended.query(&prepared, &[]).await.unwrap();
+    simple.simple_query(sql).await.unwrap();
+    let owner = UserId::new("session_owner");
+    users.record_login(&owner, 42).unwrap();
+    extended.query(&prepared, &[]).await.unwrap();
+    users.delete_user(&owner).unwrap();
+    let error = extended.query(&prepared, &[]).await.unwrap_err();
+    assert_eq!(error.code().unwrap().code(), "28000");
+    let error = simple.simple_query(sql).await.unwrap_err();
+    assert_eq!(error.code().unwrap().code(), "28000");
+    unaffected.simple_query(sql).await.unwrap();
+    drop((simple, extended, unaffected));
+    listener.shutdown().await.unwrap();
 }
 
 #[tokio::test]

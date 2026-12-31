@@ -2,7 +2,7 @@ use std::{collections::HashMap, fmt};
 
 use serde::{Deserialize, Serialize};
 
-use super::defaults::*;
+use super::{defaults::*, table_import_limits::TableImportLimits};
 
 /// Main server configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -144,6 +144,9 @@ impl Default for CorsSettings {
 /// Security settings for CORS, WebSocket, and request limits
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SecuritySettings {
+    #[serde(default)]
+    pub table_import: TableImportLimits,
+
     /// Namespace to protected table names. SQL writes require service, DBA or system role.
     /// Unlisted user partitions keep the default client-write behavior.
     #[serde(default)]
@@ -176,6 +179,7 @@ pub struct SecuritySettings {
 impl Default for SecuritySettings {
     fn default() -> Self {
         Self {
+            table_import: TableImportLimits::default(),
             server_write_only: Default::default(),
             sync_only: Default::default(),
             cors: CorsSettings::default(),

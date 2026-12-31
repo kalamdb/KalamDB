@@ -4,7 +4,7 @@
 //! table scope, then archives committed Parquet segments plus manifest metadata. Table import only
 //! accepts this archive format so copied Parquet files are registered through the manifest service.
 
-use std::{collections::HashMap, fs, time::Duration};
+use std::{collections::HashMap, fs, sync::OnceLock, time::Duration};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -20,7 +20,7 @@ use kalamdb_transfer::{
     TableExportArchiveReader, TableExportSegmentData,
 };
 use serde::{Deserialize, Serialize};
-use tokio::time::sleep;
+use tokio::{sync::Semaphore, time::sleep};
 
 use crate::{
     executors::{flush::FlushParams, JobContext, JobDecision, JobExecutor, JobParams},
@@ -90,11 +90,15 @@ impl TableExportExecutor {
     }
 }
 
-pub struct TableImportExecutor;
+pub struct TableImportExecutor {
+    slots: OnceLock<Semaphore>,
+}
 
 impl TableImportExecutor {
     pub fn new() -> Self {
-        Self
+        Self {
+            slots: OnceLock::new(),
+        }
     }
 }
 
@@ -317,11 +321,22 @@ impl JobExecutor for TableImportExecutor {
             )));
         }
 
+        let limits = ctx.app_ctx.config().security.table_import;
+        if !(1..=Semaphore::MAX_PERMITS).contains(&limits.max_concurrent) {
+            return Err(KalamDbError::InvalidOperation(
+                "Invalid table import concurrency limit".into(),
+            ));
+        }
+        let slots = self.slots.get_or_init(|| Semaphore::new(limits.max_concurrent));
+        let _permit = slots
+            .acquire()
+            .await
+            .map_err(|_| KalamDbError::InvalidOperation("Table import executor stopped".into()))?;
         let imports_dir = ctx.app_ctx.config().storage.exports_dir().join("imports");
         let zip_path = imports_dir.join(format!("{}.zip", params.import_id));
         let zip_path_for_reader = zip_path.clone();
         let mut reader = tokio::task::spawn_blocking(move || {
-            TableExportArchiveReader::open(&zip_path_for_reader)
+            TableExportArchiveReader::open_with_limits(&zip_path_for_reader, limits)
         })
         .await
         .map_err(|error| {

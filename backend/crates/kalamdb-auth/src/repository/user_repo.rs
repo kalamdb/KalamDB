@@ -33,6 +33,11 @@ pub trait UserRepository: Send + Sync {
     /// Update a full user record. Implementations may persist only changed fields.
     async fn update_user(&self, user: &User) -> AuthResult<()>;
 
+    /// Persist login bookkeeping without replacing a concurrently updated account.
+    async fn update_login_tracking(&self, user: &User) -> AuthResult<()> {
+        self.update_user(user).await
+    }
+
     /// Create a new user.
     async fn create_user(&self, user: User) -> AuthResult<()>;
 
@@ -60,7 +65,8 @@ pub struct CachedUsersRepo {
     inner: CoreUsersRepo,
     /// `Some(user)` = found, `None` = confirmed not found (e.g. OIDC auto-provisioned users
     /// that have no system.users row). Both outcomes are cached to avoid repeated RocksDB hits.
-    cache: Cache<UserId, Option<User>>,
+    // Tag positive and negative reads so a late fill cannot revive a revoked identity.
+    cache: Cache<UserId, (u64, Option<User>)>,
 }
 
 impl CachedUsersRepo {
@@ -93,7 +99,9 @@ impl UserRepository for CachedUsersRepo {
     }
 
     async fn get_user_by_id(&self, user_id: &UserId) -> AuthResult<User> {
-        if let Some(entry) = self.cache.get(user_id) {
+        let generation = self.inner.provider.row_generation(user_id);
+        if let Some((_, entry)) = self.cache.get(user_id).filter(|(epoch, _)| *epoch == generation)
+        {
             return match entry {
                 Some(user) => Ok(user),
                 None => {
@@ -102,15 +110,19 @@ impl UserRepository for CachedUsersRepo {
             };
         }
 
-        match self.inner.get_user_by_id(user_id).await {
+        let result = self.inner.get_user_by_id(user_id).await;
+        if generation != self.inner.provider.row_generation(user_id) {
+            return self.inner.get_user_by_id(user_id).await;
+        }
+        match result {
             Ok(user) => {
-                self.cache.insert(user_id.clone(), Some(user.clone()));
+                self.cache.insert(user_id.clone(), (generation, Some(user.clone())));
                 Ok(user)
             },
             Err(crate::AuthError::UserNotFound(_)) => {
                 // Cache the miss so OIDC auto-provisioned users (no system.users row) don't
                 // trigger a RocksDB lookup on every request.
-                self.cache.insert(user_id.clone(), None);
+                self.cache.insert(user_id.clone(), (generation, None));
                 Err(crate::AuthError::UserNotFound(format!("User '{}' not found", user_id)))
             },
             Err(e) => Err(e),
@@ -126,12 +138,16 @@ impl UserRepository for CachedUsersRepo {
     }
 
     async fn update_user(&self, user: &User) -> AuthResult<()> {
-        self.invalidate_user(&user.user_id);
-        self.inner.update_user(user).await
+        self.inner.update_user(user).await?;
+        self.cache.invalidate(&user.user_id);
+        Ok(())
+    }
+
+    async fn update_login_tracking(&self, user: &User) -> AuthResult<()> {
+        self.inner.update_login_tracking(user).await
     }
 
     async fn create_user(&self, user: User) -> AuthResult<()> {
-        self.invalidate_user(&user.user_id);
         self.inner.create_user(user).await
     }
 
@@ -140,17 +156,10 @@ impl UserRepository for CachedUsersRepo {
         root_password_hash: String,
         dba_user: User,
     ) -> AuthResult<InitialSetupOutcome> {
-        let root_user_id = UserId::root();
-        let dba_user_id = dba_user.user_id.clone();
-        let result = self.inner.setup_initial_users(root_password_hash, dba_user).await;
-        self.invalidate_user(&root_user_id);
-        self.invalidate_user(&dba_user_id);
-        result
+        self.inner.setup_initial_users(root_password_hash, dba_user).await
     }
 
     async fn accept_oidc_invite(&self, invite_user_id: &UserId, user: User) -> AuthResult<()> {
-        self.invalidate_user(invite_user_id);
-        self.invalidate_user(&user.user_id);
         self.inner.accept_oidc_invite(invite_user_id, user).await
     }
 }
@@ -161,6 +170,7 @@ pub struct CoreUsersRepo {
 
 impl CoreUsersRepo {
     pub fn new(provider: Arc<UsersTableProvider>) -> Self {
+        provider.install_auth_invalidator(invalidate_bearer_sessions);
         Self { provider }
     }
 }
@@ -215,6 +225,15 @@ impl UserRepository for CoreUsersRepo {
             .await
             .map_err(|e| crate::AuthError::DatabaseError(e.to_string()))?
             .map_err(|e| crate::AuthError::DatabaseError(e.to_string()))
+    }
+
+    async fn update_login_tracking(&self, user: &User) -> AuthResult<()> {
+        let provider = Arc::clone(&self.provider);
+        let user = user.clone();
+        tokio::task::spawn_blocking(move || provider.update_login_tracking(&user))
+            .await
+            .map_err(|e| AuthError::DatabaseError(e.to_string()))?
+            .map_err(|e| AuthError::DatabaseError(e.to_string()))
     }
 
     async fn create_user(&self, user: User) -> AuthResult<()> {
