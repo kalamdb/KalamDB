@@ -1,6 +1,9 @@
 use std::collections::BTreeMap;
 
-use crate::model::{Policy, PolicyCommand, PolicyTarget, Table};
+use crate::{
+    model::{policy_key, Policy, PolicyCommand, PolicyTarget, Table},
+    sql::normalize_ident_key,
+};
 
 pub(super) fn emit_create_policy(policy: &Policy) -> String {
     let mut sql = format!(
@@ -36,13 +39,14 @@ pub(super) fn emit_starter_shared_table_policy(table: &Table, out: &mut Vec<Stri
     out.push(emit_create_policy(&starter_shared_table_policy(table)));
 }
 
-fn starter_shared_table_policy(table: &Table) -> Policy {
+pub(super) fn starter_shared_table_policy(table: &Table) -> Policy {
     let name_sql = format!("{}_all", table.unqualified_name());
+    let name_key = normalize_ident_key(&name_sql);
 
     Policy {
-        key: String::new(),
+        key: policy_key(&table.key, &name_key),
         name_sql,
-        name_key: String::new(),
+        name_key,
         table_sql: table.name_sql.clone(),
         table_key: table.key.clone(),
         command: PolicyCommand::All,
