@@ -2105,7 +2105,7 @@ async fn apply_alter_data_migrations(
     let new_arrow_schema = app_context
         .schema_registry()
         .type_registry()
-        .arrow_schema_for_table(&stores, new_def)?;
+        .build_arrow_schema(&stores, new_def)?;
 
     match operation {
         ColumnOperation::Add { column_name, .. } => {
