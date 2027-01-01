@@ -138,13 +138,19 @@ pub(crate) struct TableAuthorization {
 
 impl TableAuthorization {
     pub fn new() -> Self {
+        Self::with_membership(false)
+    }
+
+    pub fn with_membership(membership: bool) -> Self {
         Self {
             cache: Arc::new(AuthorizationCache::default()),
             shared_keys: Arc::new(SharedKeysCache::default()),
             in_flight_loads: Arc::new(DashMap::new()),
             live: Arc::default(),
             table_global: Arc::new(EpochCounter::new()),
-            has_scopes: Arc::new(AtomicBool::new(false)),
+            // A rebuilt membership provider uses the global guard until its
+            // first bind installs principal-specific stripes.
+            has_scopes: Arc::new(AtomicBool::new(membership)),
             fast_active: Arc::new(AtomicU64::new(0)),
             scopes: Arc::default(),
         }
@@ -1136,6 +1142,20 @@ fn indexed_principal_filter(
 #[cfg(test)]
 mod registration_tests {
     use super::*;
+
+    #[test]
+    fn rebuilt_membership_provider_fences_replays_before_first_bind() {
+        let auth = TableAuthorization::with_membership(true);
+        let before = AuthorizationMutationGuard::replay_generation().unwrap();
+        let mutation = auth.begin_mutation(std::iter::empty());
+        assert!(AuthorizationMutationGuard::replay_generation().is_none());
+        drop(mutation);
+        assert_ne!(AuthorizationMutationGuard::replay_generation().unwrap(), before);
+        let unscoped = TableAuthorization::new();
+        let current = AuthorizationMutationGuard::replay_generation();
+        let _write = unscoped.begin_mutation(std::iter::empty());
+        assert_eq!(AuthorizationMutationGuard::replay_generation(), current);
+    }
 
     #[tokio::test]
     async fn waits_for_short_commit_and_fails_closed_on_busy_relation() {

@@ -275,6 +275,13 @@ impl TablePoliciesTableProvider {
         Ok(Arc::clone(&runtime.generation))
     }
 
+    /// A newly bound provider must protect existing membership dependencies
+    /// even before the first policy lookup has rebuilt its local scopes.
+    pub fn is_membership_relation(&self, table: &TableId) -> bool {
+        let _guard = self.mutation_lock.read();
+        self.reverse_dependencies.contains_key(table)
+    }
+
     pub fn dependent_policies(
         &self,
         relation_table: &TableId,

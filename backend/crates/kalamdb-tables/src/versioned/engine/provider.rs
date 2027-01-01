@@ -7,6 +7,7 @@ use kalamdb_commons::{
     conversions::{scalar_to_pk_string, scalar_value_to_bytes},
     ids::{SeqId, VersionId},
     models::{rows::Row, UserId},
+    TableType,
 };
 use kalamdb_store::{EntityStore, IndexedEntityStore};
 use kalamdb_vector::VectorHotOp;
@@ -96,13 +97,19 @@ where
                 field_names
             );
         }
+        let membership = core.table_type() == TableType::Shared
+            && core
+                .services
+                .table_policies
+                .as_ref()
+                .is_some_and(|policies| policies.is_membership_relation(core.table_id()));
         Self {
             core,
             store,
             pk_index,
             vector_columns,
             vector_stores,
-            authorization: TableAuthorization::new(),
+            authorization: TableAuthorization::with_membership(membership),
         }
     }
 

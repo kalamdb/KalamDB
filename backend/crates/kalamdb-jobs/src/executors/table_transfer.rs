@@ -4,7 +4,12 @@
 //! table scope, then archives committed Parquet segments plus manifest metadata. Table import only
 //! accepts this archive format so copied Parquet files are registered through the manifest service.
 
-use std::{collections::HashMap, fs, sync::OnceLock, time::Duration};
+use std::{
+    collections::HashMap,
+    fs,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -20,7 +25,10 @@ use kalamdb_transfer::{
     TableExportArchiveReader, TableExportSegmentData,
 };
 use serde::{Deserialize, Serialize};
-use tokio::{sync::Semaphore, time::sleep};
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore},
+    time::sleep,
+};
 
 use crate::{
     executors::{flush::FlushParams, JobContext, JobDecision, JobExecutor, JobParams},
@@ -91,7 +99,7 @@ impl TableExportExecutor {
 }
 
 pub struct TableImportExecutor {
-    slots: OnceLock<Semaphore>,
+    slots: OnceLock<Arc<Semaphore>>,
 }
 
 impl TableImportExecutor {
@@ -323,26 +331,25 @@ impl JobExecutor for TableImportExecutor {
 
         let limits = ctx.app_ctx.config().security.table_import;
         if !(1..=Semaphore::MAX_PERMITS).contains(&limits.max_concurrent) {
-            return Err(KalamDbError::InvalidOperation(
-                "Invalid table import concurrency limit".into(),
-            ));
+            return Err(KalamDbError::InvalidOperation(format!(
+                "security.table_import.max_concurrent = {} must be between 1 and {}",
+                limits.max_concurrent,
+                Semaphore::MAX_PERMITS
+            )));
         }
-        let slots = self.slots.get_or_init(|| Semaphore::new(limits.max_concurrent));
-        let _permit = slots
-            .acquire()
-            .await
-            .map_err(|_| KalamDbError::InvalidOperation("Table import executor stopped".into()))?;
+        let slots = self.slots.get_or_init(|| Arc::new(Semaphore::new(limits.max_concurrent)));
+        let permit =
+            slots.clone().acquire_owned().await.map_err(|_| {
+                KalamDbError::InvalidOperation("Table import executor stopped".into())
+            })?;
         let imports_dir = ctx.app_ctx.config().storage.exports_dir().join("imports");
         let zip_path = imports_dir.join(format!("{}.zip", params.import_id));
         let zip_path_for_reader = zip_path.clone();
-        let mut reader = tokio::task::spawn_blocking(move || {
+        let (mut permit, opened) = import_step(permit, move || {
             TableExportArchiveReader::open_with_limits(&zip_path_for_reader, limits)
         })
-        .await
-        .map_err(|error| {
-            KalamDbError::InvalidOperation(format!("table import task failed: {error}"))
-        })?
-        .map_err(super::transfer_error)?;
+        .await?;
+        let mut reader = opened.map_err(super::transfer_error)?;
         let metadata = reader.metadata().clone();
 
         if metadata.source_table_type != params.table_type {
@@ -384,16 +391,14 @@ impl JobExecutor for TableImportExecutor {
         let mut file_count = 0usize;
 
         loop {
-            let read = tokio::task::spawn_blocking(move || {
+            let (slot, (returned, next)) = import_step(permit, move || {
                 let next = reader.read_next_file();
                 (reader, next)
             })
-            .await
-            .map_err(|error| {
-                KalamDbError::InvalidOperation(format!("table import task failed: {error}"))
-            })?;
-            reader = read.0;
-            let Some(file) = read.1.map_err(super::transfer_error)? else {
+            .await?;
+            permit = slot;
+            reader = returned;
+            let Some(file) = next.map_err(super::transfer_error)? else {
                 break;
             };
             let index = file_count;
@@ -648,4 +653,42 @@ fn is_missing_parquet_file_error(err: &KalamDbError) -> bool {
             || msg.contains("no such file or directory")
             || msg.contains("failed to open parquet stream")
             || msg.contains("/batch-"))
+}
+
+/// The blocking task owns the slot even if a timeout drops the job future.
+async fn import_step<T: Send + 'static>(
+    permit: OwnedSemaphorePermit,
+    step: impl FnOnce() -> T + Send + 'static,
+) -> Result<(OwnedSemaphorePermit, T), KalamDbError> {
+    tokio::task::spawn_blocking(move || (permit, step())).await.map_err(|error| {
+        KalamDbError::InvalidOperation(format!("table import task failed: {error}"))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn import_slot_outlives_cancelled_job_until_blocking_step_returns() {
+        let slots = Arc::new(Semaphore::new(1));
+        let permit = slots.clone().acquire_owned().await.unwrap();
+        let (started, ready) = oneshot::channel();
+        let (finish, blocked) = oneshot::channel();
+        let job = tokio::spawn(import_step(permit, move || {
+            started.send(()).unwrap();
+            blocked.blocking_recv().unwrap();
+        }));
+        ready.await.unwrap();
+        job.abort();
+        assert!(job.await.unwrap_err().is_cancelled());
+        let occupied = slots.try_acquire().is_err();
+        finish.send(()).unwrap();
+        assert!(occupied);
+        let _returned = tokio::time::timeout(Duration::from_secs(2), slots.acquire())
+            .await
+            .unwrap()
+            .unwrap();
+    }
 }

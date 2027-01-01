@@ -18,6 +18,7 @@ const MAX_TOTAL_BYTES: usize = 32 * MAX_RESPONSE_BYTES;
 // Separately bound small duplicate markers. Never evict an unexpired marker to
 // admit a new write. Callers can back off before any side effects take place.
 const MAX_KEYS: usize = 65_536;
+pub(super) const MAX_USER_KEYS: usize = 4096;
 
 #[derive(Default)]
 pub(super) struct ReceiptCache {
@@ -26,6 +27,7 @@ pub(super) struct ReceiptCache {
     responses: VecDeque<(Arc<ReceiptKey>, usize)>,
     bytes: usize,
     user_bytes: HashMap<UserId, usize>,
+    user_keys: HashMap<UserId, usize>,
 }
 
 impl ReceiptCache {
@@ -36,7 +38,16 @@ impl ReceiptCache {
             }
             let key = key.clone();
             self.expires.pop_front();
-            if self.entries.remove(&key).is_some_and(|entry| entry.response.is_some()) {
+            let Some(entry) = self.entries.remove(&key) else {
+                continue;
+            };
+            if let Some(count) = self.user_keys.get_mut(&key.user) {
+                *count -= 1;
+                if *count == 0 {
+                    self.user_keys.remove(&key.user);
+                }
+            }
+            if entry.response.is_some() {
                 // Completions and expirations have the same FIFO order.
                 let (_, len) = self.responses.pop_front().expect("retained response");
                 self.release_bytes(&key.user, len);
@@ -60,9 +71,12 @@ impl ReceiptCache {
         digest: [u8; 32],
         scope: Option<ReplayScope>,
     ) -> bool {
-        if self.entries.len() >= MAX_KEYS {
+        if self.user_keys.get(&key.user).is_some_and(|n| *n >= MAX_USER_KEYS)
+            || self.entries.len() >= MAX_KEYS
+        {
             return false;
         }
+        *self.user_keys.entry(key.user.clone()).or_default() += 1;
         self.entries.insert(
             key,
             Receipt {

@@ -21,8 +21,12 @@ use kalamdb_system::{
 };
 
 use super::{
-    begin, receipt_cache::ReceiptCache, receipt_key::ReceiptKey, replay_scope::ReplayScope,
-    stored_response::StoredResponse, RECEIPT_TTL,
+    begin,
+    receipt_cache::{ReceiptCache, MAX_USER_KEYS},
+    receipt_key::ReceiptKey,
+    replay_scope::ReplayScope,
+    stored_response::StoredResponse,
+    RECEIPT_TTL,
 };
 
 fn routine() -> CatalogRoutine {
@@ -197,7 +201,14 @@ async fn definer_receipts_require_current_grants_and_never_repeat_a_write() {
     assert!(begin(&app, &descriptor, &other, "key", b"{}").is_ok());
     stores.delete_grant(&grant.grant_id).unwrap();
     assert_eq!(status(&caller, b"{}"), StatusCode::FORBIDDEN);
+    let denied = resolve_pinned_descriptor(&stores, &proc.routine_id).unwrap();
+    assert_eq!(
+        begin(&app, &denied, &caller, "denied", b"{}").err().unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
     stores.upsert_grant(grant).unwrap();
+    let restored = resolve_pinned_descriptor(&stores, &proc.routine_id).unwrap();
+    assert!(begin(&app, &restored, &caller, "denied", b"{}").is_ok());
     assert_eq!(status(&caller, b"{}"), StatusCode::CONFLICT);
     let current = resolve_pinned_descriptor(&stores, &proc.routine_id).unwrap();
     let mut second = begin(&app, &current, &caller, "replace", b"{}").ok().unwrap();
@@ -222,9 +233,9 @@ async fn policy_change_and_cancelled_invocations_keep_duplicate_markers() {
     stores.upsert_routine(proc.clone()).unwrap();
     let descriptor = resolve_pinned_descriptor(&stores, &proc.routine_id).unwrap();
     let caller = AuthSession::new(proc.owner.clone(), Role::User);
-    let request = |key| begin(&app, &descriptor, &caller, key, b"{}");
+    let request = |key| begin(&app, &descriptor, &caller, key, b"{}").map_err(|res| res.status());
     drop(request("cancelled").ok().unwrap());
-    assert_eq!(request("cancelled").err().unwrap().status(), StatusCode::CONFLICT);
+    assert_eq!(request("cancelled").err().unwrap(), StatusCode::CONFLICT);
     let mut first = request("policy").ok().unwrap();
     first.remember(200, "application/json", &Bytes::from_static(b"1"));
     drop(first);
@@ -233,7 +244,30 @@ async fn policy_change_and_cancelled_invocations_keep_duplicate_markers() {
         .create_policy(row_local_policy(TableId::from_strings("app", "docs"), "can_read", 1))
         .await
         .unwrap();
-    assert_eq!(request("policy").err().unwrap().status(), StatusCode::CONFLICT);
+    assert_eq!(request("policy").err().unwrap(), StatusCode::CONFLICT);
+}
+
+#[test]
+fn payload_free_markers_are_bounded_per_user_until_expiry() {
+    let mut cache = ReceiptCache::default();
+    let key = |user: &str, id: usize| {
+        Arc::new(ReceiptKey {
+            user: UserId::new(user),
+            catalog: 1,
+            routine: RoutineId::from_parts(None, "write"),
+            key: id.to_string().into(),
+        })
+    };
+    for id in 0..MAX_USER_KEYS {
+        let entry = key("alice", id);
+        assert!(cache.reserve(entry.clone(), [0; 32], None));
+        cache.complete(entry, None);
+    }
+    assert!(!cache.reserve(key("alice", MAX_USER_KEYS), [0; 32], None));
+    assert!(cache.entries.contains_key(&key("alice", 0)));
+    assert!(cache.reserve(key("bob", 0), [0; 32], None));
+    cache.expire(std::time::Instant::now() + RECEIPT_TTL);
+    assert!(cache.reserve(key("alice", MAX_USER_KEYS), [0; 32], None));
 }
 
 #[test]

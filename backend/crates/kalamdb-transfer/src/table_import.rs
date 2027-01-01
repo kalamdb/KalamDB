@@ -30,7 +30,7 @@ pub struct TableExportArchiveReader {
     metadata: TableExportArchiveMetadata,
     next_index: usize,
     remaining: u64,
-    max_entry_bytes: u64,
+    limits: TableImportLimits,
 }
 
 impl TableExportArchiveReader {
@@ -56,7 +56,7 @@ impl TableExportArchiveReader {
             metadata,
             next_index: 0,
             remaining,
-            max_entry_bytes: limits.max_entry_bytes,
+            limits,
         })
     }
 
@@ -68,8 +68,7 @@ impl TableExportArchiveReader {
         let Some(file) = self.metadata.files.get(self.next_index).cloned() else {
             return Ok(None);
         };
-        let data =
-            read_zip_entry(&mut self.archive, &file, self.max_entry_bytes, &mut self.remaining)?;
+        let data = read_zip_entry(&mut self.archive, &file, self.limits, &mut self.remaining)?;
         self.next_index += 1;
         Ok(Some(TableExportFileData {
             metadata: file,
@@ -87,7 +86,7 @@ pub fn read_table_export_archive(zip_bytes: Vec<u8>) -> Result<TableExportArchiv
     let mut files = Vec::with_capacity(metadata.files.len());
 
     for file in &metadata.files {
-        let data = read_zip_entry(&mut archive, file, limits.max_entry_bytes, &mut remaining)?;
+        let data = read_zip_entry(&mut archive, file, limits, &mut remaining)?;
         files.push(TableExportFileData {
             metadata: file.clone(),
             data,
@@ -105,6 +104,30 @@ fn invalid(message: &str) -> TransferError {
     TransferError::InvalidOperation(message.into())
 }
 
+fn exceeded(setting: &str, value: impl std::fmt::Display) -> TransferError {
+    TransferError::InvalidOperation(format!(
+        "Table import exceeds security.table_import.{setting} = {value}"
+    ))
+}
+
+fn check_entry_size(
+    declared: u64,
+    expected: u64,
+    limits: TableImportLimits,
+    remaining: u64,
+) -> Result<(), TransferError> {
+    if declared != expected {
+        return Err(invalid("Table import entry size differs from the manifest"));
+    }
+    if declared > limits.max_entry_bytes {
+        return Err(exceeded("max_entry_bytes", limits.max_entry_bytes));
+    }
+    if declared > remaining {
+        return Err(exceeded("max_total_bytes", limits.max_total_bytes));
+    }
+    Ok(())
+}
+
 fn read_bounded(reader: impl Read, limit: u64) -> Result<Vec<u8>, TransferError> {
     // Check the actual stream as well as the ZIP directory. Never reserve
     // memory based on an untrusted declared length.
@@ -113,8 +136,8 @@ fn read_bounded(reader: impl Read, limit: u64) -> Result<Vec<u8>, TransferError>
         .take(limit.saturating_add(1))
         .read_to_end(&mut data)
         .map_err(|_| invalid("Failed to decompress table import entry"))?;
-    if data.len() as u64 > limit {
-        return Err(invalid("Table import decompression limit exceeded"));
+    if data.len() as u64 != limit {
+        return Err(invalid("Table import decompressed size differs from the ZIP directory"));
     }
     Ok(data)
 }
@@ -122,20 +145,14 @@ fn read_bounded(reader: impl Read, limit: u64) -> Result<Vec<u8>, TransferError>
 fn read_zip_entry<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     file: &TableExportArchiveFile,
-    max_entry: u64,
+    limits: TableImportLimits,
     remaining: &mut u64,
 ) -> Result<Vec<u8>, TransferError> {
     let zip_file = archive
         .by_name(&file.entry_path)
         .map_err(|_| invalid("Missing table import entry"))?;
-    let limit = max_entry.min(*remaining);
-    if zip_file.size() > limit || zip_file.size() != file.size_bytes {
-        return Err(invalid("Invalid or oversized table import entry"));
-    }
+    check_entry_size(zip_file.size(), file.size_bytes, limits, *remaining)?;
     let data = read_bounded(zip_file, file.size_bytes)?;
-    if data.len() as u64 != file.size_bytes {
-        return Err(invalid("Incorrect table import entry length"));
-    }
     *remaining -= file.size_bytes;
     Ok(data)
 }
@@ -145,16 +162,19 @@ fn read_export_metadata<R: Read + Seek>(
     limits: TableImportLimits,
 ) -> Result<(TableExportArchiveMetadata, u64), TransferError> {
     if archive.len() > limits.max_entries {
-        return Err(invalid("Too many table import ZIP entries"));
+        return Err(exceeded("max_entries", limits.max_entries));
     }
     let metadata_file = archive
         .by_name(TABLE_EXPORT_METADATA_ENTRY)
         .map_err(|_| invalid("Missing table import metadata"))?;
-    let limit = limits.max_metadata_bytes.min(limits.max_total_bytes);
-    if metadata_file.size() > limit {
-        return Err(invalid("Table import metadata limit exceeded"));
+    let size = metadata_file.size();
+    if size > limits.max_metadata_bytes {
+        return Err(exceeded("max_metadata_bytes", limits.max_metadata_bytes));
     }
-    let metadata_json = read_bounded(metadata_file, limit)?;
+    if size > limits.max_total_bytes {
+        return Err(exceeded("max_total_bytes", limits.max_total_bytes));
+    }
+    let metadata_json = read_bounded(metadata_file, size)?;
     let remaining = limits.max_total_bytes - metadata_json.len() as u64;
     let metadata: TableExportArchiveMetadata =
         serde_json::from_slice(&metadata_json).map_err(|error| {
@@ -179,12 +199,8 @@ fn read_export_metadata<R: Read + Seek>(
         let entry = archive
             .by_name(&file.entry_path)
             .map_err(|_| invalid("Missing table import entry"))?;
-        if entry.size() != file.size_bytes || entry.size() > limits.max_entry_bytes {
-            return Err(invalid("Invalid or oversized table import entry"));
-        }
-        budget = budget
-            .checked_sub(file.size_bytes)
-            .ok_or_else(|| invalid("Table import total decompression limit exceeded"))?;
+        check_entry_size(entry.size(), file.size_bytes, limits, budget)?;
+        budget -= file.size_bytes;
     }
     Ok((metadata, remaining))
 }
@@ -251,25 +267,40 @@ mod tests {
             .by_name(TABLE_EXPORT_METADATA_ENTRY)
             .unwrap()
             .size();
-        for limits in [
-            TableImportLimits {
-                max_entries: 2,
-                ..defaults
-            },
-            TableImportLimits {
-                max_metadata_bytes: meta_len - 1,
-                ..defaults
-            },
-            TableImportLimits {
-                max_entry_bytes: 3,
-                ..defaults
-            },
-            TableImportLimits {
-                max_total_bytes: meta_len + 6,
-                ..defaults
-            },
+        let mismatch = check_entry_size(5, 4, defaults, 1).unwrap_err().to_string();
+        assert!(mismatch.contains("differs from the manifest"));
+        for (setting, limits) in [
+            (
+                format!("max_entries = {}", 2),
+                TableImportLimits {
+                    max_entries: 2,
+                    ..defaults
+                },
+            ),
+            (
+                format!("max_metadata_bytes = {}", meta_len - 1),
+                TableImportLimits {
+                    max_metadata_bytes: meta_len - 1,
+                    ..defaults
+                },
+            ),
+            (
+                format!("max_entry_bytes = {}", 3),
+                TableImportLimits {
+                    max_entry_bytes: 3,
+                    ..defaults
+                },
+            ),
+            (
+                format!("max_total_bytes = {}", meta_len + 6),
+                TableImportLimits {
+                    max_total_bytes: meta_len + 6,
+                    ..defaults
+                },
+            ),
         ] {
-            assert!(TableExportArchiveReader::open_with_limits(&path, limits).is_err());
+            let err = TableExportArchiveReader::open_with_limits(&path, limits).err().unwrap();
+            assert!(err.to_string().contains(&format!("security.table_import.{setting}")), "{err}");
         }
         let mut reader = TableExportArchiveReader::open_with_limits(
             &path,

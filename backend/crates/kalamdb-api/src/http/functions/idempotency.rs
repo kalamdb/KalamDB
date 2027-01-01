@@ -54,6 +54,12 @@ pub(super) fn begin(
         key: key.into(),
     };
     let scope = capture();
+    // Never hold the cache lock while checking the current ACL. Check the
+    // caller before any definer switch, including on a body conflict.
+    if let Err(error) = descriptor.require_execute(&stores, session.user_id(), session.role()) {
+        let (status, code) = function_http_status(&error);
+        return Err(function_error_response(status, code, error.user_message()));
+    }
     let digest = sha256_digest(body);
     let existing = {
         let mut cache = RECEIPTS.lock();
@@ -63,7 +69,6 @@ pub(super) fn begin(
         } else {
             let key = Arc::new(key);
             if cache.reserve(key.clone(), digest, scope) {
-                // Fresh calls check the same descriptor's ACL in the executor.
                 return Ok(Reservation {
                     key,
                     response: None,
@@ -76,12 +81,6 @@ pub(super) fn begin(
             ));
         }
     };
-    // Never hold the cache lock while checking the current ACL. Check the
-    // caller before any definer switch, including on a body conflict.
-    if let Err(error) = descriptor.require_execute(&stores, session.user_id(), session.role()) {
-        let (status, code) = function_http_status(&error);
-        return Err(function_error_response(status, code, error.user_message()));
-    }
     if scope.is_none() || existing.0 != scope || capture() != scope {
         return Err(unavailable());
     }
