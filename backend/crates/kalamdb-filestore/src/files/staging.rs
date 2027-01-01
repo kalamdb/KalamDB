@@ -101,6 +101,8 @@ impl StagingManager {
         let mut hasher = Sha256::new();
         hasher.update(&data);
 
+        kalamdb_commons::failpoint::guard_io("filestore.staging")
+            .map_err(|e| FilestoreError::Other(format!("Failed to write staged file: {}", e)))?;
         file.write_all(&data)
             .map_err(|e| FilestoreError::Other(format!("Failed to write staged file: {}", e)))?;
         file.sync_all()

@@ -51,6 +51,7 @@ pub mod constants;
 ))]
 pub mod conversions; // Centralized datatype and value conversion utilities (see conversions/mod.rs)
 pub mod errors;
+pub mod failpoint;
 pub mod helpers;
 pub mod ids;
 pub mod memory_ledger;

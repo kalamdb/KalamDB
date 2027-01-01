@@ -231,6 +231,7 @@ fn snapshot_file_path(base: &Path, group_id: &GroupId, snapshot_id: &str) -> Pat
 }
 
 fn write_snapshot_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    kalamdb_commons::failpoint::guard_io("raft.snapshot")?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }

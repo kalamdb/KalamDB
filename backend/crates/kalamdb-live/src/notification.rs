@@ -276,6 +276,9 @@ fn row_is_visible(handle: &SubscriptionHandle, row: &Row) -> bool {
             return false;
         }
     }
+    if kalamdb_commons::failpoint::hit(kalamdb_commons::failpoint::LIVE_SKIP_FILTER) {
+        return true;
+    }
     match &handle.filter_expr {
         Some(filter) => filter.matches(row).unwrap_or_else(|error| {
             log::error!("Filter error for subscription_id={}: {}", handle.subscription_id, error);
@@ -505,6 +508,9 @@ impl NotificationService {
         table_id: TableId,
         notification: ChangeNotification,
     ) {
+        if kalamdb_commons::failpoint::hit(kalamdb_commons::failpoint::LIVE_DROP_EVENT) {
+            return;
+        }
         let notification = Arc::new(notification);
         self.registry
             .replay()

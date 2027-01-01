@@ -134,6 +134,10 @@ path = "tests/misc/test_misc.rs"
 name = "test_integration"
 path = "tests/integration_tests/test_integration.rs"
 
+[[test]]
+name = "test_robustness"
+path = "tests/robustness/test_robustness.rs"
+
 [build-dependencies]
 cc = { workspace = true }
 
