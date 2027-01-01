@@ -368,7 +368,7 @@ async fn membership_changes_refresh_the_join_without_message_writes() -> anyhow:
     let user = unique_namespace("seat_owner");
     server.ensure_user_exists(&user, "KalamTest_792!", &Role::User).await?;
     let client = server.link_client(&user);
-    let grant = format!("INSERT INTO {ns}.seats VALUES (1,'{user}',42)");
+    let grant = format!("INSERT INTO {ns}.seats (id,user_id,room_id) VALUES (1,'{user}',42)");
     let revoke = format!("DELETE FROM {ns}.seats WHERE id=1");
     for sql in [
         format!("CREATE SCHEMA {ns}"),
@@ -388,7 +388,9 @@ async fn membership_changes_refresh_the_join_without_message_writes() -> anyhow:
     let sql=format!("SELECT m.id AS mid,m.body,r.title FROM {ns}.rooms r JOIN {ns}.messages m ON r.id=m.room_id WHERE r.id=42");
     let mut stream = client.live(&sql).await?;
     check_join(&client, &mut stream, &sql, 0).await?;
-    for (change, count) in [(&grant, 1), (&revoke, 0), (&grant, 1)] {
+    // Wait for the replacement snapshot after ALTER before revoking access.
+    let alter = format!("ALTER TABLE {ns}.seats ADD COLUMN note TEXT");
+    for (change, count) in [(&grant, 1), (&alter, 1), (&revoke, 0), (&grant, 1)] {
         let result = server.execute_sql(change).await?;
         assert!(result.success(), "{change}: {result:?}");
         check_join(&client, &mut stream, &sql, count).await?;

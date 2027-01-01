@@ -126,6 +126,7 @@ impl Drop for LoadCleanup<'_> {
 
 #[derive(Clone)]
 pub(crate) struct TableAuthorization {
+    instance: u64,
     cache: Arc<AuthorizationCache>,
     shared_keys: Arc<SharedKeysCache>,
     in_flight_loads: Arc<DashMap<SharedKeysCacheKey, InFlightLoadCell>>,
@@ -142,7 +143,11 @@ impl TableAuthorization {
     }
 
     pub fn with_membership(membership: bool) -> Self {
+        // The protected table can outlive its membership provider. Distinguish
+        // providers even when both have processed the same number of writes.
+        static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
         Self {
+            instance: NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed),
             cache: Arc::new(AuthorizationCache::default()),
             shared_keys: Arc::new(SharedKeysCache::default()),
             in_flight_loads: Arc::new(DashMap::new()),
@@ -481,6 +486,7 @@ impl TableAuthorization {
             policy,
             policies.principal(),
             &relation.relation_table,
+            relation_provider.authorization.instance,
             relation_generation,
             snapshot_commit_seq.map(VersionId::as_u64),
         );
@@ -722,6 +728,7 @@ impl TableAuthorization {
                                 policy,
                                 scan_context.policies.principal(),
                                 &relation.relation_table,
+                                relation_provider.authorization.instance,
                                 generation,
                                 scan_context.snapshot_commit_seq.map(VersionId::as_u64),
                             ))

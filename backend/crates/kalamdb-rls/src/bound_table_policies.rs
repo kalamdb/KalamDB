@@ -153,6 +153,7 @@ impl BoundTablePolicies {
         policy: &BoundPolicy,
         principal: &UserId,
         relation_table: &TableId,
+        relation_instance: u64,
         relation_generation: u64,
         snapshot_commit_seq: Option<u64>,
     ) -> AuthorizationCacheKey {
@@ -162,6 +163,7 @@ impl BoundTablePolicies {
             check: policy.check,
             principal_id: principal.clone(),
             relation_table: relation_table.clone(),
+            relation_instance,
             relation_generation,
             snapshot_commit_seq,
         }

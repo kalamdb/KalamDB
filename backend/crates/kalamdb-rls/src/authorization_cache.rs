@@ -232,6 +232,7 @@ mod tests {
             check: false,
             principal_id: UserId::new("alice"),
             relation_table: TableId::from_strings("app", "members"),
+            relation_instance: 1,
             relation_generation,
             snapshot_commit_seq: None,
         }
@@ -289,6 +290,16 @@ mod tests {
         }
         assert!(cache.inner.entries.len() <= 3);
         assert!(cache.inner.index.lock().unwrap().total_weight <= 3);
+    }
+
+    #[test]
+    fn replacement_provider_does_not_reuse_a_matching_membership_epoch() {
+        let cache = AuthorizationCache::default();
+        let mut key = cache_key(2);
+        cache.insert(key.clone(), authorization_set());
+        assert!(cache.get(&key).is_some());
+        key.relation_instance += 1;
+        assert!(cache.get(&key).is_none());
     }
 
     #[test]
