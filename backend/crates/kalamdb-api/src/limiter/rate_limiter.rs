@@ -12,6 +12,7 @@ use std::{
     time::Duration,
 };
 
+use super::subscription_slots::SubscriptionSlots;
 use kalamdb_commons::models::{ConnectionInfo, UserId};
 use kalamdb_configs::RateLimitSettings;
 use kalamdb_live::ConnectionId;
@@ -134,6 +135,18 @@ impl RateLimiter {
             .get(user_id)
             .map(|count| count.load(Ordering::Relaxed) < self.max_subscriptions_per_user)
             .unwrap_or(true)
+    }
+
+    /// Reserve all slots in one operation, including concurrent single-table requests.
+    pub(crate) fn reserve_subscriptions(
+        &self,
+        user_id: &UserId,
+        slots: u32,
+    ) -> Option<SubscriptionSlots> {
+        let counter = self
+            .user_subscription_counts
+            .get_with(user_id.clone(), || Arc::new(AtomicU32::new(0)));
+        SubscriptionSlots::reserve(counter, slots, self.max_subscriptions_per_user)
     }
 
     /// Increment user subscription count
@@ -267,6 +280,25 @@ mod tests {
 
         // 6th query should be denied
         assert!(!limiter.check_query_rate(&user_id));
+    }
+
+    #[test]
+    fn live_join_reserves_all_slots_or_none() {
+        let limiter = RateLimiter::with_config(&test_config(100, 3, 100));
+        let user = UserId::from("join-limit");
+        assert!(limiter.reserve_subscriptions(&user, 4).is_none());
+        assert_eq!(limiter.get_user_stats(&user).1, 0);
+        let group = limiter.reserve_subscriptions(&user, 3).unwrap();
+        assert!(limiter.reserve_subscriptions(&user, 1).is_none());
+        drop(group);
+        let partial = limiter.reserve_subscriptions(&user, 2).unwrap();
+        assert!(limiter.reserve_subscriptions(&user, 2).is_none());
+        assert!(limiter.check_subscription_limit(&user));
+        limiter.increment_subscription(&user);
+        assert!(!limiter.check_subscription_limit(&user));
+        drop(partial);
+        assert_eq!(limiter.get_user_stats(&user).1, 1);
+        assert!(limiter.reserve_subscriptions(&user, 2).is_some());
     }
 
     #[test]

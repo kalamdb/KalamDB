@@ -1,107 +1,98 @@
-//! In-memory idempotency receipts for `POST /v1/functions/{schema}/{name}`.
-//!
-//! A repeated call with the same user, routine, and `idempotency-key` returns the stored
-//! response when the body digest matches. A different body for the same key is a conflict.
-//! Receipts expire after ten minutes and the map is bounded.
+//! Process-local receipts for authenticated HTTP routine calls.
+mod receipt;
+mod receipt_cache;
+mod receipt_key;
+mod replay_scope;
+mod reservation;
+mod stored_response;
 
 use std::{
-    collections::HashMap,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{Arc, LazyLock},
     time::{Duration, Instant},
 };
 
-use actix_web::HttpResponse;
+use actix_web::{http::StatusCode, HttpResponse};
+use kalamdb_core::{app_context::AppContext, functions::PinnedRoutineDescriptor};
 use kalamdb_serialization::sha256_digest;
+use kalamdb_session::AuthSession;
 use parking_lot::Mutex;
 
-const RECEIPT_TTL: Duration = Duration::from_secs(10 * 60);
-const MAX_RECEIPTS: usize = 1_024;
+use super::error::{function_error_response, function_http_status};
+use receipt_cache::ReceiptCache;
+use receipt_key::ReceiptKey;
+use replay_scope::ReplayScope;
+use reservation::Reservation;
 
-static CLOCK: AtomicU64 = AtomicU64::new(1);
-static RECEIPTS: Mutex<Option<HashMap<String, Receipt>>> = Mutex::new(None);
+const RECEIPT_TTL: Duration = Duration::from_secs(600);
+static RECEIPTS: LazyLock<Mutex<ReceiptCache>> = LazyLock::new(Mutex::default);
 
-struct Receipt {
-    digest: [u8; 32],
-    stored: StoredResponse,
-    expires: Instant,
-    seq: u64,
+fn unavailable() -> HttpResponse {
+    function_error_response(
+        StatusCode::CONFLICT,
+        "IDEMPOTENCY_REPLAY_UNAVAILABLE",
+        "The original result cannot be replayed. Check the operation status before retrying.",
+    )
 }
 
-/// Response bytes replayed for a matching idempotency key.
-#[derive(Clone)]
-pub(super) struct StoredResponse {
-    pub status: u16,
-    pub content_type: String,
-    pub body: Vec<u8>,
-}
-
-impl StoredResponse {
-    pub(super) fn into_response(self) -> HttpResponse {
-        let status = actix_web::http::StatusCode::from_u16(self.status)
-            .unwrap_or(actix_web::http::StatusCode::OK);
-        HttpResponse::build(status)
-            .insert_header((actix_web::http::header::CONTENT_TYPE, self.content_type))
-            .body(self.body)
-    }
-}
-
-pub(super) enum IdempotencyLookup {
-    Fresh,
-    Replay(StoredResponse),
-    Conflict,
-}
-
-pub(super) fn lookup(user_id: &str, routine_id: &str, key: &str, body: &[u8]) -> IdempotencyLookup {
-    let map_key = receipt_key(user_id, routine_id, key);
-    let digest = sha256_digest(body);
-    let mut guard = RECEIPTS.lock();
-    let map = guard.get_or_insert_with(HashMap::new);
-    if let Some(existing) = map.get(&map_key) {
-        if existing.expires <= Instant::now() {
-            map.remove(&map_key);
-        } else if existing.digest != digest {
-            return IdempotencyLookup::Conflict;
-        } else {
-            return IdempotencyLookup::Replay(existing.stored.clone());
-        }
-    }
-    IdempotencyLookup::Fresh
-}
-
-pub(super) fn store(
-    user_id: &str,
-    routine_id: &str,
+#[expect(clippy::result_large_err)] // Early HTTP response for a replay or a denied request.
+pub(super) fn begin(
+    app: &AppContext,
+    descriptor: &PinnedRoutineDescriptor,
+    session: &AuthSession,
     key: &str,
     body: &[u8],
-    stored: StoredResponse,
-) {
-    let map_key = receipt_key(user_id, routine_id, key);
-    let mut guard = RECEIPTS.lock();
-    let map = guard.get_or_insert_with(HashMap::new);
-    if map.len() >= MAX_RECEIPTS {
-        if let Some(oldest) =
-            map.iter().min_by_key(|(_, receipt)| receipt.seq).map(|(k, _)| k.clone())
-        {
-            map.remove(&oldest);
-        }
+) -> Result<Reservation, HttpResponse> {
+    let tables = app.system_tables();
+    let stores = tables.catalog_stores();
+    let users = tables.users();
+    let policies = tables.table_policies();
+    let capture = || ReplayScope::capture(&stores, &users, &policies, descriptor, session.role());
+    let key = ReceiptKey {
+        catalog: stores.instance_id(),
+        user: session.user_id().clone(),
+        routine: descriptor.routine_id.clone(),
+        key: key.into(),
+    };
+    let scope = capture();
+    // Never hold the cache lock while checking the current ACL. Check the
+    // caller before any definer switch, including on a body conflict.
+    if let Err(error) = descriptor.require_execute(&stores, session.user_id(), session.role()) {
+        let (status, code) = function_http_status(&error);
+        return Err(function_error_response(status, code, error.user_message()));
     }
-    map.insert(
-        map_key,
-        Receipt {
-            digest: sha256_digest(body),
-            stored,
-            expires: Instant::now() + RECEIPT_TTL,
-            seq: CLOCK.fetch_add(1, Ordering::Relaxed),
-        },
-    );
+    let digest = sha256_digest(body);
+    let existing = {
+        let mut cache = RECEIPTS.lock();
+        cache.expire(Instant::now());
+        if let Some(entry) = cache.entries.get(&key) {
+            (entry.scope, entry.digest, entry.response.clone())
+        } else {
+            let key = Arc::new(key);
+            if cache.reserve(key.clone(), digest, scope) {
+                return Ok(Reservation {
+                    key,
+                    response: None,
+                });
+            }
+            return Err(function_error_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                "IDEMPOTENCY_CAPACITY",
+                "Too many unexpired idempotency keys",
+            ));
+        }
+    };
+    if scope.is_none() || existing.0 != scope || capture() != scope {
+        return Err(unavailable());
+    }
+    if existing.1 != digest {
+        return Err(function_error_response(
+            StatusCode::CONFLICT,
+            "IDEMPOTENCY_CONFLICT",
+            "idempotency key was already used with a different request body",
+        ));
+    }
+    Err(existing.2.map_or_else(unavailable, |stored| stored.into_response()))
 }
 
-fn receipt_key(user_id: &str, routine_id: &str, key: &str) -> String {
-    let mut out = String::with_capacity(user_id.len() + routine_id.len() + key.len() + 2);
-    out.push_str(user_id);
-    out.push('\u{0}');
-    out.push_str(routine_id);
-    out.push('\u{0}');
-    out.push_str(key);
-    out
-}
+#[cfg(test)]
+mod tests;

@@ -674,7 +674,11 @@ fn prepare_call_target(
     };
     {
         let _span = kalamdb_observability::kdb_info_span_entered!("func.prepare.acl");
-        acl::require_execute(&stores, &routine, &caller_user, caller_role)?;
+        if let Some(descriptor) = pinned {
+            descriptor.require_execute(&stores, &caller_user, caller_role)?;
+        } else {
+            acl::require_execute(&stores, &routine, &caller_user, caller_role)?;
+        }
     }
 
     let owner_role = if routine.security == kalamdb_commons::models::RoutineSecurityMode::Definer {

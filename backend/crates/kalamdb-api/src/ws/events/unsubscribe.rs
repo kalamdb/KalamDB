@@ -8,15 +8,12 @@ use kalamdb_commons::models::LiveQueryId;
 use kalamdb_live::{LiveQueryManager, SharedConnectionState};
 use log::debug;
 
-use crate::limiter::RateLimiter;
-
 /// Handle unsubscribe request
 ///
 /// Uses connection_id from SharedConnectionState, no separate parameter needed.
 pub async fn handle_unsubscribe(
     connection_state: &SharedConnectionState,
     subscription_id: &str,
-    rate_limiter: &Arc<RateLimiter>,
     live_query_manager: &Arc<LiveQueryManager>,
 ) -> Result<(), String> {
     let (user_id, connection_id) =
@@ -37,9 +34,6 @@ pub async fn handle_unsubscribe(
         // subscription when the WS close frame and Unsubscribe message race.
         debug!("Unsubscribe already handled for {}: {}", subscription_id, e);
     }
-
-    // Update rate limiter
-    rate_limiter.decrement_subscription(&user_id);
 
     debug!("Unsubscribed: {}", subscription_id);
     Ok(())

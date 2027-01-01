@@ -1,0 +1,53 @@
+# Disposable single-tenant Supabase Realtime stack. Only the two APIs are exposed.
+services:
+  db:
+    image: supabase/postgres:17.6.1.136
+    command: ["postgres", "-c", "config_file=/etc/postgresql/postgresql.conf"]
+    environment:
+      POSTGRES_DB: postgres
+      POSTGRES_HOST: /var/run/postgresql
+      POSTGRES_PORT: "5432"
+      PGPASSWORD: ${BENCH_DB_PASSWORD:?}
+      POSTGRES_PASSWORD: ${BENCH_DB_PASSWORD:?}
+    volumes:
+      - ./init.sql:/docker-entrypoint-initdb.d/migrations/99-bench.sql:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+      interval: 1s
+      timeout: 2s
+      retries: 30
+  rest:
+    image: postgrest/postgrest:v14.18
+    depends_on:
+      db:
+        condition: service_healthy
+    ports: ["127.0.0.1::3000"]
+    environment:
+      PGRST_DB_URI: postgres://postgres:${BENCH_DB_PASSWORD:?}@db:5432/postgres
+      PGRST_DB_ANON_ROLE: anon
+      PGRST_JWT_SECRET: ${BENCH_JWT_SECRET:?}
+  realtime:
+    image: supabase/realtime:v2.190.20
+    depends_on:
+      db:
+        condition: service_healthy
+    ports: ["127.0.0.1::4000"]
+    environment:
+      PORT: "4000"
+      DB_HOST: db
+      DB_PORT: "5432"
+      DB_USER: supabase_admin
+      DB_PASSWORD: ${BENCH_DB_PASSWORD:?}
+      DB_NAME: postgres
+      DB_AFTER_CONNECT_QUERY: SET search_path TO _realtime
+      DB_ENC_KEY: ${BENCH_ENC_KEY:?}
+      API_JWT_SECRET: ${BENCH_JWT_SECRET:?}
+      METRICS_JWT_SECRET: ${BENCH_JWT_SECRET:?}
+      SECRET_KEY_BASE: ${BENCH_SECRET_BASE:?}
+      ERL_AFLAGS: "-proto_dist inet_tcp"
+      GEN_RPC_SOCKET_IP: 127.0.0.1
+      CLUSTER_STRATEGIES: ""
+      APP_NAME: realtime
+      SEED_SELF_HOST: "true"
+      # Tenant is the first component of the WebSocket host (127.0.0.1).
+      SELF_HOST_TENANT_NAME: "127"

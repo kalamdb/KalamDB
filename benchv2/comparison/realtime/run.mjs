@@ -30,13 +30,24 @@ function within(promise, ms, reason) {
 }
 
 async function run() {
-  const history = setting("REALTIME_HISTORY", 20, 1, 499);
+  const history = setting("REALTIME_HISTORY", 20, 0, 499);
   const messages = setting("REALTIME_MESSAGES", 100, 1, 500 - history);
   const subscribers = setting("REALTIME_SUBSCRIBERS", 16, 1, 128);
-  const intervalMs = setting("REALTIME_INTERVAL_MS", 50, 1, 60_000);
+  const intervalMs = setting("REALTIME_INTERVAL_MS", 50, 0, 60_000);
   const lifetime = new AbortController();
   const started = new Map();
+  const connectionLatencies = [];
   const historyLatencies = [];
+  const afterConnect = [];
+  const authLatencies = [];
+  const registrationLatencies = [];
+  const batchLatencies = [];
+  const firstDelivery = new Map();
+  const lastByMessage = new Map();
+  const cacheLatencies = [];
+  let lastDelivery;
+  let lastCached;
+  let changeFrames = 0;
   const deliveryLatencies = [];
   const writeLatencies = [];
   const stop = [];
@@ -52,7 +63,7 @@ async function run() {
 
   function validate(row) {
     if (!Number.isInteger(row.sequence) || row.sequence < 0 || row.sequence >= history + messages ||
-        row.owner !== "user1" || row.room !== "room0" ||
+        row.owner !== "user1" || row.room !== "room0" || row.data !== `a message ${row.sequence}` ||
         !["number", "string"].includes(typeof row.key) || row.key === "") {
       throw new Error(`unexpected subscription row ${JSON.stringify(row)}`);
     }
@@ -64,11 +75,16 @@ async function run() {
     if (sentAt === undefined) throw new Error(`unsent message ${row.sequence}`);
     if (seen.has(row.sequence)) {
       duplicates++;
-      if (seen.get(row.sequence) !== row.key) throw new Error(`changed key for ${row.sequence}`);
+      if (seen.get(row.sequence).key !== row.key) throw new Error(`changed key for ${row.sequence}`);
       return;
     }
-    seen.set(row.sequence, row.key);
+    seen.set(row.sequence, row);
+    lastCached = performance.now();
+    lastDelivery = receivedAt;
+    if (!firstDelivery.has(row.sequence)) firstDelivery.set(row.sequence, receivedAt);
+    lastByMessage.set(row.sequence, receivedAt);
     deliveryLatencies.push(receivedAt - sentAt);
+    cacheLatencies.push(lastCached - sentAt);
   }
 
   function observe(index) {
@@ -76,6 +92,25 @@ async function run() {
     const seen = states[index];
     let ready;
     const initialized = new Promise(resolve => { ready = resolve; });
+    let connectedAt;
+    let authenticatedAt;
+    let registeredAt;
+    const handleConnected = () => {
+      if (connectedAt !== undefined) return fatal(new Error(`subscriber ${index} reconnected`));
+      connectedAt = performance.now();
+      connectionLatencies.push(connectedAt - openedAt);
+    };
+    const handleStage = stage => {
+      if (stage === "change") {
+        changeFrames++;
+      } else if (stage === "auth_success") {
+        authenticatedAt = performance.now();
+        authLatencies.push(authenticatedAt - connectedAt);
+      } else if (stage === "subscription_ack") {
+        registeredAt = performance.now();
+        registrationLatencies.push(registeredAt - authenticatedAt);
+      }
+    };
     let first = true;
     const handleSnapshot = rows => {
       const receivedAt = performance.now();
@@ -88,21 +123,24 @@ async function run() {
             duplicates++;
             throw new Error(`duplicate row in subscriber ${index} snapshot`);
           }
-          snapshot.set(row.sequence, row.key);
+          snapshot.set(row.sequence, row);
           keys.add(row.key);
         }
         if (first) {
-          if (snapshot.size !== history || rows.some(row => row.sequence >= history)) {
+          if (connectedAt === undefined || snapshot.size !== history || rows.some(row => row.sequence >= history)) {
             throw new Error(`subscriber ${index} received incorrect initial history`);
           }
           first = false;
-          for (const [sequence, key] of snapshot) seen.set(sequence, key);
-          historyLatencies.push(receivedAt - openedAt);
+          for (const row of rows) seen.set(row.sequence, row);
+          const loadedAt = performance.now();
+          historyLatencies.push(loadedAt - openedAt);
+          afterConnect.push(loadedAt - connectedAt);
+          if (registeredAt !== undefined) batchLatencies.push(loadedAt - registeredAt);
           ready();
           return;
         }
-        for (const [sequence, key] of seen) {
-          if (snapshot.get(sequence) !== key) {
+        for (const [sequence, row] of seen) {
+          if (snapshot.get(sequence)?.key !== row.key) {
             throw new Error(`subscriber ${index} lost or replaced message ${sequence}`);
           }
         }
@@ -123,7 +161,7 @@ async function run() {
       }
     };
     return Promise.all([
-      adapter.subscribe(handleSnapshot, handleInsert, fatal).then(async close => {
+      adapter.subscribe(handleConnected, handleSnapshot, handleInsert, fatal, handleStage).then(async close => {
         if (lifetime.signal.aborted) await close();
         else stop.push(close);
       }),
@@ -133,7 +171,7 @@ async function run() {
 
   try {
     console.log(JSON.stringify({
-      workload: "realtime-v1", system, subscribers, history, messages, interval_ms: intervalMs,
+      workload: "realtime-v2", system, subscribers, history, messages, interval_ms: intervalMs,
       delivery_timeout_ms: timeoutMs, drain_ms: drainMs,
     }));
     adapter = await within(connect(system, base, { history, messages, signal: lifetime.signal }),
@@ -147,7 +185,7 @@ async function run() {
     const writes = [];
     // Space sends from the preceding actual invocation so a stalled event loop cannot burst.
     for (let sequence = history; sequence < history + messages; sequence++) {
-      if (sequence > history) await monitored(sleep(intervalMs));
+      if (intervalMs && sequence > history) await monitored(sleep(intervalMs));
       const sentAt = performance.now();
       started.set(sequence, sentAt);
       writes.push(adapter.write(sequence).then(
@@ -166,8 +204,38 @@ async function run() {
     if (deliveryLatencies.length !== expected || duplicates !== 0) {
       throw new Error("realtime delivery counts failed verification");
     }
+    for (const cache of states) {
+      for (let sequence = 0; sequence < history + messages; sequence++) {
+        const row = cache.get(sequence);
+        if (row?.sequence !== sequence) throw new Error(`missing cached row ${sequence}`);
+        validate(row);
+      }
+    }
   } finally {
+    const elapsed = end => end === undefined ? null : end - started.get(history);
+    const deliveryMs = elapsed(lastDelivery);
+    const cacheMs = elapsed(lastCached);
+    const cachedRows = states.reduce((sum, cache) => sum + cache.size, 0);
     console.log(JSON.stringify({
+      connection_latency: stats(connectionLatencies),
+      after_connect_latency: stats(afterConnect),
+      ...(system === "kalamdb" && {
+        writer_transport: process.env.KALAMDB_HTTP2 === "1" ? "http2" : "http1",
+        change_frames: changeFrames,
+        socket_auth_latency: stats(authLatencies),
+        registration_latency: stats(registrationLatencies),
+        initial_batch_latency: stats(batchLatencies),
+      }),
+      write_start_span_ms: elapsed(started.get(history + messages - 1)),
+      first_delivery_ms: elapsed(firstDelivery.values().next().value),
+      fanout_span: stats(Array.from(lastByMessage, ([seq, end]) => end - firstDelivery.get(seq))),
+      cache_latency: stats(cacheLatencies),
+      cached: cacheLatencies.length,
+      cached_rows: cachedRows,
+      delivery_ms: deliveryMs,
+      cache_ms: cacheMs,
+      deliveries_per_second: deliveryMs ? deliveryLatencies.length * 1000 / deliveryMs : null,
+      cached_per_second: cacheMs ? cacheLatencies.length * 1000 / cacheMs : null,
       history_latency: stats(historyLatencies),
       write_ack_latency: stats(writeLatencies),
       delivery_latency: stats(deliveryLatencies),

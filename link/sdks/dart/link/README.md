@@ -88,6 +88,10 @@ After changing SQL, regenerate and check affected call sites with `flutter analy
 
 ## Connect to KalamDB
 
+Reuse a client for the session. Native SQL and function requests negotiate HTTP/2 over HTTPS and use HTTP/1.1 when the server does not select HTTP/2. Plain HTTP uses HTTP/1.1. For a separate native Dio client you can import `package:kalam_link/http.dart` and set `dio.httpClientAdapter = KalamHttpAdapter()` before the first request.
+
+Live feeds share a WebSocket opened with an HTTP/1.1 upgrade. An insert can carry multiple rows in the same binary or JSON message. Iterate over `event.rows` and acknowledge the delivery only after applying the entire batch.
+
 For the generated path, add these imports to `lib/main.dart`. Sync re-exports Link.
 
 ```dart

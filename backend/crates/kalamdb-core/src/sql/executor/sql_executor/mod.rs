@@ -53,6 +53,10 @@ fn contains_internal_namespace_hint(sql: &str) -> bool {
 }
 
 impl SqlExecutor {
+    pub(crate) fn max_query_limit(&self) -> usize {
+        self.app_context.config().limits.max_query_limit
+    }
+
     /// Construct a new executor with a pre-built handler registry.
     pub fn new(
         app_context: std::sync::Arc<crate::app_context::AppContext>,

@@ -14,8 +14,7 @@ use kalam_client::{ConnectionOptions, HttpVersion};
 fn test_connection_options_defaults() {
     let opts = ConnectionOptions::default();
 
-    // HTTP/1.1 should be the default for maximum compatibility
-    assert_eq!(opts.http_version, HttpVersion::Http1, "http_version should default to Http1");
+    assert_eq!(opts.http_version, HttpVersion::Auto);
 
     // Auto-reconnect should be enabled by default
     assert!(opts.auto_reconnect, "auto_reconnect should default to true");
@@ -53,7 +52,7 @@ fn test_connection_options_builder() {
 /// Test HTTP version selection
 #[test]
 fn test_connection_options_http_version() {
-    // HTTP/1.1 (default)
+    // Explicit HTTP/1.1
     let opts1 = ConnectionOptions::new().with_http_version(HttpVersion::Http1);
     assert_eq!(opts1.http_version, HttpVersion::Http1);
 
@@ -95,7 +94,7 @@ fn test_connection_options_partial_json() {
     let json = r#"{"auto_reconnect": false}"#;
     let opts: ConnectionOptions = serde_json::from_str(json).expect("deserialization failed");
 
-    assert_eq!(opts.http_version, HttpVersion::Http1); // default
+    assert_eq!(opts.http_version, HttpVersion::Auto); // default
     assert!(!opts.auto_reconnect);
     assert_eq!(opts.reconnect_delay_ms, 1000); // default
     assert_eq!(opts.max_reconnect_delay_ms, 30000); // default

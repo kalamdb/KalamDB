@@ -2,12 +2,15 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:dio/dio.dart';
+
+import '../http.dart';
 import 'generated/api.dart';
 import 'invoke_routine_error.dart';
 
 export 'invoke_routine_error.dart';
 
-final HttpClient _functionHttpClient = HttpClient();
+final _functionHttpClient = Dio()..httpClientAdapter = KalamHttpAdapter();
 
 /// Headers for a function invocation. A non-empty [descriptorRevision] is sent
 /// as `x-kalam-descriptor-revision`.
@@ -45,45 +48,48 @@ Future<Object?> postFunctionEnvelope({
   final uri = Uri.parse(
     '$baseUrl/v1/functions/${Uri.encodeComponent(schema)}/${Uri.encodeComponent(name)}',
   );
-  final request = await _functionHttpClient.postUrl(uri);
   final headers = routineInvokeHeaders(
     epoch: epoch,
     descriptorRevision: descriptorRevision,
     binary: binary,
   );
-  headers.forEach(request.headers.set);
   if (bearerToken != null) {
-    request.headers.set(HttpHeaders.authorizationHeader, 'Bearer $bearerToken');
+    headers[HttpHeaders.authorizationHeader] = 'Bearer $bearerToken';
   }
-  request.add(binary
+  final body = binary
       ? dartEncodeRoutineRequest(
-          argumentsJson:
-              arguments == null ? 'null' : jsonEncode(_hostJson(arguments)),
+          argumentsJson: arguments == null
+              ? 'null'
+              : jsonEncode(_hostJson(arguments)),
           paramsJson: '[]',
         )
-      : utf8.encode(jsonEncode({
-          'epoch': epoch,
-          'arguments': arguments,
-        })));
-  final response = await request.close();
-  final bytes = await _readBytes(response);
-  if (response.statusCode < 200 || response.statusCode >= 300) {
-    throw routineExceptionFromPayload(response.statusCode, _tryJson(bytes));
+      : utf8.encode(jsonEncode({'epoch': epoch, 'arguments': arguments}));
+  final response = await _functionHttpClient.postUri<Uint8List>(
+    uri,
+    data: body,
+    options: Options(
+      headers: headers,
+      responseType: ResponseType.bytes,
+      followRedirects: false,
+      validateStatus: (_) => true,
+    ),
+  );
+  final bytes = response.data ?? Uint8List(0);
+  final status = response.statusCode!;
+  if (status < 200 || status >= 300) {
+    throw routineExceptionFromPayload(status, _tryJson(bytes));
   }
-  final contentType = response.headers.contentType?.mimeType;
+  final contentType = response.headers
+      .value(HttpHeaders.contentTypeHeader)
+      ?.split(';')
+      .first
+      .trim()
+      .toLowerCase();
   if (contentType == 'application/x-kalam-domain' ||
       contentType == 'application/octet-stream') {
     return jsonDecode(dartDecodeRoutineResult(frame: bytes));
   }
   return bytes.isEmpty ? null : jsonDecode(utf8.decode(bytes));
-}
-
-Future<Uint8List> _readBytes(HttpClientResponse response) async {
-  final builder = BytesBuilder(copy: false);
-  await for (final chunk in response) {
-    builder.add(chunk);
-  }
-  return builder.toBytes();
 }
 
 Object? _hostJson(Object? value) {

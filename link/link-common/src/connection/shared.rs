@@ -10,6 +10,7 @@ use std::{
 };
 
 use tokio::{
+    runtime::Handle,
     sync::{mpsc, oneshot, watch},
     task::JoinHandle,
 };
@@ -27,11 +28,18 @@ use crate::{
     timeouts::KalamLinkTimeouts,
 };
 
+mod authenticated_socket;
+mod join_feeds;
+mod join_routes;
+pub(crate) use crate::subscription::JoinRebind;
+pub(crate) use join_feeds::JoinFeeds;
 mod pending_next_batch;
 mod reconnect;
 mod registry;
 mod routing;
+mod subscription_start;
 mod sync_entry;
+pub(crate) use subscription_start::SubscriptionStart;
 
 use reconnect::connection_task;
 pub(crate) use registry::ResumeCache as SharedResumeCache;
@@ -48,25 +56,44 @@ pub(crate) struct SharedConnection {
 
 #[derive(Clone)]
 pub(crate) struct SharedSubscriptionControl {
+    runtime: Option<Handle>,
     cmd_tx: mpsc::Sender<ConnCmd>,
 }
 
 impl SharedSubscriptionControl {
+    fn new(cmd_tx: mpsc::Sender<ConnCmd>) -> Self {
+        // Handles can be dropped from a different thread than the socket.
+        Self {
+            cmd_tx,
+            runtime: Handle::try_current().ok(),
+        }
+    }
+
+    fn release(id: String, generation: u64) -> ConnCmd {
+        ConnCmd::Unsubscribe {
+            acknowledged: None,
+            id,
+            generation: Some(generation),
+        }
+    }
+
     pub(crate) async fn unsubscribe(&self, id: String, generation: u64) {
-        let _ = self
-            .cmd_tx
-            .send(ConnCmd::Unsubscribe {
-                id,
-                generation: Some(generation),
-            })
-            .await;
+        let _ = self.cmd_tx.send(Self::release(id, generation)).await;
     }
 
     pub(crate) fn try_unsubscribe(&self, id: String, generation: u64) {
-        let _ = self.cmd_tx.try_send(ConnCmd::Unsubscribe {
-            id,
-            generation: Some(generation),
-        });
+        // Drop cannot await capacity. Preserve the generation so delayed
+        // cleanup can never close a newer stream that reused this public ID.
+        if let Err(mpsc::error::TrySendError::Full(command)) =
+            self.cmd_tx.try_send(Self::release(id, generation))
+        {
+            if let Some(runtime) = &self.runtime {
+                let tx = self.cmd_tx.clone();
+                runtime.spawn(async move {
+                    let _ = tx.send(command).await;
+                });
+            }
+        }
     }
 
     pub(crate) async fn progress(
@@ -92,7 +119,7 @@ impl SharedSubscriptionControl {
     #[cfg(test)]
     pub(crate) fn test_control() -> Self {
         let (cmd_tx, _cmd_rx) = mpsc::channel::<ConnCmd>(1);
-        Self { cmd_tx }
+        Self::new(cmd_tx)
     }
 }
 
@@ -116,8 +143,10 @@ impl SharedConnection {
             ResolvedAuth::Dynamic(provider) if provider.request_binding());
         let (ready_tx, ready_rx) = oneshot::channel::<Result<()>>();
 
+        let join_control = cmd_tx.downgrade();
         let task = tokio::spawn(async move {
             connection_task(
+                join_control,
                 cmd_rx,
                 base_url,
                 network,
@@ -192,6 +221,19 @@ impl SharedConnection {
         Ok((generation, rx))
     }
 
+    pub(crate) async fn rebind_join(&self, generation: u64, change: JoinRebind) -> Result<()> {
+        for _ in 0..change.frame_count() {
+            self.reserve_sync_frame().await;
+        }
+        self.cmd_tx
+            .send(ConnCmd::RebindJoin {
+                generation,
+                change: Box::new(change),
+            })
+            .await
+            .map_err(|_| KalamLinkError::Cancelled)
+    }
+
     pub(crate) async fn next_sync_page(
         &self,
         id: String,
@@ -221,6 +263,8 @@ impl SharedConnection {
         sql: String,
         options: Option<SubscriptionOptions>,
         ack_mode: SubscriptionAckMode,
+        client_join: bool,
+        recovering: Option<u64>,
     ) -> Result<(mpsc::Receiver<SubscriptionDelivery>, oneshot::Receiver<SubscriptionReady>)> {
         let (event_tx, event_rx) = mpsc::channel(crate::connection::DEFAULT_EVENT_CHANNEL_CAPACITY);
         let (result_tx, result_rx) = oneshot::channel();
@@ -229,7 +273,9 @@ impl SharedConnection {
 
         self.cmd_tx
             .send(ConnCmd::Subscribe {
-                id: id.clone(),
+                recovering,
+                client_join,
+                id,
                 sql,
                 options,
                 request_initial_data,
@@ -246,16 +292,18 @@ impl SharedConnection {
     }
 
     pub async fn unsubscribe(&self, id: &str) -> Result<()> {
+        // Await the actor's local cancellation signal. Otherwise a buffered
+        // snapshot could still be returned after cancel_subscription resolves.
+        let (done, ack) = oneshot::channel();
         self.cmd_tx
             .send(ConnCmd::Unsubscribe {
+                acknowledged: Some(done),
                 id: id.to_string(),
                 generation: None,
             })
             .await
-            .map_err(|_| {
-                KalamLinkError::WebSocketError("Connection task is not running".to_string())
-            })?;
-        Ok(())
+            .map_err(|_| KalamLinkError::Cancelled)?;
+        ack.await.map_err(|_| KalamLinkError::Cancelled)
     }
 
     pub async fn disconnect(&self) {
@@ -308,9 +356,7 @@ impl SharedConnection {
     }
 
     pub(crate) fn subscription_control(&self) -> SharedSubscriptionControl {
-        SharedSubscriptionControl {
-            cmd_tx: self.cmd_tx.clone(),
-        }
+        SharedSubscriptionControl::new(self.cmd_tx.clone())
     }
 }
 
@@ -383,6 +429,7 @@ mod tests {
             snapshot_reset_pending: false,
             created_at_ms: 0,
             last_event_time_ms: None,
+            client_join: false,
             pending_result_tx: Some(result_tx),
             ready_deadline: None,
             reconnect_resubscribe_pending: false,
@@ -458,9 +505,25 @@ mod tests {
             snapshot_reset_pending: false,
             created_at_ms: 0,
             last_event_time_ms: None,
+            client_join: false,
             pending_result_tx: Some(oneshot::channel().0),
             ready_deadline: None,
             reconnect_resubscribe_pending: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn dropped_join_queues_cleanup_when_socket_commands_are_full() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let control = SharedSubscriptionControl::new(tx);
+        control.try_unsubscribe("first".into(), 1);
+        std::thread::spawn(move || control.try_unsubscribe("join".into(), 2))
+            .join()
+            .unwrap();
+        for (expected, epoch) in [("first", 1), ("join", 2)] {
+            let command = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await.unwrap();
+            assert!(matches!(command, Some(ConnCmd::Unsubscribe {id, generation: Some(g), ..})
+                if id == expected && g == epoch));
         }
     }
 

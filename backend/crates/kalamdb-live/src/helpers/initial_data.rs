@@ -14,7 +14,7 @@ use datafusion_common::ScalarValue;
 use kalamdb_commons::{
     constants::SystemColumnNames,
     ids::VersionId,
-    models::{rows::Row, ReadContext, TableId},
+    models::{rows::Row, LiveQueryId, ReadContext, TableId},
     quote_sql_identifier,
     websocket::WireNotification,
     Role, TableType,
@@ -194,7 +194,7 @@ impl InitialDataFetcher {
     /// InitialDataResult with rows and metadata
     pub async fn fetch_initial_data(
         &self,
-        live_id: &kalamdb_commons::models::LiveQueryId,
+        live_id: &LiveQueryId,
         role: Role,
         table_id: &TableId,
         table_type: TableType,
@@ -298,7 +298,7 @@ impl InitialDataFetcher {
     /// cursor or starts a replacement snapshot from the beginning.
     pub(crate) async fn fetch_sync_page(
         &self,
-        live_id: &kalamdb_commons::models::LiveQueryId,
+        live_id: &LiveQueryId,
         role: Role,
         table_id: &TableId,
         sync: &StorageSync,
@@ -370,6 +370,53 @@ impl InitialDataFetcher {
         Ok(page)
     }
 
+    /// Read newest first so the very same authorized scan gives us the
+    /// local high-water mark and, for a short history, the entire first page.
+    /// A full probe may have been clipped by the SQL cap. In that case keep
+    /// only its boundary and read the normal ascending page through it.
+    pub(crate) async fn start_snapshot(
+        &self,
+        live_id: &LiveQueryId,
+        role: Role,
+        table_id: &TableId,
+        table_type: TableType,
+        options: &InitialDataOptions,
+        predicate: Option<&str>,
+        projections: Option<&[String]>,
+    ) -> Result<(Option<VersionId>, Option<InitialDataResult>), LiveError> {
+        if let Some(cap) = self.sql_executor()?.explicit_row_cap().filter(|&cap| {
+            cap > 0
+                && options.limit > 0
+                && matches!(table_type, TableType::User | TableType::Shared)
+        }) {
+            let mut newest = options.clone();
+            newest.fetch_last = true;
+            if !options.fetch_last {
+                // Bound speculative work even when the client requests 1,000 rows.
+                newest.limit = options.limit.saturating_add(1).min(128).min(cap);
+            }
+            let limit = newest.limit;
+            let page = self
+                .fetch_initial_data(
+                    live_id,
+                    role,
+                    table_id,
+                    table_type,
+                    newest,
+                    predicate,
+                    projections,
+                )
+                .await?;
+            // fetch_last returns the selected rows in chronological order.
+            let complete = options.fetch_last || page.rows.len() < limit;
+            return Ok((page.last_seq, complete.then_some(page)));
+        }
+        let through = self
+            .compute_snapshot_end_seq(live_id, role, table_id, table_type, options, predicate)
+            .await?;
+        Ok((through, None))
+    }
+
     /// Compute snapshot end sequence for a subscription.
     ///
     /// Compute the snapshot boundary from rows already materialized on this node.
@@ -381,7 +428,7 @@ impl InitialDataFetcher {
     /// replica's actual storage state.
     pub async fn compute_snapshot_end_seq(
         &self,
-        live_id: &kalamdb_commons::models::LiveQueryId,
+        live_id: &LiveQueryId,
         role: Role,
         table_id: &TableId,
         table_type: TableType,
@@ -403,7 +450,7 @@ impl InitialDataFetcher {
 
     async fn compute_snapshot_end_seq_sql_fallback(
         &self,
-        live_id: &kalamdb_commons::models::LiveQueryId,
+        live_id: &LiveQueryId,
         role: Role,
         table_id: &TableId,
         table_type: TableType,

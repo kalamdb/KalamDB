@@ -15,12 +15,15 @@
 pub mod auth;
 pub mod batch;
 pub mod cleanup;
+mod inner_join;
 pub mod subscription;
 pub mod unsubscribe;
 
+use std::sync::Arc;
+
 use actix_ws::{CloseCode, CloseReason, Session};
 use kalamdb_commons::{
-    websocket::{ChangeType, RowData, SerializationType},
+    websocket::{CachedRowBytes, ChangeType, RowData, SerializationType, WireNotification},
     ServerMessage,
 };
 use kalamdb_observability::record_subscription_delivery;
@@ -86,45 +89,73 @@ pub async fn send_json<T: serde::Serialize>(
 /// subscribers share the same `Arc<SharedChangePayload>`.
 pub async fn send_wire_notification(
     session: &mut Session,
-    notif: &kalamdb_commons::websocket::WireNotification,
+    notif: &WireNotification,
     serialization: SerializationType,
     compress: bool,
 ) -> Result<(), WsSendError> {
-    let bytes = match serialization {
-        SerializationType::Domain => {
-            let cached = notif
-                .payload
-                .domain_row_bytes(|rows, old_values| {
-                    let encode =
-                        |rows: &Vec<RowData>| kalamdb_serialization::encode_named_rows(rows);
-                    Ok::<_, kalamdb_serialization::SerializationError>((
-                        match rows {
-                            Some(rows) => Some(encode(rows)?),
-                            None => None,
-                        },
-                        match old_values {
-                            Some(old_values) => Some(encode(old_values)?),
-                            None => None,
-                        },
-                    ))
+    send_wire_prefix(session, notif, &[], serialization, compress, 0)
+        .await
+        .map(|_| ())
+}
+
+fn domain_frame(
+    notif: &WireNotification,
+    following: &[Arc<WireNotification>],
+    max_bytes: usize,
+) -> kalamdb_serialization::Result<(Vec<u8>, usize)> {
+    let cached = notif.payload.domain_row_bytes(encode_domain_rows)?;
+    let mut inserts = notif.following_inserts(following).peekable();
+    if let (Some(first), Some(_)) = (cached.0.as_deref(), inserts.peek()) {
+        return kalamdb_serialization::encode_insert_batch(
+            &notif.subscription_id,
+            first,
+            inserts.map(|next| {
+                next.payload.domain_row_bytes(encode_domain_rows)?.0.as_deref().ok_or_else(|| {
+                    kalamdb_serialization::SerializationError::Encode("missing insert row".into())
                 })
-                .map_err(|_| WsSendError)?;
-            let bytes = kalamdb_serialization::encode_change_frame(
-                &notif.subscription_id,
-                notif.payload.change_type.as_str(),
-                cached.0.as_deref(),
-                cached.1.as_deref(),
-            )
-            .map_err(|_| WsSendError)?;
+            }),
+            max_bytes,
+        );
+    }
+    let bytes = kalamdb_serialization::encode_change_frame(
+        &notif.subscription_id,
+        notif.payload.change_type.as_str(),
+        cached.0.as_deref(),
+        cached.1.as_deref(),
+    )?;
+    Ok((bytes, 1))
+}
+
+fn encode_domain_rows(
+    rows: Option<&Vec<RowData>>,
+    old_values: Option<&Vec<RowData>>,
+) -> kalamdb_serialization::Result<CachedRowBytes> {
+    let encode = |values: &Vec<RowData>| kalamdb_serialization::encode_named_rows(values);
+    Ok((rows.map(encode).transpose()?, old_values.map(encode).transpose()?))
+}
+
+/// Drain only the immediately available insert prefix. Replay always sends one frame.
+pub(super) async fn send_wire_prefix(
+    session: &mut Session,
+    notif: &WireNotification,
+    following: &[Arc<WireNotification>],
+    serialization: SerializationType,
+    compress: bool,
+    max_bytes: usize,
+) -> Result<usize, WsSendError> {
+    let (bytes, used) = match serialization {
+        SerializationType::Domain => {
+            let (bytes, count) =
+                domain_frame(notif, following, max_bytes).map_err(|_| WsSendError)?;
             let len = bytes.len();
             send_data_binary(session, bytes, compress).await?;
-            len
+            (len, count)
         },
         SerializationType::Json => {
-            let bytes = notif.to_json();
+            let (bytes, count) = notif.to_json_batch(following, max_bytes);
             let len = bytes.len();
             send_data(session, bytes, compress).await?;
-            len
+            (len, count)
         },
     };
 
@@ -134,8 +165,8 @@ pub async fn send_wire_notification(
         },
         ChangeType::Delete => notif.payload.old_values.as_ref().map_or(0, |rows| rows.len() as u64),
     };
-    record_subscription_delivery(change_count, bytes as u64);
-    Ok(())
+    record_subscription_delivery(change_count + (used - 1) as u64, bytes as u64);
+    Ok(used)
 }
 
 /// Write the page's changes and its barrier in socket order. Reusing the live
@@ -143,7 +174,7 @@ pub async fn send_wire_notification(
 pub async fn send_replay_page(
     session: &mut Session,
     subscription_id: &str,
-    notifications: &[std::sync::Arc<kalamdb_commons::websocket::WireNotification>],
+    notifications: &[Arc<WireNotification>],
     mut control: kalamdb_commons::websocket::BatchControl,
     serialization: SerializationType,
     compress: bool,

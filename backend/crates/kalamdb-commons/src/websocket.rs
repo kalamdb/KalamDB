@@ -109,7 +109,7 @@ pub use crate::{
     },
 };
 
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 use datafusion_common::ScalarValue;
 use serde::{Deserialize, Serialize};
@@ -517,7 +517,7 @@ impl Notification {
 // ── WireNotification: shared row data for zero-copy fan-out ──────────────────
 
 /// Cached serialized forms of shared `(rows, old_values)` payloads.
-type CachedRowBytes = (Option<Vec<u8>>, Option<Vec<u8>>);
+pub type CachedRowBytes = (Option<Vec<u8>>, Option<Vec<u8>>);
 
 /// Row data shared across all subscribers with the same column projection.
 /// Built **once** per (DML event × projection group) and referenced via `Arc`.
@@ -592,8 +592,8 @@ impl SharedChangePayload {
 /// row data — and its serialised bytes — are never copied for N subscribers.
 #[derive(Debug, Clone)]
 pub struct WireNotification {
-    pub subscription_id: std::sync::Arc<str>,
-    pub payload: std::sync::Arc<SharedChangePayload>,
+    pub subscription_id: Arc<str>,
+    pub payload: Arc<SharedChangePayload>,
 }
 
 impl WireNotification {
@@ -601,9 +601,17 @@ impl WireNotification {
     ///
     /// Layout: `{"type":"change","subscription_id":"…","change_type":"…"[,...]}`
     ///
-    /// Row bytes come from the `Arc`-shared cache — zero per-subscriber copy.
+    /// Row bytes come from the `Arc`-shared cache.
     #[cfg(feature = "serde")]
     pub fn to_json(&self) -> Vec<u8> {
+        self.to_json_batch(&[], 0).0
+    }
+
+    /// Encode this change and any consecutive single-row inserts already
+    /// waiting for the same registration. Return the number of changes used.
+    /// Never split a single notification or reorder across a different event.
+    #[cfg(feature = "serde")]
+    pub fn to_json_batch(&self, following: &[Arc<Self>], max_bytes: usize) -> (Vec<u8>, usize) {
         let p = &self.payload;
         let (rows_bytes, old_bytes) = p.json_cached();
 
@@ -613,35 +621,64 @@ impl WireNotification {
             + old_bytes.as_ref().map_or(0, |b| b.len());
         let mut buf = Vec::with_capacity(est);
 
-        buf.extend_from_slice(b"{\"type\":\"change\",\"subscription_id\":\"");
-        // Fast path: the overwhelming majority of real subscription IDs are
-        // plain ASCII (UUIDs, cuids, alnum+`-_`), so we can splice the raw
-        // bytes without allocating a second String for escaping. Only fall
-        // back to the allocating path when we actually see a byte that would
-        // need JSON escaping.
-        let sid_bytes = self.subscription_id.as_bytes();
-        let needs_escape =
-            sid_bytes.iter().any(|&b| b == b'\\' || b == b'"' || !(0x20..0x7f).contains(&b));
-        if needs_escape {
-            let escaped = self.subscription_id.replace('\\', "\\\\").replace('"', "\\\"");
-            buf.extend_from_slice(escaped.as_bytes());
-        } else {
-            buf.extend_from_slice(sid_bytes);
-        }
-        buf.extend_from_slice(b"\",\"change_type\":\"");
+        buf.extend_from_slice(b"{\"type\":\"change\",\"subscription_id\":");
+        // Write escaped IDs directly into the frame, including control characters.
+        serde_json::to_writer(&mut buf, self.subscription_id.as_ref())
+            .expect("writing a string to a Vec cannot fail");
+        buf.extend_from_slice(b",\"change_type\":\"");
         buf.extend_from_slice(p.change_type.as_str().as_bytes());
         buf.push(b'"');
 
+        let mut used = 1;
         if let Some(rb) = rows_bytes {
             buf.extend_from_slice(b",\"rows\":");
-            buf.extend_from_slice(rb); // zero-copy splice
+            buf.extend_from_slice(rb);
+            if rb.ends_with(b"]") {
+                for next in self.following_inserts(following) {
+                    let Some(rows) = &next.payload.json_cached().0 else {
+                        break;
+                    };
+                    let Some(tail) = rows.strip_prefix(b"[") else {
+                        break;
+                    };
+                    // Replace the previous closing bracket with a comma.
+                    // The cached suffix already includes the new closing bracket.
+                    if buf.len() + tail.len() + 1 > max_bytes {
+                        break;
+                    }
+                    buf.pop();
+                    buf.push(b',');
+                    buf.extend_from_slice(tail);
+                    used += 1;
+                }
+            }
         }
         if let Some(ob) = old_bytes {
             buf.extend_from_slice(b",\"old_values\":");
             buf.extend_from_slice(ob); // zero-copy splice
         }
         buf.push(b'}');
-        buf
+        (buf, used)
+    }
+
+    /// Only coalesce the contiguous prefix for this exact registration. A new
+    /// subscription can reuse the same textual ID after an unsubscribe.
+    pub fn following_inserts<'a>(
+        &'a self,
+        following: &'a [Arc<Self>],
+    ) -> impl Iterator<Item = &'a Arc<Self>> {
+        let eligible = !following.is_empty() && self.is_single_insert();
+        following.iter().take_while(move |next| {
+            eligible
+                && Arc::ptr_eq(&self.subscription_id, &next.subscription_id)
+                && next.is_single_insert()
+        })
+    }
+
+    fn is_single_insert(&self) -> bool {
+        matches!(self.payload.change_type, ChangeType::Insert)
+            && self.payload.old_values.is_none()
+            && self.payload.rows.as_ref().is_some_and(|rows| rows.len() == 1)
     }
 }
 
@@ -702,6 +739,31 @@ mod tests {
             Some(vec![new_row]),
             Some(vec![old_row]),
         ))
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn json_batch_respects_registration_identity_and_frame_budget() {
+        let id: Arc<str> = Arc::from("chat\n\"Δ");
+        let insert = |subscription_id, n| {
+            Arc::new(WireNotification {
+                subscription_id,
+                payload: Arc::new(SharedChangePayload::new(
+                    ChangeType::Insert,
+                    Some(vec![HashMap::from([("id".to_string(), KalamCellValue::int(n))])]),
+                    None,
+                )),
+            })
+        };
+        let first = insert(id.clone(), 1);
+        let following = [insert(id.clone(), 2), insert(Arc::from(id.as_ref()), 3)];
+        let (bytes, used) = first.to_json_batch(&following, usize::MAX);
+        assert_eq!(used, 2);
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["subscription_id"], id.as_ref());
+        assert_eq!(json["rows"], serde_json::json!([{"id": 1}, {"id": 2}]));
+        assert_eq!(first.to_json_batch(&following, bytes.len()).1, 2);
+        assert_eq!(first.to_json_batch(&following, bytes.len() - 1).1, 1);
     }
 
     #[cfg(feature = "serde")]

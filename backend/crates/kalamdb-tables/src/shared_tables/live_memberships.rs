@@ -52,6 +52,14 @@ impl Drop for Lease {
     }
 }
 
+impl Drop for LiveMemberships {
+    fn drop(&mut self) {
+        // After a provider replacement, writes reach a different registry.
+        // Retire existing subscriptions so they bind to the new one.
+        self.invalidate(std::iter::empty());
+    }
+}
+
 impl LiveMemberships {
     #[inline]
     pub(super) fn is_empty(&self) -> bool {
@@ -169,6 +177,17 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
+
+    #[test]
+    fn retired_provider_invalidates_outstanding_membership_leases() {
+        let registry = Arc::new(LiveMemberships::default());
+        let lease = registry.watch("member", vec!["room".into()], &UserId::new("alice"));
+        let provider_clone = registry.clone();
+        drop(registry);
+        assert!(!lease.has_active_authorization_mutations());
+        drop(provider_clone);
+        assert!(lease.has_active_authorization_mutations());
+    }
 
     #[test]
     fn progress_preserves_live_access_but_key_bound_filter_and_principal_changes_retire_it() {

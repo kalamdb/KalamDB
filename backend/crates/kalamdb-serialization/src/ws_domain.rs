@@ -35,8 +35,9 @@ use kalamdb_commons::{FieldFlag, TableId, TableName};
 
 use crate::decode_domain_frame_for_surface;
 use crate::domain::{
-    encode_domain_frame, encode_domain_frame_from_payload, write_domain_value, DomainDecodeBudget,
-    DomainMessageKind, DomainValue, EndpointSurface, DTAG_COMPOSITE,
+    encode_domain_frame, finish_domain_frame, start_domain_frame, write_domain_utf8,
+    write_domain_value, DomainDecodeBudget, DomainMessageKind, DomainValue, EndpointSurface,
+    DTAG_ARRAY, DTAG_COMPOSITE,
 };
 use crate::error::{Result, SerializationError};
 
@@ -162,28 +163,65 @@ pub fn encode_change_frame(
     rows: Option<&[u8]>,
     old_values: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
-    let mut payload = Vec::with_capacity(
-        32 + subscription_id.len()
-            + rows.map_or(0, |bytes| bytes.len())
-            + old_values.map_or(0, |bytes| bytes.len()),
-    );
-    let count = 2 + u16::from(rows.is_some()) + u16::from(old_values.is_some());
-    payload.push(DTAG_COMPOSITE);
-    payload.extend_from_slice(&count.to_le_bytes());
-    push_value(&mut payload, 1, &utf8(subscription_id))?;
-    push_value(&mut payload, 2, &utf8(change_type))?;
-    if let Some(rows) = rows {
-        push_raw(&mut payload, 3, rows);
+    finish_domain_frame(start_change_frame(subscription_id, change_type, rows, old_values)?)
+}
+
+/// Join consecutive, already encoded single-row inserts without decoding their cells.
+/// The first notification always makes progress, even above the batching budget.
+pub fn encode_insert_batch<'a>(
+    subscription_id: &str,
+    first: &[u8],
+    following: impl Iterator<Item = Result<&'a [u8]>>,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, usize)> {
+    // encode_named_rows writes an array tag, a little-endian u32, then its items.
+    const SINGLE: [u8; 5] = [DTAG_ARRAY, 1, 0, 0, 0];
+    if !first.starts_with(&SINGLE) {
+        return Err(SerializationError::Encode("expected one insert row".into()));
     }
-    if let Some(old_values) = old_values {
-        push_raw(&mut payload, 4, old_values);
+    let mut frame = start_change_frame(subscription_id, "insert", Some(first), None)?;
+    let count_offset = frame.len() - first.len() + 1;
+    let mut count = 1u32;
+    for next in following {
+        let Some(row) = next?.strip_prefix(&SINGLE) else {
+            break;
+        };
+        if frame.len() + row.len() > max_bytes {
+            break;
+        }
+        frame.extend_from_slice(row);
+        count += 1;
     }
-    encode_domain_frame_from_payload(
+    frame[count_offset..count_offset + 4].copy_from_slice(&count.to_le_bytes());
+    Ok((finish_domain_frame(frame)?, count as usize))
+}
+
+fn start_change_frame(
+    subscription_id: &str,
+    change_type: &str,
+    rows: Option<&[u8]>,
+    old_values: Option<&[u8]>,
+) -> Result<Vec<u8>> {
+    let mut frame = start_domain_frame(
         DomainMessageKind::WsChanges,
         WS_CONTRACT_DESCRIPTOR_ID,
         0,
-        &payload,
-    )
+        32 + subscription_id.len()
+            + rows.map_or(0, |bytes| bytes.len())
+            + old_values.map_or(0, |bytes| bytes.len()),
+    )?;
+    let count = 2 + u16::from(rows.is_some()) + u16::from(old_values.is_some());
+    frame.push(DTAG_COMPOSITE);
+    frame.extend_from_slice(&count.to_le_bytes());
+    push_utf8(&mut frame, 1, subscription_id)?;
+    push_utf8(&mut frame, 2, change_type)?;
+    if let Some(rows) = rows {
+        push_raw(&mut frame, 3, rows);
+    }
+    if let Some(old_values) = old_values {
+        push_raw(&mut frame, 4, old_values);
+    }
+    Ok(frame)
 }
 
 fn require_current_descriptor(descriptor_short_id: u16) -> Result<()> {
@@ -906,9 +944,9 @@ fn composite(fields: Vec<(u16, DomainValue)>) -> DomainValue {
     DomainValue::Composite(fields)
 }
 
-fn push_value(buf: &mut Vec<u8>, slot: u16, value: &DomainValue) -> Result<()> {
+fn push_utf8(buf: &mut Vec<u8>, slot: u16, value: &str) -> Result<()> {
     buf.extend_from_slice(&slot.to_le_bytes());
-    write_domain_value(buf, value)
+    write_domain_utf8(buf, value)
 }
 
 fn push_raw(buf: &mut Vec<u8>, slot: u16, raw: &[u8]) {
@@ -1131,6 +1169,28 @@ mod tests {
         let cached = encode_named_rows(rows).expect("rows");
         let spliced = encode_change_frame("sub-1", "insert", Some(&cached), None).expect("splice");
         assert_eq!(decode_server_message(&spliced).expect("spliced"), message);
+    }
+
+    #[test]
+    fn cached_insert_batch_preserves_order_and_respects_frame_budget() {
+        let rows = [7, 9, 15].map(|id| HashMap::from([("id".into(), KalamCellValue::int(id))]));
+        let cached =
+            rows.each_ref().map(|row| encode_named_rows(std::slice::from_ref(row)).unwrap());
+        let batch = |limit| {
+            encode_insert_batch(
+                "chat",
+                &cached[0],
+                cached[1..].iter().map(|r| Ok(r.as_slice())),
+                limit,
+            )
+            .unwrap()
+        };
+        let (bytes, used) = batch(usize::MAX);
+        assert_eq!(used, 3);
+        assert_eq!(message_rows(&decode_server_message(&bytes).unwrap()), rows);
+        assert_eq!(batch(bytes.len()).1, 3);
+        assert_eq!(batch(bytes.len() - 1).1, 2);
+        assert_eq!(batch(0).1, 1);
     }
 
     #[test]

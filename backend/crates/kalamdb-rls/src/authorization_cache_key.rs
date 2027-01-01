@@ -9,6 +9,8 @@ pub struct AuthorizationCacheKey {
     pub check: bool,
     pub principal_id: UserId,
     pub relation_table: TableId,
+    /// Epochs start over when a membership provider is rebuilt.
+    pub relation_instance: u64,
     pub relation_generation: u64,
     pub snapshot_commit_seq: Option<u64>,
 }

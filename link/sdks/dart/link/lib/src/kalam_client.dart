@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'auth.dart';
 import 'bridge_init_io.dart' if (dart.library.js_interop) 'bridge_init_web.dart';
 import 'cell_value.dart';
+import 'decode_rows.dart';
 import 'file_ref.dart';
 import 'logger.dart';
 import 'live_event_delivery.dart';
@@ -219,9 +220,10 @@ class KalamClient {
       'Auth resolved: ${effectiveAuth.runtimeType}',
     );
 
+    final initialAuth = _toBridgeAuth(effectiveAuth);
     final handle = await bridge.dartCreateClient(
       baseUrl: url,
-      auth: _toBridgeAuth(effectiveAuth),
+      auth: initialAuth,
       timeoutMs: timeout.inMilliseconds,
       maxRetries: maxRetries,
       enableConnectionEvents: connectionHandlers?.hasAny ?? false,
@@ -239,7 +241,7 @@ class KalamClient {
     if (authProvider != _noAuth || verifySocket != null) {
       await bridge.dartSetWebsocketAuthProvider(
         client: handle,
-        initialAuth: _toBridgeAuth(effectiveAuth),
+        initialAuth: initialAuth,
         provider: () async {
           try {
             return _toBridgeAuth(await authProvider());
@@ -409,7 +411,7 @@ class KalamClient {
     List<dynamic>? params,
     String? namespace,
   }) async {
-    await _ensureJwtForBasicAuth();
+    if (_auth is BasicAuth) await _ensureJwtForBasicAuth();
     final paramsJson = params != null ? jsonEncode(params) : null;
     final resp = await bridge.dartExecuteQuery(
       client: _handle,
@@ -619,7 +621,9 @@ class KalamClient {
   /// await for (final event in stream) {
   ///   switch (event) {
   ///     case InsertEvent():
-  ///       print('New row: ${event.row}');
+  ///       for (final row in event.rows) {
+  ///         print('Inserted $row');
+  ///       }
   ///     case DeleteEvent():
   ///       print('Deleted: ${event.row}');
   ///     case _:
@@ -750,9 +754,8 @@ class KalamClient {
                 ),
         );
       },
-      waitBeforeNext: (delivery) => delivery.checkpoint == null
-          ? Future.value()
-          : delivery.whenAcknowledged,
+      waitBeforeNext: (delivery) =>
+          delivery.checkpoint == null ? null : delivery.whenAcknowledged,
       isDisposed: () => _isDisposed,
     );
   }
@@ -1144,7 +1147,7 @@ class KalamClient {
           }
 
           return _mapLiveRows(
-            _decodeTypedRows(rowsJson),
+            decodeTypedRows(rowsJson),
             mapRow,
           );
         }(),
@@ -1202,16 +1205,6 @@ class KalamClient {
       subscriptionId: subscriptionId,
       lastVersionId: maxVersionId,
     );
-  }
-
-  static List<Map<String, KalamCellValue>> _decodeTypedRows(
-    List<String> rowsJson,
-  ) {
-    return rowsJson
-        .map((json) => Map<String, dynamic>.from(jsonDecode(json) as Map))
-        .map((row) =>
-            row.map((key, value) => MapEntry(key, KalamCellValue.from(value))))
-        .toList(growable: false);
   }
 
   static List<T> _mapLiveRows<T>(

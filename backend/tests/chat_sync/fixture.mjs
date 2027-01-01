@@ -20,7 +20,7 @@ portPicker.close();
 const password = 'Local-' + randomBytes(20).toString('hex');
 // Synthetic accounts on a private loopback server share a single source IP.
 const loadSettings =
-  ['--progress', '--load', '--reconnect', '--storage-sync'].includes(process.argv[3])
+  ['--progress', '--load', '--reconnect', '--storage-sync', '--join'].includes(process.argv[3])
     ? `
 [auth.local]
 bcrypt_cost = 4
@@ -29,6 +29,7 @@ max_auth_requests_per_ip_per_sec = 3000
 max_connections_per_ip = 3000
 max_requests_per_ip_per_sec = 10000
 max_queries_per_sec = 5000
+${process.argv[3] === '--join' ? 'max_subscriptions_per_user = 12' : ''}
 `
     : '';
 await writeFile(

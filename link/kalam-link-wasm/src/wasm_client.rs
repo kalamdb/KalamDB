@@ -138,7 +138,9 @@ impl KalamClient {
                 SUBSCRIPTION_COUNTER.fetch_add(1, Ordering::Relaxed),
             )
         });
-        if self.realtime.subscriptions.borrow().contains_key(&subscription_id) {
+        if self.realtime.subscriptions.borrow().contains_key(&subscription_id)
+            || self.realtime.join_routes.borrow().contains_key(&subscription_id)
+        {
             return Err(JsValue::from_str("Subscription id already in use"));
         }
         let (subscribe_promise, subscribe_resolve, subscribe_reject) = create_promise();
@@ -156,6 +158,8 @@ impl KalamClient {
                 pending_subscribe_reject: Some(subscribe_reject),
                 awaiting_initial_response: true,
                 callback_mode,
+                awaiting_join_plan: false,
+                join: None,
             },
         );
 
@@ -173,12 +177,7 @@ impl KalamClient {
             } else {
                 ClientMessage::Subscribe { subscription }
             };
-            if let Err(error) = send_ws_message_traced(
-                ws,
-                &message,
-                self.realtime.serialization.get(),
-                &self.realtime.on_send,
-            ) {
+            if let Err(error) = self.realtime.send_registration(ws, message) {
                 self.realtime.subscriptions.borrow_mut().remove(&subscription_id);
                 return Err(error);
             }
@@ -1368,18 +1367,16 @@ impl KalamClient {
         let default_namespace = self.default_namespace.borrow().clone();
         let qualified_sql = qualify_subscription_sql(&sql, default_namespace.as_deref());
 
-        self.register_subscription(
-            qualified_sql,
-            parsed_options.subscription_options.unwrap_or_default(),
-            callback,
-            SubscriptionCallbackMode::live_rows(link_common::subscription::LiveRowsConfig {
+        let options = parsed_options.subscription_options.unwrap_or_default();
+        let mode = SubscriptionCallbackMode::live_rows(
+            link_common::subscription::LiveRowsConfig {
                 limit: parsed_options.limit,
                 key_columns: parsed_options.key_columns,
-            }),
-            None,
-            None,
-        )
-        .await
+            },
+            &options,
+        );
+        self.register_subscription(qualified_sql, options, callback, mode, None, None)
+            .await
     }
 
     /// Unsubscribe from table changes (T052, T063M)
@@ -1393,22 +1390,24 @@ impl KalamClient {
                 let _ = state.callback.call1(&JsValue::NULL, &JsValue::NULL);
             }
         }
-        if let Some(reject) = removed.and_then(|state| state.pending_subscribe_reject) {
+        if let Some(reject) =
+            removed.as_ref().and_then(|state| state.pending_subscribe_reject.as_ref())
+        {
             let _ = reject.call1(&JsValue::NULL, &JsValue::from_str("Subscription cancelled"));
         }
         self.realtime.check_resumed();
 
-        // Send unsubscribe message via WebSocket
-        if let Some(ws) = self.realtime.socket().as_ref() {
-            let unsubscribe_msg = ClientMessage::Unsubscribe {
-                subscription_id: subscription_id.clone(),
-            };
-            send_ws_message_traced(
-                ws,
-                &unsubscribe_msg,
-                self.realtime.serialization.get(),
-                &self.realtime.on_send,
-            )?;
+        if let Some(state) = removed {
+            if let Some(join) = state.join {
+                self.realtime.close_join(&subscription_id, &join)?;
+            } else if let Some(ws) = self.realtime.socket().as_ref() {
+                self.realtime.send(
+                    ws,
+                    &ClientMessage::Unsubscribe {
+                        subscription_id: subscription_id.clone(),
+                    },
+                )?;
+            }
         }
 
         wasm_debug_log!(&format!("KalamClient: Unsubscribed from: {}", subscription_id));

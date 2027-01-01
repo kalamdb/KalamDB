@@ -198,3 +198,42 @@ fn live_timestamp_boundary_matches_utc_snapshot() {
     assert!(check("created_at >= 'invalid'").is_err());
     assert!(!check("created_at >= NULL").unwrap());
 }
+
+#[test]
+fn signed_integer_keys_match_equality_and_lookup_lists() {
+    let row = Row::from_vec(vec![("id".to_owned(), ScalarValue::Int64(Some(i64::MIN)))]);
+    for sql in [
+        "id = -9223372036854775808",
+        "id IN (-1, -9223372036854775808)",
+    ] {
+        assert!(parse_where_clause(sql).unwrap().matches(&row).unwrap(), "{sql}");
+    }
+    assert!(!parse_where_clause("id = -9223372036854775807").unwrap().matches(&row).unwrap());
+    assert!(parse_where_clause("id = +42").unwrap().matches(&test_row()).unwrap());
+    for sql in [
+        "id = -9223372036854775809",
+        "id = -priority",
+        "id = -'42'",
+        "id = -(1+2)",
+    ] {
+        assert!(parse_where_clause(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn adjacent_bigint_ids_stay_distinct_in_live_filters() {
+    let row = Row::from_vec(vec![
+        ("id".to_owned(), ScalarValue::Int64(Some(9_007_199_254_740_993))),
+        ("unsigned".to_owned(), ScalarValue::UInt64(Some(u64::MAX))),
+    ]);
+    for sql in [
+        "id NOT IN (9007199254740992, 9007199254740994)",
+        "id != 9007199254740992",
+        "id > 9007199254740992",
+        "9007199254740992 < id",
+        "unsigned > 9223372036854775807",
+        "unsigned != -1",
+    ] {
+        assert!(parse_where_clause(sql).unwrap().matches(&row).unwrap(), "{sql}");
+    }
+}

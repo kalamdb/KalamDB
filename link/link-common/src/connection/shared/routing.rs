@@ -7,6 +7,7 @@ use super::registry::{
     refresh_startup_deadline, reset_startup_deadline, should_send_subscription_options,
     PendingNextBatch, ResumeCache, SubEntry,
 };
+use super::SubscriptionStart;
 use crate::{
     connection::{send_client_message, send_next_batch_request_with_format, WebSocketStream},
     error::{KalamLinkError, Result},
@@ -228,6 +229,7 @@ pub(super) async fn route_event(
     }
 
     let mut remove_after_send = false;
+    let mut rejected = false;
     let mut delivered_event = false;
     let mut recovery = None;
     let mut awaiting_resume = false;
@@ -239,11 +241,16 @@ pub(super) async fn route_event(
         entry.reconnect_resubscribe_pending = false;
     }
 
+    if is_ack || is_start_ready {
+        if let Some(result_tx) = entry.pending_result_tx.take() {
+            let _ = result_tx.send(Ok(SubscriptionStart::Single {
+                generation: entry.generation,
+                from: entry.options.from,
+            }));
+        }
+    }
     match &event {
         ChangeEvent::Ack { .. } => {
-            if let Some(result_tx) = entry.pending_result_tx.take() {
-                let _ = result_tx.send(Ok((entry.generation, entry.options.from)));
-            }
             if is_start_ready {
                 clear_startup_deadline(entry);
             } else if entry.is_loading {
@@ -252,9 +259,6 @@ pub(super) async fn route_event(
         },
         _ if is_start_ready => {
             clear_startup_deadline(entry);
-            if let Some(result_tx) = entry.pending_result_tx.take() {
-                let _ = result_tx.send(Ok((entry.generation, entry.options.from)));
-            }
         },
         ChangeEvent::Error { code, message, .. } => {
             let action = SubscriptionRecovery::from_error(code, message);
@@ -273,6 +277,7 @@ pub(super) async fn route_event(
                     "Subscription failed ({}): {}",
                     code, message
                 ))));
+                rejected = true;
                 remove_after_send = true;
             } else {
                 // Durable consumers cannot reconstruct deletes or
@@ -322,7 +327,9 @@ pub(super) async fn route_event(
 
     if remove_after_send || failed_resume {
         if let Some(entry) = subs.remove(key_str) {
-            cache_entry_seq(resume_cache, key_str, &entry);
+            if !rejected {
+                cache_entry_seq(resume_cache, key_str, &entry);
+            }
             send_unsubscribe(ws, key_str, serialization).await?;
         }
     }

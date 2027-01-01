@@ -28,6 +28,9 @@ use super::models::{
 };
 use crate::error::SystemError;
 
+// A descriptor from another AppContext must never satisfy a lookup in this catalog.
+static NEXT_CATALOG_ID: AtomicU64 = AtomicU64::new(1);
+
 type TypesStore = IndexedEntityStore<TypeId, CatalogType>;
 type TypeFieldsStore = IndexedEntityStore<TypeFieldId, CatalogTypeField>;
 type RoutinesStore = IndexedEntityStore<RoutineId, CatalogRoutine>;
@@ -65,6 +68,9 @@ pub struct CatalogStoresInner {
     /// Bumped when a routine or its parameters change. Descriptor caches compare this
     /// instead of re-reading and re-hashing on every call.
     contract_generation: AtomicU64,
+    instance_id: u64,
+    // Only cold parameter fills and DDL take this lock. Cache hits stay lock-free.
+    parameter_fill: parking_lot::Mutex<()>,
 }
 
 impl Deref for CatalogStores {
@@ -182,6 +188,8 @@ impl CatalogStores {
             parameters_cache: DashMap::new(),
             user_routine_count: AtomicUsize::new(initial_user_routines),
             contract_generation: AtomicU64::new(1),
+            instance_id: NEXT_CATALOG_ID.fetch_add(1, Ordering::Relaxed),
+            parameter_fill: parking_lot::Mutex::new(()),
         })))
     }
 
@@ -322,7 +330,6 @@ impl CatalogStores {
 
     pub fn upsert_routine(&self, routine: CatalogRoutine) -> Result<(), SystemError> {
         put_model(&self.routines, &routine.routine_id, &routine)?;
-        self.bump_contract_generation();
         let is_user = is_user_routine(&routine);
         let prev_was_user = self
             .routines_cache
@@ -337,6 +344,7 @@ impl CatalogStores {
             },
             _ => {},
         }
+        self.bump_contract_generation();
         Ok(())
     }
 
@@ -349,11 +357,8 @@ impl CatalogStores {
         }
         // The cache is only an acceleration layer, not the durable source of
         // truth; recover a missing entry instead of returning a false negative.
-        let routine = self.routines.get(routine_id)?;
-        if let Some(ref value) = routine {
-            self.routines_cache.insert(routine_id.clone(), value.clone());
-        }
-        Ok(routine)
+        // Do not publish a cold read racing a replacement or drop.
+        Ok(self.routines.get(routine_id)?)
     }
 
     pub fn list_routines(&self) -> Result<Vec<CatalogRoutine>, SystemError> {
@@ -363,6 +368,7 @@ impl CatalogStores {
     pub fn upsert_parameter(&self, parameter: CatalogRoutineParameter) -> Result<(), SystemError> {
         let routine_id = parameter.routine_id.clone();
         put_model(&self.routine_parameters, &parameter.parameter_id, &parameter)?;
+        let _fill = self.parameter_fill.lock();
         self.parameters_cache.remove(&routine_id);
         self.bump_contract_generation();
         Ok(())
@@ -380,6 +386,9 @@ impl CatalogStores {
             .collect();
         if !keys.is_empty() {
             self.routine_parameters.delete_batch(&keys)?;
+            let _fill = self.parameter_fill.lock();
+            self.parameters_cache.remove(routine_id);
+            self.bump_contract_generation();
         }
         for parameter in parameters {
             self.upsert_parameter(parameter)?;
@@ -388,7 +397,11 @@ impl CatalogStores {
         Ok(())
     }
 
-    /// Monotonic counter covering routine and parameter writes.
+    pub fn instance_id(&self) -> u64 {
+        self.instance_id
+    }
+
+    /// Covers routine, parameter, grant and active implementation changes.
     #[inline]
     pub fn contract_generation(&self) -> u64 {
         self.contract_generation.load(Ordering::Acquire)
@@ -405,6 +418,7 @@ impl CatalogStores {
         if let Some(cached) = self.parameters_cache.get(routine_id) {
             return Ok(cached.value().clone());
         }
+        let _fill = self.parameter_fill.lock();
         let prefix = RoutineParameterId::scan_prefix(routine_id);
         let mut parameters: Vec<CatalogRoutineParameter> = self
             .routine_parameters
@@ -419,7 +433,9 @@ impl CatalogStores {
     }
 
     pub fn upsert_grant(&self, grant: CatalogRoutineGrant) -> Result<(), SystemError> {
-        put_model(&self.routine_grants, &grant.grant_id, &grant)
+        put_model(&self.routine_grants, &grant.grant_id, &grant)?;
+        self.bump_contract_generation();
+        Ok(())
     }
 
     pub fn list_grants(
@@ -440,6 +456,7 @@ impl CatalogStores {
 
     pub fn delete_grant(&self, grant_id: &RoutineGrantId) -> Result<(), SystemError> {
         self.routine_grants.delete(grant_id)?;
+        self.bump_contract_generation();
         Ok(())
     }
 
@@ -530,6 +547,7 @@ impl CatalogStores {
         }
 
         put_model(&self.function_modules, &module.module_id, &module)?;
+        self.bump_contract_generation();
         Ok(ActivateFunctionOutcome::Activated)
     }
 
@@ -690,6 +708,9 @@ impl CatalogStores {
             .collect::<Vec<_>>();
         if !parameter_keys.is_empty() {
             self.routine_parameters.delete_batch(&parameter_keys)?;
+            let _fill = self.parameter_fill.lock();
+            self.parameters_cache.remove(routine_id);
+            self.bump_contract_generation();
         }
 
         let grant_keys = self
@@ -699,15 +720,18 @@ impl CatalogStores {
             .collect::<Vec<_>>();
         if !grant_keys.is_empty() {
             self.routine_grants.delete_batch(&grant_keys)?;
+            self.bump_contract_generation();
         }
 
         self.routines.delete(routine_id)?;
+        let _fill = self.parameter_fill.lock();
         self.parameters_cache.remove(routine_id);
         if let Some((_, removed)) = self.routines_cache.remove(routine_id) {
             if is_user_routine(&removed) {
                 self.user_routine_count.fetch_sub(1, Ordering::Release);
             }
         }
+        self.bump_contract_generation();
         Ok(())
     }
 

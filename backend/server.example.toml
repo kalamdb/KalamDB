@@ -412,6 +412,15 @@ strict_ws_origin_check = false
 # Examples: ["10.0.1.9", "10.0.0.0/8", "192.168.0.0/24"]
 trusted_proxy_ranges = []
 
+# Table import limits apply to uncompressed ZIP contents. The upload limit
+# is separate. An export can exceed these limits even if its ZIP fits.
+[security.table_import]
+max_entries = 4096             # Includes the metadata file
+max_metadata_bytes = 4194304   # 4 MiB
+max_entry_bytes = 268435456    # 256 MiB per data segment
+max_total_bytes = 1073741824   # 1 GiB including metadata
+max_concurrent = 2             # Import jobs per server
+
 # CORS Configuration (uses actix-cors)
 # See: https://docs.rs/actix-cors
 [security.cors]

@@ -10,6 +10,7 @@ description = "Shared archive and data transfer utilities for KalamDB backup, re
 
 [dependencies]
 kalamdb-commons = { workspace = true, features = ["full"] }
+kalamdb-configs = { workspace = true }
 kalamdb-system = { path = "../kalamdb-system" }
 
 chrono = { workspace = true }

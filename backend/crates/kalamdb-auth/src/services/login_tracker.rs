@@ -100,7 +100,7 @@ impl LoginTracker {
             );
         }
 
-        repo.update_user(user).await
+        repo.update_login_tracking(user).await
     }
 
     /// Record a successful login and reset tracking
@@ -122,7 +122,7 @@ impl LoginTracker {
         if had_failed_attempts {
             user.record_successful_login();
             info!("Successful login, reset failed attempts: user_id={}", user.user_id);
-            repo.update_user(user).await
+            repo.update_login_tracking(user).await
         } else {
             Ok(())
         }

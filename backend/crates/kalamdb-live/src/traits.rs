@@ -87,6 +87,12 @@ pub trait LiveAuthorizationBinder: Send + Sync {
 /// on kalamdb-core directly.
 #[async_trait]
 pub trait LiveSqlExecutor: Send + Sync {
+    /// Maximum rows that can be returned with an explicit LIMIT. Unknown
+    /// executors keep the separate aggregate for the snapshot boundary.
+    fn explicit_row_cap(&self) -> Option<usize> {
+        None
+    }
+
     /// Execute a SQL query and return record batches.
     ///
     /// The implementation should apply row-level security for the given user/role

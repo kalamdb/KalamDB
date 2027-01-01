@@ -170,3 +170,61 @@ test('manual disconnect cancels scheduled recovery and permits a new connection'
   await client.connect();
   assert.equal(sockets.length, 2);
 });
+
+test('JOIN recovery ignores a late root page without recording a resume cursor', async t => {
+  const registrations = [];
+  const sockets = [];
+  const url = await fixture(t, socket => {
+    sockets.push(socket);
+    socket.send(JSON.stringify(authSuccess));
+    socket.on('message', data => {
+      const frame = JSON.parse(data);
+      if (frame.type === 'subscribe') registrations.push(frame.subscription);
+      if (frame.type === 'next_batch') {
+        socket.send(JSON.stringify({
+          type: 'error', subscription_id: 'old-child', code: 'DELIVERY_GAP', message: 'gap',
+        }));
+      }
+    });
+  });
+  const client = new KalamDBClient({ url, authProvider: async () => Auth.jwt('fixture-token') });
+  t.after(() => client.shutdown());
+  await client.connect();
+  client.setReconnectDelay(10, 10);
+  const snapshots = [];
+  const started = client.live(
+    'SELECT a.title,b.body FROM app.a a JOIN app.b b ON a.id=b.parent WHERE a.id=42',
+    rows => snapshots.push(rows.map(row => [row.title?.asString(), row.body?.asString()])),
+    { batchSize: 1 },
+  );
+  const { id } = await until(() => registrations[0]);
+  const send = message => sockets.at(-1).send(JSON.stringify(message));
+  const plan = child => send({ inner_join_v1: { sources: [
+    { id, primary_key: 'id', key: 'id', columns: { title: 'title' } },
+    { id: child, primary_key: 'id', key: 'parent', columns: { body: 'body' },
+      parent: { source: 0, column: 'id' } },
+  ] } });
+  const page = (source, row, more = false) => send({
+    type: 'initial_data_batch', subscription_id: source, rows: [row],
+    batch_control: { status: more ? 'loading' : 'ready', batch_num: 0,
+      has_more: more, last_seq_id: '42' },
+  });
+  plan('old-child');
+  await started;
+  page(id, { id: 42, title: 'old' }, true);
+  await until(() => registrations[1]);
+  page(id, { id: 43, title: 'late', _version: '43' });
+  plan('new-child');
+  page(id, { id: 42, title: 'new' });
+  page('new-child', { id: 7, parent: 42, body: 'joined' });
+  await until(() => snapshots.some(rows => rows[0]?.[1] === 'joined'));
+  assert.deepEqual(snapshots, [[['new', 'joined']]]);
+  sockets[0].terminate();
+  const resumed = await until(() => registrations[2]);
+  assert.equal(resumed.options.from, undefined);
+  plan('resumed-child');
+  page(id, { id: 42, title: 'resumed' });
+  page('resumed-child', { id: 8, parent: 42, body: 'joined' });
+  await until(() => snapshots.length === 2);
+  assert.deepEqual(snapshots[1], [['resumed', 'joined']]);
+});

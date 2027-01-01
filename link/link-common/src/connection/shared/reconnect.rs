@@ -8,23 +8,29 @@ use std::{
 
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
+use kalamdb_commons::websocket_messages::InnerJoinAck;
 use tokio::{
     sync::{mpsc, oneshot, watch},
     task::JoinSet,
     time::{error::Elapsed, Instant as TokioInstant},
 };
 use tokio_tungstenite::{
-    client_async,
-    tungstenite::{client::IntoClientRequest, protocol::Message, Error as WsError},
+    client_async_with_config,
+    tungstenite::{
+        client::IntoClientRequest,
+        protocol::{Message, WebSocketConfig},
+        Error as WsError,
+    },
 };
 
 use super::{
+    authenticated_socket::AuthenticatedSocket,
+    join_routes::{close_feed, finish_lookup, materialized_frame, rebind, JoinRoutes},
     registry::{
         advance_entry_progress, cache_entry_seq, clear_startup_deadline, effective_entry_seq,
         merge_resume_from, next_startup_deadline, now_ms, register_subscription_entry,
         remove_subscription_entry, reset_startup_deadline, should_send_subscription_options,
         snapshot_subscriptions, take_acknowledged_next_batch, ConnCmd, ResumeCache, SubEntry,
-        VerifiedBinding,
     },
     routing::{
         deliver_snapshot_reset, route_event, send_subscribe, send_unsubscribe, subscribe_message,
@@ -44,10 +50,10 @@ use crate::{
     event_handlers::{ConnectionError, DisconnectReason, EventHandlers},
     models::{
         ChangeEvent, ClientMessage, CompressionType, ConnectionOptions, SerializationType,
-        ServerMessage, SubscriptionAckMode, SubscriptionInfo, SubscriptionOptions,
+        ServerMessage, SubscriptionAckMode, SubscriptionOptions,
     },
     realtime::{resume_from, RetryBackoff},
-    subscription::SubscriptionDelivery,
+    subscription::{JoinSession, SubscriptionDelivery},
     timeouts::KalamLinkTimeouts,
 };
 
@@ -197,9 +203,6 @@ async fn resolve_credentials(
     }
 }
 
-type AuthenticatedSocket =
-    (WebSocketStream, SerializationType, SerializationType, Option<VerifiedBinding>);
-
 async fn establish_ws(
     base_url: &str,
     http_client: &reqwest::Client,
@@ -319,7 +322,11 @@ async fn dial_ws(
     // Only connection setup and the upgrade consume the connection budget.
     // A finite budget can reach zero here, which means expired, not unlimited.
     let stream = stream.map_err(timed_out)?.map_err(failed)?;
-    let upgrade = client_async(request, stream);
+    // Tungstenite zeroes its read window on each poll, even on WouldBlock.
+    // One TLS record is enough for most changes. Larger frames still grow
+    // to the announced length under the existing frame and message limits.
+    let config = WebSocketConfig::default().read_buffer_size(16 * 1024);
+    let upgrade = client_async_with_config(request, stream, Some(config));
     let result = if KalamLinkTimeouts::is_no_timeout(limit) {
         upgrade.await
     } else {
@@ -394,7 +401,16 @@ async fn dial_ws(
     } else {
         SerializationType::Json
     };
-    Ok((ws_stream, serialization, sync_encoding, binding))
+    // Only an explicit positive advertisement replaces HTTP discovery.
+    // A missing, old or stripped header leaves capability support unknown.
+    let replay_pages = response.headers().get("kalamdb-replay-pages").is_some_and(|v| v == "1");
+    Ok(AuthenticatedSocket {
+        stream: ws_stream,
+        serialization,
+        sync_codec: sync_encoding,
+        binding,
+        replay_pages,
+    })
 }
 
 fn http_base_url(base_url: &str) -> String {
@@ -487,6 +503,7 @@ fn requests_replay_pages(options: &SubscriptionOptions) -> bool {
 }
 
 struct PendingSubscribe {
+    client_join: bool,
     id: String,
     sql: String,
     options: SubscriptionOptions,
@@ -516,6 +533,7 @@ impl PendingSubscribe {
             self.ack_mode,
             self.event_tx,
             self.result_tx,
+            self.client_join,
         );
     }
 }
@@ -545,16 +563,25 @@ async fn dispatch_subscribe(
 ) {
     let inherited = resume_cache.peek(&pending.id, &pending.sql);
     let mut send_options = pending.options.clone();
-    let effective_from = merge_resume_from(&mut send_options, inherited.as_ref());
+    merge_resume_from(&mut send_options, inherited.as_ref());
     let wire_options =
         should_send_subscription_options(pending.request_initial_data, &send_options)
             .then_some(send_options);
-    let result =
-        send_subscribe(ws, &pending.id, &pending.sql, wire_options, serialization, supported).await;
-    if result.is_ok() {
-        pending.register(subs, resume_cache, next_generation, timeouts);
+    let result = if pending.client_join {
+        let message = subscribe_message(&pending.id, &pending.sql, wire_options, supported);
+        match materialized_frame(message, None) {
+            Ok(frame) => {
+                ws.send(frame).await.map_err(|e| KalamLinkError::WebSocketError(e.to_string()))
+            },
+            Err(error) => Err(error),
+        }
     } else {
-        let _ = pending.result_tx.send(result.map(|()| (*next_generation, effective_from)));
+        send_subscribe(ws, &pending.id, &pending.sql, wire_options, serialization, supported).await
+    };
+    if let Err(error) = result {
+        let _ = pending.result_tx.send(Err(error));
+    } else {
+        pending.register(subs, resume_cache, next_generation, timeouts);
     }
 }
 
@@ -604,7 +631,12 @@ async fn resubscribe_all(
         // One writer, independent registrations. Let tungstenite bound the
         // write buffer and flush the burst without an ACK wait per route.
         let msg = subscribe_message(id, &entry.sql, send_options, replay_pages_supported);
-        ws.feed(encode_frame(&msg, serialization)?).await.map_err(|error| {
+        let frame = if entry.client_join && entry.pending_result_tx.is_some() {
+            materialized_frame(msg, None)?
+        } else {
+            encode_frame(&msg, serialization)?
+        };
+        ws.feed(frame).await.map_err(|error| {
             KalamLinkError::WebSocketError(format!("Subscription send failed: {error}"))
         })?;
     }
@@ -690,6 +722,7 @@ async fn route_changed(routes: &mut watch::Receiver<NetworkState>) {
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn connection_task(
+    join_control: mpsc::WeakSender<ConnCmd>,
     mut cmd_rx: mpsc::Receiver<ConnCmd>,
     base_url: String,
     network: Network,
@@ -702,6 +735,7 @@ pub(super) async fn connection_task(
     resume_cache: Arc<ResumeCache>,
 ) {
     let mut subs: HashMap<String, SubEntry> = HashMap::new();
+    let mut joins = JoinRoutes::new(join_control);
     let mut syncs: HashMap<String, SyncEntry> = HashMap::new();
     let mut ws_stream: Option<WebSocketStream> = None;
     let mut shutdown_requested = false;
@@ -745,11 +779,15 @@ pub(super) async fn connection_task(
         ) => result,
     };
     match initial {
-        Ok((stream, serialization, sync_codec, binding)) => {
-            // Only an explicitly reopened slot with a freshly verified,
-            // matching partition may skip the replay_pages HTTP round trip.
+        Ok(AuthenticatedSocket {
+            stream,
+            serialization,
+            sync_codec,
+            binding,
+            replay_pages,
+        }) => {
             verified_binding = binding;
-            if resume_cache.supports_replay_pages(verified_binding.as_ref()) {
+            if replay_pages || resume_cache.supports_replay_pages(verified_binding.as_ref()) {
                 replay_pages_capability = Some(true);
             }
             sync_encoding = sync_codec;
@@ -766,6 +804,7 @@ pub(super) async fn connection_task(
 
     'connection: loop {
         if shutdown_requested {
+            joins.cancel_all();
             fail_pending_subscribes(
                 &mut waiting_subscribes,
                 "Capability discovery stopped because the client disconnected",
@@ -893,7 +932,7 @@ pub(super) async fn connection_task(
                         Some(ConnCmd::StartSync {subscription, sync_token, events, started}) => {
                             let id = subscription.id.clone();
                             if started.is_closed() { continue; }
-                            if subs.contains_key(&id) || syncs.contains_key(&id)
+                            if subs.contains_key(&id) || syncs.contains_key(&id) || joins.owner(&id).is_some()
                                 || waiting_subscribes.iter().any(|entry| entry.id == id) {
                                 let _ = started.send(Err(KalamLinkError::ConfigurationError(
                                     format!("Subscription id already in use: {id}"))));
@@ -911,22 +950,35 @@ pub(super) async fn connection_task(
                                 let _ = send_unsubscribe(ws, &id, negotiated_ser).await;
                                 continue;
                             }
-                            let info = SubscriptionInfo { id: id.clone(), query, last_seq_id: None,
-                                last_event_time_ms: None, created_at_ms: now_ms(), closed: false };
-                            syncs.insert(id, SyncEntry {generation, info, events});
+                            let entry = SyncEntry::new(generation, &id, &query, events, None);
+                            syncs.insert(id, entry);
+                        },
+                        Some(ConnCmd::RebindJoin { generation, change }) => {
+                            let id = change.previous.clone();
+                            if syncs.get(&id).is_none_or(|entry| entry.generation != generation) {
+                                continue;
+                            }
+                            if subs.contains_key(&change.subscription.id)
+                                || change.live.as_ref().is_some_and(|(live, _)| subs.contains_key(live))
+                                || rebind(ws, &mut syncs, *change, negotiated_ser).await.is_err()
+                            {
+                                close_feed(ws, &mut syncs, &id, negotiated_ser).await;
+                            }
                         },
                         Some(ConnCmd::NextSyncPage {id, generation, cursor}) => {
                             if syncs.get(&id).is_some_and(|entry| entry.generation == generation)
                                 && send_next_batch_request_with_format(ws, &id, Some(cursor), negotiated_ser).await.is_err() {
-                                syncs.remove(&id);
-                                let _ = send_unsubscribe(ws, &id, negotiated_ser).await;
+                                close_feed(ws, &mut syncs, &id, negotiated_ser).await;
                             }
                         },
-                        Some(ConnCmd::Subscribe { id, sql, options, request_initial_data, ack_mode, event_tx, result_tx }) => {
-                            if syncs.contains_key(&id) {
+                        Some(ConnCmd::Subscribe { recovering, client_join, id, sql, options, request_initial_data, ack_mode, event_tx, result_tx }) => {
+                            if joins.owner(&id) != recovering || (recovering.is_none() && syncs.contains_key(&id)) {
                                 let _ = result_tx.send(Err(KalamLinkError::ConfigurationError(
                                     format!("Subscription id already in use: {id}"))));
                                 continue;
+                            }
+                            if recovering.is_some() {
+                                close_feed(ws, &mut syncs, &id, negotiated_ser).await;
                             }
                             if subs.contains_key(&id) {
                                 log::debug!("[kalam-sdk] Replacing existing subscription '{}'", id);
@@ -935,6 +987,7 @@ pub(super) async fn connection_task(
                             }
                             cancel_pending_subscribe(&mut waiting_subscribes, &id);
                             let pending = PendingSubscribe {
+                                client_join,
                                 id,
                                 sql,
                                 options,
@@ -970,10 +1023,11 @@ pub(super) async fn connection_task(
                                 .await;
                             }
                         },
-                        Some(ConnCmd::Unsubscribe { id, generation }) => {
+                        Some(ConnCmd::Unsubscribe { id, generation, acknowledged }) => {
+                            joins.cancel(&syncs, &id, generation);
+                            if let Some(done) = acknowledged { let _ = done.send(()); }
                             if syncs.get(&id).is_some_and(|entry| generation.is_none_or(|g| g == entry.generation)) {
-                                syncs.remove(&id);
-                                let _ = send_unsubscribe(ws, &id, negotiated_ser).await;
+                                close_feed(ws, &mut syncs, &id, negotiated_ser).await;
                                 continue;
                             }
                             // A generation-specific close belongs to an earlier
@@ -1081,12 +1135,22 @@ pub(super) async fn connection_task(
                                 Ok(Some(message)) => {
                                     if let Some(entry) = message.subscription_id().and_then(|id| syncs.get_mut(id)) {
                                         entry.info.last_event_time_ms = Some(now_ms());
+                                        let finished = matches!(&message, ServerMessage::InitialDataBatch {batch_control, ..} if !batch_control.has_more);
                                         if entry.events.try_send(message).is_err() {
                                             // A blocked consumer must never stall its peers.
                                             let id = entry.info.id.clone();
-                                            syncs.remove(&id);
-                                            let _ = send_unsubscribe(ws, &id, negotiated_ser).await;
+                                            close_feed(ws, &mut syncs, &id, negotiated_ser).await;
+                                        } else if finished {
+                                            if let Some(previous) = entry.replaces.take() {
+                                                let id = entry.info.id.clone();
+                                                finish_lookup(ws, &mut syncs, &id, &previous, negotiated_ser).await;
+                                            }
                                         }
+                                        continue;
+                                    }
+                                    // An owned root without a feed is waiting for its replacement plan.
+                                    if message.subscription_id().is_some_and(|id| joins.owner(id).is_some())
+                                        && JoinSession::stale_before_plan(&message) {
                                         continue;
                                     }
                                     let Some(event) = ChangeEvent::from_server_message(message) else { continue };
@@ -1105,7 +1169,17 @@ pub(super) async fn connection_task(
                                     .await
                                 },
                                 Ok(None) => Ok(()),
-                                Err(error) => Err(error),
+                                // Control frames are opt-in JSON, even on a domain socket.
+                                // Ordinary data stays on the existing one-decode path.
+                                Err(error) => match &frame {
+                                    Message::Text(text) if text.len() <= crate::connection::MAX_WS_TEXT_MESSAGE_BYTES => {
+                                        match serde_json::from_str::<InnerJoinAck>(text) {
+                                            Ok(ack) => joins.register(ack, &mut subs, &mut syncs, ws, negotiated_ser).await,
+                                            Err(_) => Err(error),
+                                        }
+                                    },
+                                    _ => Err(error),
+                                },
                             };
                             if let Err(error) = delivery {
                                 // Continuing past an unreadable or undelivered frame
@@ -1168,7 +1242,7 @@ pub(super) async fn connection_task(
                 mark_connected(&connected, &event_handlers);
             }
         } else {
-            // Socket loss or network handoff requires fresh discovery.
+            // A new server must advertise replay support or be probed afresh.
             resume_cache.remember_replay_pages(None);
             // A new sync must reopen from the caller's durable receipt.
             // Never turn a sync into ordinary event replay on reconnect.
@@ -1227,14 +1301,21 @@ pub(super) async fn connection_task(
                                 let _ = started.send(Err(KalamLinkError::WebSocketError(
                                     "DELIVERY_GAP: sync socket offline".into())));
                             },
-                            Some(ConnCmd::NextSyncPage {..}) => {},
-                            Some(ConnCmd::Subscribe { id, sql, options, request_initial_data, ack_mode, event_tx, result_tx }) => {
+                            Some(ConnCmd::NextSyncPage {..} | ConnCmd::RebindJoin {..}) => {},
+                            Some(ConnCmd::Subscribe { recovering, client_join, id, sql, options, request_initial_data, ack_mode, event_tx, result_tx }) => {
+                                if joins.owner(&id) != recovering {
+                                    let _ = result_tx.send(Err(KalamLinkError::ConfigurationError(
+                                        format!("Subscription id already in use: {id}"))));
+                                    continue;
+                                }
                                 remove_subscription_entry(&mut subs, &resume_cache, &id, None);
                                 PendingSubscribe {
-                                    id, sql, options, request_initial_data, ack_mode, event_tx, result_tx,
+                                    client_join, id, sql, options, request_initial_data, ack_mode, event_tx, result_tx,
                                 }.register(&mut subs, &resume_cache, &mut next_generation, &timeouts);
                             },
-                            Some(ConnCmd::Unsubscribe { id, generation }) => {
+                            Some(ConnCmd::Unsubscribe { id, generation, acknowledged }) => {
+                                joins.cancel(&syncs, &id, generation);
+                                if let Some(done) = acknowledged { let _ = done.send(()); }
                                 remove_subscription_entry(&mut subs, &resume_cache, &id, generation);
                             },
                             Some(ConnCmd::Progress {
@@ -1277,31 +1358,6 @@ pub(super) async fn connection_task(
                 continue;
             }
 
-            replay_pages_capability = None;
-            if subs.values().any(|entry| requests_replay_pages(&entry.options)) {
-                let probe = discover_replay_pages(
-                    &http_client,
-                    &base_url,
-                    &resolved_auth,
-                    timeouts.auth_timeout,
-                );
-                match tokio::select! {
-                    biased;
-                    _ = route_changed(&mut routes) => continue,
-                    result = probe => result,
-                } {
-                    Ok(supported) => replay_pages_capability = Some(supported),
-                    Err(error) => {
-                        event_handlers.emit_error(ConnectionError::new(
-                            format!("Failed to discover replay_pages capability: {error}"),
-                            true,
-                        ));
-                        continue;
-                    },
-                }
-            }
-            let supported = replay_pages_capability.unwrap_or(false);
-
             let dial = establish_ws(
                 &base_url,
                 &http_client,
@@ -1315,9 +1371,42 @@ pub(super) async fn connection_task(
                 _ = route_changed(&mut routes) => continue,
                 result = dial => result,
             } {
-                Ok((mut stream, serialization, sync_codec, binding)) => {
+                Ok(AuthenticatedSocket {
+                    mut stream,
+                    serialization,
+                    sync_codec,
+                    binding,
+                    replay_pages,
+                }) => {
                     verified_binding = binding;
-                    if supported {
+                    replay_pages_capability = replay_pages.then_some(true);
+                    if !replay_pages
+                        && subs.values().any(|entry| requests_replay_pages(&entry.options))
+                    {
+                        let probe = discover_replay_pages(
+                            &http_client,
+                            &base_url,
+                            &resolved_auth,
+                            timeouts.auth_timeout,
+                        );
+                        match tokio::select! {
+                            biased;
+                            _ = route_changed(&mut routes) => continue,
+                            result = probe => result,
+                        } {
+                            Ok(supported) => replay_pages_capability = Some(supported),
+                            Err(error) => {
+                                event_handlers.emit_error(ConnectionError::new(
+                                    format!("Failed to discover replay_pages capability: {error}"),
+                                    true,
+                                ));
+                                continue;
+                            },
+                        }
+                    }
+                    let supported = replay_pages_capability.unwrap_or(false);
+
+                    if supported && !replay_pages {
                         resume_cache.remember_replay_pages(verified_binding.as_ref());
                     }
                     sync_encoding = sync_codec;

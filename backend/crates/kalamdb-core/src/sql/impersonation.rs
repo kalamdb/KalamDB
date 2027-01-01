@@ -112,3 +112,22 @@ impl SqlImpersonationService {
         )))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn impersonation_requires_an_exact_valid_user_id_even_for_a_dba() {
+        let service = SqlImpersonationService::new(AppContext::new_test());
+        let actor = UserId::new("admin_actor");
+        for alias in ["álíce", "a\u{301}lice", "alice\u{200b}", "Ａlice", " alice"] {
+            assert!(matches!(
+                service.resolve_execute_as_user(&actor, Role::Dba, alias).await,
+                Err(KalamDbError::InvalidOperation(_))
+            ));
+        }
+        let id = service.resolve_execute_as_user(&actor, Role::Dba, "Alice").await.unwrap();
+        assert_eq!(id.as_str(), "Alice");
+    }
+}

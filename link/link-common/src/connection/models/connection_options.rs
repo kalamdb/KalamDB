@@ -19,8 +19,7 @@ use crate::timestamp::{TimestampFormat, TimestampFormatter};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum HttpVersion {
-    /// HTTP/1.1 (default) - widely compatible, one request per connection
-    #[default]
+    /// Force HTTP/1.1, including the TLS protocol offer.
     #[serde(rename = "http1", alias = "http/1.1", alias = "1.1")]
     Http1,
 
@@ -28,7 +27,8 @@ pub enum HttpVersion {
     #[serde(rename = "http2", alias = "http/2", alias = "2")]
     Http2,
 
-    /// Automatic - let the client negotiate the best version with the server
+    /// Negotiate h2 over TLS when supported. Plain HTTP uses HTTP/1.1.
+    #[default]
     #[serde(rename = "auto")]
     Auto,
 }
@@ -56,8 +56,7 @@ pub enum HttpVersion {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConnectionOptions {
     /// HTTP protocol version to use for connections
-    /// Default: Http1 (HTTP/1.1) for maximum compatibility
-    /// Use Http2 for better performance with multiple concurrent requests
+    /// Defaults to Auto. Select Http2 only for endpoints known to support it.
     #[serde(default)]
     pub http_version: HttpVersion,
 
@@ -199,9 +198,9 @@ impl ConnectionOptions {
 
     /// Set the HTTP protocol version to use
     ///
-    /// - `HttpVersion::Http1` - HTTP/1.1 (default, maximum compatibility)
-    /// - `HttpVersion::Http2` - HTTP/2 (better performance for concurrent requests)
-    /// - `HttpVersion::Auto` - Let the client negotiate with the server
+    /// - `HttpVersion::Http1` - HTTP/1.1 only
+    /// - `HttpVersion::Http2` - HTTP/2 prior knowledge, including cleartext h2c
+    /// - `HttpVersion::Auto` - Negotiate over TLS (default)
     pub fn with_http_version(mut self, version: HttpVersion) -> Self {
         self.http_version = version;
         self

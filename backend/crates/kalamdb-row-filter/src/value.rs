@@ -2,6 +2,7 @@ use std::borrow::Cow;
 
 use datafusion_common::ScalarValue;
 use kalamdb_commons::models::rows::Row;
+use kalamdb_sql::parser::utils::signed_integer_literal;
 use sqlparser::ast::{Expr, Value};
 
 use crate::{RowFilterError, RowFilterResult};
@@ -52,6 +53,9 @@ impl ValueExpr {
                 Ok(Self::Column(ColumnRef::new(ident.value.clone())))
             },
             Expr::Value(value) => scalar_from_value(&value.value).map(Self::Literal),
+            Expr::UnaryOp { .. } => signed_integer_literal(expr)
+                .map(|n| Self::Literal(ScalarValue::Int64(Some(n))))
+                .ok_or_else(|| RowFilterError::UnsupportedExpression(format!("{expr:?}"))),
             _ => Err(RowFilterError::UnsupportedExpression(format!("{:?}", expr))),
         }
     }

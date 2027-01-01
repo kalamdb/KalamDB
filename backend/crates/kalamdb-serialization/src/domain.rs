@@ -65,7 +65,7 @@ const DTAG_FILE_REF: u8 = 0x18;
 const DTAG_ENUM: u8 = 0x19;
 pub(crate) const DTAG_COMPOSITE: u8 = 0x1A;
 const DTAG_OBJECT: u8 = 0x1D;
-const DTAG_ARRAY: u8 = 0x1B;
+pub(crate) const DTAG_ARRAY: u8 = 0x1B;
 const DTAG_ROW_SET: u8 = 0x1C;
 
 /// Endpoint trust surfaces for message-kind allowlisting (`FR-051`).
@@ -306,12 +306,25 @@ pub fn encode_domain_frame(
     flags: u8,
     payload: &DomainValue,
 ) -> Result<Vec<u8>> {
+    let mut buf = start_domain_frame(kind, descriptor_short_id, flags, domain_value_size(payload))?;
+    write_domain_value(&mut buf, payload)?;
+    finish_domain_frame(buf)
+}
+
+/// Reserve the wire header so streaming encoders can append cached values
+/// directly into the final frame, including batches of unknown length.
+pub(crate) fn start_domain_frame(
+    kind: DomainMessageKind,
+    descriptor_short_id: u16,
+    flags: u8,
+    capacity: usize,
+) -> Result<Vec<u8>> {
     if flags != 0 {
         return Err(SerializationError::Encode(format!(
             "unsupported domain frame flags 0x{flags:02x}"
         )));
     }
-    let mut buf = Vec::with_capacity(DOMAIN_FRAME_HEADER_LEN + domain_value_size(payload));
+    let mut buf = Vec::with_capacity(DOMAIN_FRAME_HEADER_LEN + capacity);
     buf.extend_from_slice(&DOMAIN_MAGIC);
     buf.extend_from_slice(&DOMAIN_EPOCH.to_le_bytes());
     buf.extend_from_slice(&DOMAIN_CODEC_VERSION.to_le_bytes());
@@ -319,7 +332,10 @@ pub fn encode_domain_frame(
     buf.push(flags);
     buf.extend_from_slice(&descriptor_short_id.to_le_bytes());
     buf.extend_from_slice(&0u32.to_le_bytes()); // placeholder for payload_len
-    write_domain_value(&mut buf, payload)?;
+    Ok(buf)
+}
+
+pub(crate) fn finish_domain_frame(mut buf: Vec<u8>) -> Result<Vec<u8>> {
     let payload_len = u32::try_from(buf.len() - DOMAIN_FRAME_HEADER_LEN)
         .map_err(|_| SerializationError::Encode("domain frame payload exceeds u32".to_string()))?;
     buf[12..16].copy_from_slice(&payload_len.to_le_bytes());
@@ -335,23 +351,12 @@ pub fn encode_domain_frame_from_payload(
     flags: u8,
     payload: &[u8],
 ) -> Result<Vec<u8>> {
-    if flags != 0 {
-        return Err(SerializationError::Encode(format!(
-            "unsupported domain frame flags 0x{flags:02x}"
-        )));
+    if payload.len() > u32::MAX as usize {
+        return Err(SerializationError::Encode("domain frame payload exceeds u32".to_string()));
     }
-    let payload_len = u32::try_from(payload.len())
-        .map_err(|_| SerializationError::Encode("domain frame payload exceeds u32".to_string()))?;
-    let mut buf = Vec::with_capacity(DOMAIN_FRAME_HEADER_LEN + payload.len());
-    buf.extend_from_slice(&DOMAIN_MAGIC);
-    buf.extend_from_slice(&DOMAIN_EPOCH.to_le_bytes());
-    buf.extend_from_slice(&DOMAIN_CODEC_VERSION.to_le_bytes());
-    buf.push(kind as u8);
-    buf.push(flags);
-    buf.extend_from_slice(&descriptor_short_id.to_le_bytes());
-    buf.extend_from_slice(&payload_len.to_le_bytes());
+    let mut buf = start_domain_frame(kind, descriptor_short_id, flags, payload.len())?;
     buf.extend_from_slice(payload);
-    Ok(buf)
+    finish_domain_frame(buf)
 }
 
 /// Decode a [`DomainFrame`] and enforce current-epoch, unsupported-format, and surface allowlist
@@ -579,10 +584,7 @@ pub(crate) fn write_domain_value(buf: &mut Vec<u8>, value: &DomainValue) -> Resu
             buf.push(DTAG_UUID);
             buf.extend_from_slice(bytes);
         },
-        DomainValue::Utf8(s) => {
-            buf.push(DTAG_UTF8);
-            write_len_bytes(buf, s.as_bytes())?;
-        },
+        DomainValue::Utf8(s) => write_domain_utf8(buf, s)?,
         DomainValue::Bytes(bytes) => {
             buf.push(DTAG_BYTES);
             write_len_bytes(buf, bytes)?;
@@ -682,6 +684,11 @@ pub(crate) fn write_domain_value(buf: &mut Vec<u8>, value: &DomainValue) -> Resu
 }
 
 #[inline]
+pub(crate) fn write_domain_utf8(buf: &mut Vec<u8>, value: &str) -> Result<()> {
+    buf.push(DTAG_UTF8);
+    write_len_bytes(buf, value.as_bytes())
+}
+
 fn write_len_bytes(buf: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
     let len = u32::try_from(bytes.len())
         .map_err(|_| SerializationError::Encode("byte slice exceeds u32 length".to_string()))?;

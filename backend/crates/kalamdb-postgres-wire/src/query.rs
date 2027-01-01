@@ -33,6 +33,17 @@ use crate::{
 /// Bound intermediate INSERT parsing and staging for PostgreSQL simple-query batches.
 const WIRE_INSERT_BATCH_MAX_STATEMENTS: usize = 512;
 
+fn require_current_session(state: &WireConnectionState) -> PgWireResult<()> {
+    if state.authorization_current() {
+        return Ok(());
+    }
+    Err(PgWireError::UserError(Box::new(ErrorInfo::new(
+        "ERROR".into(),
+        "28000".into(),
+        "Session authorization changed. Reconnect.".into(),
+    ))))
+}
+
 fn is_insert_batch_candidate(sql: &str) -> bool {
     sql.split_ascii_whitespace()
         .next()
@@ -111,6 +122,11 @@ impl KalamQueryHandler {
         let mut batch_failed = false;
         let mut position = 0;
         while position < statements.len() {
+            if let Err(PgWireError::UserError(error)) = require_current_session(state) {
+                all_responses.push(Response::Error(error));
+                batch_failed = true;
+                break;
+            }
             // Use the same transaction batch INSERT path as HTTP, but only
             // inside a live transaction and for consecutive compatible INSERTs.
             // A bounded window avoids parsing a multi-megabyte script at once.
@@ -232,6 +248,7 @@ impl SimpleQueryHandler for KalamQueryHandler {
             .session_extensions()
             .get::<WireConnectionState>()
             .ok_or_else(|| pg_error("wire connection state is missing"))?;
+        require_current_session(&state)?;
         let result = self.execute_sql(&state, query).await;
         if kalamdb_observability::dml_stage::tracing_enabled() {
             kalamdb_observability::dml_stage::eprint_and_reset(&query_label(query));
@@ -318,6 +335,7 @@ impl ExtendedQueryHandler for KalamQueryHandler {
             .session_extensions()
             .get::<WireConnectionState>()
             .ok_or_else(|| pg_error("wire connection state is missing"))?;
+        require_current_session(&state)?;
         let statement_name = message.name.as_deref().unwrap_or(DEFAULT_NAME);
         state
             .ensure_statement_sql_bytes(message.query.as_str())
@@ -359,6 +377,7 @@ impl ExtendedQueryHandler for KalamQueryHandler {
             .session_extensions()
             .get::<WireConnectionState>()
             .ok_or_else(|| pg_error("wire connection state is missing"))?;
+        require_current_session(&state)?;
         let statement_name = message.statement_name.as_deref().unwrap_or(DEFAULT_NAME);
         let portal_name = message.portal_name.as_deref().unwrap_or(DEFAULT_NAME);
         state.ensure_portal_capacity(portal_name).map_err(limit_error_to_pg)?;
@@ -409,6 +428,11 @@ impl ExtendedQueryHandler for KalamQueryHandler {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
+        let state = client
+            .session_extensions()
+            .get::<WireConnectionState>()
+            .ok_or_else(|| pg_error("wire connection state is missing"))?;
+        require_current_session(&state)?;
         if message.target_type == TARGET_TYPE_BYTE_STATEMENT {
             let name = message.name.as_deref().unwrap_or(DEFAULT_NAME);
             if let Some(Entry::Value(statement)) = client.portal_store().get_statement(name) {
@@ -435,6 +459,7 @@ impl ExtendedQueryHandler for KalamQueryHandler {
             .session_extensions()
             .get::<WireConnectionState>()
             .ok_or_else(|| pg_error("wire connection state is missing"))?;
+        require_current_session(&state)?;
         let suspended = matches!(*portal.state().lock().await, PortalExecutionState::Suspended(_));
         if suspended {
             self.sql_executor.check_suspended_scope(&state, &name).await?;

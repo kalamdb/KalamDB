@@ -126,6 +126,7 @@ impl Drop for LoadCleanup<'_> {
 
 #[derive(Clone)]
 pub(crate) struct TableAuthorization {
+    instance: u64,
     cache: Arc<AuthorizationCache>,
     shared_keys: Arc<SharedKeysCache>,
     in_flight_loads: Arc<DashMap<SharedKeysCacheKey, InFlightLoadCell>>,
@@ -138,13 +139,23 @@ pub(crate) struct TableAuthorization {
 
 impl TableAuthorization {
     pub fn new() -> Self {
+        Self::with_membership(false)
+    }
+
+    pub fn with_membership(membership: bool) -> Self {
+        // The protected table can outlive its membership provider. Distinguish
+        // providers even when both have processed the same number of writes.
+        static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
         Self {
+            instance: NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed),
             cache: Arc::new(AuthorizationCache::default()),
             shared_keys: Arc::new(SharedKeysCache::default()),
             in_flight_loads: Arc::new(DashMap::new()),
             live: Arc::default(),
             table_global: Arc::new(EpochCounter::new()),
-            has_scopes: Arc::new(AtomicBool::new(false)),
+            // A rebuilt membership provider uses the global guard until its
+            // first bind installs principal-specific stripes.
+            has_scopes: Arc::new(AtomicBool::new(membership)),
             fast_active: Arc::new(AtomicU64::new(0)),
             scopes: Arc::default(),
         }
@@ -475,6 +486,7 @@ impl TableAuthorization {
             policy,
             policies.principal(),
             &relation.relation_table,
+            relation_provider.authorization.instance,
             relation_generation,
             snapshot_commit_seq.map(VersionId::as_u64),
         );
@@ -716,6 +728,7 @@ impl TableAuthorization {
                                 policy,
                                 scan_context.policies.principal(),
                                 &relation.relation_table,
+                                relation_provider.authorization.instance,
                                 generation,
                                 scan_context.snapshot_commit_seq.map(VersionId::as_u64),
                             ))
@@ -1136,6 +1149,20 @@ fn indexed_principal_filter(
 #[cfg(test)]
 mod registration_tests {
     use super::*;
+
+    #[test]
+    fn rebuilt_membership_provider_fences_replays_before_first_bind() {
+        let auth = TableAuthorization::with_membership(true);
+        let before = AuthorizationMutationGuard::replay_generation().unwrap();
+        let mutation = auth.begin_mutation(std::iter::empty());
+        assert!(AuthorizationMutationGuard::replay_generation().is_none());
+        drop(mutation);
+        assert_ne!(AuthorizationMutationGuard::replay_generation().unwrap(), before);
+        let unscoped = TableAuthorization::new();
+        let current = AuthorizationMutationGuard::replay_generation();
+        let _write = unscoped.begin_mutation(std::iter::empty());
+        assert_eq!(AuthorizationMutationGuard::replay_generation(), current);
+    }
 
     #[tokio::test]
     async fn waits_for_short_commit_and_fails_closed_on_busy_relation() {

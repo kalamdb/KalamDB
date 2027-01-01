@@ -71,5 +71,6 @@ pub use vix_snapshot::{
 };
 pub use ws_domain::{
     decode_client_message, decode_server_message, decode_server_message_as, encode_change_frame,
-    encode_client_message, encode_named_rows, encode_server_message, WS_CONTRACT_DESCRIPTOR_ID,
+    encode_client_message, encode_insert_batch, encode_named_rows, encode_server_message,
+    WS_CONTRACT_DESCRIPTOR_ID,
 };

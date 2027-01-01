@@ -36,9 +36,9 @@ fn ensure_rustls_crypto_provider() {
 
 /// Cache one rustls client config so each `reqwest::Client::build()` does not
 /// reload macOS Keychain / platform native roots (~80ms, serialized).
-pub(crate) fn shared_rustls_client_config() -> rustls::ClientConfig {
+pub(crate) fn shared_rustls_client_config(version: HttpVersion) -> rustls::ClientConfig {
     static CONFIG: OnceLock<rustls::ClientConfig> = OnceLock::new();
-    CONFIG
+    let mut config = CONFIG
         .get_or_init(|| {
             ensure_rustls_crypto_provider();
             let native = rustls_native_certs::load_native_certs();
@@ -71,23 +71,22 @@ pub(crate) fn shared_rustls_client_config() -> rustls::ClientConfig {
             let provider = rustls::crypto::CryptoProvider::get_default()
                 .cloned()
                 .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
-            let mut config = rustls::ClientConfig::builder_with_provider(provider)
+            rustls::ClientConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()
                 .expect("rustls default protocol versions must be supported")
                 .with_root_certificates(roots)
-                .with_no_client_auth();
-            // reqwest does not set ALPN when TLS is preconfigured.
-            #[cfg(feature = "http2")]
-            {
-                config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-            }
-            #[cfg(not(feature = "http2"))]
-            {
-                config.alpn_protocols = vec![b"http/1.1".to_vec()];
-            }
-            config
+                .with_no_client_auth()
         })
-        .clone()
+        .clone();
+    // Preconfigured TLS must offer only protocols enabled on this transport.
+    config.alpn_protocols = match version {
+        #[cfg(feature = "http2")]
+        HttpVersion::Auto => vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+        #[cfg(feature = "http2")]
+        HttpVersion::Http2 => vec![b"h2".to_vec()],
+        _ => vec![b"http/1.1".to_vec()],
+    };
+    config
 }
 
 fn load_android_system_roots(roots: &mut rustls::RootCertStore) -> usize {
@@ -131,7 +130,7 @@ pub(super) fn build_http_client(settings: &PoolSettings) -> Result<reqwest::Clie
         .connect_timeout(settings.connect_timeout)
         .pool_max_idle_per_host(settings.max_idle)
         .pool_idle_timeout(Duration::from_secs(90))
-        .tls_backend_preconfigured(shared_rustls_client_config());
+        .tls_backend_preconfigured(shared_rustls_client_config(settings.version));
 
     client_builder = match settings.version {
         HttpVersion::Http1 => {
@@ -341,5 +340,19 @@ impl KalamLinkClientBuilder {
             connection_gate: Arc::new(tokio::sync::Mutex::new(())),
             resume_cache: Arc::new(crate::connection::SharedResumeCache::default()),
         })
+    }
+}
+
+#[test]
+fn tls_offers_only_the_enabled_protocols() {
+    let offer = |version| shared_rustls_client_config(version).alpn_protocols;
+    assert_eq!(HttpVersion::default(), HttpVersion::Auto);
+    assert_eq!(offer(HttpVersion::Http1), [b"http/1.1".to_vec()]);
+    if cfg!(feature = "http2") {
+        assert_eq!(offer(HttpVersion::Http2), [b"h2".to_vec()]);
+        assert_eq!(offer(HttpVersion::Auto), [b"h2".to_vec(), b"http/1.1".to_vec()]);
+    } else {
+        assert_eq!(offer(HttpVersion::Http2), offer(HttpVersion::Http1));
+        assert_eq!(offer(HttpVersion::Auto), offer(HttpVersion::Http1));
     }
 }

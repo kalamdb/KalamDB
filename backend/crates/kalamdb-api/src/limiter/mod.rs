@@ -15,5 +15,9 @@
 //! - **Minimal allocations**: Keys are interned, values use interior mutability
 
 mod rate_limiter;
+mod subscription_slots;
 
 pub use rate_limiter::RateLimiter;
+
+#[cfg(test)]
+mod concurrent_traffic;

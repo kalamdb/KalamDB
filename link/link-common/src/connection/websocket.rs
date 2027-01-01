@@ -37,7 +37,7 @@ use super::{
 use crate::{
     auth::AuthProvider,
     error::{KalamLinkError, Result},
-    models::{ClientMessage, ServerMessage, WsAuthCredentials},
+    models::{ClientMessage, HttpVersion, ServerMessage, WsAuthCredentials},
 };
 
 /// The concrete WebSocket stream type used throughout the shared SDK transport layer.
@@ -145,8 +145,7 @@ fn ws_connector() -> &'static TlsConnector {
     // pool may negotiate h2, but WebSocket upgrades require HTTP/1.1.
     static CONNECTOR: OnceLock<TlsConnector> = OnceLock::new();
     CONNECTOR.get_or_init(|| {
-        let mut config = crate::client::shared_rustls_client_config();
-        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let mut config = crate::client::shared_rustls_client_config(HttpVersion::Http1);
         config.resumption = rustls::client::Resumption::in_memory_sessions(256);
         TlsConnector::from(Arc::new(config))
     })

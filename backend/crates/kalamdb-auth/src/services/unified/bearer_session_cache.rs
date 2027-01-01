@@ -92,11 +92,7 @@ impl CachedBearerIdentity {
             self.updated_at,
             connection_info.clone(),
         );
-        if self.auth_type == AuthType::Oidc
-            && crate::providers::jwt_config::get_jwt_config().oidc_mapped_user_ids
-        {
-            user.bearer_lease = Some((self.epoch_slot.clone(), self.seen_epoch, self.exp));
-        }
+        user.bearer_lease = Some((self.epoch_slot.clone(), self.seen_epoch, self.exp));
         user
     }
 }
@@ -115,6 +111,7 @@ static USER_EPOCHS: Lazy<RwLock<HashMap<UserId, Arc<AtomicU64>>>> =
 // Warm reads continue to validate the per-user atomic epoch without this lock.
 static PUBLICATION: RwLock<()> = RwLock::new(());
 static CACHE_GENERATION: AtomicU64 = AtomicU64::new(0);
+static LAST_CACHE_CLEAR: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn cache_generation() -> u64 {
     CACHE_GENERATION.load(Ordering::Acquire)
@@ -127,6 +124,22 @@ thread_local! {
 
 fn unix_now() -> usize {
     usize::try_from(coarse_unix_secs()).unwrap_or(usize::MAX)
+}
+
+/// Untrusted names must not allocate long-lived revocation slots.
+pub fn observed_session_epoch(user_id: &UserId) -> u64 {
+    USER_EPOCHS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(user_id)
+        .map_or(0, |slot| slot.load(Ordering::Acquire))
+}
+
+/// Capture once at connection establishment. A warm command needs just an atomic load.
+pub fn session_epoch(user_id: &UserId) -> (Arc<AtomicU64>, u64) {
+    let slot = epoch_slot(user_id);
+    let seen = slot.load(Ordering::Acquire);
+    (slot, seen)
 }
 
 fn epoch_slot(user_id: &UserId) -> Arc<AtomicU64> {
@@ -180,8 +193,10 @@ fn lookup_hot(token: &str) -> Option<(UserId, Role)> {
 /// Drop cached bearer sessions for `user_id` (role change, delete, password update).
 pub fn invalidate_bearer_sessions(user_id: &UserId) {
     let _publication = PUBLICATION.write().unwrap_or_else(|poisoned| poisoned.into_inner());
-    epoch_slot(user_id).fetch_add(1, Ordering::AcqRel);
-    CACHE_GENERATION.fetch_add(1, Ordering::AcqRel);
+    // Stamp the affected user with a globally ordered revision. In-flight
+    // OIDC verification may only learn the local user ID after provisioning.
+    let generation = CACHE_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
+    epoch_slot(user_id).store(generation, Ordering::Release);
 }
 
 /// Identity fields the SQL hot path needs. Does not clone email or name.
@@ -223,23 +238,29 @@ pub(super) fn store_cached_bearer_session_at_generation(
     user: &AuthenticatedUser,
     exp: usize,
     generation: u64,
-) {
+) -> Option<(Arc<AtomicU64>, u64, usize)> {
     let _publication = PUBLICATION.read().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if unix_now() >= exp || generation != cache_generation() {
-        return;
+    if unix_now() >= exp || generation < LAST_CACHE_CLEAR.load(Ordering::Acquire) {
+        return None;
     }
     let epoch_slot = epoch_slot(&user.user_id);
     let seen_epoch = epoch_slot.load(Ordering::Acquire);
+    if seen_epoch > generation {
+        return None;
+    }
     let identity =
         Arc::new(CachedBearerIdentity::from_authenticated_user(user, exp, epoch_slot, seen_epoch));
     install_hot(token, &identity);
+    let lease = (identity.epoch_slot.clone(), seen_epoch, exp);
     SESSION_CACHE.insert(token.to_string(), identity);
+    Some(lease)
 }
 
 /// Fence in-flight verifications and retire hot entries on every worker.
 pub(super) fn clear_bearer_session_cache() {
     let _publication = PUBLICATION.write().unwrap_or_else(|poisoned| poisoned.into_inner());
-    CACHE_GENERATION.fetch_add(1, Ordering::AcqRel);
+    let generation = CACHE_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
+    LAST_CACHE_CLEAR.store(generation, Ordering::Release);
     let mut epochs = USER_EPOCHS.write().unwrap_or_else(|poisoned| poisoned.into_inner());
     for slot in epochs.values() {
         slot.fetch_add(1, Ordering::AcqRel);
@@ -269,6 +290,22 @@ mod tests {
 
     fn future_exp() -> usize {
         unix_now().saturating_add(3600)
+    }
+
+    #[test]
+    fn unrelated_provisioning_does_not_retire_a_resolved_identity() {
+        let user = test_user("provisioned", Role::Service);
+        let generation = cache_generation();
+        invalidate_bearer_sessions(&UserId::new("other-provisioned-user"));
+        let lease = store_cached_bearer_session_at_generation(
+            "provisioned-token",
+            &user,
+            future_exp(),
+            generation,
+        )
+        .unwrap();
+        invalidate_bearer_sessions(&user.user_id);
+        assert!(!token_is_current(lease.2, &lease.0, lease.1));
     }
 
     #[test]

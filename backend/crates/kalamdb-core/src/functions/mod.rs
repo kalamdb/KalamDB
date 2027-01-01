@@ -10,6 +10,15 @@ pub(crate) mod lifecycle;
 pub mod schedule_store;
 mod sql_body;
 
+use kalamdb_rls::AuthorizationMutationGuard;
+
+pub use acl::require_execute;
+
+/// None while a registered membership relation is changing.
+pub fn membership_replay_generation() -> Option<u64> {
+    AuthorizationMutationGuard::replay_generation()
+}
+
 pub use bind::{
     bind_domain_call_arguments, bind_domain_call_arguments_typed, resolve_pinned_descriptor,
     PinnedRoutineDescriptor,

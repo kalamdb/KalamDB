@@ -2,7 +2,7 @@ use link_common::{
     models::{ChangeEvent, ServerMessage, SubscriptionOptions, SubscriptionRequest},
     realtime::{delivered_version, SyncCursor},
     seq_tracking,
-    subscription::{LiveRowsConfig, LiveRowsMaterializer},
+    subscription::{JoinSession, LiveRowsConfig, LiveRowsMaterializer},
     VersionId,
 };
 
@@ -10,7 +10,10 @@ use link_common::{
 pub(crate) enum SubscriptionCallbackMode {
     RawEvents,
     Sync(SyncCursor),
-    LiveRows { materializer: LiveRowsMaterializer },
+    LiveRows {
+        materializer: LiveRowsMaterializer,
+        allow_join: bool,
+    },
 }
 
 impl SubscriptionCallbackMode {
@@ -18,14 +21,15 @@ impl SubscriptionCallbackMode {
         Self::RawEvents
     }
 
-    pub(crate) fn live_rows(config: LiveRowsConfig) -> Self {
+    pub(crate) fn live_rows(config: LiveRowsConfig, options: &SubscriptionOptions) -> Self {
         Self::LiveRows {
+            allow_join: config.supports_join(Some(options)),
             materializer: LiveRowsMaterializer::new(config),
         }
     }
 
     pub(crate) fn reset_snapshot(&mut self) {
-        if let Self::LiveRows { materializer } = self {
+        if let Self::LiveRows { materializer, .. } = self {
             materializer.reset_snapshot();
         }
     }
@@ -51,9 +55,21 @@ pub(crate) struct SubscriptionState {
     pub(crate) awaiting_initial_response: bool,
     /// Callback behavior for this subscription.
     pub(crate) callback_mode: SubscriptionCallbackMode,
+    pub(crate) awaiting_join_plan: bool,
+    pub(crate) join: Option<Box<JoinSession>>,
 }
 
 impl SubscriptionState {
+    pub(crate) fn supports_join(&self) -> bool {
+        matches!(
+            self.callback_mode,
+            SubscriptionCallbackMode::LiveRows {
+                allow_join: true,
+                ..
+            }
+        )
+    }
+
     pub(crate) fn request(&self, id: &str) -> SubscriptionRequest {
         SubscriptionRequest {
             id: id.to_owned(),
@@ -61,21 +77,6 @@ impl SubscriptionState {
             options: Some(self.options.clone()),
         }
     }
-}
-
-#[derive(Debug, Clone, serde::Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub(crate) enum WasmLiveRowsEvent {
-    Rows {
-        subscription_id: String,
-        rows: Vec<link_common::models::RowData>,
-        last_seq_id: Option<VersionId>,
-    },
-    Error {
-        subscription_id: String,
-        code: String,
-        message: String,
-    },
 }
 
 #[derive(Debug, Clone, Default, serde::Deserialize)]
@@ -114,29 +115,9 @@ pub(crate) fn callback_payload(
         SubscriptionCallbackMode::RawEvents => {
             serde_json::to_string(&event.to_server_message()).ok()
         },
-        SubscriptionCallbackMode::LiveRows { materializer } => {
+        SubscriptionCallbackMode::LiveRows { materializer, .. } => {
             let update = materializer.apply(event.clone())?;
-            let wasm_event = match update {
-                link_common::subscription::LiveRowsEvent::Rows {
-                    subscription_id,
-                    rows,
-                    last_seq_id,
-                } => WasmLiveRowsEvent::Rows {
-                    subscription_id,
-                    rows,
-                    last_seq_id,
-                },
-                link_common::subscription::LiveRowsEvent::Error {
-                    subscription_id,
-                    code,
-                    message,
-                } => WasmLiveRowsEvent::Error {
-                    subscription_id,
-                    code,
-                    message,
-                },
-            };
-            serde_json::to_string(&wasm_event).ok()
+            serde_json::to_string(&update).ok()
         },
     }
 }

@@ -71,10 +71,11 @@ parking_lot = { workspace = true }
 
 # Store abstraction (for tests)
 kalamdb-store = { path = "../kalamdb-store" }
+url = { workspace = true, optional = true }
 
 [features]
 default = []
-cloud-aws = ["object_store/aws"]
+cloud-aws = ["object_store/aws", "dep:url"]
 cloud-gcp = ["object_store/gcp"]
 cloud-azure = ["object_store/azure"]
 traceability = ["kalamdb-commons/traceability", "kalamdb-observability/traceability"]

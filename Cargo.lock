@@ -5206,6 +5206,7 @@ dependencies = [
  "thiserror 2.0.27",
  "tokio",
  "tracing",
+ "url",
 ]
 
 [[package]]
@@ -5915,6 +5916,7 @@ dependencies = [
  "chrono",
  "flate2",
  "kalamdb-commons",
+ "kalamdb-configs",
  "kalamdb-system",
  "serde",
  "serde_json",

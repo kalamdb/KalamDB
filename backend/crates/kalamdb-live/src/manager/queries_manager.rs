@@ -446,21 +446,22 @@ impl LiveQueryManager {
                     false
                 };
 
-                // Compute snapshot boundary (MAX(_version)) before initial load unless a
-                // reconnect already supplied the original boundary.
-                let snapshot_version = if storage_sync {
-                    self.schema_lookup.sync_version_bound(&table_id, &user_id, None).await?
+                // The route is already buffering. Install the exact local snapshot
+                // boundary before releasing any changes, even for a single page.
+                let (snapshot_version, first_page) = if storage_sync {
+                    (self.schema_lookup.sync_version_bound(&table_id, &user_id, None).await?, None)
                 } else if let Some(snapshot_version) = fetch_options.until_seq {
-                    Some(snapshot_version)
+                    (Some(snapshot_version), None)
                 } else {
                     self.initial_data_fetcher
-                        .compute_snapshot_end_seq(
+                        .start_snapshot(
                             &live_id,
                             user_role,
                             &table_id,
                             table_def.table_type,
                             &fetch_options,
                             where_clause.as_deref(),
+                            projections.as_deref(),
                         )
                         .await?
                 };
@@ -512,6 +513,9 @@ impl LiveQueryManager {
                         predicate: where_clause.as_deref().map(Arc::from),
                     },
                 );
+                if let Some(page) = first_page {
+                    return Ok(page);
+                }
                 self.initial_data_fetcher
                     .fetch_initial_data(
                         &live_id,

@@ -193,6 +193,13 @@ impl SqlExecutorAdapter {
 
 #[async_trait]
 impl LiveSqlExecutor for SqlExecutorAdapter {
+    fn explicit_row_cap(&self) -> Option<usize> {
+        Some(match self.executor.max_query_limit() {
+            0 => usize::MAX,
+            limit => limit,
+        })
+    }
+
     async fn execute_for_batches(
         &self,
         sql: &str,

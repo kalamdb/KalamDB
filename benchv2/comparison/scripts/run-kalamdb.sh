@@ -48,7 +48,7 @@ startup_finish
 startup_only_exit kalamdb
 KALAM_VERSION="$(printf '%s' "$HEALTH" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("version", "unknown"))')"
 if [[ "${COMPARISON_WORKLOAD:-operations}" == "realtime" ]]; then
-  COMPARISON_SERVER_BUILD="$BIN RocksDB synchronous WAL" \
+  COMPARISON_SERVER_BUILD="v$KALAM_VERSION $BIN RocksDB synchronous WAL" \
     bash "$ROOT/scripts/run-realtime.sh" --client kalamdb "http://127.0.0.1:${PORT}"
   exit 0
 fi

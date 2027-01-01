@@ -105,27 +105,6 @@ pub async fn invoke_function_v1(
             },
         },
     };
-    if let Some(key) = idempotency_key {
-        match super::idempotency::lookup(
-            session.user_id().as_str(),
-            routine_id.as_str(),
-            key,
-            &body,
-        ) {
-            super::idempotency::IdempotencyLookup::Replay(stored) => {
-                return stored.into_response();
-            },
-            super::idempotency::IdempotencyLookup::Conflict => {
-                return error_response(
-                    actix_web::http::StatusCode::CONFLICT,
-                    "IDEMPOTENCY_CONFLICT",
-                    "idempotency key was already used with a different request body",
-                );
-            },
-            super::idempotency::IdempotencyLookup::Fresh => {},
-        }
-    }
-
     let stores = app_context.system_tables().catalog_stores();
     let descriptor = match resolve_pinned_descriptor(&stores, &routine_id) {
         Ok(desc) => desc,
@@ -230,8 +209,19 @@ pub async fn invoke_function_v1(
         }
     };
 
-    let user_id = session.user_id().as_str().to_string();
-    let idempotency_key = idempotency_key.map(str::to_string);
+    let mut receipt = match idempotency_key {
+        Some(key) => match super::idempotency::begin(
+            app_context.get_ref(),
+            &descriptor,
+            &session,
+            key,
+            &body,
+        ) {
+            Ok(reservation) => Some(reservation),
+            Err(response) => return response,
+        },
+        None => None,
+    };
     let (origin, exec_ctx) = {
         let _span = kalamdb_observability::kdb_info_span_entered!("func.http.context");
         let mut headers = Vec::new();
@@ -308,29 +298,18 @@ pub async fn invoke_function_v1(
                     actix_web::http::header::CONTENT_TYPE,
                     CONTENT_TYPE_KALAM_DOMAIN,
                 ));
-                remember_idempotency(
-                    &user_id,
-                    routine_id.as_str(),
-                    idempotency_key.as_deref(),
-                    &body,
-                    status_code.as_u16(),
-                    CONTENT_TYPE_KALAM_DOMAIN,
-                    &frame_bytes,
-                );
+                let frame_bytes = Bytes::from(frame_bytes);
+                if let Some(receipt) = receipt.as_mut() {
+                    receipt.remember(status_code.as_u16(), CONTENT_TYPE_KALAM_DOMAIN, &frame_bytes);
+                }
                 return builder.body(frame_bytes);
             }
             if let Some(json_text) = result.value.json_sql_text() {
-                let bytes = json_text.as_bytes().to_vec();
+                let bytes = Bytes::copy_from_slice(json_text.as_bytes());
                 let status = result.http_status.unwrap_or(200);
-                remember_idempotency(
-                    &user_id,
-                    routine_id.as_str(),
-                    idempotency_key.as_deref(),
-                    &body,
-                    status,
-                    "application/json",
-                    &bytes,
-                );
+                if let Some(receipt) = receipt.as_mut() {
+                    receipt.remember(status, "application/json", &bytes);
+                }
                 return bytes_response(status, "application/json", bytes, result.http_headers);
             }
             let payload = match function_http_payload(&result.value) {
@@ -354,15 +333,10 @@ pub async fn invoke_function_v1(
                 },
             };
             let status = result.http_status.unwrap_or(200);
-            remember_idempotency(
-                &user_id,
-                routine_id.as_str(),
-                idempotency_key.as_deref(),
-                &body,
-                status,
-                "application/json",
-                &bytes,
-            );
+            let bytes = Bytes::from(bytes);
+            if let Some(receipt) = receipt.as_mut() {
+                receipt.remember(status, "application/json", &bytes);
+            }
             bytes_response(status, "application/json", bytes, result.http_headers)
         },
         Err(error) => {
@@ -373,16 +347,11 @@ pub async fn invoke_function_v1(
                 "code": code,
                 "message": message,
             });
-            let bytes = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
-            remember_idempotency(
-                &user_id,
-                routine_id.as_str(),
-                idempotency_key.as_deref(),
-                &body,
-                status.as_u16(),
-                "application/json",
-                &bytes,
-            );
+            let bytes =
+                Bytes::from(serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec()));
+            if let Some(receipt) = receipt.as_mut() {
+                receipt.remember(status.as_u16(), "application/json", &bytes);
+            }
             error_response(status, code, message)
         },
     }
@@ -464,35 +433,10 @@ fn percent_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn remember_idempotency(
-    user_id: &str,
-    routine_id: &str,
-    key: Option<&str>,
-    request_body: &[u8],
-    status: u16,
-    content_type: &str,
-    response_body: &[u8],
-) {
-    let Some(key) = key else {
-        return;
-    };
-    super::idempotency::store(
-        user_id,
-        routine_id,
-        key,
-        request_body,
-        super::idempotency::StoredResponse {
-            status,
-            content_type: content_type.to_string(),
-            body: response_body.to_vec(),
-        },
-    );
-}
-
 fn bytes_response(
     status: u16,
     content_type: &str,
-    body: Vec<u8>,
+    body: impl Into<Bytes>,
     headers: HashMap<String, String>,
 ) -> HttpResponse {
     let status_code =
@@ -508,7 +452,7 @@ fn bytes_response(
     if !has_content_type {
         builder.insert_header((actix_web::http::header::CONTENT_TYPE, content_type));
     }
-    builder.body(body)
+    builder.body(body.into())
 }
 
 fn rejected_context_response(key: &str) -> HttpResponse {

@@ -102,9 +102,9 @@ pub use routine_frame::{
     encode_routine_request_json, json_number_needs_bigint, RoutineSlot,
 };
 #[cfg(feature = "tokio-runtime")]
-pub use subscription::LiveRowsSubscription;
-#[cfg(feature = "tokio-runtime")]
 pub use subscription::SubscriptionManager;
+#[cfg(feature = "tokio-runtime")]
+pub use subscription::{JoinDelta, JoinRowId, LiveRowsSubscription};
 #[cfg(feature = "client-core")]
 pub use subscription::{LiveRowsConfig, LiveRowsEvent, LiveRowsMaterializer};
 #[cfg(feature = "client-core")]

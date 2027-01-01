@@ -1,11 +1,12 @@
 use std::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
 };
 
+use kalamdb_auth::services::unified::session_epoch;
 use kalamdb_backend::session::BackendAuth;
 use kalamdb_commons::models::{SchemaId, TransactionId, UserId};
 use kalamdb_core::sql::SessionConfigValues;
@@ -101,6 +102,7 @@ pub struct WireConnectionState {
     session_id: String,
     wire_request_id: String,
     auth: BackendAuth,
+    epoch: (Arc<AtomicU64>, u64),
     current_schema: Mutex<SchemaId>,
     config_values: SessionConfigValues,
     prepared_statement_limit: usize,
@@ -160,6 +162,7 @@ impl WireConnectionState {
         Self {
             session_id,
             wire_request_id,
+            epoch: session_epoch(&auth.user_id),
             auth,
             current_schema: Mutex::new(current_schema),
             config_values: SessionConfigValues(config),
@@ -173,6 +176,10 @@ impl WireConnectionState {
             named_portal_count: AtomicUsize::new(0),
             unnamed_portal_active: AtomicBool::new(false),
         }
+    }
+
+    pub(crate) fn authorization_current(&self) -> bool {
+        self.epoch.0.load(Ordering::Acquire) == self.epoch.1
     }
 
     pub fn session_id(&self) -> &str {
@@ -399,12 +406,22 @@ impl WireConnectionState {
 
 #[cfg(test)]
 mod tests {
+    use kalamdb_auth::invalidate_bearer_sessions;
     use kalamdb_commons::models::{Role, UserId};
 
     use super::*;
 
     fn auth() -> BackendAuth {
         BackendAuth::new(UserId::new("wire_user"), Role::User, "password", i64::MAX)
+    }
+
+    #[test]
+    fn revocation_retires_old_wire_sessions_only() {
+        let state = WireConnectionState::new("s1", auth(), SchemaId::default());
+        assert!(state.authorization_current());
+        invalidate_bearer_sessions(&state.auth().user_id);
+        assert!(!state.authorization_current());
+        assert!(WireConnectionState::new("s2", auth(), SchemaId::default()).authorization_current());
     }
 
     #[test]

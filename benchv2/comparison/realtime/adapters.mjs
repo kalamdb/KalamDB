@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { connect as connectHttp2 } from "node:http2";
 import { createRequire } from "node:module";
 
 const owner = "user1";
@@ -35,7 +36,7 @@ function normalize(row, total, ownerId = owner, roomId = room, ownerField = "own
   assert.equal(row.data, `a message ${sequence}`);
   assert.equal(row[ownerField], ownerId, `unexpected owner for message ${sequence}`);
   assert.equal(row.room, roomId, `unexpected room for message ${sequence}`);
-  return { sequence, owner, room, key: row.id };
+  return { sequence, owner, room, data: row.data, key: row.id };
 }
 
 function one(rows) {
@@ -85,7 +86,7 @@ async function request(base, path, { signal, headers, body, json = true }) {
   return response.status === 204 ? undefined : response.json();
 }
 
-function jsonSocket(base, path, protocol, signal, receive, onError) {
+function jsonSocket(base, path, protocol, signal, onConnected, receive, onError) {
   signal.throwIfAborted();
   const url = new URL(path, base);
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
@@ -107,7 +108,10 @@ function jsonSocket(base, path, protocol, signal, receive, onError) {
     }
   }
   signal.addEventListener("abort", close, { once: true });
-  socket.addEventListener("open", () => ready.resolve(), { once: true });
+  socket.addEventListener("open", () => {
+    onConnected();
+    ready.resolve();
+  }, { once: true });
   socket.addEventListener("error", () => fail(new Error(`WebSocket error on ${url.pathname}`)));
   socket.addEventListener("close", ({ code }) => {
     fail(new Error(`WebSocket on ${url.pathname} closed with code ${code}`));
@@ -127,7 +131,7 @@ function jsonSocket(base, path, protocol, signal, receive, onError) {
   };
 }
 
-async function openSse(base, path, headers, signal, receive, onError) {
+async function openSse(base, path, headers, signal, onConnected, receive, onError) {
   const scope = scoped(signal);
   let response;
   try {
@@ -138,6 +142,7 @@ async function openSse(base, path, headers, signal, receive, onError) {
     assert.ok(response.ok, `SSE returned HTTP ${response.status} from ${path}`);
     assert.match(response.headers.get("content-type") ?? "", /^text\/event-stream\b/);
     assert.ok(response.body, "SSE response has no body");
+    onConnected();
   } catch (error) {
     scope.close();
     throw error;
@@ -201,10 +206,10 @@ async function trailbase(base, { history, total, signal }) {
       });
       checkKey(sequence, one(ids));
     },
-    async subscribe(onSnapshot, onInsert, onError) {
+    async subscribe(onConnected, onSnapshot, onInsert, onError) {
       // The server sends a ping comment at sequence zero to flush the SSE headers.
       let nextSequence = 1;
-      const close = await openSse(base, `${path}/subscribe/*`, headers, signal, (_, event) => {
+      const close = await openSse(base, `${path}/subscribe/*`, headers, signal, onConnected, (_, event) => {
         assert.equal(event.seq, nextSequence++, "TrailBase subscription sequence gap");
         assert.ok(event.Insert, "expected a TrailBase insert event");
         onInsert(normalizeRow(event.Insert));
@@ -246,9 +251,9 @@ async function pocketbase(base, { history, total, signal }) {
       });
       assert.equal(normalizeRow(row).sequence, sequence);
     },
-    async subscribe(onSnapshot, onInsert, onError) {
+    async subscribe(onConnected, onSnapshot, onInsert, onError) {
       const handshake = Promise.withResolvers();
-      const close = await openSse(base, "/api/realtime", {}, signal, (event, data) => {
+      const close = await openSse(base, "/api/realtime", {}, signal, onConnected, (event, data) => {
         if (event === "PB_CONNECT") {
           handshake.resolve(textId(data.clientId));
         } else {
@@ -295,8 +300,15 @@ async function convex(base, { total, signal }) {
       const key = await untilAborted(writer.mutation(insert, { id: sequence, ...message(sequence) }), signal);
       checkKey(sequence, key);
     },
-    async subscribe(onSnapshot, _onInsert, onError) {
-      const client = new ConvexClient(base);
+    async subscribe(onConnected, onSnapshot, _onInsert, onError) {
+      // Timestamp the same WebSocket open event as the other WS adapters.
+      class SubscriberSocket extends WebSocket {
+        constructor(...args) {
+          super(...args);
+          this.addEventListener("open", onConnected, { once: true });
+        }
+      }
+      const client = new ConvexClient(base, { webSocketConstructor: SubscriberSocket });
       const ready = Promise.withResolvers();
       const fail = (error) => {
         ready.reject(error);
@@ -359,12 +371,12 @@ async function surrealdb(base, { total, signal }) {
       }));
       assert.equal(normalizeRow(one(result)).sequence, sequence);
     },
-    async subscribe(onSnapshot, onInsert, onError) {
+    async subscribe(onConnected, onSnapshot, onInsert, onError) {
       const scope = scoped(signal);
       const pending = new Map();
       let nextId = 0;
       let liveId;
-      const socket = jsonSocket(base, "/rpc", "json", scope.signal, (frame) => {
+      const socket = jsonSocket(base, "/rpc", "json", scope.signal, onConnected, (frame) => {
         if (frame.id !== undefined) {
           const reply = pending.get(frame.id);
           assert.ok(reply, "unknown SurrealDB reply ID");
@@ -412,6 +424,30 @@ async function surrealdb(base, { total, signal }) {
   };
 }
 
+// A persistent SQL writer, like the persistent clients used for mutations and
+// reducers. Seed requests open the session. Each insert still has its own stream.
+function http2Writer(base, headers, signal) {
+  const session = connectHttp2(base);
+  let failure;
+  session.on("error", error => { failure = error; });
+  signal.addEventListener("abort", () => session.destroy(), { once: true });
+  return async body => {
+    if (failure) throw failure;
+    const stream = session.request({
+      ":method": "POST", ":path": "/v1/api/sql", "content-type": "application/json",
+      accept: "application/json", ...headers,
+    });
+    let status;
+    stream.on("response", headers => { status = headers[":status"]; });
+    stream.setEncoding("utf8");
+    stream.end(JSON.stringify(body));
+    let result = "";
+    for await (const chunk of stream) result += chunk;
+    assert.equal(status, 200, "KalamDB SQL HTTP/2 request failed");
+    return JSON.parse(result);
+  };
+}
+
 async function kalamdb(base, { total, signal }) {
   const auth = { user: "admin", password: "kalamdb123" };
   const status = await request(base, "/v1/api/auth/status", { signal });
@@ -420,12 +456,11 @@ async function kalamdb(base, { total, signal }) {
   }
   const { access_token: token } = await request(base, "/v1/api/auth/login", { signal, body: auth });
   const headers = bearer(token);
+  const post = process.env.KALAMDB_HTTP2 === "1"
+    ? http2Writer(base, headers, signal)
+    : body => request(base, "/v1/api/sql", { signal, headers, body });
   async function sql(statement, params) {
-    const response = await request(base, "/v1/api/sql", {
-      signal,
-      headers,
-      body: { sql: statement, params },
-    });
+    const response = await post({ sql: statement, params });
     assert.equal(response.status, "success", `KalamDB SQL failed: ${response.error?.message ?? statement}`);
     return one(response.results);
   }
@@ -444,7 +479,7 @@ async function kalamdb(base, { total, signal }) {
         [sequence, owner, room, data]);
       assert.equal(result.row_count, 1, "KalamDB insert did not affect exactly one row");
     },
-    async subscribe(onSnapshot, onInsert, onError) {
+    async subscribe(onConnected, onSnapshot, onInsert, onError, onStage) {
       const scope = scoped(signal);
       const ready = Promise.withResolvers();
       const initialRows = [];
@@ -454,9 +489,10 @@ async function kalamdb(base, { total, signal }) {
         socket.close();
       };
       const socket = jsonSocket(base, "/v1/ws?serialization=json&compression=none&compress=false",
-        `kalamdb.jwt.${token}`, scope.signal, (frame) => {
+        `kalamdb.jwt.${token}`, scope.signal, onConnected, (frame) => {
           switch (frame.type) {
             case "auth_success":
+              onStage(frame.type);
               socket.send({
                 type: "subscribe",
                 subscription: {
@@ -467,6 +503,7 @@ async function kalamdb(base, { total, signal }) {
               });
               break;
             case "subscription_ack":
+              onStage(frame.type);
               assert.equal(frame.subscription_id, subscriptionId);
               break;
             case "initial_data_batch":
@@ -484,6 +521,7 @@ async function kalamdb(base, { total, signal }) {
               }
               break;
             case "change":
+              onStage(frame.type);
               assert.equal(frame.subscription_id, subscriptionId);
               assert.equal(frame.change_type, "insert");
               frame.rows.map(normalizeRow).forEach(onInsert);
@@ -508,7 +546,86 @@ async function kalamdb(base, { total, signal }) {
   };
 }
 
+async function supabase(base, { total, signal }) {
+  const realtime = process.env.BENCH_REALTIME_URL;
+  checkEndpoint(realtime);
+  const token = textId(process.env.BENCH_ANON_TOKEN);
+  const headers = bearer(token);
+  const normalizeRow = row => {
+    const normalized = normalize(row, total);
+    assert.equal(row.id, normalized.sequence);
+    return normalized;
+  };
+  return {
+    async write(sequence) {
+      const rows = await request(base, "/message", {
+        signal, headers: { ...headers, prefer: "return=representation" },
+        body: { id: sequence, ...message(sequence) },
+      });
+      assert.equal(normalizeRow(one(rows)).sequence, sequence);
+    },
+    async subscribe(onConnected, onSnapshot, onInsert, onError) {
+      const scope = scoped(signal);
+      const subscribed = Promise.withResolvers();
+      const topic = "realtime:bench";
+      const change = { event: "INSERT", schema: "public", table: "message" };
+      let subscriptionId;
+      const socket = jsonSocket(realtime, `/socket/websocket?vsn=1.0.0&apikey=${token}`,
+        undefined, scope.signal, onConnected, ({ event, payload, ref, topic: channel }) => {
+          if (channel === "phoenix" && event === "phx_reply") {
+            assert.equal(payload.status, "ok");
+            return;
+          }
+          assert.equal(channel, topic);
+          if (event === "phx_reply") {
+            assert.equal(ref, "1");
+            assert.equal(payload.status, "ok", "Supabase channel join failed");
+            subscriptionId = one(payload.response.postgres_changes).id;
+            assert.ok(Number.isInteger(subscriptionId));
+          } else if (event === "system") {
+            assert.equal(payload.status, "ok", payload.message);
+            // A channel join alone does not mean WAL delivery is active.
+            if (payload.extension === "postgres_changes") subscribed.resolve();
+          } else if (event === "postgres_changes") {
+            assert.equal(one(payload.ids), subscriptionId);
+            assert.equal(payload.data.type, change.event);
+            assert.equal(payload.data.table, change.table);
+            assert.equal(payload.data.schema, change.schema);
+            onInsert(normalizeRow(payload.data.record));
+          } else {
+            throw new Error(`unexpected Supabase event: ${event}`);
+          }
+        }, onError);
+      let heartbeat;
+      const close = () => {
+        clearInterval(heartbeat);
+        scope.close();
+        socket.close();
+      };
+      try {
+        await socket.opened;
+        socket.send({
+          topic, event: "phx_join", ref: "1",
+          payload: { access_token: token, config: { postgres_changes: [change] } },
+        });
+        let ref = 1;
+        heartbeat = setInterval(() => {
+          socket.send({ topic: "phoenix", event: "heartbeat", payload: {}, ref: String(++ref) });
+        }, 25_000);
+        await untilAborted(subscribed.promise, scope.signal);
+        const rows = await request(base, "/message", { signal: scope.signal, headers });
+        onSnapshot(rows.map(normalizeRow));
+        return close;
+      } catch (error) {
+        close();
+        throw error;
+      }
+    },
+  };
+}
+
 const adapters = new Map([
+  ["supabase", supabase],
   ["convex", convex],
   ["kalamdb", kalamdb],
   ["pocketbase", pocketbase],
@@ -516,14 +633,18 @@ const adapters = new Map([
   ["trailbase", trailbase],
 ]);
 
-export async function connect(system, base, { history, messages, signal }) {
-  const adapter = adapters.get(system);
-  assert.ok(adapter, `unknown realtime adapter: ${system}`);
+function checkEndpoint(base) {
   const endpoint = new URL(base);
   assert.ok(["127.0.0.1", "localhost", "[::1]"].includes(endpoint.hostname),
     "realtime benchmark requires a local server");
   assert.ok(["http:", "https:"].includes(endpoint.protocol), "invalid benchmark URL");
-  assert.ok(Number.isSafeInteger(history) && history > 0, "history must be a positive integer");
+}
+
+export async function connect(system, base, { history, messages, signal }) {
+  const adapter = adapters.get(system);
+  assert.ok(adapter, `unknown realtime adapter: ${system}`);
+  checkEndpoint(base);
+  assert.ok(Number.isSafeInteger(history) && history >= 0, "history must be a non-negative integer");
   assert.ok(Number.isSafeInteger(messages) && messages > 0, "messages must be a positive integer");
   const total = history + messages;
   assert.ok(total <= 500, "at most 500 history and measured messages per run");

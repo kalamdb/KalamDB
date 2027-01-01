@@ -162,5 +162,11 @@ pub async fn websocket_handler(
     response
         .headers_mut()
         .insert(HeaderName::from_static("kalamdb-sync"), HeaderValue::from_static("domain"));
+    // The replay_pages feature is also listed by /v1/api/capabilities.
+    // This is a wire-format hint only. Authentication and replay authorization
+    // still run on this socket before a client can consume any data.
+    response
+        .headers_mut()
+        .insert(HeaderName::from_static("kalamdb-replay-pages"), HeaderValue::from_static("1"));
     Ok(response)
 }

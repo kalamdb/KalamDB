@@ -61,6 +61,7 @@ use sqlparser::{
 
 use super::{create_type::split_top_level, parsing::parse_quoted_value, DdlResult};
 use crate::parser::{
+    inner_join::inner_join_shape,
     query_parser::QueryParser,
     utils::{normalize_sql, sql_tokens::SqlTokens},
     KalamParser,
@@ -152,8 +153,14 @@ impl SubscribeStatement {
             return Err("SUBSCRIBE TO must parse as SELECT query".to_string());
         };
 
-        QueryParser::analyze_subscription_query_ast(&query)
-            .map_err(|e| format!("Invalid subscription query: {}", e))?;
+        if let Err(error) = QueryParser::analyze_subscription_query_ast(&query) {
+            if inner_join_shape(&query)?.is_none() {
+                return Err(format!("Invalid subscription query: {error}"));
+            }
+            if !domain_parts.is_empty() || options.from.is_some() || options.last_rows.is_some() {
+                return Err("Live JOIN requires a fresh snapshot of all sources".into());
+            }
+        }
 
         // Extract table name from FROM clause
         let SetExpr::Select(select_box) = *query.body else {

@@ -27,7 +27,6 @@ pub(super) async fn authenticate_bearer(
         return Ok(cached);
     }
 
-    let generation = cache_generation();
     let span = tracing::info_span!(
         "auth.bearer",
         token_len = token.len(),
@@ -35,6 +34,7 @@ pub(super) async fn authenticate_bearer(
     );
 
     async move {
+        let mut generation = cache_generation();
         let config = jwt_config::get_jwt_config();
 
         // Single pass: extract alg, header typ, and issuer together — avoids three separate
@@ -92,25 +92,29 @@ pub(super) async fn authenticate_bearer(
             }
         }
 
-        let user = if is_internal {
-            resolve_internal_authenticated_user(repo, &config, &claims, connection_info).await?
-        } else {
-            resolve_external_authenticated_user(repo, &config, &claims, connection_info).await?
-        };
-
-        let role = user.role;
-
-        tracing::trace!(user_id = %user.user_id, role = ?role, "Bearer authentication succeeded");
-
-        // Cache the resolved owner so user mutations invalidate mapped sessions too.
-        store_cached_bearer_session_at_generation(token, &user, claims.exp, generation);
-        if !is_internal && config.oidc_mapped_user_ids {
-            return lookup_cached_bearer_session(token, connection_info)
-                .filter(|verified| verified.user_id == user.user_id)
-                .ok_or_else(|| AuthError::InvalidCredentials("Authorization changed".into()));
+        // A concurrent commit (including invitation acceptance) may have
+        // retired the read. Resolve once more instead of publishing a stale role.
+        for _ in 0..2 {
+            // A user update can retry resolution. A configuration change
+            // requires validating the token again against the new trust roots.
+            if !Arc::ptr_eq(&config, &jwt_config::get_jwt_config()) {
+                break;
+            }
+            let mut user = if is_internal {
+                resolve_internal_authenticated_user(repo, &config, &claims, connection_info).await?
+            } else {
+                resolve_external_authenticated_user(repo, &config, &claims, connection_info).await?
+            };
+            if let Some(lease) = store_cached_bearer_session_at_generation(
+                token, &user, claims.exp, generation,
+            ) {
+                user.bearer_lease = Some(lease);
+                tracing::trace!(user_id = %user.user_id, role = ?user.role, "Bearer authentication succeeded");
+                return Ok(user);
+            }
+            generation = cache_generation();
         }
-
-        Ok(user)
+        Err(AuthError::InvalidCredentials("Invalid credentials".into()))
     }
     .instrument(span)
     .await
@@ -184,6 +188,7 @@ pub(super) async fn resolve_internal_authenticated_user(
 
     let user = repo.get_user_by_id(&user_id).await?;
     if user.deleted_at.is_some()
+        || user.is_locked()
         || (config.oidc_mapped_user_ids && user.auth_type == AuthType::Oidc)
     {
         return Err(AuthError::InvalidCredentials("Invalid credentials".to_string()));
@@ -201,7 +206,7 @@ async fn resolve_internal_oauth_session_user(
 ) -> AuthResult<AuthenticatedUser> {
     match repo.get_user_by_id(&user_id).await {
         Ok(user) => {
-            if user.deleted_at.is_some() {
+            if user.deleted_at.is_some() || user.is_locked() {
                 return Err(AuthError::InvalidCredentials("Invalid credentials".to_string()));
             }
             if user.auth_type != AuthType::Oidc {
@@ -364,7 +369,7 @@ fn authenticate_persisted_external_user(
     claims: &jwt_auth::JwtClaims,
     connection_info: &ConnectionInfo,
 ) -> AuthResult<AuthenticatedUser> {
-    if user.deleted_at.is_some() {
+    if user.deleted_at.is_some() || user.is_locked() {
         return Err(AuthError::InvalidCredentials("Invalid credentials".to_string()));
     }
     verify_persisted_external_identity(&user, claims)?;
@@ -733,6 +738,27 @@ mod tests {
                 .is_err()
         );
         assert_eq!(repo.lookup_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn direct_identity_paths_reject_unicode_aliases_before_lookup() {
+        let repo = Arc::new(CountingRepo::default());
+        let users: Arc<dyn UserRepository> = repo.clone();
+        for alias in ["álíce", "a\u{301}lice", "alice\u{200b}", "Ａlice", " alice"] {
+            assert!(UserId::try_new(alias).is_err());
+            assert!(user_id_from_oidc_subject(alias).is_err());
+            assert!(user_id_from_token_subject(alias).is_err());
+            assert!(super::super::password::authenticate_user_password(
+                alias,
+                "unused",
+                &connection_info(),
+                &users,
+            )
+            .await
+            .is_err());
+        }
+        assert_eq!(repo.lookup_count(), 0);
+        assert_ne!(user_id_from_oidc_subject("Alice").unwrap(), UserId::new("alice"));
     }
 
     #[test]
