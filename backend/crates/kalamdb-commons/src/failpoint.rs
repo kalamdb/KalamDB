@@ -26,6 +26,14 @@ pub const WRONG_PERMISSION_CHECK: &str = "wrong_permission_check";
 pub const ENOSPC: &str = "enospc";
 /// Sleep briefly to widen race windows during chaos runs.
 pub const RANDOM_DELAY: &str = "random_delay";
+/// Accept SQL that the parser would normally reject.
+pub const PARSE_ACCEPT_INVALID: &str = "parse_accept_invalid";
+/// Accept JOIN queries on the live-subscription parser.
+pub const SUBSCRIBE_ACCEPT_JOIN: &str = "subscribe_accept_join";
+/// Drop a committed live-query change notification.
+pub const LIVE_DROP_EVENT: &str = "live_drop_event";
+/// Deliver live-query rows that the subscription WHERE clause should hide.
+pub const LIVE_SKIP_FILTER: &str = "live_skip_filter";
 
 #[cfg(debug_assertions)]
 mod imp {
@@ -50,6 +58,10 @@ mod imp {
     const BIT_WRONG_PERMISSION_CHECK: u64 = 1 << 7;
     const BIT_ENOSPC: u64 = 1 << 8;
     const BIT_RANDOM_DELAY: u64 = 1 << 9;
+    const BIT_PARSE_ACCEPT_INVALID: u64 = 1 << 10;
+    const BIT_SUBSCRIBE_ACCEPT_JOIN: u64 = 1 << 11;
+    const BIT_LIVE_DROP_EVENT: u64 = 1 << 12;
+    const BIT_LIVE_SKIP_FILTER: u64 = 1 << 13;
 
     static MASK: AtomicU64 = AtomicU64::new(0);
     static TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -66,6 +78,10 @@ mod imp {
             WRONG_PERMISSION_CHECK => BIT_WRONG_PERMISSION_CHECK,
             ENOSPC => BIT_ENOSPC,
             RANDOM_DELAY => BIT_RANDOM_DELAY,
+            PARSE_ACCEPT_INVALID => BIT_PARSE_ACCEPT_INVALID,
+            SUBSCRIBE_ACCEPT_JOIN => BIT_SUBSCRIBE_ACCEPT_JOIN,
+            LIVE_DROP_EVENT => BIT_LIVE_DROP_EVENT,
+            LIVE_SKIP_FILTER => BIT_LIVE_SKIP_FILTER,
             _ => return None,
         })
     }
