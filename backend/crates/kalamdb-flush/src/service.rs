@@ -353,11 +353,13 @@ impl ManifestService {
         if let Some(cached) = self.memory_cache.get(&manifest_id) {
             let entry = Arc::clone(cached.value());
             drop(cached);
+            self.reject_unreadable_storage_manifest(table_id, user_id)?;
             return self.entry_visible_to_readers(table_id, user_id, entry);
         }
 
         match self.provider.get_cache_entry(&manifest_id) {
             Ok(Some(entry)) => {
+                self.reject_unreadable_storage_manifest(table_id, user_id)?;
                 let entry = Arc::new(entry);
                 self.insert_memory_entry(manifest_id, Arc::clone(&entry));
                 self.entry_visible_to_readers(table_id, user_id, entry)
@@ -388,11 +390,13 @@ impl ManifestService {
         if let Some(cached) = self.memory_cache.get(&manifest_id) {
             let entry = Arc::clone(cached.value());
             drop(cached);
+            self.reject_unreadable_storage_manifest_async(table_id, user_id).await?;
             return self.entry_visible_to_readers_async(table_id, user_id, entry).await;
         }
 
         match self.provider.get_cache_entry_async(&manifest_id).await {
             Ok(Some(entry)) => {
+                self.reject_unreadable_storage_manifest_async(table_id, user_id).await?;
                 let entry = Arc::new(entry);
                 self.insert_memory_entry(manifest_id, Arc::clone(&entry));
                 self.entry_visible_to_readers_async(table_id, user_id, entry).await
@@ -1427,6 +1431,26 @@ impl ManifestService {
 
         kalamdb_observability::record_manifest_read();
         Ok(Some(manifest))
+    }
+
+    /// Fail closed when `manifest.json` exists on storage but cannot be parsed.
+    ///
+    /// Restart reads the RocksDB manifest cache before disk. A corrupt on-disk
+    /// manifest must still surface instead of being hidden by that cache.
+    fn reject_unreadable_storage_manifest(
+        &self,
+        table_id: &TableId,
+        user_id: Option<&UserId>,
+    ) -> Result<(), StorageError> {
+        self.read_manifest_from_storage(table_id, user_id).map(|_| ())
+    }
+
+    async fn reject_unreadable_storage_manifest_async(
+        &self,
+        table_id: &TableId,
+        user_id: Option<&UserId>,
+    ) -> Result<(), StorageError> {
+        self.read_manifest_from_storage_async(table_id, user_id).await.map(|_| ())
     }
 
     fn load_from_storage_and_hydrate(
