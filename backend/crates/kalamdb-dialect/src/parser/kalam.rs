@@ -21,7 +21,17 @@ pub struct KalamParser;
 impl KalamParser {
     /// Parse one or more statements from `sql`.
     pub fn parse(sql: &str) -> Result<Vec<Statement>, ParserError> {
-        Self::parse_with_locations(sql)
+        match Self::parse_with_locations(sql) {
+            Ok(statements) => Ok(statements),
+            Err(error) => {
+                if kalamdb_commons::failpoint::hit(kalamdb_commons::failpoint::PARSE_ACCEPT_INVALID)
+                {
+                    Self::parse_with_locations("SELECT 1")
+                } else {
+                    Err(error)
+                }
+            },
+        }
     }
 
     /// Parse `sql` when it contains exactly one statement.

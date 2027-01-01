@@ -106,7 +106,20 @@ impl<'a> FlushScopeWriter<'a> {
                 );
             }
         });
-        let row_count = rows_count as u64;
+        let mut row_count = rows_count as u64;
+        let planted_drop =
+            kalamdb_commons::failpoint::hit(kalamdb_commons::failpoint::DROP_ROW_ON_FLUSH);
+        let mut batches = Some(batches);
+        let mut dropped_batches = Vec::new();
+        if planted_drop {
+            let mut collected = Vec::new();
+            for batch in batches.take().expect("flush batches iterator") {
+                collected.push(batch?);
+            }
+            let (kept, kept_rows) = drop_last_flush_row(collected, rows_count);
+            row_count = kept_rows as u64;
+            dropped_batches = kept;
+        }
         let schema_version = helpers::get_schema_version(self.metadata, self.table_id);
 
         let (batch_filename, temp_filename) =
@@ -131,17 +144,32 @@ impl<'a> FlushScopeWriter<'a> {
             .full_path;
 
         log::debug!("📝 [ATOMIC] Writing Parquet to temp path: {}, rows={}", temp_path, rows_count);
-        let result = match self.storage_cached.write_ordered_parquet_sync(
-            self.table_type,
-            self.table_id,
-            user_id,
-            &temp_filename,
-            self.schema.clone(),
-            batches,
-            row_count,
-            Some(self.metadata.bloom_filter_columns.clone()),
-            self.metadata.compression,
-        ) {
+        let parquet_write = if planted_drop {
+            self.storage_cached.write_ordered_parquet_sync(
+                self.table_type,
+                self.table_id,
+                user_id,
+                &temp_filename,
+                self.schema.clone(),
+                dropped_batches.into_iter().map(Ok),
+                row_count,
+                Some(self.metadata.bloom_filter_columns.clone()),
+                self.metadata.compression,
+            )
+        } else {
+            self.storage_cached.write_ordered_parquet_sync(
+                self.table_type,
+                self.table_id,
+                user_id,
+                &temp_filename,
+                self.schema.clone(),
+                batches.take().expect("flush batches iterator"),
+                row_count,
+                Some(self.metadata.bloom_filter_columns.clone()),
+                self.metadata.compression,
+            )
+        };
+        let result = match parquet_write {
             Ok(result) => result,
             Err(error) => {
                 self.abandon_failed_upload(
@@ -264,4 +292,25 @@ impl<'a> FlushScopeWriter<'a> {
             log::warn!("failed to abandon reserved flush segment {batch_filename}: {error}");
         }
     }
+}
+
+fn drop_last_flush_row(
+    mut batches: Vec<RecordBatch>,
+    rows_count: usize,
+) -> (Vec<RecordBatch>, usize) {
+    while let Some(last) = batches.last() {
+        if last.num_rows() == 0 {
+            batches.pop();
+            continue;
+        }
+        let sliced = last.slice(0, last.num_rows() - 1);
+        if sliced.num_rows() == 0 {
+            batches.pop();
+        } else {
+            let last_index = batches.len() - 1;
+            batches[last_index] = sliced;
+        }
+        return (batches, rows_count.saturating_sub(1));
+    }
+    (batches, rows_count)
 }

@@ -53,7 +53,20 @@ impl WalGroupCommit {
             let through = state.next_ticket;
             state.flushing_through = Some(through);
             drop(state);
-            let result = db.flush_wal(true).map_err(|err| StorageError::IoError(err.to_string()));
+            if kalamdb_commons::failpoint::hit(kalamdb_commons::failpoint::SKIP_WAL_FSYNC) {
+                let mut state = lock_state(&self.state)?;
+                state.flushing_through = None;
+                state.durable_ticket = through;
+                drop(state);
+                self.cv.notify_all();
+                return Ok(());
+            }
+            let result =
+                if kalamdb_commons::failpoint::hit(kalamdb_commons::failpoint::WAL_FSYNC_ERROR) {
+                    Err(StorageError::IoError("injected WAL fsync failure".into()))
+                } else {
+                    db.flush_wal(true).map_err(|err| StorageError::IoError(err.to_string()))
+                };
             let mut state = lock_state(&self.state)?;
             state.flushing_through = None;
             if result.is_ok() {

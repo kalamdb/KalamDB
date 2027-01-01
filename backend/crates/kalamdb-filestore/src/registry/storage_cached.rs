@@ -270,6 +270,7 @@ impl StorageCached {
         filename: &str,
         data: Bytes,
     ) -> Result<PutResult> {
+        kalamdb_commons::failpoint::guard_io("filestore.put").map_err(FilestoreError::from)?;
         let size = data.len();
         let store = self.object_store_internal()?;
         let pr = self.get_file_path(table_type, table_id, user_id, filename);
@@ -548,6 +549,7 @@ impl StorageCached {
         } else {
             tempfile::tempfile().map_err(FilestoreError::from)?
         };
+        kalamdb_commons::failpoint::guard_io("filestore.parquet").map_err(FilestoreError::from)?;
         let result = write_ordered_batches(
             &mut file,
             schema,
@@ -558,7 +560,9 @@ impl StorageCached {
         )?;
         if local {
             // Persist the footer and data before making this file reachable.
-            file.sync_all().map_err(FilestoreError::from)?;
+            if !kalamdb_commons::failpoint::hit(kalamdb_commons::failpoint::SKIP_PARQUET_FSYNC) {
+                file.sync_all().map_err(FilestoreError::from)?;
+            }
         } else {
             run_blocking(|| self.upload_file(table_type, table_id, user_id, filename, &file))?;
         }
@@ -764,6 +768,7 @@ impl StorageCached {
         user_id: Option<&UserId>,
         manifest: &T,
     ) -> Result<()> {
+        kalamdb_commons::failpoint::guard_io("filestore.manifest").map_err(FilestoreError::from)?;
         if matches!(self.storage.storage_type, StorageType::Filesystem) {
             let path = self.get_manifest_path(table_type, table_id, user_id);
             let target = self.local_write_path(&self.to_object_path(&path.relative_path)?)?;
@@ -771,10 +776,16 @@ impl StorageCached {
             let mut temp = tempfile::NamedTempFile::new_in(parent)?;
             {
                 let mut writer = BufWriter::new(temp.as_file_mut());
-                serde_json::to_writer(&mut writer, manifest)?;
+                if kalamdb_commons::failpoint::hit(kalamdb_commons::failpoint::CORRUPT_MANIFEST) {
+                    writer.write_all(b"{ this is not valid json")?;
+                } else {
+                    serde_json::to_writer(&mut writer, manifest)?;
+                }
                 writer.flush()?;
             }
-            temp.as_file().sync_all()?;
+            if !kalamdb_commons::failpoint::hit(kalamdb_commons::failpoint::SKIP_MANIFEST_FSYNC) {
+                temp.as_file().sync_all()?;
+            }
             temp.persist(&target).map_err(|err| FilestoreError::Io(err.error))?;
             if let Err(error) = Self::sync_parent(&target) {
                 // The manifest name is already replaced. Retry the directory sync

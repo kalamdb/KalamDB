@@ -372,7 +372,9 @@ impl QueryParser {
         }
 
         let table_with_joins = &select.from[0];
-        if !table_with_joins.joins.is_empty() {
+        if !table_with_joins.joins.is_empty()
+            && !kalamdb_commons::failpoint::hit(kalamdb_commons::failpoint::SUBSCRIBE_ACCEPT_JOIN)
+        {
             return Err(QueryParseError::InvalidSql(
                 "Subscription query does not support JOIN clauses. Only SELECT ... FROM ... \
                  [WHERE ...] is supported."
