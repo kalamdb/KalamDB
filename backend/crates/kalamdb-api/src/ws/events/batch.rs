@@ -15,7 +15,7 @@ use super::{
     estimate_rows_payload_bytes, send_error, send_message, send_replay_page,
     unsubscribe::handle_unsubscribe,
 };
-use crate::{limiter::RateLimiter, ws::models::WsErrorCode};
+use crate::ws::models::WsErrorCode;
 
 /// Handle next batch request
 ///
@@ -26,7 +26,6 @@ pub async fn handle_next_batch(
     subscription_id: &str,
     last_seq_id: Option<VersionId>,
     session: &mut Session,
-    rate_limiter: &Arc<RateLimiter>,
     live_query_manager: &Arc<LiveQueryManager>,
     compression_enabled: bool,
 ) -> Result<(), String> {
@@ -51,7 +50,6 @@ pub async fn handle_next_batch(
                 result,
                 control,
                 session,
-                rate_limiter,
                 live_query_manager,
                 compression_enabled,
             )
@@ -63,13 +61,8 @@ pub async fn handle_next_batch(
                     if message.contains("stale resume cursor") =>
                 {
                     // This page cannot be retried against a different visibility boundary.
-                    handle_unsubscribe(
-                        connection_state,
-                        subscription_id,
-                        rate_limiter,
-                        live_query_manager,
-                    )
-                    .await?;
+                    handle_unsubscribe(connection_state, subscription_id, live_query_manager)
+                        .await?;
                     WsErrorCode::CursorExpired
                 },
                 _ => WsErrorCode::BatchFetchFailed,
@@ -90,7 +83,6 @@ pub(super) async fn deliver_page(
     page: InitialDataResult,
     control: BatchControl,
     session: &mut Session,
-    limiter: &Arc<RateLimiter>,
     manager: &Arc<LiveQueryManager>,
     compress: bool,
 ) -> Result<(), String> {
@@ -103,7 +95,7 @@ pub(super) async fn deliver_page(
             match row_into_json_map(row) {
                 Ok(data) => rows.push(data),
                 Err(error) => {
-                    handle_unsubscribe(connection, id, limiter, manager).await?;
+                    handle_unsubscribe(connection, id, manager).await?;
                     return send_error(
                         session,
                         id,

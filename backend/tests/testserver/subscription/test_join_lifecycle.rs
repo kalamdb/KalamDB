@@ -5,6 +5,8 @@ use kalam_client::{
     AuthProvider, KalamLinkClient, KalamLinkTimeouts, LiveRowsConfig, LiveRowsEvent,
     LiveRowsSubscription, SubscriptionConfig, VersionId,
 };
+use kalamdb_commons::Role;
+use kalamdb_core::functions::membership_replay_generation;
 use tokio::time::timeout;
 
 use super::test_support::{
@@ -206,6 +208,76 @@ async fn reconnect_discards_an_unread_snapshot_from_the_old_socket() -> anyhow::
     timeout(WAIT, client.connect()).await??;
     let reset = timeout(WAIT, stream.next_join_delta()).await?.expect("stream ended")?;
     assert!(reset.reset && reset.upserts.is_empty(), "stale JOIN result: {reset:?}");
+    stream.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn deleting_membership_after_alter_invalidates_replay_before_another_bind(
+) -> anyhow::Result<()> {
+    let server = get_global_server().await;
+    let ns = unique_namespace("join_replay");
+    let user = unique_namespace("reader");
+    server.ensure_user_exists(&user, "KalamTest_792!", &Role::User).await?;
+    for sql in [
+        format!("CREATE SCHEMA {ns}"),
+        format!("CREATE TABLE {ns}.seats (id INT PRIMARY KEY, user_id TEXT, room_id INT) WITH (TYPE='SHARED')"),
+        format!("CREATE TABLE {ns}.messages (id INT PRIMARY KEY, room_id INT) WITH (TYPE='SHARED')"),
+        format!("CREATE POLICY seat_read ON {ns}.messages FOR SELECT TO user USING (room_id IN (SELECT room_id FROM {ns}.seats WHERE user_id=CURRENT_USER))"),
+        format!("INSERT INTO {ns}.seats VALUES (1,'{user}',42)"),
+        format!("INSERT INTO {ns}.messages VALUES (1,42)"),
+    ] {
+        let result = server.execute_sql(&sql).await?;
+        assert!(result.success(), "{sql}: {result:?}");
+    }
+    let read = format!("SELECT id FROM {ns}.messages");
+    let auth = server.bearer_auth_header(&user)?;
+    let visible = server.execute_sql_with_auth(&read, &auth).await?;
+    assert!(visible.success() && visible.rows_as_maps().len() == 1, "{visible:?}");
+
+    let alter = format!("ALTER TABLE {ns}.seats ADD COLUMN note TEXT");
+    let result = server.execute_sql(&alter).await?;
+    assert!(result.success(), "{result:?}");
+    // Capture the same generation as a stored HTTP receipt. No read may
+    // register a fresh scope on the replacement provider before the delete.
+    let before = membership_replay_generation().expect("no pending writes");
+    let revoke = format!("DELETE FROM {ns}.seats WHERE id=1");
+    let result = server.execute_sql(&revoke).await?;
+    assert!(result.success(), "{result:?}");
+    assert_ne!(membership_replay_generation().expect("delete finished"), before);
+    let hidden = server.execute_sql_with_auth(&read, &auth).await?;
+    assert!(hidden.success() && hidden.rows_as_maps().is_empty(), "{hidden:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn dependent_lookup_replans_after_primary_key_change() -> anyhow::Result<()> {
+    let (server, ns, _) = setup().await?;
+    let client = server.link_client("root");
+    for sql in [
+        format!("CREATE TABLE {ns}.labels (id INT PRIMARY KEY, alt INT NOT NULL, message_id INT, label TEXT) WITH (TYPE='USER')"),
+        format!("INSERT INTO {ns}.labels VALUES (1,11,1,'first'),(2,22,2,'second')"),
+    ] {
+        let result = server.execute_sql(&sql).await?;
+        assert!(result.success(), "{sql}: {result:?}");
+    }
+    let sql = format!(
+        "SELECT r.title, m.body, l.label FROM {ns}.rooms r \
+         JOIN {ns}.messages m ON r.id=m.room_id \
+         JOIN {ns}.labels l ON m.id=l.message_id WHERE r.id=42"
+    );
+    let mut stream = open(&client, SubscriptionConfig::new(ID, sql)).await?;
+    for sql in [
+        format!("ALTER TABLE {ns}.labels ADD PRIMARY KEY (alt)"),
+        format!("INSERT INTO {ns}.messages VALUES (2,42,'after')"),
+    ] {
+        let result = server.execute_sql(&sql).await?;
+        assert!(result.success(), "{sql}: {result:?}");
+    }
+    let replacement = timeout(WAIT, stream.next_join_delta()).await?.expect("stream ended")?;
+    assert!(replacement.reset);
+    assert_eq!(replacement.upserts.len(), 2);
+    assert!(replacement.upserts.values().any(|row| row["label"].as_str() == Some("second")));
     stream.close().await?;
     Ok(())
 }

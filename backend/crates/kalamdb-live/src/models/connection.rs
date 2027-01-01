@@ -5,7 +5,7 @@
 use std::{
     collections::{hash_map::Entry, HashMap},
     sync::{
-        atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering},
         Arc, OnceLock,
     },
     time::{Instant, SystemTime, UNIX_EPOCH},
@@ -116,6 +116,7 @@ pub struct SubscriptionRuntimeMetadata {
     last_update_ms: AtomicI64,
     changes: AtomicI64,
     delivery_gapped: AtomicBool,
+    subscription_counter: OnceLock<Arc<AtomicU32>>,
     pub(crate) storage_sync: bool,
     /// Keep the existing authorization guard even for an empty route. A new
     /// membership cannot generate a notification through an old key index.
@@ -131,6 +132,7 @@ impl SubscriptionRuntimeMetadata {
             last_update_ms: AtomicI64::new(created_at_ms),
             changes: AtomicI64::new(0),
             delivery_gapped: AtomicBool::new(false),
+            subscription_counter: OnceLock::new(),
             storage_sync: false,
             shared_authorization: None,
         }
@@ -626,12 +628,21 @@ impl ConnectionState {
         }
     }
 
+    /// Transfer quota ownership under the same lock used by administrative
+    /// removal. A route killed during registration cannot acquire a slot.
+    pub fn attach_subscription_counter(&self, id: &str, counter: Arc<AtomicU32>) -> bool {
+        self.subscriptions
+            .read()
+            .get(id)
+            .is_some_and(|state| state.runtime_metadata.subscription_counter.set(counter).is_ok())
+    }
+
     /// Remove a subscription by key, returning the removed value.
     pub fn remove_subscription(&self, key: &str) -> Option<(Arc<str>, SubscriptionState)> {
         let mut subscriptions = self.subscriptions.write();
         let removed = subscriptions.remove_entry(key);
         if let Some((_, state)) = &removed {
-            release_subscription_buffer(state);
+            release_subscription_resources(state);
         }
         shrink_subscription_map(&mut subscriptions);
         removed
@@ -652,7 +663,7 @@ impl ConnectionState {
             .remove_entry(primary_key)
             .or_else(|| fallback_fn().and_then(|key| subscriptions.remove_entry(key.as_str())));
         if let Some((_, state)) = &removed {
-            release_subscription_buffer(state);
+            release_subscription_resources(state);
         }
         shrink_subscription_map(&mut subscriptions);
         removed
@@ -691,7 +702,7 @@ impl ConnectionState {
         let mut subscriptions = self.subscriptions.write();
         let mut result = Vec::with_capacity(subscriptions.len());
         for (_, value) in subscriptions.drain() {
-            release_subscription_buffer(&value);
+            release_subscription_resources(&value);
             result.push(f(&value));
         }
         subscriptions.shrink_to_fit();
@@ -780,7 +791,10 @@ impl ConnectionState {
     }
 }
 
-fn release_subscription_buffer(state: &SubscriptionState) {
+fn release_subscription_resources(state: &SubscriptionState) {
+    if let Some(counter) = state.runtime_metadata.subscription_counter.get() {
+        counter.fetch_sub(1, Ordering::Relaxed);
+    }
     if let Some(initial_load) = state.initial_load.as_ref() {
         initial_load.flow_control.release_buffer();
     }
@@ -811,6 +825,38 @@ mod tests {
             subscription_id: Arc::from(subscription_id),
             payload: Arc::new(SharedChangePayload::new(ChangeType::Insert, Some(Vec::new()), None)),
         })
+    }
+
+    #[test]
+    fn subscription_slot_is_released_once_on_admin_removal_or_disconnect() {
+        let id = ConnectionId::new("quota");
+        let state = ConnectionState::new(
+            id.clone(),
+            ConnectionInfo::new(None),
+            mpsc::channel(1).0,
+            mpsc::channel(1).0,
+        );
+        let slots = Arc::new(AtomicU32::new(2));
+        for name in ["killed", "remaining"] {
+            assert!(state.insert_subscription(
+                name.into(),
+                SubscriptionState {
+                    live_id: LiveQueryId::new(UserId::new("alice"), id.clone(), name.to_owned()),
+                    table_id: TableId::from_strings("app", "rooms"),
+                    initial_load: None,
+                    is_shared: true,
+                    runtime_metadata: Arc::new(SubscriptionRuntimeMetadata::new("query", None, 0)),
+                }
+            ));
+            assert!(state.attach_subscription_counter(name, slots.clone()));
+        }
+        let _held_clone = state.get_subscription("killed").unwrap();
+        state.remove_subscription_with_fallback("killed", || None).unwrap();
+        assert!(state.remove_subscription("killed").is_none());
+        assert!(!state.attach_subscription_counter("killed", slots.clone()));
+        assert_eq!(slots.load(Ordering::Relaxed), 1);
+        state.collect_subscription_info(|_| ());
+        assert_eq!(slots.load(Ordering::Relaxed), 0);
     }
 
     #[test]

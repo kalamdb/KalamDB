@@ -87,9 +87,15 @@ fn mixed_plan_filters_keys_and_projects_hidden_dependencies() {
     assert!(queries[2].to_ascii_lowercase().ends_with("where false"));
     let mut request = JoinLookup {
         source: 2,
+        primary_key: "id".into(),
         keys: vec!["a'b".into()],
     };
-    let query = lookup_query(sql, &request, table).unwrap();
+    let query = lookup_query(sql, &request, table).unwrap().unwrap();
+    request.primary_key.clear();
+    assert!(lookup_query(sql, &request, table).unwrap().is_some());
+    request.primary_key = "old_id".into();
+    assert!(lookup_query(sql, &request, table).unwrap().is_none());
+    request.primary_key = "id".into();
     assert!(query.contains("IN ('a''b')"), "{query}");
     assert!(QueryParser::analyze_subscription_query(&query).is_ok());
     request.source = 1;
@@ -144,6 +150,7 @@ fn nested_lookups_follow_dependencies_and_never_expand_the_root_filter() {
     }
     let request = JoinLookup {
         source: usize::MAX,
+        primary_key: "id".into(),
         keys: Vec::new(),
     };
     assert!(lookup_query(sql, &request, table).is_err());
@@ -159,6 +166,15 @@ fn invalid_quoted_relations_return_normal_sql_errors() {
         assert!(plan_inner_join(&invalid, "a", || "b".into(), table).is_err());
         assert!(SubscribeStatement::parse(&format!("SUBSCRIBE TO {invalid}")).is_err());
     }
+}
+
+#[test]
+fn quoted_output_names_are_case_sensitive() {
+    let sql = r#"SELECT a.id AS "ID", b.id AS "id" FROM chat.a a JOIN chat.b b ON a.id=b.parent_id WHERE a.id='x'"#;
+    let (plan, _) = plan_inner_join(sql, "a", || "b".into(), table).unwrap().unwrap();
+    assert_eq!(plan.sources[0].columns["ID"], "id");
+    assert_eq!(plan.sources[1].columns["id"], "id");
+    assert!(plan_inner_join(&sql.replace('"', ""), "a", || "b".into(), table).is_err());
 }
 
 #[test]

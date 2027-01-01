@@ -36,7 +36,10 @@ void main() {
                     )
                     .toList()
                   ..sort((a, b) => a.first.compareTo(b.first));
-            marker('dart-${step++}').writeAsStringSync(jsonEncode(snapshot));
+            final file = marker('dart-$step.tmp');
+            file.writeAsStringSync(jsonEncode(snapshot));
+            file.renameSync(marker('dart-$step').path);
+            step++;
           });
       while (!marker('cancel').existsSync()) {
         await Future<void>.delayed(const Duration(milliseconds: 20));

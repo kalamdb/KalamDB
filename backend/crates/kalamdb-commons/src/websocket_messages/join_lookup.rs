@@ -6,6 +6,9 @@ use serde::{Deserialize, Serialize};
 #[serde(deny_unknown_fields)]
 pub struct JoinLookup {
     pub source: usize,
+    /// Identity column pinned by the initial plan. Never used to build SQL.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub primary_key: String,
     pub keys: Vec<serde_json::Value>,
 }
 

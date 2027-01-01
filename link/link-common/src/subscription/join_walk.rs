@@ -6,13 +6,11 @@ use super::{
 };
 use crate::error::Result;
 
-/// Re-root the tree at the changed input. Walk up its ancestors first,
-/// then visit the remaining branches in the planner's parent-first order.
-/// The path is always indexed in original plan order, regardless of anchor.
+/// Grow a connected subtree from the changed row. Keep path slots in plan order
+/// even when a selective sibling is visited before a high fan-out edge.
 pub(super) struct JoinWalk<'a> {
     plan: &'a InnerJoinPlan,
     sources: &'a [JoinIndex],
-    order: Vec<usize>,
     path: [u64; InnerJoinPlan::MAX_SOURCES],
     probes: usize,
 }
@@ -22,7 +20,6 @@ impl<'a> JoinWalk<'a> {
         Self {
             plan,
             sources,
-            order: Vec::with_capacity(sources.len()),
             path: [0; InnerJoinPlan::MAX_SOURCES],
             probes: 0,
         }
@@ -40,22 +37,10 @@ impl<'a> JoinWalk<'a> {
             if source.dirty.is_empty() {
                 continue;
             }
-            self.order.clear();
-            self.order.push(anchor);
-            let mut index = anchor;
-            while let Some(parent) = &self.plan.sources[index].parent {
-                index = parent.source;
-                self.order.push(index);
-            }
-            for index in 0..self.sources.len() {
-                if !self.order.contains(&index) {
-                    self.order.push(index);
-                }
-            }
             for token in &source.dirty {
                 if source.rows.contains_key(token) {
                     self.path[anchor] = *token;
-                    self.extend(1, &mut emit)?;
+                    self.extend(anchor, 1 << anchor, &mut emit)?;
                 }
             }
             if initial {
@@ -66,37 +51,54 @@ impl<'a> JoinWalk<'a> {
         Ok(())
     }
 
-    fn extend(&mut self, depth: usize, emit: &mut impl FnMut(&[u64]) -> Result<()>) -> Result<()> {
-        if depth == self.order.len() {
-            return emit(&self.path[..depth]);
+    fn extend(
+        &mut self,
+        anchor: usize,
+        visited: u16,
+        emit: &mut impl FnMut(&[u64]) -> Result<()>,
+    ) -> Result<()> {
+        if visited.count_ones() as usize == self.sources.len() {
+            return emit(&self.path[..self.sources.len()]);
         }
-        let target = self.order[depth];
-        let source = &self.plan.sources[target];
-        let prior = self.order[depth - 1];
-        let child = &self.plan.sources[prior];
-        let (from, column, lookup) = match &child.parent {
-            Some(parent) if parent.source == target => (prior, &child.key, &parent.column),
-            _ => {
-                let parent = source.parent.as_ref().ok_or_else(|| invalid("missing JOIN edge"))?;
-                (parent.source, &parent.column, &source.key)
-            },
-        };
-        let row = &self.sources[from].rows[&self.path[from]].row;
-        let Some(key) = join_value(row, column)? else {
-            return Ok(());
-        };
+        // At most seven edges. Compare index bucket sizes without enumerating
+        // their rows. An empty bucket rules out this entire partial match.
+        let mut best = None;
+        let mut smallest = usize::MAX;
+        for (index, child) in self.plan.sources.iter().enumerate().skip(1) {
+            let parent = child.parent.as_ref().ok_or_else(|| invalid("missing JOIN edge"))?;
+            let (from, target, column, lookup) =
+                match (visited & (1 << parent.source) != 0, visited & (1 << index) != 0) {
+                    (true, false) => (parent.source, index, &parent.column, &child.key),
+                    (false, true) => (index, parent.source, &child.key, &parent.column),
+                    _ => continue,
+                };
+            let row = &self.sources[from].rows[&self.path[from]].row;
+            let Some(key) = join_value(row, column)? else {
+                return Ok(());
+            };
+            let (count, tokens) =
+                self.sources[target].matches(&self.plan.sources[target], lookup, key);
+            if count == 0 {
+                return Ok(());
+            }
+            if count < smallest {
+                smallest = count;
+                best = Some((target, tokens));
+            }
+        }
+        let (target, tokens) = best.ok_or_else(|| invalid("missing JOIN edge"))?;
         let input = &self.sources[target];
-        for token in input.matches(source, lookup, key) {
+        for token in tokens {
             self.probes += 1;
             if self.probes > MAX_SOURCE_ROWS * InnerJoinPlan::MAX_SOURCES {
                 return Err(invalid("excessive live JOIN fan-out"));
             }
             // If several inputs changed, the first one owns this combination.
-            if target < self.order[0] && input.dirty.contains(&token) {
+            if target < anchor && input.dirty.contains(&token) {
                 continue;
             }
             self.path[target] = token;
-            self.extend(depth + 1, emit)?;
+            self.extend(anchor, visited | (1 << target), emit)?;
         }
         Ok(())
     }

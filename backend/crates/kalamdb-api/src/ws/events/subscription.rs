@@ -102,7 +102,18 @@ pub(in crate::ws) async fn handle_subscribe(
                 })
             });
         match bound {
-            Ok(sql) if sql.len() <= kalamdb_commons::constants::MAX_SQL_QUERY_LENGTH => {
+            Ok(None) => {
+                return send_error(
+                    session,
+                    &subscription.id,
+                    WsErrorCode::DeliveryGap,
+                    "JOIN source primary key changed; refresh the subscription",
+                    compression_enabled,
+                )
+                .await
+                .map_err(|_| "Failed to deliver JOIN error".to_string())
+            },
+            Ok(Some(sql)) if sql.len() <= kalamdb_commons::constants::MAX_SQL_QUERY_LENGTH => {
                 subscription.sql = sql
             },
             _ => {
@@ -119,7 +130,7 @@ pub(in crate::ws) async fn handle_subscribe(
         }
     }
     // Rate limit check
-    if !rate_limiter.reserve_subscriptions(&user_id, 1) {
+    let Some(mut slots) = rate_limiter.reserve_subscriptions(&user_id, 1) else {
         let _ = send_error(
             session,
             &subscription.id,
@@ -129,7 +140,7 @@ pub(in crate::ws) async fn handle_subscribe(
         )
         .await;
         return Ok(());
-    }
+    };
 
     let registration = if let Some(pending) = &sync {
         live_query_manager
@@ -152,6 +163,9 @@ pub(in crate::ws) async fn handle_subscribe(
     };
     match registration {
         Ok(result) => {
+            if !slots.attach(connection_state, &subscription_id) {
+                return Err("Subscription closed during registration".into());
+            }
             if let Some(ref initial) = result.initial_data {
                 debug!("Initial data: {} rows, has_more={}", initial.rows.len(), initial.has_more);
             }
@@ -161,7 +175,6 @@ pub(in crate::ws) async fn handle_subscribe(
                 &subscription_id,
                 result,
                 session,
-                rate_limiter,
                 live_query_manager,
                 compression_enabled,
                 sync,
@@ -169,7 +182,7 @@ pub(in crate::ws) async fn handle_subscribe(
             .await
         },
         Err(e) => {
-            rate_limiter.decrement_subscription(&user_id);
+            drop(slots);
             // Ordinary subscriptions keep the existing single parse and registration.
             if let Some(ctx) = join_context.filter(|_| {
                 lookup.is_none() && sync.is_none() && matches!(e, LiveError::InvalidSql(_))
@@ -252,7 +265,6 @@ pub(super) async fn send_registered(
     subscription_id: &str,
     result: SubscriptionResult,
     session: &mut Session,
-    rate_limiter: &Arc<RateLimiter>,
     live_query_manager: &Arc<LiveQueryManager>,
     compression_enabled: bool,
     sync: Option<PendingSync>,
@@ -300,7 +312,6 @@ pub(super) async fn send_registered(
             initial,
             batch_control,
             session,
-            rate_limiter,
             live_query_manager,
             compression_enabled,
         )

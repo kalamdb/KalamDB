@@ -63,6 +63,7 @@ impl BrowserConnection {
             return Err("Unexpected JOIN plan".into());
         }
         self.index_join(root, &join);
+        state.awaiting_join_plan = false;
         state.join = Some(Box::new(join));
         state.awaiting_initial_response = false;
         state.pending_subscribe_reject = None;
@@ -116,6 +117,15 @@ impl BrowserConnection {
             .subscription_id()
             .and_then(|id| self.join_routes.borrow().get(id).cloned());
         let Some(root) = root else {
+            if event.subscription_id().is_some_and(|id| {
+                self.subscriptions
+                    .borrow()
+                    .get(id)
+                    .is_some_and(|state| state.awaiting_join_plan)
+            }) && JoinSession::stale_before_plan(&event)
+            {
+                return Ok(None);
+            }
             return Ok(Some(event));
         };
         let mut states = self.subscriptions.borrow_mut();
@@ -137,6 +147,7 @@ impl BrowserConnection {
         // Never hold a RefCell borrow across a callback or a traced send.
         match step {
             Ok(JoinStep::Recover) => {
+                state.awaiting_join_plan = true;
                 let request = state.request(&root);
                 drop(states);
                 self.close_join(&root, &join)?;

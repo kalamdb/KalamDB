@@ -520,7 +520,7 @@ impl BrowserConnection {
     fn close_socket(&self, reason: &JsValue) {
         self.join_routes.borrow_mut().clear();
         for state in self.subscriptions.borrow_mut().values_mut() {
-            state.join = None;
+            state.awaiting_join_plan |= state.join.take().is_some();
         }
         // Resume only live queries automatically. A sync reader has to
         // restart from a checkpoint its caller actually committed.

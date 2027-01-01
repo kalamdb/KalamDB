@@ -100,7 +100,7 @@ impl JoinIndex {
         source: &JoinSource,
         column: &str,
         key: &Value,
-    ) -> impl Iterator<Item = u64> + '_ {
+    ) -> (usize, impl Iterator<Item = u64> + '_) {
         let direct = (column == source.primary_key).then(|| self.token(key)).flatten();
         let many = if column == source.key {
             self.by_key.get(key)
@@ -112,7 +112,8 @@ impl JoinIndex {
         } else {
             None
         };
-        direct.into_iter().chain(many.into_iter().flatten().copied())
+        let count = usize::from(direct.is_some()) + many.map_or(0, HashSet::len);
+        (count, direct.into_iter().chain(many.into_iter().flatten().copied()))
     }
 }
 

@@ -179,7 +179,7 @@ impl JoinRowsMaterializer {
             .sources
             .iter_mut()
             .flat_map(|input| &mut input.dependents)
-            .find_map(JoinKeys::take_changes);
+            .find_map(|edge| edge.take_changes(plan));
         let Some((delta, removed)) = change else {
             return Ok(false);
         };
@@ -210,6 +210,7 @@ impl JoinRowsMaterializer {
         let keys = self.sources[delta.source].requested.as_ref()?;
         (keys.len() > delta.keys.len()).then(|| JoinLookup {
             source: delta.source,
+            primary_key: delta.primary_key.clone(),
             keys: keys.iter().cloned().collect(),
         })
     }

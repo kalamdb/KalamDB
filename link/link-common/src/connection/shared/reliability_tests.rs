@@ -761,6 +761,58 @@ async fn joined_live_stream_resets_both_sides_on_one_gap() {
 }
 
 #[tokio::test]
+async fn joined_recovery_ignores_late_final_root_page() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = build_client(format!("http://{}", listener.local_addr().unwrap())).await;
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut socket = accept_async(socket).await.unwrap();
+        socket.send(Message::Text(auth_message().to_string().into())).await.unwrap();
+        let read =
+            |frame: Message| serde_json::from_str::<Value>(&frame.into_text().unwrap()).unwrap();
+        let registration = read(socket.next().await.unwrap().unwrap());
+        let id = registration["subscription"]["id"].as_str().unwrap();
+        let mut page = join_batch(id, json!([{"id":42,"title":"old"}]));
+        page["batch_control"] =
+            json!({"batch_num":0,"has_more":true,"status":"loading","last_seq_id":"42"});
+        for frame in [join_plan(id, "old-child"), page] {
+            socket.send(Message::Text(frame.to_string().into())).await.unwrap();
+        }
+        let next = read(socket.next().await.unwrap().unwrap());
+        assert_eq!(next["type"], "next_batch");
+        let gap = json!({"type":"error","subscription_id":"old-child","code":"DELIVERY_GAP","message":"gap"});
+        socket.send(Message::Text(gap.to_string().into())).await.unwrap();
+        for expected in ["unsubscribe", "unsubscribe", "subscribe"] {
+            assert_eq!(read(socket.next().await.unwrap().unwrap())["type"], expected);
+        }
+        for frame in [
+            join_batch(id, json!([{"id":43,"title":"late"}])),
+            join_plan(id, "new-child"),
+            join_batch(id, json!([{"id":42,"title":"new"}])),
+            join_batch("new-child", json!([{"id":8,"parent":42}])),
+        ] {
+            socket.send(Message::Text(frame.to_string().into())).await.unwrap();
+        }
+        for _ in 0..2 {
+            assert_eq!(read(socket.next().await.unwrap().unwrap())["type"], "unsubscribe");
+        }
+    });
+    let mut sub = client.live(
+        "SELECT a.title, b.id AS message FROM app.a a JOIN app.b b ON a.id=b.parent WHERE a.id=42",
+    ).await.unwrap();
+    let event = timeout(DEADLINE, sub.next()).await.unwrap().unwrap().unwrap();
+    let LiveRowsEvent::Rows { rows, .. } = event else {
+        panic!("missing joined result")
+    };
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["title"].as_str(), Some("new"));
+    assert_eq!(rows[0]["message"].as_i64(), Some(8));
+    sub.close().await.unwrap();
+    timeout(DEADLINE, server).await.unwrap().unwrap();
+    client.disconnect().await;
+}
+
+#[tokio::test]
 async fn abandoned_join_after_ack_releases_every_route() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let client = build_client(format!("http://{}", listener.local_addr().unwrap())).await;
@@ -839,6 +891,7 @@ async fn rejected_delta_snapshot_closes_the_group_without_partial_output() {
         assert_eq!(stop["subscription_id"], "profiles");
         let initial = read(socket.next().await.unwrap().unwrap());
         let original = initial["subscription"]["id"].as_str().unwrap();
+        assert_eq!(initial["join_lookup"]["primary_key"], "id");
         assert_eq!(initial["join_lookup"]["keys"], json!([7]));
         for frame in [
             join_batch(original, json!([{"id":7,"name":"seven"}])),

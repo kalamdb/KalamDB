@@ -7,6 +7,9 @@ use kalamdb_jobs::health_monitor::{
 use kalamdb_live::{ConnectionEvent, ConnectionRegistration};
 use log::{debug, error, warn};
 
+mod pending_gaps;
+use pending_gaps::PendingGaps;
+
 use super::{
     context::{PendingUpgradeAuth, WsHandlerContext},
     events::{
@@ -75,7 +78,9 @@ pub(super) async fn run_websocket(
 
         let mut lease_check = tokio::time::interval(std::time::Duration::from_secs(1));
         lease_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut pending_gaps: Vec<std::sync::Arc<str>> = Vec::new();
+        let mut pending_gaps = PendingGaps::default();
+        let mut auth_gaps = Vec::new();
+        let mut poll_inbound = false;
         loop {
             if connection_state.bearer_revoked() {
                 let _ = session
@@ -86,24 +91,26 @@ pub(super) async fn run_websocket(
                     .await;
                 break;
             }
-            // A full notification buffer is what caused the gap. Deliver those
-            // rows before asking the client to resume, so the resume starts
-            // from an empty buffer and the replay log can fill it.
-            if notification_rx.is_empty() {
-                for subscription_id in pending_gaps.drain(..) {
-                    warn!(
-                        "Live subscription {} lapsed on connection {}",
-                        subscription_id, connection_id
-                    );
-                    let _ = send_error(
-                        &mut session,
-                        &subscription_id,
-                        WsErrorCode::DeliveryGap,
-                        "live delivery gap; resubscribe from the last cursor",
-                        handler_context.compression_enabled,
-                    )
-                    .await;
+            // Wait only for the prefix queued at the time of each gap.
+            while let Some(subscription_id) = pending_gaps.pop_ready() {
+                if !connection_state
+                    .get_subscription(&subscription_id)
+                    .is_some_and(|s| s.runtime_metadata.is_gapped())
+                {
+                    continue;
                 }
+                warn!(
+                    "Live subscription {} lapsed on connection {}",
+                    subscription_id, connection_id
+                );
+                let _ = send_error(
+                    &mut session,
+                    &subscription_id,
+                    WsErrorCode::DeliveryGap,
+                    "live delivery gap; resubscribe from the last cursor",
+                    handler_context.compression_enabled,
+                )
+                .await;
             }
             // Biased order keeps lease/event handling first, then prefers
             // outbound subscription notifications over inbound frames so a
@@ -111,7 +118,10 @@ pub(super) async fn run_websocket(
             tokio::select! {
                 biased;
                 _ = lease_check.tick(), if connection_state.is_authenticated() || connection_state.has_bearer_lease() => {
-                    connection_state.collect_authorization_gaps(&mut pending_gaps);
+                    connection_state.collect_authorization_gaps(&mut auth_gaps);
+                    for id in auth_gaps.drain(..) {
+                        pending_gaps.push(id, notification_rx.len());
+                    }
                     continue;
                 },
 
@@ -146,7 +156,7 @@ pub(super) async fn run_websocket(
                             break;
                         }
                         Some(ConnectionEvent::SubscriptionLapsed { subscription_id }) => {
-                            pending_gaps.push(subscription_id);
+                            pending_gaps.push(subscription_id, notification_rx.len());
                         }
                         None => break,
                     }
@@ -154,7 +164,7 @@ pub(super) async fn run_websocket(
 
                 // recv_many returns on the first ready item. Limit the drain to
                 // one turn's previous budget so pings and leases still progress.
-                count = notification_rx.recv_many(&mut outbound, 128) => {
+                count = notification_rx.recv_many(&mut outbound, 128), if !poll_inbound => {
                     if count == 0 { break; }
                     let ser = connection_state.serialization_type();
                     let mut queued = outbound.as_slice();
@@ -175,9 +185,14 @@ pub(super) async fn run_websocket(
                     }
                     outbound.clear();
                     if disconnected { break; }
+                    pending_gaps.advance(count);
+                    // A full drain gets one nonblocking inbound turn so a
+                    // resubscribe request can make progress under sustained load.
+                    poll_inbound = count == 128;
                 }
 
                 msg = msg_stream.next() => {
+                    poll_inbound = false;
                     if connection_state.bearer_revoked() { continue; }
                     // Both wire formats share the same connection budget.
                     // Charge before decompression, decoding or dispatch.
@@ -360,6 +375,9 @@ pub(super) async fn run_websocket(
                             break;
                         }
                     }
+                }
+                _ = std::future::ready(()), if poll_inbound => {
+                    poll_inbound = false;
                 }
             }
         }

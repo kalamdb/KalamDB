@@ -170,7 +170,6 @@ async fn handle_client_message(
                 &subscription_id,
                 last_seq_id,
                 session,
-                rate_limiter,
                 live_query_manager,
                 compression_enabled,
             )
@@ -181,13 +180,8 @@ async fn handle_client_message(
                 return Ok(());
             }
 
-            return handle_unsubscribe(
-                connection_state,
-                &subscription_id,
-                rate_limiter,
-                live_query_manager,
-            )
-            .await;
+            return handle_unsubscribe(connection_state, &subscription_id, live_query_manager)
+                .await;
         },
         ClientMessage::Ping => return Ok(()),
     };

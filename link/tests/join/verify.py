@@ -24,7 +24,9 @@ async def main():
             rows = await task
             assert rows is not None, 'JOIN stream ended early'
             snapshot = sorted([r["body"], r["label"]] for r in rows)
-            (scratch / f"python-{step}").write_text(json.dumps(snapshot))
+            temp = scratch / f"python-{step}.tmp"
+            temp.write_text(json.dumps(snapshot))
+            temp.replace(scratch / f"python-{step}")
             step += 1
         await stream.close()
         (scratch / "python-closed").touch()

@@ -158,6 +158,7 @@ impl KalamClient {
                 pending_subscribe_reject: Some(subscribe_reject),
                 awaiting_initial_response: true,
                 callback_mode,
+                awaiting_join_plan: false,
                 join: None,
             },
         );

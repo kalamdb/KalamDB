@@ -53,7 +53,7 @@ use crate::{
         ServerMessage, SubscriptionAckMode, SubscriptionOptions,
     },
     realtime::{resume_from, RetryBackoff},
-    subscription::SubscriptionDelivery,
+    subscription::{JoinSession, SubscriptionDelivery},
     timeouts::KalamLinkTimeouts,
 };
 
@@ -1146,6 +1146,11 @@ pub(super) async fn connection_task(
                                                 finish_lookup(ws, &mut syncs, &id, &previous, negotiated_ser).await;
                                             }
                                         }
+                                        continue;
+                                    }
+                                    // An owned root without a feed is waiting for its replacement plan.
+                                    if message.subscription_id().is_some_and(|id| joins.owner(id).is_some())
+                                        && JoinSession::stale_before_plan(&message) {
                                         continue;
                                     }
                                     let Some(event) = ChangeEvent::from_server_message(message) else { continue };

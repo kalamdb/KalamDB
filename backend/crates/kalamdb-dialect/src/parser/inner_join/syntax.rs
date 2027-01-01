@@ -144,7 +144,7 @@ fn project(
         };
         let (side, name) = qualified(expr, aliases)?;
         let output = alias.map_or_else(|| name.clone(), normalized_ident);
-        if !outputs.insert(output.to_ascii_lowercase()) {
+        if !outputs.insert(output.clone()) {
             return Err("Duplicate live JOIN output name. Use AS to disambiguate".into());
         }
         sources[order[side]].columns.insert(output, name);

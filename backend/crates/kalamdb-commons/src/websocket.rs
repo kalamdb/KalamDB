@@ -517,7 +517,7 @@ impl Notification {
 // ── WireNotification: shared row data for zero-copy fan-out ──────────────────
 
 /// Cached serialized forms of shared `(rows, old_values)` payloads.
-type CachedRowBytes = (Option<Vec<u8>>, Option<Vec<u8>>);
+pub type CachedRowBytes = (Option<Vec<u8>>, Option<Vec<u8>>);
 
 /// Row data shared across all subscribers with the same column projection.
 /// Built **once** per (DML event × projection group) and referenced via `Arc`.

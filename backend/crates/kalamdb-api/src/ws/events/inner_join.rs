@@ -47,7 +47,7 @@ pub(super) async fn register_group(
         .map_err(|_| "JOIN error delivery failed".into());
     }
     let count = plan.sources.len();
-    if !limiter.reserve_subscriptions(user, count as u32) {
+    let Some(mut slots) = limiter.reserve_subscriptions(user, count as u32) else {
         return send_error(
             session,
             &request.id,
@@ -57,7 +57,7 @@ pub(super) async fn register_group(
         )
         .await
         .map_err(|_| "JOIN error delivery failed".into());
-    }
+    };
     let ids: Vec<_> = plan.sources.iter().map(|source| source.id.clone()).collect();
     let mut registered: Vec<SubscriptionResult> = Vec::with_capacity(count);
     for (id, sql) in ids.iter().zip(sources) {
@@ -71,7 +71,14 @@ pub(super) async fn register_group(
             .register_subscription_with_initial_data(connection, &source, Some(initial))
             .await
         {
-            Ok(result) => registered.push(result),
+            Ok(result) if slots.attach(connection, id) => registered.push(result),
+            Ok(_) => {
+                for result in &registered {
+                    handle_unsubscribe(connection, result.live_id.subscription_id(), manager)
+                        .await?;
+                }
+                return Err("JOIN source closed during registration".into());
+            },
             Err(error) => {
                 for result in &registered {
                     let _ = manager
@@ -82,9 +89,7 @@ pub(super) async fn register_group(
                         )
                         .await;
                 }
-                for _ in 0..count {
-                    limiter.decrement_subscription(user);
-                }
+                drop(slots);
                 return send_error(
                     session,
                     &request.id,
@@ -108,8 +113,7 @@ pub(super) async fn register_group(
         .await
         .map_err(|_| "Failed to deliver JOIN plan".to_string())?;
         for (id, result) in ids.iter().zip(registered) {
-            send_registered(connection, id, result, session, limiter, manager, compress, None)
-                .await?;
+            send_registered(connection, id, result, session, manager, compress, None).await?;
             if connection.get_subscription(id).is_none() {
                 return Err("JOIN source closed during snapshot".to_string());
             }
@@ -120,7 +124,7 @@ pub(super) async fn register_group(
     if delivery.is_err() {
         for id in &ids {
             if connection.get_subscription(id).is_some() {
-                handle_unsubscribe(connection, id, limiter, manager).await?;
+                handle_unsubscribe(connection, id, manager).await?;
             }
         }
     }

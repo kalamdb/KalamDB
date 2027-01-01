@@ -20,12 +20,8 @@ pub async fn cleanup_connection(
     rate_limiter: &Arc<RateLimiter>,
     live_query_manager: &Arc<LiveQueryManager>,
 ) {
-    // Get connection_id, user ID and subscription count before unregistering
-    let (connection_id, user_id, subscription_count) = (
-        connection_state.connection_id().clone(),
-        connection_state.user_id().cloned(),
-        connection_state.subscription_count(),
-    );
+    let connection_id = connection_state.connection_id().clone();
+    let user_id = connection_state.user_id().cloned();
 
     let removed_live_ids = if let Some(ref uid) = user_id {
         match live_query_manager.unregister_connection(uid, &connection_id).await {
@@ -43,13 +39,7 @@ pub async fn cleanup_connection(
         registry.unregister_connection(&connection_id)
     };
 
-    if let Some(ref uid) = user_id {
-        // Update rate limiter
-        rate_limiter.cleanup_connection(&connection_id);
-        for _ in 0..subscription_count {
-            rate_limiter.decrement_subscription(uid);
-        }
-    }
+    rate_limiter.cleanup_connection(&connection_id);
 
     debug!(
         "Connection cleanup complete: {} (removed {} subscriptions)",

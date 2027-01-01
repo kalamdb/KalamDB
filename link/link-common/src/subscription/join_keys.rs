@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use kalamdb_commons::websocket_messages::JoinLookup;
+use kalamdb_commons::websocket_messages::{InnerJoinPlan, JoinLookup};
 use serde_json::Value;
 
 use super::join_index::join_value;
@@ -59,7 +59,7 @@ impl JoinKeys {
         }
     }
 
-    pub fn take_changes(&mut self) -> Option<(JoinLookup, Vec<Value>)> {
+    pub fn take_changes(&mut self, plan: &InnerJoinPlan) -> Option<(JoinLookup, Vec<Value>)> {
         if self.changed.is_empty() {
             return None;
         }
@@ -67,6 +67,7 @@ impl JoinKeys {
         Some((
             JoinLookup {
                 source: self.target,
+                primary_key: plan.sources[self.target].primary_key.clone(),
                 keys,
             },
             removed,

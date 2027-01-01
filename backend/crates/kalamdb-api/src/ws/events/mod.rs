@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 use actix_ws::{CloseCode, CloseReason, Session};
 use kalamdb_commons::{
-    websocket::{ChangeType, RowData, SerializationType, WireNotification},
+    websocket::{CachedRowBytes, ChangeType, RowData, SerializationType, WireNotification},
     ServerMessage,
 };
 use kalamdb_observability::record_subscription_delivery;
@@ -129,7 +129,7 @@ fn domain_frame(
 fn encode_domain_rows(
     rows: Option<&Vec<RowData>>,
     old_values: Option<&Vec<RowData>>,
-) -> kalamdb_serialization::Result<(Option<Vec<u8>>, Option<Vec<u8>>)> {
+) -> kalamdb_serialization::Result<CachedRowBytes> {
     let encode = |values: &Vec<RowData>| kalamdb_serialization::encode_named_rows(values);
     Ok((rows.map(encode).transpose()?, old_values.map(encode).transpose()?))
 }

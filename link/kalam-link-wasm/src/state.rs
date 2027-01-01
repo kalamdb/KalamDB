@@ -55,6 +55,7 @@ pub(crate) struct SubscriptionState {
     pub(crate) awaiting_initial_response: bool,
     /// Callback behavior for this subscription.
     pub(crate) callback_mode: SubscriptionCallbackMode,
+    pub(crate) awaiting_join_plan: bool,
     pub(crate) join: Option<Box<JoinSession>>,
 }
 

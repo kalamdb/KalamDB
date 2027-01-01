@@ -61,11 +61,12 @@ pub fn plan_inner_join(
 
 /// A changed foreign-key set needs only a replacement of the dependent stream.
 /// Revalidate the original JOIN instead of accepting client-supplied SQL fragments.
+/// A missing query means the pinned primary key changed. Replan the whole group.
 pub fn lookup_query(
     sql: &str,
     request: &JoinLookup,
     lookup: impl Fn(&TableId) -> Option<Arc<TableDefinition>>,
-) -> Result<String, String> {
+) -> Result<Option<String>, String> {
     with_bound_join(sql, lookup, |shape, types| {
         let Some(&ty) = types.get(request.source) else {
             return Err(SHAPE.into());
@@ -74,7 +75,13 @@ pub fn lookup_query(
             return Err("Invalid dependent JOIN source".into());
         }
         let keys = binding::lookup_literals(request, ty)?;
-        source::query(&shape, request.source, &keys)
+        // Early v1 clients sent only the source index and keys.
+        if !request.primary_key.is_empty()
+            && shape.plan.sources[request.source].primary_key != request.primary_key
+        {
+            return Ok(None);
+        }
+        source::query(&shape, request.source, &keys).map(Some)
     })?
     .ok_or_else(|| SHAPE.into())
 }

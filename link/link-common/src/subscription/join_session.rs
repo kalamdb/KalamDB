@@ -61,6 +61,17 @@ impl JoinSession {
         .map_err(|_| invalid("cannot encode request"))
     }
 
+    /// A replacement plan always precedes its source data. The old root can
+    /// still have pages, changes or a delivery gap in transit under the same ID.
+    pub fn stale_before_plan(message: &ServerMessage) -> bool {
+        match message {
+            ServerMessage::Error { code, .. } => {
+                matches!(code.as_str(), "DELIVERY_GAP" | "BATCH_FETCH_FAILED" | "CURSOR_EXPIRED")
+            },
+            _ => true,
+        }
+    }
+
     pub fn ids(&self) -> &[String] {
         &self.ids
     }
@@ -139,6 +150,7 @@ impl JoinSession {
             },
             delta: JoinLookup {
                 source: index,
+                primary_key: lookup.primary_key.clone(),
                 keys: lookup.keys.clone(),
             },
             live: self.rows.live_filter(lookup).map(|filter| (format!("{next}:live"), filter)),

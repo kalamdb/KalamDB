@@ -153,6 +153,32 @@ fn lookup_deduplicates_keys_and_waits_for_replacements() {
 }
 
 #[test]
+fn selective_join_prunes_unmatched_messages_before_expanding_labels() {
+    let mut plan = plan();
+    plan.sources.push(third_source(1, "id", "channel"));
+    let mut users = third_source(0, "sender", "id");
+    users.id = "users".into();
+    users.columns.clear();
+    plan.sources.push(users);
+    let mut join = JoinRowsMaterializer::new(&plan);
+    let messages = (0..300)
+        .map(|id| json!({"message":id,"channel":42,"body":"one","sender":id}))
+        .collect();
+    let labels = (0..300).map(|id| json!({"id":id,"channel":42,"label":"test"})).collect();
+    join.apply(&plan, 0, batch(Value::Array(messages), false)).unwrap();
+    join.apply(&plan, 1, batch(json!([{"id":42,"name":"room"}]), false)).unwrap();
+    join.apply(&plan, 2, batch(Value::Array(labels), false)).unwrap();
+    join.apply(&plan, 3, batch(json!([]), false)).unwrap();
+    assert_eq!(join.pending.take().unwrap().source, 3);
+    let Some(LiveRowsEvent::Rows { rows, .. }) =
+        join.apply(&plan, 3, batch(json!([{"id":7}]), false)).unwrap()
+    else {
+        panic!("missing joined rows")
+    };
+    assert_eq!(rows.len(), 300);
+}
+
+#[test]
 fn bounded_fanout_rejects_large_products_before_emitting_partial_rows() {
     let mut plan = plan();
     plan.sources.push(third_source(1, "id", "channel"));
