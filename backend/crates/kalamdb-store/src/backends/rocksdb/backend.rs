@@ -338,13 +338,25 @@ impl RocksDBBackend {
     }
 
     fn durable_after_write(&self) -> Result<()> {
+        if kalamdb_commons::failpoint::hit(kalamdb_commons::failpoint::WAL_FSYNC_ERROR)
+            && !kalamdb_commons::failpoint::hit(kalamdb_commons::failpoint::SKIP_WAL_FSYNC)
+        {
+            return Err(StorageError::IoError("injected WAL fsync failure".into()));
+        }
         if self.sync_writes {
             self.wal_group.wait_durable(&self.db)?;
         }
         Ok(())
     }
 
+    fn guard_write_failpoints(&self) -> Result<()> {
+        kalamdb_commons::failpoint::guard_io("store.write")
+            .map_err(|err| StorageError::IoError(err.to_string()))?;
+        Ok(())
+    }
+
     fn write_batch(&self, operations: Vec<Operation>, opts: &WriteOptions) -> Result<()> {
+        self.guard_write_failpoints()?;
         let _backend = kalamdb_observability::dml_stage::stage_guard(
             kalamdb_observability::dml_stage::DmlStage::BackendSubmit,
         );
@@ -658,6 +670,10 @@ impl StorageBackend for RocksDBBackend {
         if crate::write_coalesce::buffer_put(self.coalesce_token(), partition, key, value) {
             return Ok(());
         }
+        self.guard_write_failpoints()?;
+        if kalamdb_commons::failpoint::hit(kalamdb_commons::failpoint::DROP_ACKED_WRITE) {
+            return Ok(());
+        }
         let _span = kalamdb_observability::kdb_trace_span_entered!(
             "rocksdb.put",
             partition = %partition.name(),
@@ -676,6 +692,7 @@ impl StorageBackend for RocksDBBackend {
         if crate::write_coalesce::buffer_delete(self.coalesce_token(), partition, key) {
             return Ok(());
         }
+        self.guard_write_failpoints()?;
         let _span = kalamdb_observability::kdb_trace_span_entered!(
             "rocksdb.delete",
             partition = %partition.name(),
@@ -698,17 +715,33 @@ impl StorageBackend for RocksDBBackend {
         if operations.is_empty() {
             return Ok(());
         }
+        self.guard_write_failpoints()?;
+        if kalamdb_commons::failpoint::hit(kalamdb_commons::failpoint::DROP_ACKED_WRITE) {
+            return Ok(());
+        }
         self.write_batch(operations, &self.write_opts)?;
         self.durable_after_write()
     }
 
     fn batch_unsynced(&self, operations: Vec<Operation>) -> Result<()> {
+        self.guard_write_failpoints()?;
+        if kalamdb_commons::failpoint::hit(kalamdb_commons::failpoint::DROP_ACKED_WRITE) {
+            return Ok(());
+        }
         self.write_batch(operations, &self.apply_opts)
     }
 
     fn sync_wal(&self) -> Result<()> {
         // Raft calls this once per group, before effects and acknowledgements.
         // An explicit sync cannot depend on the ordinary write policy.
+        kalamdb_commons::failpoint::guard_io("store.wal")
+            .map_err(|err| StorageError::IoError(err.to_string()))?;
+        if kalamdb_commons::failpoint::hit(kalamdb_commons::failpoint::SKIP_WAL_FSYNC) {
+            return Ok(());
+        }
+        if kalamdb_commons::failpoint::hit(kalamdb_commons::failpoint::WAL_FSYNC_ERROR) {
+            return Err(StorageError::IoError("injected WAL fsync failure".into()));
+        }
         self.wal_group.wait_durable(&self.db)
     }
 

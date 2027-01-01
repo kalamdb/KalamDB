@@ -24,6 +24,9 @@ pub const PARTITION_USER_REQUIRED: &str =
 /// - **User role**: DENIED
 #[inline]
 pub fn can_access_system_table(role: Role) -> bool {
+    if kalamdb_commons::failpoint::hit(kalamdb_commons::failpoint::WRONG_PERMISSION_CHECK) {
+        return true;
+    }
     matches!(role, Role::System | Role::Dba)
 }
 
@@ -270,12 +273,36 @@ mod tests {
 
     #[test]
     fn test_can_access_system_table() {
+        let _lock = kalamdb_commons::failpoint::lock_for_tests();
+        kalamdb_commons::failpoint::disable_all();
         // Admins can access
         assert!(can_access_system_table(Role::System));
         assert!(can_access_system_table(Role::Dba));
 
         // Non-admins cannot access
         assert!(!can_access_system_table(Role::Service));
+        assert!(!can_access_system_table(Role::User));
+    }
+
+    #[test]
+    fn planted_wrong_permission_check_is_detected_by_system_table_guard() {
+        let _lock = kalamdb_commons::failpoint::lock_for_tests();
+        kalamdb_commons::failpoint::disable_all();
+        assert!(
+            !can_access_system_table(Role::User),
+            "baseline permission check must deny a regular user"
+        );
+
+        let detected = {
+            let _guard = kalamdb_commons::failpoint::FailpointGuard::enable(
+                kalamdb_commons::failpoint::WRONG_PERMISSION_CHECK,
+            );
+            can_access_system_table(Role::User)
+        };
+        assert!(
+            detected,
+            "planted wrong_permission_check must be visible to the system-table guard"
+        );
         assert!(!can_access_system_table(Role::User));
     }
 
